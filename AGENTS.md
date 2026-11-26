@@ -1,0 +1,79 @@
+# AGENTS.md
+
+给任何修改本仓库的人——人与 AI coding agent 通用。
+
+> 设计与原理读 [ARCHITECTURE.md](ARCHITECTURE.md)；本文件只写改代码必须守的规矩。两者冲突时，以本文件为准。
+> 行为规则（晨报 / 分派 / 验收 / 巡检 / 日报）不在代码里，在 vault 的 `90-Meta/runbook.md`；首次落盘的模板在 `template/meta/`。agent 的指令以本文件为唯一来源，不另写 CLAUDE.md。
+
+## 命令
+
+| 命令 | 用途 |
+|---|---|
+| `bun dev` | 开发运行（`--hot`）；前端另开 `bun run dev:web`（HMR，`/api` 代理到 7420） |
+| `bun start` | 生产方式启动（Hono 托管 `web-dist/` 静态产物，单进程） |
+| `bun check` | `tsc --noEmit` + 前端 typecheck |
+| `bun test` | 跑 `tests/`；不碰真实网络、key 与用户目录 |
+| `bun run build:web` | Vite 构建前端到 `web-dist/` |
+
+## 硬约束
+
+不经人的明确同意不得违反。动手前先读这一节。
+
+1. **模型判断，代码胶水。** `src/` 里不允许出现需要理解内容的逻辑（排序、筛选、验收、值不值得做、问什么）；代码只做不看内容也能做的事：计时、读写文件、起会话、计数、校验取值合法、原子写入。判断规则写进 runbook，不写进代码。
+2. **pi 只从固定几个文件接触。** `@earendil-works/pi-*` 锁精确版本（当前 1.6.0），import 只许出现在 `src/host.ts`、`src/kernel.ts`、`src/tools.ts`；目标是收敛到 host.ts 一个文件（kernel.ts 的 `SessionManager`、tools.ts 的 `ToolDefinition` 类型是已知欠债，见 host.ts 顶部注释与现实的不一致）。升级 pi 时只允许 host.ts 坏。
+3. **模型的全部自定义能力是五个工具，唯一出口是 `makeTools()`。** Router 恒带五个（`status` 仅 Router 有）；Worker 只有 set_task / ask / notify，且 set_task 钉死在自己的任务上（`opts.taskId`）。给模型加任何新能力，必须先改这份清单并补用例。
+4. **任务 frontmatter 只能经 `set_task` 改；`kernel.guard` 的每条拦截都要保持住。** Router 无 bash（守卫拦，不依赖角色文件），写与改都收在 vault 内；Worker 的 bash 过 `DENY` 清单；能力文件（`90-Meta/roles/**`、`connectors.yaml`、`mcp.json`）只有人能改；Worker 只能写自己的产物目录与自己的任务笔记（vault 外经 bash 触达，同样只受 `DENY` 约束）。`DENY` 是纵深防御，不是安全边界——不许在任何文档或提示词里把它说成安全保证，只许收紧。
+5. **vault 是事实。** 任务状态每次从文件读，不在内存里另存任务账本。`state.json` 只放内核离开它就无法工作的事实（Router 会话文件、待决项、派工账本、日程运行记录、连接器健康）。
+6. **写入原子、局部。** frontmatter 局部更新走 `writeMeta`，落盘走 `atomicWrite`（临时文件 + rename）；不许整文件重写任务正文。正文追加走 `appendUnderHeading`。
+7. **本地边界。** 服务只绑回环；每个 `/api` 请求过 token + Host/Origin 校验；产物与静态文件服务必须校验解析后的路径不越界（`resolve` + 前缀检查）。
+8. **密钥与机器本地信息不进 vault、不进 state.json、不进日志**；日志不含笔记正文与完整 prompt。
+9. **时间一律走 `src/clock.ts` 的本地墙钟**，无时区后缀；内核发出的唤醒消息默认带时间戳头，人发的消息不带。
+10. **测试三不：** 不碰真实网络、真实 key、真实的 `~/.pi` 与用户 vault。用临时目录与注入的假实现。
+11. **新依赖要有理由。** 服务端运行时依赖保持四个：pi、hono、croner、typebox；Bun 自带能力（YAML / test / serve / which / 写文件）优先。新增依赖在 commit 信息里说明为什么非加不可。
+
+## 代码惯例
+
+- TypeScript strict、ESM、Bun 运行时；import 带 `.ts` 后缀。
+- 注释解释为什么，不解释做什么；中文。
+- 面向人和模型的错误消息用中文、直接可读（工具结果会原样回到模型）；不许静默吞错，要忽略就写注释说明为什么安全。
+- 会阻塞的长操作照 `tools.ts` 里 `ask` 的写法：接 `signal`，被中止时必须返回。
+- 业务代码不读 `process.env`、不建模块级全局服务；配置走 `config.ts`，依赖从入口注入。
+
+## 改这些文件时
+
+| 动了 | 必须同时 |
+|---|---|
+| `kernel.ts` 的 `guard` / `DENY` | 对照下方不变量逐条自查；任何一条拦截行为的变化都记进 ARCHITECTURE.md §12 |
+| `tools.ts` | 工具参数 schema 是模型看到的契约，改了要同步 runbook；工具面用例保持通过 |
+| `roles.ts` | 跑 `tests/roles.test.ts`；「工具只能收窄」不变 |
+| `vault.ts` 的 `writeMeta` / `atomicWrite` | 跑 `tests/vault.test.ts`；「正文不动」必须保持 |
+| `web/server.ts` | token / Host / Origin / 路径越界用例保持通过 |
+| pi 版本 | 只动 `package.json` 与 `host.ts`；跑完整 `bun test` + 手测对话页 |
+
+## 目录速览
+
+| 文件 | 职责 |
+|---|---|
+| `src/main.ts` | 启动：读配置、落 vault 骨架、起内核与 Web、开浏览器 |
+| `src/config.ts` | `~/.pipa/config.json` |
+| `src/state.ts` | `~/.pipa/state.json` 原子读写 |
+| `src/bus.ts` | 内核事件 → SSE |
+| `src/clock.ts` | 本地墙钟与时间戳 |
+| `src/vault.ts` | frontmatter 解析、局部原子写入、目录监听 |
+| `src/roles.ts` | 角色读取与继承编译（工具只能收窄） |
+| `src/host.ts` | pi SDK 的全部用法：ModelRuntime、一份配置 → 一个会话、启动自检 |
+| `src/tools.ts` | 五个工具，模型看到的全部自定义能力 |
+| `src/kernel.ts` | 编排：唤醒、派工、守卫、问人、恢复 |
+| `src/scheduler.ts` | 墙钟调度、补跑、闲时闸门 |
+| `src/connectors.ts` | 执行连接器命令、去重、熔断退避 |
+| `src/web/server.ts` | Hono：接口、SSE、静态托管、令牌 |
+| `src/web/contract.ts` | 给前端的类型 |
+| `template/meta/` | 首次启动落盘的 vault 骨架：runbook、角色、日程、连接器 |
+| `web/` | 前端独立包（TanStack Start SPA + shadcn/ui） |
+| `tests/` | bun test；守卫矩阵与各不变量的落点 |
+
+## 交付前自检
+
+- `bun check`、`bun test` 通过。
+- 动过行为 → ARCHITECTURE.md 同步（含顶部版本与变更行）。
+- 动过硬约束相关的代码 → 对照「硬约束」逐条自查；守卫行为有变化 → 在不变量用例里如实增改，不许为了让测试通过而放宽断言。

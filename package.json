@@ -1,0 +1,31 @@
+{
+  "name": "pipa",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "pipa：基于 pi 的个人 agent。内核、pi SDK 会话与 Web 界面跑在同一个 Bun 进程里。",
+  "workspaces": ["web"],
+  "scripts": {
+    "start": "bun src/main.ts",
+    "dev": "bun --hot src/main.ts",
+    "dev:web": "bun run --cwd web dev",
+    "check": "tsc --noEmit && bun run --cwd web typecheck",
+    "build:web": "bun run --cwd web build",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@earendil-works/pi-ai": "1.6.0",
+    "@earendil-works/pi-coding-agent": "1.6.0",
+    "croner": "11.0.1",
+    "hono": "4.13.21",
+    "typebox": "1.4.7"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "typescript": "7.0.2"
+  },
+  "trustedDependencies": [
+    "@google/genai",
+    "protobufjs"
+  ]
+}

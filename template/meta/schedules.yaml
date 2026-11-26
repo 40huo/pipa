@@ -1,0 +1,10 @@
+# 定时与闲时日程。人在这里改，内核监听文件变化后生效。
+# cron 是五段式、按配置时区；every 是固定间隔；catchUp 是补跑宽限（默认 2h）。
+schedules:
+  - { id: intake,   cron: "30 7 * * 1-5", intake: true }
+  - { id: digest,   cron: "45 8 * * 1-5", intake: true, wake: "[晨报]" }
+  - { id: sweep,    every: 10m, window: "07:00-22:00", reconcile: true }
+  - { id: watchdog, cron: "0 14,21 * * 1-5", wake: "[巡检]" }
+  - { id: eod,      cron: "30 18 * * 1-5", wake: "[日报]" }
+  - { id: weekly,   cron: "0 17 * * 5", wake: "[周复盘]" }
+  - { id: curate,   idle: { windows: ["12:30-13:30", "19:30-23:00"] }, wake: "[闲时整理]" }

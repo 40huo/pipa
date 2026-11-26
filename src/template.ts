@@ -1,0 +1,34 @@
+import { cpSync, existsSync, mkdirSync, readdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const templateRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "template");
+
+/**
+ * 确保 vault 有骨架：目录建全，90-Meta 缺失时把模板原样落盘
+ * （runbook 与角色是 agent 的"人格"，必须随版本分发，不能靠模型即兴写）。
+ */
+export function ensureVault(vault: string): void {
+  mkdirSync(vault, { recursive: true });
+  for (const dir of ["00-Inbox", "10-Projects", "20-Areas", "30-Knowledge", "40-Journal", "50-Tasks/artifacts", "60-Archive"]) {
+    mkdirSync(join(vault, dir), { recursive: true });
+  }
+  const meta = join(vault, "90-Meta");
+  if (!existsSync(join(meta, "runbook.md"))) {
+    cpSync(join(templateRoot, "meta"), meta, { recursive: true });
+  }
+}
+
+/** 模板里定义了哪些文件，给 doctor 用。 */
+export function templateFiles(): string[] {
+  const out: string[] = [];
+  const walk = (dir: string, prefix: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(join(dir, entry.name), rel);
+      else out.push(rel);
+    }
+  };
+  walk(join(templateRoot, "meta"), "");
+  return out;
+}
