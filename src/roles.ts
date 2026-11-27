@@ -79,7 +79,8 @@ export class Roles {
         tools: Array.isArray(m.tools) ? strs(m.tools) : m.tools && typeof m.tools === "object" ? { remove: strs((m.tools as { remove?: unknown }).remove) } : undefined,
         skills: Array.isArray(m.skills) ? strs(m.skills) : m.skills && typeof m.skills === "object" ? { add: strs((m.skills as { add?: unknown }).add), remove: strs((m.skills as { remove?: unknown }).remove) } : undefined,
         mcp: m.mcp && typeof m.mcp === "object" ? { add: ((m.mcp as { add?: unknown }).add ?? []) as McpDef[], remove: strs((m.mcp as { remove?: unknown }).remove) } : undefined,
-        maxMinutes: typeof m.maxMinutes === "number" ? m.maxMinutes : undefined,
+        // 角色文件里的键一律 snake_case（max_minutes），与模板和 §7 文档一致；此前误读驼峰，时限从未生效。
+        maxMinutes: typeof m.max_minutes === "number" ? m.max_minutes : undefined,
         prompt: m.prompt === "replace" ? "replace" : undefined,
       };
       this.raw.set(spec.name, { spec, body: note.body.trim() });

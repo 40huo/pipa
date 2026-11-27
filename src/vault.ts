@@ -113,20 +113,25 @@ export function yamlBlock(key: string, value: unknown): string[] {
   return frontmatterLines({ [key]: value });
 }
 
-/** 只改 frontmatter 里的目标属性行，正文原样保留。 */
+/** 只改 frontmatter 里的目标属性行，正文原样保留。值为 null 表示删掉这个属性。 */
 export function writeMeta(path: string, patch: Record<string, unknown>): Parsed {
   const current = existsSync(path) ? parseNote(readFileSync(path, "utf8")) : { meta: {}, fm: null, body: "" };
   const lines = current.fm ? [...current.fm] : [];
   for (const [key, value] of Object.entries(patch)) {
-    const block = yamlBlock(key, value);
     const head = new RegExp(`^${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*:(\\s|$)`);
     const at = lines.findIndex((line) => head.test(line));
+    let end = at + 1;
+    while (end < lines.length && /^[ \t]/.test(lines[end])) end++;
+    if (value === null) {
+      // null = 删掉这个属性（连同它的子行）；没有这个键就是空操作。
+      if (at >= 0) lines.splice(at, end - at);
+      continue;
+    }
+    const block = yamlBlock(key, value);
     if (at < 0) {
       lines.push(...block);
       continue;
     }
-    let end = at + 1;
-    while (end < lines.length && /^[ \t]/.test(lines[end])) end++;
     lines.splice(at, end - at, ...block);
   }
   const next = `---\n${lines.join("\n")}\n---\n${current.body}`;
@@ -152,8 +157,11 @@ export function nextId(vault: string, clock: Clock, prefix: string): string {
   return `${prefix}-${day}-${String(max + 1).padStart(2, "0")}`;
 }
 
+/** 任务 ID：T-YYYYMMDD-NN。文件名、笔记里的 id、URL 参数都以它为准。 */
+export const TASK_ID_RE = /^[A-Z]-\d{8}-\d+$/;
+
 export function taskPath(vault: string, id: string): string {
-  if (!/^[A-Z]-\d{8}-\d+$/.test(id)) throw new Error(`任务 ID 不合法：${id}`);
+  if (!TASK_ID_RE.test(id)) throw new Error(`任务 ID 不合法：${id}`);
   return join(vault, TASKS_DIR, `${id}.md`);
 }
 

@@ -3,6 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
+import type { Audit } from "../audit.ts";
 import type { Bus } from "../bus.ts";
 import type { Clock } from "../clock.ts";
 import type { Config } from "../config.ts";
@@ -25,6 +26,10 @@ export interface ServerDeps {
   connectors: () => { list: ConnectorDef[]; error?: string };
   /** 首次设置：接收 vault 路径后由 main 落骨架、存配置、启动内核。失败时抛错。 */
   onSetup: (vault: string) => Promise<void>;
+  /** 审计日志：页面上直接发起的动作在这里记；经内核的（改状态、派工、回答）由内核记。 */
+  audit: Audit;
+  /** 测试注入前端产物目录；省略时用仓库里的 web-dist。 */
+  webDist?: string;
 }
 
 
@@ -86,6 +91,7 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
       url: n.meta.source_url ? String(n.meta.source_url) : undefined,
       updated: n.meta.updated ? String(n.meta.updated) : undefined,
       created: n.meta.created ? String(n.meta.created) : undefined,
+      ...(Array.isArray(n.meta.blocked_by) && n.meta.blocked_by.length ? { blockedBy: n.meta.blocked_by.filter((x): x is string => typeof x === "string") } : {}),
     }));
     const pendingFirst = (a: { status: string; createdAt: string }, b: { status: string; createdAt: string }) =>
       Number(b.status === "pending") - Number(a.status === "pending") || Date.parse(b.createdAt) - Date.parse(a.createdAt);
@@ -147,12 +153,19 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
 
   app.get("/api/state", handler(async () => Response.json(await snapshot())));
 
+  // 审计日志的只读视图，给设置页看。一次最多 500 条。
+  app.get("/api/audit", handler((c) => {
+    const limit = Math.min(500, Math.max(1, Number(c.req.query("limit")) || 100));
+    return Response.json({ events: deps.audit.tail(limit) });
+  }));
+
   app.post(
     "/api/setup",
     handler(async (c) => {
       const body = (await c.req.json()) as { vault?: string };
       if (!body.vault?.trim()) throw new Error("请填写 vault 目录");
       await deps.onSetup(body.vault.trim());
+      deps.audit.add("human", "setup");
       return Response.json({ ok: true });
     }),
   );
@@ -189,7 +202,7 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
     if (!k) throw new Error("内核还没有就绪");
     const note = await k.createTask({ title: body.title.trim(), instructions: body.instructions, priority: body.priority, body: body.body });
     if (body.dispatch) {
-      await k.dispatch(String(note.meta.id), { instructions: body.instructions?.trim() || "请先读任务笔记，完成它。", fresh: true });
+      await k.dispatch(String(note.meta.id), { instructions: body.instructions?.trim() || "请先读任务笔记，完成它。", fresh: true }, "human");
     }
     return Response.json({ id: note.meta.id });
   }));
@@ -197,14 +210,14 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
   app.post("/api/tasks/:id/status", handler(async (c) => {
     const body = (await c.req.json()) as { status?: string };
     if (!body.status) throw new Error("请给 status");
-    return Response.json(await kernel()?.setTask(param(c, "id"), { status: body.status }) ?? (() => { throw new Error("内核还没有就绪"); })());
+    return Response.json(await kernel()?.setTask(param(c, "id"), { status: body.status }, "human") ?? (() => { throw new Error("内核还没有就绪"); })());
   }));
 
   app.post("/api/tasks/:id/dispatch", handler(async (c) => {
     const body = (await c.req.json()) as { instructions?: string; role?: string; fresh?: boolean };
     const kd = kernel();
     if (!kd) throw new Error("内核还没有就绪");
-    return Response.json(await kd.dispatch(param(c, "id"), { instructions: body.instructions?.trim() || "请先读任务笔记，继续完成它。", role: body.role, fresh: body.fresh }));
+    return Response.json(await kd.dispatch(param(c, "id"), { instructions: body.instructions?.trim() || "请先读任务笔记，继续完成它。", role: body.role, fresh: body.fresh }, "human"));
   }));
 
   app.post("/api/tasks/:id/abort", handler((c) => {
@@ -245,6 +258,7 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
     if (!body.ref?.trim()) throw new Error("请给模型 ref（provider/model）");
     const krm = kernel();
     if (!krm) throw new Error("内核还没有就绪");
+    deps.audit.add("human", "router.model", { ref: body.ref.trim() });
     await krm.setRouterModel(body.ref.trim());
     return Response.json({ ok: true });
   }));
@@ -267,13 +281,15 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
   app.post("/api/schedules/:id/toggle", handler(async (c) => {
     const body = (await c.req.json()) as { disabled?: boolean };
     scheduler()?.setDisabled(param(c, "id"), body.disabled === true);
+    deps.audit.add("human", "schedule.toggle", { id: param(c, "id"), disabled: body.disabled === true });
     return Response.json({ ok: true });
   }));
 
   app.post("/api/connectors/:id/run", handler(async (c) => {
     const def = deps.connectors().list.find((x) => x.id === param(c, "id"));
     if (!def) throw new Error("没有这个来源");
-    const result = await runConnector(def, { vault: vault(), clock, state: store, bus });
+    deps.audit.add("human", "connector.run", { id: def.id });
+    const result = await runConnector(def, { vault: vault(), clock, state: store, bus, audit: deps.audit });
     return Response.json(result);
   }));
 
@@ -295,7 +311,7 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
 
   // 静态资源：SPA 的产物在 web-dist（index 壳 + assets），全部由 Bun.file 按 MIME 提供。
   // 非 /api 的 GET 一律落到静态文件或 _shell.html（深链刷新不 404）；/api 路由在上面已注册。
-  const webDist = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "web-dist");
+  const webDist = deps.webDist ?? join(dirname(fileURLToPath(import.meta.url)), "..", "..", "web-dist");
   const serveFile = (pathname: string): Response => {
     const clean = decodeURIComponent(pathname).replace(/\0/g, "")
     const file = resolve(webDist, `.${clean}`)

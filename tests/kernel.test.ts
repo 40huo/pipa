@@ -1,0 +1,771 @@
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { SessionManager, type AgentSession, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Audit, type AuditEvent } from "../src/audit.ts";
+import { Bus } from "../src/bus.ts";
+import { Clock } from "../src/clock.ts";
+import { Kernel, type HostApi } from "../src/kernel.ts";
+import { listOutboxEntries, writeOutboxEntry } from "../src/outbox.ts";
+import { Store } from "../src/state.ts";
+import { makeTools } from "../src/tools.ts";
+import { createNote, findNote, taskPath } from "../src/vault.ts";
+
+// 内核编排（K 组）。注入假 Host：不碰真实 pi 目录、网络与 key，
+// 只验证编排事实——状态流转、排队、超时、恢复、唤醒消息。
+
+const clock = new Clock("UTC");
+const rolesTemplate = join(dirname(fileURLToPath(import.meta.url)), "..", "template", "meta", "roles");
+
+let vault = "";
+let home = "";
+let bus = new Bus();
+let store = new Store("", new Bus());
+let audit: Audit;
+let kernel: Kernel | undefined;
+let lastFake: FakeHost;
+/** 本地日期（UTC，与审计里的时间戳同一个时钟）。 */
+const today = () => clock.date();
+
+beforeEach(() => {
+  vault = `/tmp/pipa-kernel-test-${crypto.randomUUID().slice(0, 8)}`;
+  home = `${vault}-home`;
+  mkdirSync(join(vault, "50-Tasks"), { recursive: true });
+  cpSync(rolesTemplate, join(vault, "90-Meta", "roles"), { recursive: true });
+  bus = new Bus();
+  store = new Store(join(home, "state.json"), bus);
+  store.load();
+  audit = new Audit(home, clock);
+});
+
+afterEach(async () => {
+  await kernel?.stop();
+  kernel = undefined;
+  rmSync(vault, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+});
+
+function task(id: string, status = "ready") {
+  createNote(taskPath(vault, id), { type: "task", id, title: `任务 ${id}`, status }, "## 摘要\n");
+}
+
+async function until(cond: () => boolean, ms = 3000): Promise<void> {
+  const start = Date.now();
+  while (!cond()) {
+    if (Date.now() - start > ms) throw new Error("等待条件超时");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+interface FakeHost {
+  host: HostApi;
+  routerPrompted: string[];
+  /** 每个 Worker 会话一个；挂起式 prompt 的释放函数放在最后，emit 用来回放会话事件（如用量）。 */
+  workers: { prompted: string[]; release: () => void; emit: (event: unknown) => void }[];
+  /** 每次开会的规格：角色、会话文件、注入的系统提示词（S 组看这些）、守卫回调（A 组直接调它）。 */
+  specs: { role: string; sessionFile?: string; extraSystem?: string[]; guard: (event: { toolName: string; input: Record<string, unknown> }) => Promise<unknown> }[];
+  /** Router 会话的事件回调：回放 message_end 就能让内核看到 Router 的用量。 */
+  routerEmit: (event: unknown) => void;
+}
+
+/** 假宿主：Router 会话记录唤醒；Worker 会话的 prompt 行为由用例决定。 */
+function makeFakeHost(o: { workerPrompt?: () => Promise<unknown>; workerLastText?: string } = {}): FakeHost {
+  const routerPrompted: string[] = [];
+  const workers: FakeHost["workers"] = [];
+  const specs: FakeHost["specs"] = [];
+  let routerEmit: (event: unknown) => void = () => {};
+  const mkSession = (log: string[]): AgentSession =>
+    ({
+      sessionFile: join(home, `fake-${crypto.randomUUID().slice(0, 8)}.jsonl`),
+      isStreaming: false,
+      messages: [],
+      model: undefined,
+      async prompt(text: string) {
+        log.push(text);
+        return undefined;
+      },
+      async steer(text: string) {
+        log.push(text);
+        return undefined;
+      },
+      async followUp(text: string) {
+        log.push(text);
+        return undefined;
+      },
+      async abort() {
+        return undefined;
+      },
+      dispose() {},
+      getLastAssistantText: () => (log === routerPrompted ? "Router 回复" : o.workerLastText),
+      async setModel() {},
+      subscribe() {},
+    }) as unknown as AgentSession;
+
+  const routerSession = mkSession(routerPrompted);
+  // 假宿主只实现 Kernel 用到的成员；ModelRuntime 之类的完整类型不伪造，整体断言。
+  const host = {
+    open: async (spec: { role: { name: string }; sessionManager: { sessionFile?: string }; extraSystem?: string[]; onEvent: (event: unknown) => void; guard: never }) => {
+      specs.push({ role: spec.role.name, sessionFile: spec.sessionManager?.sessionFile, extraSystem: spec.extraSystem, guard: spec.guard });
+      if (spec.role.name === "router") {
+        routerEmit = spec.onEvent;
+        return routerSession;
+      }
+      const entry = { prompted: [] as string[], release: () => {}, emit: spec.onEvent };
+      workers.push(entry);
+      const session = mkSession(entry.prompted);
+      return {
+        ...session,
+        async prompt(text: string) {
+          entry.prompted.push(text);
+          // 用例给了行为就用行为（如立即返回），否则挂到用例释放为止。
+          if (o.workerPrompt) return o.workerPrompt();
+          await new Promise<void>((r) => (entry.release = r));
+          return undefined;
+        },
+      } as AgentSession;
+    },
+    resolveModel: async () => ({}) as never,
+    modelLabel: async () => "fake/model",
+    modelRuntime: { getAvailable: async () => [] },
+  } as unknown as HostApi;
+  return { host, routerPrompted, workers, specs, routerEmit: (event) => routerEmit(event) };
+}
+
+/** 最近一次 start() 开出来的某个角色的守卫回调：审计用例直接调它，看它怎么记账。 */
+const fakeGuard = (role: string) => lastFake.specs.find((s) => s.role === role)!.guard;
+
+/** 收集本用例期间的通知标题。 */
+function noteTitles(): () => string[] {
+  const out: string[] = [];
+  bus.on((e) => {
+    if (e.type === "notification") out.push(String((e.data as { title?: string }).title));
+  });
+  return () => out;
+}
+
+async function start(o: { maxWorkers?: number; workerPrompt?: () => Promise<unknown>; workerLastText?: string } = {}): Promise<FakeHost> {
+  const fake = makeFakeHost({ workerPrompt: o.workerPrompt, workerLastText: o.workerLastText });
+  lastFake = fake;
+  kernel = new Kernel({ vault, home, clock, state: store, bus, audit, maxWorkers: o.maxWorkers ?? 3, host: fake.host });
+  await kernel.start(); // 生产里 main 也是 await 完 start 才派工；不 await 会与 recover 竞态
+  return fake;
+}
+
+describe("内核编排 · set_task 与问人", () => {
+  test("K-1 非法 status 抛错且文件不动", async () => {
+    kernel = new Kernel({ vault, home, clock, state: store, bus, audit, maxWorkers: 1 });
+    task("T-20261125-01");
+    await expect(kernel.setTask("T-20261125-01", { status: "bogus" })).rejects.toThrow("status 只能是");
+    expect(findNote(vault, "T-20261125-01")!.meta.status).toBe("ready");
+  });
+
+  test("K-2 同一问题回答两次，第二次抛错", async () => {
+    kernel = new Kernel({ vault, home, clock, state: store, bus, audit, maxWorkers: 1 });
+    const asked = kernel.ask({ question: "做吗？", timeoutMinutes: 5 }, "router");
+    const d = store.get().decisions.at(-1)!;
+    kernel.answer(d.id, "做");
+    expect(await asked).toEqual({ answered: true, answer: "做" });
+    expect(() => kernel!.answer(d.id, "再做一遍")).toThrow("已经回答过了");
+  });
+
+  test("K-3 triage 回答：选中置 ready，dropRest 置 dropped", async () => {
+    kernel = new Kernel({ vault, home, clock, state: store, bus, audit, maxWorkers: 1 });
+    task("T-20261125-01", "candidate");
+    task("T-20261125-02", "candidate");
+    task("T-20261125-03", "candidate");
+    const asked = kernel.ask(
+      { question: "今天做哪些？", kind: "triage", multi: true, options: ["T-20261125-01", "T-20261125-02", "T-20261125-03"], timeoutMinutes: 5 },
+      "router",
+    );
+    const d = store.get().decisions.at(-1)!;
+    kernel.answer(d.id, { selected: ["T-20261125-02"], dropRest: true });
+    await asked;
+    expect(findNote(vault, "T-20261125-01")!.meta.status).toBe("dropped");
+    expect(findNote(vault, "T-20261125-02")!.meta.status).toBe("ready");
+    expect(findNote(vault, "T-20261125-03")!.meta.status).toBe("dropped");
+  });
+
+  test("K-7 ask 超时返回 timeout，问题置 expired，不再挂成待决", async () => {
+    kernel = new Kernel({ vault, home, clock, state: store, bus, audit, maxWorkers: 1 });
+    const d0 = store.get().decisions.length;
+    const result = await kernel.ask({ question: "在吗？", timeoutMinutes: 0.01 }, "router");
+    expect(result).toEqual({ answered: false, reason: "timeout" });
+    const d = store.get().decisions.at(-1)!;
+    expect(d.status).toBe("expired");
+    expect(store.get().decisions.filter((x) => x.status === "pending").length).toBe(d0);
+    expect(() => kernel!.answer(d.id, "补答")).toThrow("已经关闭");
+  });
+});
+
+describe("内核编排 · 恢复与派工", () => {
+  test("K-4 重启时在跑与排队的都置 failed，并发 [恢复] 唤醒", async () => {
+    task("T-20261125-01");
+    task("T-20261125-02");
+    store.update((s) => {
+      s.assignments.push(
+        { id: "A-1", taskId: "T-20261125-01", role: "generalist", status: "running", createdAt: clock.stamp() },
+        { id: "A-2", taskId: "T-20261125-02", role: "generalist", status: "queued", createdAt: clock.stamp() },
+      );
+    });
+    const fake = await start();
+    await until(() => store.get().assignments.every((a) => a.status === "failed"));
+    for (const a of store.get().assignments) {
+      expect(a.reason).toBe("内核重启时被打断");
+      expect(a.failureReason).toBe("interrupted");
+    }
+    expect(findNote(vault, "T-20261125-01")!.meta.status).toBe("failed");
+    expect(findNote(vault, "T-20261125-01")!.meta.failure_reason).toBe("interrupted");
+    expect(findNote(vault, "T-20261125-02")!.meta.status).toBe("failed");
+    expect(fake.routerPrompted.join("\n")).toContain("[恢复]");
+    expect(fake.routerPrompted.join("\n")).toContain("T-20261125-01");
+  });
+
+  test("K-5 同一任务并发派两次，第二个排队不并行", async () => {
+    task("T-20261125-01");
+    await start(); // worker prompt 默认挂起
+    const first = await kernel!.dispatch("T-20261125-01", { instructions: "干活" });
+    const second = await kernel!.dispatch("T-20261125-01", { instructions: "再干" });
+    expect(first.status).toBe("running");
+    expect(second.status).toBe("queued");
+    const active = store.get().assignments.filter((a) => a.status === "running" || a.status === "queued");
+    expect(active.length).toBe(2);
+    expect(active.filter((a) => a.status === "running").length).toBe(1);
+  });
+
+  test("K-6 maxWorkers 满时不 launch，保持 queued", async () => {
+    task("T-20261125-01");
+    task("T-20261125-02");
+    await start({ maxWorkers: 1 });
+    await kernel!.dispatch("T-20261125-01", { instructions: "干活" });
+    const second = await kernel!.dispatch("T-20261125-02", { instructions: "干活" });
+    expect(second.status).toBe("queued");
+    expect(findNote(vault, "T-20261125-02")!.meta.status).toBe("ready"); // 没 launch 就不改状态
+  });
+
+  test("U-3 Worker 正常结束：任务置 review，[完成] 带最后回复，outbox 送完即清；没上报用量就不记", async () => {
+    task("T-20261125-01");
+    const fake = await start({ workerPrompt: async () => "ok", workerLastText: "做完了，结论在笔记里。" });
+    await kernel!.dispatch("T-20261125-01", { instructions: "干活" });
+    await until(() => store.get().assignments.some((a) => a.status === "done"));
+    const a = store.get().assignments.find((x) => x.status === "done")!;
+    expect(a.lastText).toBe("做完了，结论在笔记里。");
+    expect(a.failureReason).toBeUndefined();
+    expect(a.usage).toBeUndefined(); // 没上报过用量就不记，免得留一串 0
+    expect(findNote(vault, "T-20261125-01")!.meta.status).toBe("review");
+    expect(findNote(vault, "T-20261125-01")!.meta.failure_reason).toBeUndefined();
+    expect(findNote(vault, "T-20261125-01")!.meta.tokens).toBeUndefined();
+    expect(fake.routerPrompted.join("\n")).toContain("[完成]");
+    expect(fake.routerPrompted.join("\n")).toContain("做完了");
+    expect(listOutboxEntries(home)).toEqual([]); // wake 已递交，条目随之删掉
+  });
+
+  test("K-9 带 abortReason 结束：即使 prompt 正常返回也一律 failed，failure_reason 是 aborted", async () => {
+    task("T-20261125-01");
+    const fake = await start({ workerLastText: "还没干完就被停了。" });
+    await kernel!.dispatch("T-20261125-01", { instructions: "干活" });
+    await until(() => !!fake.workers[0]); // 等 Worker 会话真正起来
+    expect(kernel!.abortTask("T-20261125-01")).toBe(true); // 置 abortReason；假会话的 abort 是空操作
+    fake.workers[0].release(); // prompt 正常返回
+    await until(() => store.get().assignments.some((a) => a.status === "failed"));
+    const a = store.get().assignments.find((x) => x.status === "failed")!;
+    expect(a.reason).toBe("人手动停止");
+    expect(a.failureReason).toBe("aborted");
+    expect(findNote(vault, "T-20261125-01")!.meta.status).toBe("failed");
+    expect(findNote(vault, "T-20261125-01")!.meta.failure_reason).toBe("aborted");
+    expect(fake.routerPrompted.join("\n")).toContain("[失败]");
+    expect(fake.routerPrompted.join("\n")).toContain("人手动停止");
+    expect(fake.routerPrompted.join("\n")).toContain("aborted");
+  });
+
+  test("K-10 超时被停的失败记 failure_reason: timeout（stall 与它同构）", async () => {
+    task("T-20261125-01");
+    // max_minutes: 0 的角色让时限立刻触发，不用真等。
+    await Bun.write(join(vault, "90-Meta", "roles", "fast.md"), "---\nname: fast\nextends: base\nmax_minutes: 0\n---\n快跑\n");
+    const fake = await start({ workerLastText: "被时限掐了。" });
+    await kernel!.dispatch("T-20261125-01", { instructions: "干活", role: "fast" });
+    await until(() => !!fake.workers[0]);
+    await new Promise((r) => setTimeout(r, 20)); // 等 0 分钟的时限先触发（abort 是空操作，只置原因）
+    fake.workers[0].release();
+    await until(() => store.get().assignments.some((a) => a.status === "failed"));
+    const a = store.get().assignments.find((x) => x.status === "failed")!;
+    expect(a.reason).toContain("超过 0 分钟");
+    expect(a.failureReason).toBe("timeout");
+    expect(findNote(vault, "T-20261125-01")!.meta.failure_reason).toBe("timeout");
+    expect(fake.routerPrompted.join("\n")).toContain("timeout");
+  });
+});
+
+describe("内核编排 · 终态 outbox", () => {
+  test("O-1 崩溃补送：完成汇报不丢，recover 不误标 interrupted", async () => {
+    task("T-20261125-01");
+    store.update((s) => {
+      s.assignments.push({ id: "A-crash", taskId: "T-20261125-01", role: "generalist", status: "running", createdAt: clock.stamp() });
+    });
+    // 模拟：Worker 干完了、终态落进 outbox，内核却在 wake 之前死掉。
+    writeOutboxEntry(home, {
+      assignmentId: "A-crash",
+      taskId: "T-20261125-01",
+      outcome: "done",
+      lastText: "其实干完了，只是没来得及汇报。",
+      endedAt: clock.stamp(),
+    });
+    const fake = await start(); // 重启：openRouter 里先冲刷 outbox，再 recover 对账
+    await until(() => store.get().assignments.find((a) => a.id === "A-crash")?.status === "done");
+    expect(findNote(vault, "T-20261125-01")!.meta.status).toBe("review");
+    expect(listOutboxEntries(home)).toEqual([]);
+    const joined = fake.routerPrompted.join("\n");
+    expect(joined).toContain("[完成]");
+    expect(joined).toContain("补送");
+    expect(joined).toContain("其实干完了");
+    expect(joined).not.toContain("[恢复]"); // outbox 盖到的派工不算被打断
+  });
+
+  test("O-2 崩溃补送：失败汇报带 failure_reason 落盘并叫醒 Router", async () => {
+    task("T-20261125-01");
+    store.update((s) => {
+      s.assignments.push({ id: "A-crash", taskId: "T-20261125-01", role: "generalist", status: "running", createdAt: clock.stamp() });
+    });
+    writeOutboxEntry(home, {
+      assignmentId: "A-crash",
+      taskId: "T-20261125-01",
+      outcome: "failed",
+      reason: "超过 45 分钟",
+      failureReason: "timeout",
+      endedAt: clock.stamp(),
+    });
+    const fake = await start();
+    await until(() => store.get().assignments.find((a) => a.id === "A-crash")?.status === "failed");
+    expect(findNote(vault, "T-20261125-01")!.meta.status).toBe("failed");
+    expect(findNote(vault, "T-20261125-01")!.meta.failure_reason).toBe("timeout");
+    const joined = fake.routerPrompted.join("\n");
+    expect(joined).toContain("[失败]");
+    expect(joined).toContain("timeout");
+    expect(listOutboxEntries(home)).toEqual([]);
+  });
+
+  test("O-3 Router 不在时 wake 递不出去（返回 false，消息留给 outbox / 下次冲刷）", () => {
+    kernel = new Kernel({ vault, home, clock, state: store, bus, audit, maxWorkers: 1 });
+    expect(kernel.wake("[完成] 测试")).toBe(false);
+  });
+});
+
+describe("内核编排 · 会话恢复门控", () => {
+  test("S-1 上次会话文件坏了：不炸、换新会话、明说连续性中断、进毒名单", async () => {
+    task("T-20261125-01");
+    const corrupt = join(home, "corrupt.jsonl");
+    await Bun.write(corrupt, "这不是会话文件，就是乱码");
+    store.update((s) => {
+      s.assignments.push({ id: "A-old", taskId: "T-20261125-01", role: "generalist", status: "failed", createdAt: clock.stamp(), sessionFile: corrupt });
+    });
+    const notes = noteTitles();
+    const fake = await start();
+    await kernel!.dispatch("T-20261125-01", { instructions: "干活" });
+    await until(() => (fake.workers[0]?.prompted.length ?? 0) > 0);
+    expect(fake.specs.at(-1)!.role).toBe("generalist");
+    expect(fake.specs.at(-1)!.sessionFile).not.toBe(corrupt); // 换了新会话，派工没有失败
+    expect(fake.workers[0].prompted[0]).toContain("全新会话"); // 提示词明说连续性中断
+    expect(notes().some((t) => t.includes("无法恢复"))).toBe(true);
+    expect(store.get().poisonedSessions).toContain(corrupt);
+  });
+
+  test("S-2 毒名单里的文件不再重试，也不再重复报", async () => {
+    task("T-20261125-01");
+    const corrupt = join(home, "corrupt.jsonl");
+    await Bun.write(corrupt, "乱码");
+    store.update((s) => {
+      s.poisonedSessions = [corrupt];
+      s.assignments.push({ id: "A-old", taskId: "T-20261125-01", role: "generalist", status: "failed", createdAt: clock.stamp(), sessionFile: corrupt });
+    });
+    const notes = noteTitles();
+    const fake = await start();
+    await kernel!.dispatch("T-20261125-01", { instructions: "干活" });
+    await until(() => (fake.workers[0]?.prompted.length ?? 0) > 0);
+    expect(fake.workers[0].prompted[0]).toContain("全新会话");
+    expect(notes().filter((t) => t.includes("无法恢复")).length).toBe(0); // 上次报过，这次静默换新
+  });
+
+  test("S-3 Router 自己的会话文件坏了：内核照常起来，向人明说记忆丢失", async () => {
+    const corrupt = join(home, "router-broken.jsonl");
+    await Bun.write(corrupt, "乱码");
+    store.update((s) => {
+      s.router = { sessionFile: corrupt };
+    });
+    const notes = noteTitles();
+    const fake = await start(); // start 不抛错就算起来了
+    expect(notes().some((t) => t.includes("Router"))).toBe(true);
+    expect(store.get().router.sessionFile).not.toBe(corrupt);
+    expect((fake.specs[0].extraSystem ?? []).join("\n")).toContain("全新会话"); // 系统提示词声明连续性中断
+  });
+
+  test("S-4 上次会话能打开就续用，不加连续性中断提示", async () => {
+    task("T-20261125-01");
+    const good = join(home, "good.jsonl");
+    await Bun.write(good, "");
+    SessionManager.open(good, undefined, join(vault, "50-Tasks", "artifacts", "T-20261125-01")); // 空文件被初始化成合法会话
+    store.update((s) => {
+      s.assignments.push({ id: "A-old", taskId: "T-20261125-01", role: "generalist", status: "done", createdAt: clock.stamp(), sessionFile: good });
+    });
+    const fake = await start();
+    await kernel!.dispatch("T-20261125-01", { instructions: "继续上次的" });
+    await until(() => (fake.workers[0]?.prompted.length ?? 0) > 0);
+    expect(fake.specs.at(-1)!.sessionFile).toBe(good); // 续用，不是新开
+    expect(fake.workers[0].prompted[0]).not.toContain("全新会话");
+  });
+});
+
+describe("内核编排 · 任务之间的阻塞", () => {
+  const A = "T-20261125-01";
+  const T = "T-20261125-02";
+  const B = "T-20261125-03";
+  const released = (fake: FakeHost) => fake.routerPrompted.filter((text) => text.includes("[解除]"));
+
+  test("B-1 blocked_by 只校验取值：不能等自己、等的任务必须存在；被拒时文件不动", async () => {
+    kernel = new Kernel({ vault, home, clock, state: store, bus, audit, maxWorkers: 1 });
+    task(A);
+    task(T);
+    await expect(kernel.setTask(T, { blocked_by: [T] })).rejects.toThrow("不能等它自己");
+    await expect(kernel.setTask(T, { blocked_by: ["T-20261125-99"] })).rejects.toThrow("找不到任务 T-20261125-99");
+    await expect(kernel.setTask(T, { blocked_by: ["../etc"] })).rejects.toThrow("不合法");
+    expect(findNote(vault, T)!.meta.blocked_by).toBeUndefined();
+    await kernel.setTask(T, { status: "blocked", blocked_by: [A] });
+    expect(findNote(vault, T)!.meta.blocked_by).toEqual([A]); // frontmatter 里是块状的 YAML 列表
+    expect(findNote(vault, T)!.meta.status).toBe("blocked");
+  });
+
+  test("B-2 等的任务都结束了才叫：[解除] 一次，带上各自的状态，清掉 blocked_by，状态不动", async () => {
+    task(A, "running");
+    task(T, "blocked");
+    task(B, "running");
+    const fake = await start();
+    await kernel!.setTask(T, { blocked_by: [A, B] });
+    await kernel!.setTask(A, { status: "done" });
+    expect(released(fake).length).toBe(0); // 还有一个没结束
+    expect(findNote(vault, T)!.meta.blocked_by).toEqual([A, B]);
+    await kernel!.setTask(B, { status: "done" });
+    expect(released(fake).length).toBe(1);
+    expect(released(fake)[0]).toContain(`任务 ${T} 等的任务都结束了`);
+    expect(released(fake)[0]).toContain(`${A}（done）`);
+    expect(released(fake)[0]).toContain(`${B}（done）`);
+    expect(findNote(vault, T)!.meta.blocked_by).toBeUndefined();
+    expect(findNote(vault, T)!.meta.status).toBe("blocked"); // 接不接着做是 Router 的事，内核不改
+  });
+
+  test("B-3 failed 不算结束；dropped 算；叫过一次之后不再重复叫", async () => {
+    task(A, "failed");
+    task(T, "blocked");
+    const fake = await start();
+    await kernel!.setTask(T, { blocked_by: [A] });
+    expect(released(fake).length).toBe(0); // failed 可能还会重做
+    await kernel!.setTask(A, { status: "ready" });
+    expect(released(fake).length).toBe(0);
+    await kernel!.setTask(A, { status: "dropped" }); // 人决定不做了：T 不必再等
+    expect(released(fake).length).toBe(1);
+    expect(released(fake)[0]).toContain("（dropped）");
+    // 清掉之后，A 再怎么改也不会再叫。
+    await kernel!.setTask(A, { status: "done" });
+    await kernel!.setTask(A, { title: "改个标题" });
+    expect(released(fake).length).toBe(1);
+  });
+
+  test("B-4 等的任务里有一个找不到了（人在 Obsidian 里手写错的 ID）：不放开，也不叫", async () => {
+    task(A, "done");
+    createNote(taskPath(vault, T), { type: "task", id: T, title: "等 A 和一个不存在的", status: "blocked", blocked_by: [A, "T-20261125-77"] }, "## 摘要\n");
+    const fake = await start();
+    await kernel!.setTask(T, { status: "blocked" }); // 之后再碰它，结论也一样
+    expect(released(fake).length).toBe(0); // 内核不替人决定这个任务该怎么办
+    expect(findNote(vault, T)!.meta.blocked_by).toEqual([A, "T-20261125-77"]);
+  });
+
+  test("B-5 启动时扫一遍：内核不在的时候，等的任务已经结束了", async () => {
+    task(A, "done");
+    createNote(taskPath(vault, T), { type: "task", id: T, title: "等 A", status: "blocked", blocked_by: [A] }, "## 摘要\n");
+    const fake = await start();
+    expect(released(fake).length).toBe(1);
+    expect(released(fake)[0]).toContain(`任务 ${T}`);
+    expect(findNote(vault, T)!.meta.blocked_by).toBeUndefined();
+  });
+
+  test("B-6 任务已经做完，或在跑：不叫", async () => {
+    task(A, "done");
+    createNote(taskPath(vault, T), { type: "task", id: T, title: "做完的", status: "done", blocked_by: [A] }, "## 摘要\n");
+    const fake = await start();
+    expect(released(fake).length).toBe(0);
+    // 在跑的任务：Router 显然没打算等，也不叫，blocked_by 留着不动。
+    task(B, "ready");
+    await kernel!.dispatch(B, { instructions: "干活" });
+    await until(() => !!fake.workers[0]);
+    await kernel!.setTask(B, { blocked_by: [A] });
+    expect(released(fake).length).toBe(0);
+    expect(findNote(vault, B)!.meta.blocked_by).toEqual([A]);
+  });
+
+  test("B-7 人在 Obsidian 里直接改文件（不经 set_task）：文件监听也会叫", async () => {
+    task(A, "running");
+    task(T, "blocked");
+    const fake = await start();
+    await kernel!.setTask(T, { blocked_by: [A] });
+    const note = findNote(vault, A)!;
+    writeFileSync(note.path, readFileSync(note.path, "utf8").replace("status: running", "status: done"));
+    await until(() => released(fake).length > 0, 5000);
+    expect(released(fake).length).toBe(1);
+    expect(findNote(vault, T)!.meta.blocked_by).toBeUndefined();
+  });
+});
+
+describe("内核编排 · 用量", () => {
+  const T = "T-20261125-01";
+  /** 模型的一条回复上报的用量（形状同 pi 的 message_end）。 */
+  const reply = (input: number, output: number, cost = 0) => ({
+    type: "message_end",
+    message: { role: "assistant", usage: { input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output, cost: { total: cost } } },
+  });
+  type Usage = { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number };
+
+  test("U-1 Worker 的用量记进派工账本与任务笔记；Router 的进 status()", async () => {
+    task(T);
+    const fake = await start({
+      workerLastText: "做完了",
+      workerPrompt: async () => {
+        const emit = fake.workers.at(-1)!.emit;
+        emit(reply(1000, 200, 0.01));
+        emit(reply(500, 100, 0.005));
+        // 不是模型回复的消息（比如工具结果）没有用量，不记。
+        emit({ type: "message_end", message: { role: "toolResult", content: "ok" } });
+        return "ok";
+      },
+    });
+    await kernel!.dispatch(T, { instructions: "干活" });
+    await until(() => store.get().assignments.some((a) => a.status === "done"));
+    expect(store.get().assignments.find((a) => a.status === "done")!.usage).toEqual({ input: 1500, output: 300, cacheRead: 0, cacheWrite: 0, cost: 0.015 });
+    expect(findNote(vault, T)!.meta.tokens).toEqual({ input: 1500, output: 300, cache_read: 0, cache_write: 0, cost: 0.015 });
+
+    fake.routerEmit(reply(300, 50));
+    const usage = (await kernel!.status()).usage as { router: Usage; workers: Usage; total: Usage; workerRuns: number };
+    expect(usage.router).toEqual({ input: 300, output: 50, cacheRead: 0, cacheWrite: 0, cost: 0 });
+    expect(usage.workers.input).toBe(1500);
+    expect(usage.total.input).toBe(1800);
+    expect(usage.workerRuns).toBe(1);
+  });
+
+  test("U-2 退回重做再跑一次：用量是累加，不是覆盖", async () => {
+    task(T);
+    const fake = await start({
+      workerPrompt: async () => {
+        fake.workers.at(-1)!.emit(reply(1000, 200));
+        return "ok";
+      },
+    });
+    await kernel!.dispatch(T, { instructions: "第一次" });
+    await until(() => store.get().assignments.some((a) => a.status === "done"));
+    await kernel!.dispatch(T, { instructions: "重做" });
+    await until(() => store.get().assignments.filter((a) => a.status === "done").length === 2);
+    expect(findNote(vault, T)!.meta.tokens).toMatchObject({ input: 2000, output: 400 });
+    expect(store.get().assignments.filter((a) => a.status === "done").map((a) => a.usage!.input)).toEqual([1000, 1000]);
+  });
+
+  test("U-4 崩溃补送的终态也带用量：账本与任务笔记都补上，且只补一次", async () => {
+    task(T);
+    store.update((s) => {
+      s.assignments.push({ id: "A-crash", taskId: T, role: "generalist", status: "running", createdAt: clock.stamp() });
+    });
+    writeOutboxEntry(home, {
+      assignmentId: "A-crash",
+      taskId: T,
+      outcome: "done",
+      usage: { input: 800, output: 120, cacheRead: 0, cacheWrite: 0, cost: 0.002 },
+      endedAt: clock.stamp(),
+    });
+    await start();
+    await until(() => store.get().assignments.find((a) => a.id === "A-crash")?.status === "done");
+    expect(store.get().assignments.find((a) => a.id === "A-crash")!.usage!.input).toBe(800);
+    expect(findNote(vault, T)!.meta.tokens).toMatchObject({ input: 800, output: 120 });
+    expect(audit.on(today()).filter((e) => e.action === "outbox.replay").length).toBe(1);
+    // 再模拟崩在「账本已落定、outbox 条目还没删」之间：Router 重开冲刷时不重记用量。
+    writeOutboxEntry(home, {
+      assignmentId: "A-crash",
+      taskId: T,
+      outcome: "done",
+      usage: { input: 800, output: 120, cacheRead: 0, cacheWrite: 0, cost: 0.002 },
+      endedAt: clock.stamp(),
+    });
+    (kernel as unknown as { flushOutbox: () => void }).flushOutbox();
+    expect(findNote(vault, T)!.meta.tokens).toMatchObject({ input: 800, output: 120 });
+    expect(audit.on(today()).filter((e) => e.action === "outbox.replay").length).toBe(2);
+  });
+});
+
+describe("审计日志", () => {
+  const A = "T-20261125-01";
+  const B = "T-20261125-02";
+  const C = "T-20261125-03";
+  const actions = (name: string): AuditEvent[] => audit.on(today()).filter((e) => e.action === name);
+  /** 本月审计文件的原文：用来断言「某些东西绝对不在里面」。 */
+  const auditText = () => {
+    const file = join(home, "audit", `${clock.stamp().slice(0, 7)}.jsonl`);
+    return existsSync(file) ? readFileSync(file, "utf8") : "";
+  };
+  /** pi 的 execute 后两个参数与测试无关，补 undefined。 */
+  const exec = (tool: ToolDefinition, params: unknown): Promise<unknown> => tool.execute("c-audit", params as never, undefined, undefined, undefined as never);
+
+  test("A-1 改任务状态：记下是谁改的、从什么改成什么；其余字段只记名字，记账字段不记", async () => {
+    kernel = new Kernel({ vault, home, clock, state: store, bus, audit, maxWorkers: 1 });
+    task(A);
+    await kernel.setTask(A, { status: "review", priority: "high" }); // 内核
+    await kernel.setTask(A, { status: "done" }, "router"); // 模型
+    await kernel.setTask(A, { title: "换个标题" }, "human"); // 人
+    await kernel.setTask(A, { failure_reason: "timeout", tokens: { input: 1 } }, "kernel"); // 记账字段
+    expect(actions("task.status").map((e) => [e.actor, e.from, e.to])).toEqual([
+      ["kernel", "ready", "review"],
+      ["router", "review", "done"],
+    ]);
+    expect(actions("task.update").map((e) => [e.actor, e.keys])).toEqual([
+      ["kernel", ["priority"]],
+      ["human", ["title"]],
+    ]);
+    expect(actions("task.status").every((e) => e.taskId === A)).toBe(true);
+  });
+
+  test("A-2 模型经工具做的：Router 的记在 router 名下，Worker 的记在 worker 名下", async () => {
+    kernel = new Kernel({ vault, home, clock, state: store, bus, audit, maxWorkers: 1 });
+    task(A);
+    await exec(makeTools(kernel).find((t) => t.name === "set_task")!, { id: A, status: "blocked" });
+    await exec(makeTools(kernel, { taskId: A }).find((t) => t.name === "set_task")!, { id: A, priority: "low" });
+    expect(actions("task.status").map((e) => e.actor)).toEqual(["router"]);
+    expect(actions("task.update").map((e) => [e.actor, e.keys])).toEqual([["worker", ["priority"]]]);
+  });
+
+  test("A-3 派工记派给了谁；派工指令是 prompt，不进日志", async () => {
+    task(A);
+    await start();
+    const r = await kernel!.dispatch(A, { instructions: "这是给 Worker 的完整派工指令 DO-NOT-LOG-7f3a", role: "generalist", fresh: true }, "human");
+    expect(actions("task.dispatch")).toEqual([
+      { taskId: A, role: "generalist", fresh: true, assignmentId: r.assignmentId, t: expect.any(String), actor: "human", action: "task.dispatch" },
+    ]);
+    expect(auditText()).not.toContain("DO-NOT-LOG-7f3a");
+  });
+
+  test("A-4 Router 侧的守卫：拦下的记规则，改了哪个文件留痕，只读工具不记，绝对路径不进日志", async () => {
+    await start();
+    const router = fakeGuard("router");
+    await router({ toolName: "bash", input: { command: "ls" } });
+    await router({ toolName: "read", input: { path: "90-Meta/runbook.md" } });
+    await router({ toolName: "edit", input: { path: "90-Meta/runbook.md", oldText: "a", newText: "b" } }); // 放行，但留下「Router 改过 runbook」
+    await router({ toolName: "write", input: { path: join(home, "outside.md"), content: "x" } });
+    expect(actions("guard.block").map((e) => [e.actor, e.tool, e.rule])).toEqual([
+      ["router", "bash", "router_bash"],
+      ["router", "write", "router_outside_vault"],
+    ]);
+    expect(actions("edit").map((e) => [e.actor, e.path])).toEqual([["router", "90-Meta/runbook.md"]]);
+    expect(actions("read")).toEqual([]);
+    expect(auditText()).not.toContain(home);
+  });
+
+  test("A-5 Worker 侧的守卫：放行的 bash 记命令并脱敏，DENY 拦下的记规则，vault 之外的目标只记文件名，MCP 工具只记名字", async () => {
+    task(A);
+    const fake = await start();
+    await kernel!.dispatch(A, { instructions: "干活" });
+    await until(() => fake.specs.some((s) => s.role === "generalist"));
+    const worker = fakeGuard("generalist");
+    await worker({ toolName: "bash", input: { command: "curl -H 'Authorization: Bearer abcdef1234567890' https://x.test" } });
+    await worker({ toolName: "bash", input: { command: "git push origin main" } });
+    await worker({ toolName: "write", input: { path: join(home, "secret.md"), content: "笔记正文 DO-NOT-LOG" } });
+    await worker({ toolName: "write", input: { path: "result.md", content: "笔记正文 DO-NOT-LOG" } });
+    await worker({ toolName: "yunxiao.create_task", input: { name: "x", token: "abcd1234efgh" } });
+    expect(actions("bash").map((e) => e.command)).toEqual(["curl -H 'Authorization: *** ***' https://x.test"]);
+    expect(actions("guard.block").map((e) => [e.actor, e.rule, e.taskId, e.path ?? e.command])).toEqual([
+      ["worker", "deny_bash", A, "git push origin main"],
+      ["worker", "worker_scope", A, "(vault 外)secret.md"],
+    ]);
+    expect(actions("write").map((e) => e.path)).toEqual([`50-Tasks/artifacts/${A}/result.md`]);
+    expect(actions("tool.call").map((e) => [e.taskId, e.tool])).toEqual([[A, "yunxiao.create_task"]]);
+    expect(auditText()).not.toContain("DO-NOT-LOG");
+    expect(auditText()).not.toContain("abcd1234efgh");
+    expect(auditText()).not.toContain(home);
+  });
+
+  test("A-6 问人与回答：问题与回答只留脱敏后的短片段；超时也记", async () => {
+    kernel = new Kernel({ vault, home, clock, state: store, bus, audit, maxWorkers: 1 });
+    const asked = kernel.ask({ question: "要做吗？password=hunter2", kind: "question", taskId: A, level: "ask", timeoutMinutes: 5 }, "router");
+    const d = store.get().decisions.at(-1)!;
+    expect(actions("decision.ask")).toEqual([
+      { decisionId: d.id, kind: "question", level: "ask", taskId: A, question: "要做吗？password=***", t: expect.any(String), actor: "router", action: "decision.ask" },
+    ]);
+    kernel.answer(d.id, "做吧，token=abcd1234efgh");
+    await asked;
+    expect(actions("decision.answer")).toEqual([{ decisionId: d.id, taskId: A, answer: "做吧，token=***", t: expect.any(String), actor: "human", action: "decision.answer" }]);
+    const second = kernel.ask({ question: "在吗？", timeoutMinutes: 0.01 }, "router");
+    const d2 = store.get().decisions.find((x) => x.status === "pending")!; // 账本会把 pending 的排到前面，过期后就不再是「最后一条」
+    await second;
+    expect(actions("decision.expired").map((e) => e.decisionId)).toEqual([d2.id]);
+  });
+
+  test("A-7 内核叫 Router 只记标签与关联的任务，Worker 结束记结果；最后回复不进日志", async () => {
+    task(A);
+    await start({ workerPrompt: async () => "ok", workerLastText: "Worker 的最后回复 DO-NOT-LOG" });
+    await kernel!.dispatch(A, { instructions: "干活" }, "router");
+    await until(() => store.get().assignments.some((a) => a.status === "done"));
+    expect(actions("kernel.start").length).toBe(1);
+    expect(actions("router.wake").map((e) => [e.tag, e.taskId])).toEqual([["[完成]", A]]);
+    expect(actions("worker.end")).toEqual([{ taskId: A, assignmentId: expect.any(String), outcome: "done", t: expect.any(String), actor: "kernel", action: "worker.end" }]);
+    expect(auditText()).not.toContain("DO-NOT-LOG");
+  });
+
+  test("A-8 人在 Obsidian 里改任务笔记：记一笔与改完后的状态；内核自己写的不算人改的", async () => {
+    task(A, "ready"); // 内核会写它
+    task(B, "done"); // 只有「人」会写它
+    await start();
+    await kernel!.setTask(A, { status: "done" });
+    await new Promise((r) => setTimeout(r, 900)); // 等文件监听（400ms 折叠）过去
+    expect(actions("task.edit")).toEqual([]);
+    // 模拟人在 Obsidian 里保存：直接改文件，不经内核。
+    const note = findNote(vault, B)!;
+    writeFileSync(note.path, readFileSync(note.path, "utf8").replace("status: done", "status: ready"));
+    await until(() => actions("task.edit").length > 0, 5000);
+    expect(actions("task.edit")).toEqual([{ taskId: B, status: "ready", t: expect.any(String), actor: "human", action: "task.edit" }]);
+  });
+
+  test("A-9 status() 把今天撞守卫的次数给巡检看", async () => {
+    await start();
+    const router = fakeGuard("router");
+    await router({ toolName: "bash", input: { command: "ls" } });
+    await router({ toolName: "bash", input: { command: "ls" } });
+    await router({ toolName: "write", input: { path: "/etc/passwd", content: "x" } });
+    const status = (await kernel!.status()) as { guardBlocks: { today: number; byRule: Record<string, number>; last: { rule: string; actor: string }[] } };
+    expect(status.guardBlocks.today).toBe(3);
+    expect(status.guardBlocks.byRule).toEqual({ router_bash: 2, router_outside_vault: 1 });
+    expect(status.guardBlocks.last.map((b) => [b.actor, b.rule])).toEqual([
+      ["router", "router_bash"],
+      ["router", "router_bash"],
+      ["router", "router_outside_vault"],
+    ]);
+  });
+
+  test("A-10 人在页面上的操作：中止、发消息只记事实不记内容；人发的消息不算内核唤醒", async () => {
+    task(A);
+    const fake = await start();
+    await kernel!.dispatch(A, { instructions: "干活" });
+    await until(() => !!fake.workers[0]);
+    kernel!.workerMessage(A, "这是人说的一句话 DO-NOT-LOG");
+    expect(kernel!.abortTask(A)).toBe(true);
+    kernel!.routerMessage("人问 Router 的一句话 DO-NOT-LOG", "steer");
+    expect(actions("worker.message").map((e) => [e.taskId, e.chars, e.steer])).toEqual([[A, "这是人说的一句话 DO-NOT-LOG".length, false]]);
+    expect(actions("worker.abort").map((e) => e.taskId)).toEqual([A]);
+    expect(actions("router.message").map((e) => [e.mode, e.chars])).toEqual([["steer", "人问 Router 的一句话 DO-NOT-LOG".length]]);
+    expect(actions("router.wake")).toEqual([]);
+    expect(auditText()).not.toContain("DO-NOT-LOG");
+  });
+
+  test("A-11 重启对账与解除阻塞都留痕", async () => {
+    task(A);
+    task(B, "done");
+    createNote(taskPath(vault, C), { type: "task", id: C, title: "等 B", status: "blocked", blocked_by: [B] }, "## 摘要\n");
+    store.update((s) => {
+      s.assignments.push({ id: "A-old", taskId: A, role: "generalist", status: "running", createdAt: clock.stamp() });
+    });
+    await start();
+    expect(actions("kernel.recover")).toEqual([{ tasks: [A], t: expect.any(String), actor: "kernel", action: "kernel.recover" }]);
+    expect(actions("task.unblocked").map((e) => [e.taskId, e.blockers])).toEqual([[C, [`${B}:done`]]]);
+    expect(actions("router.wake").map((e) => e.tag)).toEqual(["[恢复]", "[解除]"]);
+  });
+});

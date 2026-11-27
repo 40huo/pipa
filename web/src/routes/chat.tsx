@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useState, useMemo } from "react"
 import { createFileRoute } from "@tanstack/react-router"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -37,7 +37,7 @@ import { useLiveText, useLiveThinking, useRouterError, useLiveTool } from "@/lib
 import { mergeTranscript, toolIcon, argsSummary, TranscriptRow, OrphanResults } from "@/components/Transcript.tsx"
 import { AskCard } from "@/components/chat/AskCard.tsx"
 import { ChatInput } from "@/components/chat/ChatInput.tsx"
-import { Markdown } from "@/components/Markdown.tsx"
+import { StreamingMarkdown } from "@/components/Markdown.tsx"
 
 export const Route = createFileRoute("/chat")({ component: ChatPage })
 
@@ -61,7 +61,9 @@ function ChatPage() {
 
   const items = info?.transcript ?? []
   // 调用与结果合并成行；聊天页逐行包 ScrollerItem，人的话作滚动锚点。
-  const { rows, orphans } = mergeTranscript(items)
+  // 合并结果按 items 缓存：流式的每一帧都会重渲染本页，行内容没变就不给 TranscriptRow 新的引用，
+  // 它们的 memo 才拦得住「历史行跟着最后一条重新解析一遍」。
+  const { rows, orphans } = useMemo(() => mergeTranscript(items), [items])
   // Router 挂在对话里的问题（Worker 的提问在任务页回答），收进悬浮卡。
   const asks = (snap?.decisions ?? []).filter((d) => d.status === "pending" && !d.taskId)
   const empty = items.length === 0 && !live && !thinking && !busy
@@ -174,13 +176,13 @@ function LiveToolRow({ tool }: { tool: { name: string; args?: unknown } }) {
   )
 }
 
-/** 正在说的那段话：模板的 TextPart 范式，流式文本直接走 Markdown。 */
+/** 正在说的那段话：按块渲染，只有最后一块跟着帧变；写完的块 memo 掉。 */
 function LiveMessage({ text }: { text: string }) {
   return (
     <MessageScrollerItem messageId="live" scrollAnchor={false}>
       <Message>
         <MessageContent>
-          <Markdown text={text} />
+          <StreamingMarkdown text={text} />
         </MessageContent>
       </Message>
     </MessageScrollerItem>

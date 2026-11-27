@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { Audit } from "./audit.ts";
 import { Bus } from "./bus.ts";
 import { Clock } from "./clock.ts";
 import { PIPA_HOME, loadConfig, saveConfig } from "./config.ts";
@@ -20,6 +21,13 @@ const bus = new Bus();
 const clock = new Clock(config.timezone);
 const store = new Store(join(PIPA_HOME, "state.json"), bus);
 store.load();
+const audit = new Audit(PIPA_HOME, clock);
+// 日程的每次触发也进审计：是按点跑的、补跑的，还是人在页面上手动点的。事件里只有 id 与时间。
+bus.on((event) => {
+  const data = (event.data ?? {}) as { id?: string };
+  if (event.type === "schedule_run") audit.add("manual" in data ? "human" : "kernel", "schedule.run", data);
+  else if (event.type === "schedule_missed") audit.add("kernel", "schedule.missed", data);
+});
 
 let kernel: Kernel | undefined;
 let scheduler: Scheduler | undefined;
@@ -34,7 +42,7 @@ function expandHome(input: string): string {
 /** 执行全部采集来源，按顺序，互不影响。 */
 async function intakeAll(): Promise<void> {
   for (const def of connectorDefs) {
-    await runConnector(def, { vault: config.vault!, clock, state: store, bus }).catch((error: unknown) =>
+    await runConnector(def, { vault: config.vault!, clock, state: store, bus, audit }).catch((error: unknown) =>
       console.error(`[intake] 来源 ${def.id} 执行失败：`, error),
     );
   }
@@ -63,6 +71,7 @@ async function boot(): Promise<void> {
     bus,
     maxWorkers: config.maxWorkers,
     scheduleInfo: () => scheduler?.info(),
+    audit,
   });
   await kernel.start();
 
@@ -112,6 +121,7 @@ const server = startServer({
   clock,
   bus,
   store,
+  audit,
   kernel: () => kernel,
   scheduler: () => scheduler,
   connectors: () => ({ list: connectorDefs, error: connectorError }),

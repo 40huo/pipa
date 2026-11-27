@@ -2,7 +2,11 @@
 
 > **基于 pi 的个人 Agent：定时采集 → 晨报筛选 → 看板派发 → 角色化执行 → 知识落库 → 日报反思**
 >
-> 版本 v0.4 · 2026-11-25 · 状态：开发中
+> 版本 v0.4.4 · 2026-11-27 · 状态：开发中
+> v0.4.4 变更：审计日志——谁在何时改了哪个任务、跑了什么命令、问过什么，追加进 `~/.pipa/audit/`，守卫每次裁决记规则码，`status()` 汇总今天撞了几次守卫，设置页有只读面板（§11、§12）；前端流式——增量 100ms 合并首帧立即，历史行与写完的块 memo，重连只在真重连时全量重拉并丢掉冻结的半截文本（§10.2）。
+> v0.4.3 变更：任务之间的阻塞——`blocked_by` 记录在等谁，都结束时内核叫 Router 一声 `[解除]`（§4、§5.2、§11）；用量记账——每次 Worker 尝试的用量进派工账本与任务笔记的 `tokens`，`status()` 汇总今天用了多少（§11）；调度幂等锚写清楚——账本记计划时刻，`every` 锚在固定刻度并只补最近一次（修复两处存量缺陷：没有历史的 `every` 日程此前永远不到点；休眠回来后每 tick 只前进一格，§9）。
+> v0.4.2 变更：可靠性三件——Worker 失败结构化为 `failure_reason`（§4、§11）；终态 outbox，Worker 结束的汇报崩溃不丢、重启补送（§11）；会话恢复门控，续会话前验证可打开，坏文件进毒名单，Router 的会话坏了不再让内核起不来（§11、§13）。另修复：角色的 `max_minutes` 此前从未生效（roles.ts 误读驼峰键名，时限一直默默用默认 45 分钟）。
+> v0.4.1 变更：Router 的写与改收在 vault 内（§12）；任务笔记 frontmatter 的重写守卫改为键序无关、整个丢掉 frontmatter 也拦（修复误拦与漏洞，§12）；ask 超时后问题置为 expired、不再挂在待决项（§11）；Worker 的工具面收敛为 set_task / ask / notify，修复此前误带 dispatch 的泄漏（§12）。
 > v0.4 变更：按 AI native 的理念重新划分分工，凡是 LLM 适合做的判断都交给模型，规则写进 vault 的 runbook，代码只留胶水与硬边界（§1、§14）。运行时与包管理改用 Bun（§2）。
 > v0.3 变更：交互界面改为 Web（Hono，与 pi SDK 同进程），通知用浏览器通知，dws 降为可选。
 > v0.2 变更：运行时由"pi 子进程 + RPC"改为"pi SDK 进程内会话"。
@@ -126,6 +130,13 @@ created: 2026-11-25T07:30
 updated: 2026-11-25T09:10
 journal: "[[J-20261125]]"
 tags: []
+blocked_by: [T-20261125-00]   # 在等它先完成；等的任务都结束了，内核会清掉这一行并叫 Router 一声
+tokens:                       # 各次 Worker 尝试的用量之和，内核在 Worker 结束时写
+  input: 18320
+  output: 2140
+  cache_read: 96400
+  cache_write: 0
+  cost: 0.0412
 ---
 ## 摘要
 ## 结论
@@ -133,7 +144,9 @@ tags: []
 ## 派工指令
 ```
 
-**状态的含义**由 runbook 解释，模型按它判断。代码只做三件事实性的改动：派工启动时置 `running`；Worker 正常结束时置 `review`；Worker 被中止时置 `failed`。其余变更都来自模型或人。
+**状态的含义**由 runbook 解释，模型按它判断。代码只做几件事实性的改动：派工启动时置 `running`（并清掉上一次的 `failure_reason`）；Worker 正常结束时置 `review`；Worker 被中止时置 `failed`，并写 `failure_reason`（timeout / stall / aborted / error；内核重启时打断的记 interrupted）；Worker 结束时把这次尝试的用量加进 `tokens`；在等的任务都结束时清掉 `blocked_by`。其余变更都来自模型或人。`failure_reason` 的含义与该重派还是问人，写在 runbook 的「验收」一节。
+
+**任务之间的阻塞**：`blocked_by` 是在等哪些任务先完成，由模型经 `set_task` 设（内核只校验取值：不能等自己，等的任务必须存在）。内核只认事实——等的任务都到了 done / dropped（failed 不算结束，找不到笔记的更不算），就唤醒 Router 一声 `[解除]` 并把字段清掉，所以同一件事只会叫一次。接不接着做由 Router 决定，内核不拦派工。
 
 **写入纪律**
 
@@ -150,11 +163,11 @@ tags: []
 
 | 工具 | 谁用 | 作用 |
 |---|---|---|
-| `set_task(id, status?, title?, priority?, planned?, role?, tags?)` | Router；Worker 只能改自己那个任务 | 改任务笔记的 frontmatter |
+| `set_task(id, status?, title?, priority?, planned?, role?, tags?, blocked_by?)` | Router；Worker 只能改自己那个任务 | 改任务笔记的 frontmatter。`blocked_by` 是在等哪些任务先完成，传 `[]` 取消 |
 | `dispatch(id, instructions, role?, fresh?)` | Router | 为任务起一个 Worker 会话。不等待；Worker 结束后内核会带着结果再来找你 |
 | `ask(question, options?, multi?, kind?, task_id?, timeout_minutes?)` | Router、Worker | 向人提问，阻塞到有人回答或超时 |
 | `notify(text, title?, level?, task_id?)` | Router、Worker | 弹一条浏览器通知，不需要回答 |
-| `status()` | Router | 运行事实：各状态任务数、在跑的 Worker 与最近活动、未回答的问题、日程与来源的健康 |
+| `status()` | Router | 运行事实：各状态任务数、在跑的 Worker 与最近活动、未回答的问题、日程与来源的健康、任务在等谁（`blockedBy`）、今天的用量（`usage`） |
 
 除此之外，Router 有 pi 原生的 `read`、`grep`、`find`、`write`、`edit`，工作目录就是 vault 根。Worker 的工具由角色决定。
 
@@ -165,9 +178,10 @@ tags: []
 | 时机 | 消息 |
 |---|---|
 | 日程触发 | `[晨报]` `[巡检]` `[日报]` `[对账]` `[闲时整理]` |
-| Worker 结束 | `[完成] 任务 T-… 的 Worker 已结束，最后回复：…` |
-| Worker 中止 | `[失败] 任务 T-… 的 Worker 因超时被中止` |
+| Worker 结束 | `[完成] 任务 T-… 的 Worker 已结束，最后回复：…`（崩溃后补送的带「补送」标记） |
+| Worker 中止 | `[失败] 任务 T-… 的 Worker 没有完成（failure_reason: …；原因），最后回复：…` |
 | 人回答了问题 | `[回答] 关于 … 的回答是 …` |
+| 在等的任务都结束了 | `[解除] 任务 T-… 等的任务都结束了：A（done）、B（dropped）`。只会叫一次：叫过就把 `blocked_by` 清掉 |
 | 人在对话页发消息 | 原文 |
 | 内核重启 | `[恢复] 内核重启过，这些任务的 Worker 被打断：…` |
 
@@ -288,6 +302,7 @@ schedules:
 
 - **墙钟驱动**：每 30 秒按 `Date.now()` 检查哪些日程到期，不用长定时器。系统休眠期间单调时钟不走，长定时器会在唤醒后迟到 ⏳。
 - **补跑**：错过的触发在宽限期内（默认 2 小时）补一次并标注迟到，超期跳过。同一种唤醒不重叠。
+- **幂等锚**：`state.json` 的 `runs` 记的是每个日程"最近一次已处理的计划触发时刻"，不是 tick 的时刻。先记后做，同一个计划时刻只会被处理一次。`every` 日程因此锚在固定刻度上，不随 tick 的延迟漂移；从没跑过时以启动时刻为第一格。cron 与 `every` 都一样，错过了很多次也只补最近的一次。
 - **闲时**：只在没有定时任务、没有交互、Worker 都空闲时才发。
 
 日程在 Obsidian 里改；设置页可以启停和"立即运行"。
@@ -323,7 +338,7 @@ schedules:
 | 对话 | 与 Router 的对话（流式渲染） | 发消息（忙时是插话） |
 | 设置 | 日程、来源、通知、系统状态 | 启停、立即运行、立即采集 |
 
-SSE 事件经 TanStack Query 失效驱动页面刷新（300ms 防抖），对话页的流式文本走单独的订阅通道。每个任务带"在 Obsidian 中打开"的链接。配置文件与笔记正文在 Obsidian 里改。
+SSE 事件经 TanStack Query 失效驱动页面刷新（300ms 防抖）。对话页的流式文本走单独的订阅通道：增量按 100ms 合并、空闲后的第一帧立即（`web/src/lib/stream.ts`，纯模块可单测）；正文按空行切块渲染，写完的块 memo 掉，每帧只有最后一块在重新解析，历史行也不跟着重渲（`TranscriptRow` / `Markdown` memo，合并结果按 items 缓存保证引用稳定）。断线由 EventSource 自动重连：首次连接不全量重拉，真重连才把活着的查询全部失效，并丢掉流到一半的文本——SSE 不回放，接着拼会拼出一句不存在的话。每个任务带"在 Obsidian 中打开"的链接。配置文件与笔记正文在 Obsidian 里改。
 
 ### 10.3 浏览器通知
 
@@ -340,6 +355,13 @@ SSE 事件经 TanStack Query 失效驱动页面刷新（300ms 防抖），对话
 ## 11. 可靠性
 
 - **`ask` 是阻塞的。** 模型发问后停在那里等，回答到了就地继续。等待期间会话保持"忙"，其他唤醒消息排队。
+- **超时即关闭。** `ask` 等到超时就返回 `answered: false`，问题置为 `expired`，不再挂在"今日"页的待决项里；事后补答会得到"这个问题已经关闭了"。
+- **终态 outbox。** Worker 结束的汇报先原子落进 `~/.pipa/outbox/`（一次派工一个 JSON），Router 收到（wake 已递交）才删；没送到的在 Router 启动或重开时补送，消息注明是补送，先于 `[恢复]` 对账——Worker 干完了活、内核却死在汇报前，结果不丢。
+- **会话恢复门控。** 续用上次会话前先验证文件真的能打开：打不开就换新会话、在派工提示里明说"连续性中断"（让它从任务笔记读起）、坏文件进 `state.json` 的毒名单不再重试。Router 自己的会话文件坏了也一样——换新会话并向人说明记忆丢失，不再让整个内核起不来。
+- **失败结构化。** 置 `failed` 一律写 `failure_reason`（事实代码，不判断内容）；含义与处置写在 runbook。
+- **任务之间的阻塞。** `blocked_by` 记录一个任务在等哪些任务。内核只认事实：等的任务都到了 done / dropped，就唤醒 Router 一声 `[解除]`，然后把字段清掉——所以只会叫一次。failed 不算结束，找不到笔记的更不算（一个手写错的 ID 不会让任务悄悄放开）。`set_task`、文件监听（人在 Obsidian 里改）、启动扫描三条路都通向同一个判断。接不接着做由 Router 决定，内核不拦派工。
+- **用量记账。** 模型每回复一条，内核就把 pi 上报的用量累加进这次 Worker 尝试（派工账本里的 `usage`），结束时与任务笔记里已有的 `tokens` 相加；崩溃后补送的终态也带着用量。Router 自己的用量不属于任何任务，只在 `status()` 里汇报（本次内核启动以来）。内核被打断的尝试没有用量记录。
+- **审计日志。** 谁在何时做了什么，追加进 `~/.pipa/audit/YYYY-MM.jsonl`（一月一文件，权限 0600，坏行跳过、断电留下的半截行下次写入时自愈）：改任务记前后状态（其余字段只记名字）、派工记派给谁、守卫每次裁决记规则码、Worker 的 bash 记脱敏后的命令、问人与回答只留脱敏短片段。正文、完整 prompt、密钥与绝对路径从不进日志；写不进去不挡正事但会报错。人在 Obsidian 里的改动按「不是内核/连接器/agent 刚写过的」归因——自己人的写入窗口内不记，宁可漏一条，不把 agent 的写入记到人头上。`status()` 汇总今天撞了几次守卫（`guardBlocks`），设置页有只读面板（`GET /api/audit`）。
 - **Router 忙时排队，闲时才启动新一轮。** 内核用 `followUp` 与 `prompt` 区分。
 - **vault 是事实。** 内核与页面每次从文件读任务状态；Web 断线重连后重新拉快照。
 - **重启**：账本里还在跑的 Worker 一律置为 `failed`，然后唤醒 Router：`[恢复] …`，由它决定是否重派。
@@ -354,12 +376,23 @@ SSE 事件经 TanStack Query 失效驱动页面刷新（300ms 防抖），对话
 | 边界 | 实现 |
 |---|---|
 | Router 不能执行 | 工具白名单里没有 `bash` |
-| Worker 不能再派生 | 它的工具里没有 `dispatch` |
-| 任务 frontmatter 只能经 `set_task` | 守卫拦截对 `50-Tasks/*.md` frontmatter 的直接 `write` / `edit` |
+| Router 的写与改收在 vault 内 | 守卫拦 vault 之外的 `write` / `edit`（`relative(vault, path)` 以 `..` 开头即拦）；vault 之外的事派给 Worker 经 bash 触达 |
+| Worker 不能再派生 | 它的工具里没有 `dispatch`（`makeTools` 对 Worker 只给 set_task / ask / notify） |
+| 任务 frontmatter 只能经 `set_task` | 守卫拦截对 `50-Tasks/*.md` frontmatter 的直接 `write` / `edit`；重写正文时必须键序无关地带回同一份 frontmatter，整个丢掉也算改了属性 |
 | 能力文件只有人能改 | Router 不能 `write` / `edit` `90-Meta/roles/`、`connectors.yaml`、`mcp` 定义 |
 | Worker 的 `bash` | 一小份外部写黑名单（发消息、审批、删除、推送） |
 
-**如实说明限度。** Worker 以你的 OS 用户身份运行并且有 `bash`，黑名单是纵深防御，挡不住刻意绕过。真正的边界是前两条。把边界做实需要沙箱，留待以后。
+**如实说明限度。** Worker 以你的 OS 用户身份运行并且有 `bash`，黑名单是纵深防御，挡不住刻意绕过（例如重定向 `>` 写任意路径、产物目录里的符号链接绕过前缀检查）。真正的边界是前两条。把边界做实需要沙箱，留待以后。守卫的全部规则是 `kernel.ts` 里的纯函数 `runGuard`，`tests/guard.test.ts` 的守卫矩阵逐格对照，每条拦截带一个稳定规则码（审计与巡检按它统计）：
+
+| rule | 拦的是什么 |
+|---|---|
+| `router_bash` | Router 调 bash |
+| `deny_bash` | Worker 的 bash 命中 DENY 清单 |
+| `router_outside_vault` | Router 写 / 改 vault 之外的文件 |
+| `capability_file` | 改角色、connectors.yaml、mcp.json |
+| `not_own_note` | Worker 改别的任务的笔记 |
+| `frontmatter` | 绕过 set_task 改任务 frontmatter |
+| `worker_scope` | Worker 写产物目录与自己笔记之外的地方 |
 
 ---
 
@@ -373,11 +406,12 @@ SSE 事件经 TanStack Query 失效驱动页面刷新（300ms 防抖），对话
   "decisions": [ { "id": "…", "kind": "triage", "question": "…", "options": [], "status": "pending" } ],
   "assignments": [ { "id": "…", "taskId": "T-20261125-01", "role": "coder", "status": "running", "sessionFile": "…" } ],
   "runs": { "digest": "2026-11-25T08:45:02" },
-  "disabled": ["curate"]
+  "disabled": ["curate"],
+  "poisonedSessions": []
 }
 ```
 
-没有数据库。任务状态在 vault 里，会话转录在 pi 的会话文件里。
+没有数据库。任务状态在 vault 里，会话转录在 pi 的会话文件里；没送到的终态汇报在 `~/.pipa/outbox/` 里，送掉即删；审计日志在 `~/.pipa/audit/YYYY-MM.jsonl` 里，只追加、只读。
 
 ---
 
@@ -409,6 +443,8 @@ pipa/
 │   ├── main.ts          # 启动：读配置，起内核与 Web，打开浏览器
 │   ├── config.ts        # ~/.pipa/config.json
 │   ├── state.ts         # JSON 状态，原子写入
+│   ├── outbox.ts        # Worker 终态汇报的落盘与补送（崩溃安全的投递）
+│   ├── audit.ts         # 追加式审计日志：按月分文件、脱敏、人的改动的归因
 │   ├── bus.ts           # 内核事件总线，接到 SSE
 │   ├── clock.ts         # 本地日期与时间
 │   ├── vault.ts         # frontmatter 解析与局部原子写入，任务列表，文件监听
@@ -423,11 +459,13 @@ pipa/
 │   ├── vite.config.ts   # SPA 模式；/api 代理；产物输出到 web-dist
 │   └── src/
 │       ├── routes/      # 文件路由：__root（壳与初始化）、index、board、chat、settings、tasks.$id
-│       ├── components/  # AppShell（侧栏+顶栏）、各业务组件；ui/ 为 shadcn CLI 生成
-│       └── lib/         # api（token/fetch/SSE）、queries（Query 钩子）、live（流式文本与通知）
+│       ├── components/  # AppShell（侧栏+顶栏）、AuditLog（审计面板）等业务组件；ui/ 为 shadcn CLI 生成
+│       └── lib/         # api（token/fetch/SSE）、queries（Query 钩子）、live（流式文本与通知）、
+│                         stream（增量合并与 Markdown 分块，纯模块）、audit-text（审计事件读成一句话）
 ├── web-dist/            # Vite 构建产物（_shell.html + assets），Hono 托管
 ├── template/            # 首次启动落盘的 vault 骨架，runbook 在这里
-└── tests/
+└── tests/               # 守卫矩阵、工具面、内核编排（含审计 A 组，注入假 Host）、Web 边界、
+                          连接器、vault、audit、web-lib（流式与文案的纯逻辑）
 ```
 
 | 部分 | 估计行数 |
@@ -493,6 +531,6 @@ pipa/
 6. 之前在 Node 下的同类实测：三个配置不同的会话共存于一个进程，互不串扰；进程不新增全局信号处理器。
 7. 旧版现场：`sun-vault` 里 198 个 `poll-failed.json`，最后一条 `fails: 477`；homevault 只有 3 个 meta 文件。
 
-**⏳ 尚未验证**：`noSkills` 与 `additionalSkillPaths` 的组合；按角色注册 MCP server；假 provider 之外的真实模型端到端；休眠后的定时器行为；浏览器通知在本机 Chrome 与 Safari 上的表现；PWA 安装与登录启动。
+**⏳ 尚未验证**：`noSkills` 与 `additionalSkillPaths` 的组合；按角色注册 MCP server；假 provider 之外的真实模型端到端；休眠后的定时器行为；浏览器通知在本机 Chrome 与 Safari 上的表现；PWA 安装与登录启动；真实会话里的用量累加（按 pi 类型定义里的 `message_end` 实现，只用假事件测过）；终态 outbox 与会话恢复门控在真实模型会话上的表现（只用假宿主与真实 `SessionManager` 测过）。
 
 **📄 依据**：pi 1.6.0 随包文档（`sdk.md`、`extensions.md`、`skills.md`、`mcp.md`）与 `dist/bun/`；`dsh-superagent-prototype` 的 docs 000、001、003；`dsh-sun-space` 的 ARCHITECTURE 与 HANDOFF。

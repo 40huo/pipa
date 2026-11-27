@@ -13,6 +13,7 @@ export function TaskCard({ t }: { t: TaskT }) {
             <span className="font-mono text-[11px]">{t.id}</span>
             <Pill status={t.status} />
             {t.role && <span>{t.role}</span>}
+            {t.blockedBy && t.blockedBy.length > 0 && <span>等 {t.blockedBy.join("、")}</span>}
             {t.source && <span>{t.source}</span>}
             {t.url && (
               <a

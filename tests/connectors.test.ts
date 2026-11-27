@@ -1,9 +1,11 @@
 import { mkdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { Bus } from "../src/bus.ts";
 import { Clock } from "../src/clock.ts";
 import { type ConnectorDef, getPath, runConnector } from "../src/connectors.ts";
 import { Store } from "../src/state.ts";
+import { listNotes } from "../src/vault.ts";
 
 const clock = new Clock("UTC");
 let dirs: string[] = [];
@@ -64,5 +66,50 @@ describe("采集连接器", () => {
     const result = await runConnector(def, c.run);
     expect(result.created).toEqual([]);
     expect(String(c.run.state.get().connectors.needs.skipped)).toContain("definitely-not-installed");
+  });
+
+  test("C-3 条目缺 id 跳过，不建笔记", async () => {
+    const c = makeVault();
+    const def: ConnectorDef = {
+      id: "partial",
+      run: `printf '{"items":[{"subject":"没有 id"},{"id":"i1","subject":"有 id"}]}'`,
+      items: "items",
+      map: { id: "id", title: "subject" },
+    };
+    const r = await runConnector(def, c.run);
+    expect(r.created.length).toBe(1);
+    expect(listNotes(join(c.vault, "50-Tasks")).length).toBe(1);
+  });
+});
+
+describe("连接器熔断", () => {
+  /** 连续失败三次，返回计数用的 bus。 */
+  async function failThreeTimes() {
+    const c = makeVault();
+    const bus = new Bus();
+    const notifications: string[] = [];
+    bus.on((e) => {
+      if (e.type === "notification") notifications.push(String((e.data as { title?: string }).title));
+    });
+    const ctx = { vault: c.vault, clock, state: c.run.state, bus };
+    const def: ConnectorDef = { id: "flaky", run: "exit 1", items: "items", map: { id: "id", title: "title" } };
+    for (let i = 0; i < 3; i++) await runConnector(def, ctx);
+    return { c, def, ctx, notifications };
+  }
+
+  test("C-1 连续失败第 3 次恰好通知一次，第 4 次不再发", async () => {
+    const { def, ctx, notifications } = await failThreeTimes();
+    expect(notifications.filter((t) => t.includes("flaky")).length).toBe(1);
+    await runConnector(def, ctx); // 第 4 次：已进退避窗口，静默
+    expect(notifications.filter((t) => t.includes("flaky")).length).toBe(1);
+  });
+
+  test("C-2 退避窗口内到点静默跳过，不计失败", async () => {
+    const { c, def, ctx } = await failThreeTimes();
+    const before = c.run.state.get().connectors.flaky;
+    const r = await runConnector(def, ctx);
+    expect(r.error).toBeUndefined();
+    expect(r.created).toEqual([]);
+    expect(c.run.state.get().connectors.flaky).toEqual(before); // fails 与退避截止都不动
   });
 });

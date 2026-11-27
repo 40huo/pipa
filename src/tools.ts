@@ -1,5 +1,6 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
+import type { Actor } from "./audit.ts";
 import type { Decision } from "./state.ts";
 
 export interface TaskPatch {
@@ -9,6 +10,12 @@ export interface TaskPatch {
   planned?: string;
   role?: string;
   tags?: string[];
+  /** Worker 失败的结构化原因（timeout/stall/aborted/error/interrupted）。内核在置 failed 时写、重派时清；模型不设它。 */
+  failure_reason?: string | null;
+  /** 在等哪些任务先完成。它们都到 done / dropped 时内核叫 Router 一声并清掉这个字段。 */
+  blocked_by?: string[] | null;
+  /** 这个任务累计的用量（各次 Worker 尝试相加）。内核在 Worker 结束时写；模型不设它。 */
+  tokens?: Record<string, number>;
 }
 
 export interface AskRequest {
@@ -37,8 +44,9 @@ export interface DispatchResult {
 
 /** 内核暴露给模型的全部能力。Web 与模型走同一批函数。 */
 export interface KernelApi {
-  setTask(id: string, patch: TaskPatch): Promise<Record<string, unknown>>;
-  dispatch(id: string, opts: { instructions: string; role?: string; fresh?: boolean }): Promise<DispatchResult>;
+  /** actor 是谁做的，审计用；省略时内核记在自己名下。 */
+  setTask(id: string, patch: TaskPatch, actor?: Actor): Promise<Record<string, unknown>>;
+  dispatch(id: string, opts: { instructions: string; role?: string; fresh?: boolean }, actor?: Actor): Promise<DispatchResult>;
   ask(req: AskRequest, owner?: string): Promise<AskResult>;
   notify(req: NotifyRequest): void;
   status(): Promise<Record<string, unknown>>;
@@ -60,6 +68,9 @@ const SetTaskParams = Type.Object({
   planned: Type.Optional(Type.String({ description: "计划做的日期，YYYY-MM-DD" })),
   role: Type.Optional(Type.String({ description: "指定由哪个角色执行" })),
   tags: Type.Optional(Type.Array(Type.String())),
+  blocked_by: Type.Optional(
+    Type.Array(Type.String(), { description: "阻塞它的任务 ID。这些任务都到 done 或 dropped 之前不要派它；都结束后系统会叫你一声。传 [] 取消" }),
+  ),
 });
 type SetTaskInput = Static<typeof SetTaskParams>;
 
@@ -106,16 +117,31 @@ export function makeTools(api: KernelApi, opts: { taskId?: string } = {}): ToolD
       label: "改任务",
       description: "改任务笔记的属性（frontmatter）。任务的每一次状态变化都经它记录。正文用 edit / write 直接写。",
       parameters: SetTaskParams,
-      execute: async (_callId, p: SetTaskInput) => run(() => api.setTask(own(p.id), clean({ status: p.status, title: p.title, priority: p.priority, planned: p.planned, role: p.role, tags: p.tags }))),
+      execute: async (_callId, p: SetTaskInput) =>
+        run(() => api.setTask(own(p.id), clean({ status: p.status, title: p.title, priority: p.priority, planned: p.planned, role: p.role, tags: p.tags, blocked_by: p.blocked_by }), opts.taskId ? "worker" : "router")),
     },
-    {
-      name: "dispatch",
-      label: "派工",
-      description:
-        "把任务派给一个 Worker 会话去执行。立即返回；Worker 结束后系统会带着它的最后回复再来找你，届时请读任务笔记验收。默认沿用该任务上一次的 Worker 会话（保留上下文），fresh 为 true 时新开。",
-      parameters: DispatchParams,
-      execute: async (_callId, p: DispatchInput) => run(() => api.dispatch(p.id, { instructions: p.instructions, role: p.role, fresh: p.fresh })),
-    },
+  ];
+  if (!opts.taskId) {
+    // status 与 dispatch 只有 Router 有：Worker 没有 dispatch，派生深度恒为 1。
+    tools.push(
+      {
+        name: "status",
+        label: "看状态",
+        description: "查看运行事实：各状态的任务数、未结束的任务、在跑的 Worker 及其最近活动、还没回答的问题、日程与来源的健康。巡检时先用它。",
+        parameters: Type.Object({}),
+        execute: async () => run(() => api.status()),
+      },
+      {
+        name: "dispatch",
+        label: "派工",
+        description:
+          "把任务派给一个 Worker 会话去执行。立即返回；Worker 结束后系统会带着它的最后回复再来找你，届时请读任务笔记验收。默认沿用该任务上一次的 Worker 会话（保留上下文），fresh 为 true 时新开。",
+        parameters: DispatchParams,
+        execute: async (_callId, p: DispatchInput) => run(() => api.dispatch(p.id, { instructions: p.instructions, role: p.role, fresh: p.fresh }, "router")),
+      },
+    );
+  }
+  tools.push(
     {
       name: "ask",
       label: "问人",
@@ -153,16 +179,7 @@ export function makeTools(api: KernelApi, opts: { taskId?: string } = {}): ToolD
           return { ok: true };
         }),
     },
-  ];
-  if (!opts.taskId) {
-    tools.splice(1, 0, {
-      name: "status",
-      label: "看状态",
-      description: "查看运行事实：各状态的任务数、未结束的任务、在跑的 Worker 及其最近活动、还没回答的问题、日程与来源的健康。巡检时先用它。",
-      parameters: Type.Object({}),
-      execute: async () => run(() => api.status()),
-    });
-  }
+  );
   return tools;
 }
 

@@ -62,6 +62,18 @@ describe("frontmatter 解析与写入", () => {
     expect(again.meta.budget).toEqual({ max_minutes: 45, stall_minutes: 10 });
   });
 
+  test("writeMeta 值为 null 删掉属性，正文原样保留；不存在的键是空操作", () => {
+    const path = `${dir}/50-Tasks/T-20261125-04.md`;
+    createNote(path, { id: "T-20261125-04", status: "failed", failure_reason: "timeout", tags: ["x"] }, "## 摘要\n\n结论不许动。\n");
+    const next = writeMeta(path, { failure_reason: null });
+    expect(next.meta.failure_reason).toBeUndefined();
+    expect(next.meta.status).toBe("failed");
+    expect(next.meta.tags).toEqual(["x"]); // 删的是目标键，别的属性不动
+    expect(readNote(path)!.body).toContain("结论不许动。");
+    const again = writeMeta(path, { ghost: null });
+    expect(again.meta.status).toBe("failed");
+  });
+
   test("appendUnderHeading 在已有小节后追加，没有则新建", () => {
     const path = `${dir}/50-Tasks/T-20261125-03.md`;
     createNote(path, { id: "T-20261125-03" }, "## 派工指令\n\n第一条\n");

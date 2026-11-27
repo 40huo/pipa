@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
+import { snippet, type Audit } from "./audit.ts";
 import type { Bus } from "./bus.ts";
 import type { Clock } from "./clock.ts";
 import type { Store } from "./state.ts";
@@ -74,7 +75,7 @@ async function runCommand(command: string, cwd: string, timeoutMs: number): Prom
  */
 export async function runConnector(
   def: ConnectorDef,
-  ctx: { vault: string; clock: Clock; state: Store; bus: Bus },
+  ctx: { vault: string; clock: Clock; state: Store; bus: Bus; audit?: Audit },
 ): Promise<ConnectorResult> {
   const { vault, clock, state, bus } = ctx;
   const skipped = unavailable(def);
@@ -123,6 +124,9 @@ export async function runConnector(
       await Bun.write(`${path}.tmp`, `---\n${frontmatterLines(meta).join("\n")}\n---\n\n${body}`);
       renameSync(`${path}.tmp`, path);
       bus.emit("task", { id, meta });
+      // 候选笔记是内核写的：留个痕迹，别让文件监听把它算成人改的。
+      ctx.audit?.noteSelfWrite(path);
+      ctx.audit?.add("kernel", "task.create", { taskId: id, source: def.id, title: snippet(meta.title, 80) });
       created.push(id);
     }
     state.update((s) => {

@@ -48,6 +48,14 @@ import {
 export const Route = createFileRoute("/tasks/$id")({ component: TaskPage })
 
 const fmt = (ts?: string) => (ts ? ts.slice(5, 16).replace("T", " ") : "")
+const num = (v: unknown) => (typeof v === "number" ? v.toLocaleString("en-US") : "0")
+/** frontmatter 里累计的 tokens。键是 snake_case，人可能手改过，所以逐个字段防御。 */
+const tokensText = (value: unknown) => {
+  const t = (value ?? {}) as Record<string, unknown>
+  const cost = typeof t.cost === "number" && t.cost > 0 ? ` · 约 $${t.cost.toFixed(3)}` : ""
+  return `输入 ${num(t.input)} · 输出 ${num(t.output)} · 缓存读 ${num(t.cache_read)} · 缓存写 ${num(t.cache_write)}${cost}`
+}
+const blockedBy = (value: unknown): string[] => (Array.isArray(value) ? value.filter((x): x is string => typeof x === "string") : [])
 const obsidianOpen = (path: string) => `obsidian://open?path=${encodeURIComponent(path)}`
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
@@ -119,7 +127,11 @@ function TaskPage() {
             {id}
             {detail.meta.source ? ` · 来源 ${String(detail.meta.source)}${detail.meta.source_id ? ` / ${String(detail.meta.source_id)}` : ""}` : ""}
             {detail.meta.role ? ` · 角色 ${String(detail.meta.role)}` : ""}
+            {blockedBy(detail.meta.blocked_by).length > 0 ? ` · 等待 ${blockedBy(detail.meta.blocked_by).join("、")}` : ""}
           </p>
+          {typeof detail.meta.tokens === "object" && detail.meta.tokens !== null && (
+            <p className="font-mono text-xs text-muted-foreground">累计用量 {tokensText(detail.meta.tokens)}</p>
+          )}
           <div className="flex flex-wrap items-center gap-2">
             {running ? (
               <RunningControls taskId={id} onAct={(fn) => act.mutate(fn)} busy={act.isPending} />
@@ -177,6 +189,7 @@ function TaskPage() {
                     <TableHead>角色</TableHead>
                     <TableHead>状态</TableHead>
                     <TableHead>说明</TableHead>
+                    <TableHead className="text-right">用量（输入 / 输出）</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -188,6 +201,9 @@ function TaskPage() {
                       <TableCell>{a.role}</TableCell>
                       <TableCell className="font-mono text-xs">{a.status}</TableCell>
                       <TableCell className="text-muted-foreground">{a.reason ?? ""}</TableCell>
+                      <TableCell className="text-right font-mono text-xs text-muted-foreground">
+                        {a.usage ? `${num(a.usage.input)} / ${num(a.usage.output)}` : "—"}
+                      </TableCell>
                     </TableRow>
                   ))}
                 </TableBody>

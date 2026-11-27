@@ -159,8 +159,13 @@ export class Scheduler {
     }
     const every = parseDuration(def.every, 0);
     if (!every) return undefined;
-    const at = (last ?? now) + every;
-    return at <= now ? at : undefined;
+    // 从没跑过就没有锚点：把现在当作第一格。
+    if (last === undefined) return now;
+    const next = last + every;
+    if (next > now) return undefined;
+    // 和 cron 一样只补最近的一次：直接跳到不晚于现在的最后一格。
+    // 否则休眠回来后每 tick 只前进一格，隔了 48 格就要追 24 分钟、每格写一次账本。
+    return next + Math.floor((now - next) / every) * every;
   }
 
   /** 这一刻该怎么处理这条日程。纯函数，便于测试。 */
@@ -196,7 +201,9 @@ export class Scheduler {
         continue;
       }
       // 先记后做：即使这次唤醒失败，也不会每 30 秒重来一遍。
-      this.markRun(def.id, now);
+      // 记的是这一次的计划时刻，不是 tick 的时刻：账本回答的是「哪个计划时刻已经处理过」，
+      // 同一个计划时刻因此只会被处理一次；every 也因此锚在固定刻度上，不随 tick 的延迟漂移。
+      this.markRun(def.id, verdict.at);
       const late = verdict.lateMs > TICK_MS * 2;
       this.bus.emit("schedule_run", { id: def.id, late, at: this.clock.stamp() });
       this.hooks.run(def, late);

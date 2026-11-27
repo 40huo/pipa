@@ -1,3 +1,4 @@
+import { memo, useMemo } from "react"
 import {
   BellIcon,
   BookOpenIcon,
@@ -138,8 +139,9 @@ export function mergeTranscript(items: TranscriptItem[]): {
 
 /** 一段会话转录。Router 对话与 Worker 会话共用。 */
 export function Transcript({ items }: { items: TranscriptItem[] }) {
+  // 合并结果按 items 缓存：items 没变时每行的 item / calls 引用就不变，下面 TranscriptRow 的 memo 才拦得住重渲染。
+  const { rows, orphans } = useMemo(() => mergeTranscript(items), [items])
   if (items.length === 0) return <p className="py-8 text-center text-sm text-muted-foreground">还没有对话。</p>
-  const { rows, orphans } = mergeTranscript(items)
   return (
     <div className="flex min-w-0 flex-col gap-6">
       {rows.map(({ item, calls }, i) => (
@@ -154,8 +156,10 @@ export function Transcript({ items }: { items: TranscriptItem[] }) {
  * 转录里的一行。chat 页逐行包进 MessageScrollerItem 时直接用它；
  * 该行的工具调用结果已按 toolCallId 合并进 calls。
  * 消息结构对齐官方 chatbot 模板：没有头像，助手正文直接铺在 MessageContent 里。
+ *
+ * memo 是流式渲染的关键一环：对话页每来一帧增量都会重渲染，历史行不该跟着重新解析一遍 Markdown。
  */
-export function TranscriptRow({ item, calls }: { item: TranscriptItem; calls: MergedCall[] }) {
+export const TranscriptRow = memo(function TranscriptRow({ item, calls }: { item: TranscriptItem; calls: MergedCall[] }) {
   if (item.role === "user") {
     const wake = wakeOf(item)
     if (wake) return <WakeMarker wake={wake} />
@@ -191,7 +195,7 @@ export function TranscriptRow({ item, calls }: { item: TranscriptItem; calls: Me
   }
   // 单独到达的 toolResult（未合并）——理论上 mergeCalls 已处理，兜底不渲染。
   return null
-}
+})
 
 /** 系统唤醒：官方 Marker 范式（系统便签，不是人说的话）。 */
 function WakeMarker({ wake }: { wake: { tag: string; body: string; at?: string } }) {

@@ -15,6 +15,7 @@ import {
 import { toast } from "@/components/ui/toast"
 import { useSnapshot, qk } from "@/lib/queries.ts"
 import { post } from "@/lib/api.ts"
+import { AuditLog } from "@/components/AuditLog.tsx"
 
 export const Route = createFileRoute("/settings")({ component: SettingsPage })
 
@@ -237,6 +238,8 @@ function SettingsPage() {
           </dl>
         </CardContent>
       </Card>
+
+      <AuditLog />
     </div>
   )
 }

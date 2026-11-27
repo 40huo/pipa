@@ -99,16 +99,65 @@ describe("调度纯函数", () => {
     off();
   });
 
-  test("tick：到点执行并记下运行时间；同一种不重叠", () => {
+  test("every：休眠回来后直接跳到离现在最近的一格，不每 30 秒追一格", () => {
+    const { scheduler, state } = makeScheduler();
+    (scheduler as unknown as { defs: { id: string; every: string; window: string }[] }).defs = [{ id: "sweep", every: "10m", window: "07:00-08:00" }];
+    // 昨天 22:00 跑过一次；机器睡到今天 10:00 才醒，中间隔了 48 格。
+    state.update((s) => {
+      s.runs.sweep = T("2026-11-24T22:00:00Z");
+    });
+    const now = T("2026-11-25T10:00:00Z");
+    scheduler.tick(now);
+    const handled = state.get().runs.sweep;
+    expect(handled).toBeGreaterThanOrEqual(now - 10 * 60_000);
+    expect(handled).toBeLessThanOrEqual(now);
+  });
+
+  test("every：隔久了只补最近一次，不连环报错过", () => {
+    const { scheduler, state, runs } = makeScheduler();
+    (scheduler as unknown as { defs: { id: string; every: string; catchUp: string }[] }).defs = [{ id: "sweep", every: "10m", catchUp: "5m" }];
+    const missed: string[] = [];
+    (scheduler as unknown as { bus: { on: (fn: (e: { type: string; data: { id: string } }) => void) => () => void } }).bus.on((e) => {
+      if (e.type === "schedule_missed") missed.push(e.data.id);
+    });
+    state.update((s) => {
+      s.runs.sweep = T("2026-11-25T10:00:00Z");
+    });
+    scheduler.tick(T("2026-11-25T15:00:00Z"));
+    scheduler.tick(T("2026-11-25T15:00:30Z"));
+    expect(runs).toEqual([{ id: "sweep", late: false }]);
+    expect(missed).toEqual([]);
+  });
+
+  test("every：从没跑过时以现在为第一格（此前没有历史的 every 日程永远不到点）", () => {
+    const { scheduler } = makeScheduler();
+    const def = { id: "sweep", every: "10m" };
+    expect(scheduler.due(def, T("2026-11-25T10:00:00Z"), undefined)?.kind).toBe("fire");
+  });
+
+  test("tick：到点执行并记下这一次的计划时刻；同一种不重叠", () => {
     const { scheduler, state, runs } = makeScheduler();
     (scheduler as unknown as { defs: { id: string; cron: string }[] }).defs = [{ id: "daily", cron: "0 9 * * *" }];
     const now = T("2026-11-25T09:30:00Z");
     scheduler.tick(now);
     expect(runs).toEqual([{ id: "daily", late: true }]);
-    expect(state.get().runs.daily).toBe(now);
-    // 再 tick 一次：上次运行时间已更新，不会再触发。
+    // 账本记的是处理掉的那一次触发（09:00），不是 tick 的时刻：同一个计划时刻只会被处理一次。
+    expect(state.get().runs.daily).toBe(T("2026-11-25T09:00:00Z"));
+    // 再 tick 一次：这一次已经记过，不会再触发。
     scheduler.tick(T("2026-11-25T09:31:00Z"));
     expect(runs.length).toBe(1);
+  });
+
+  test("every：锚在固定刻度上，不随 tick 的延迟漂移", () => {
+    const { scheduler, state, runs } = makeScheduler();
+    (scheduler as unknown as { defs: { id: string; every: string }[] }).defs = [{ id: "sweep", every: "10m" }];
+    scheduler.tick(T("2026-11-25T10:00:00Z")); // 第一次：以现在为锚
+    expect(state.get().runs.sweep).toBe(T("2026-11-25T10:00:00Z"));
+    scheduler.tick(T("2026-11-25T10:10:20Z")); // tick 晚了 20 秒
+    expect(state.get().runs.sweep).toBe(T("2026-11-25T10:10:00Z"));
+    scheduler.tick(T("2026-11-25T10:20:05Z"));
+    expect(state.get().runs.sweep).toBe(T("2026-11-25T10:20:00Z"));
+    expect(runs.length).toBe(3);
   });
 
   test("停用与立即运行", () => {

@@ -23,7 +23,7 @@
 2. **pi 只从固定几个文件接触。** `@earendil-works/pi-*` 锁精确版本（当前 1.6.0），import 只许出现在 `src/host.ts`、`src/kernel.ts`、`src/tools.ts`；目标是收敛到 host.ts 一个文件（kernel.ts 的 `SessionManager`、tools.ts 的 `ToolDefinition` 类型是已知欠债，见 host.ts 顶部注释与现实的不一致）。升级 pi 时只允许 host.ts 坏。
 3. **模型的全部自定义能力是五个工具，唯一出口是 `makeTools()`。** Router 恒带五个（`status` 仅 Router 有）；Worker 只有 set_task / ask / notify，且 set_task 钉死在自己的任务上（`opts.taskId`）。给模型加任何新能力，必须先改这份清单并补用例。
 4. **任务 frontmatter 只能经 `set_task` 改；`kernel.guard` 的每条拦截都要保持住。** Router 无 bash（守卫拦，不依赖角色文件），写与改都收在 vault 内；Worker 的 bash 过 `DENY` 清单；能力文件（`90-Meta/roles/**`、`connectors.yaml`、`mcp.json`）只有人能改；Worker 只能写自己的产物目录与自己的任务笔记（vault 外经 bash 触达，同样只受 `DENY` 约束）。`DENY` 是纵深防御，不是安全边界——不许在任何文档或提示词里把它说成安全保证，只许收紧。
-5. **vault 是事实。** 任务状态每次从文件读，不在内存里另存任务账本。`state.json` 只放内核离开它就无法工作的事实（Router 会话文件、待决项、派工账本、日程运行记录、连接器健康）。
+5. **vault 是事实。** 任务状态每次从文件读，不在内存里另存任务账本。`state.json` 只放内核离开它就无法工作的事实（Router 会话文件、待决项、派工账本、日程运行记录、连接器健康、毒会话名单）。`~/.pipa/outbox/` 只放还没送到的 Worker 终态汇报，送掉即删。
 6. **写入原子、局部。** frontmatter 局部更新走 `writeMeta`，落盘走 `atomicWrite`（临时文件 + rename）；不许整文件重写任务正文。正文追加走 `appendUnderHeading`。
 7. **本地边界。** 服务只绑回环；每个 `/api` 请求过 token + Host/Origin 校验；产物与静态文件服务必须校验解析后的路径不越界（`resolve` + 前缀检查）。
 8. **密钥与机器本地信息不进 vault、不进 state.json、不进日志**；日志不含笔记正文与完整 prompt。
@@ -47,6 +47,7 @@
 | `tools.ts` | 工具参数 schema 是模型看到的契约，改了要同步 runbook；工具面用例保持通过 |
 | `roles.ts` | 跑 `tests/roles.test.ts`；「工具只能收窄」不变 |
 | `vault.ts` 的 `writeMeta` / `atomicWrite` | 跑 `tests/vault.test.ts`；「正文不动」必须保持 |
+| `audit.ts` | 跑 `tests/audit.test.ts`；「脱敏矩阵逐条钉住」「写不进去不挡正事」「不进正文与绝对路径」必须保持 |
 | `web/server.ts` | token / Host / Origin / 路径越界用例保持通过 |
 | pi 版本 | 只动 `package.json` 与 `host.ts`；跑完整 `bun test` + 手测对话页 |
 
@@ -57,6 +58,8 @@
 | `src/main.ts` | 启动：读配置、落 vault 骨架、起内核与 Web、开浏览器 |
 | `src/config.ts` | `~/.pipa/config.json` |
 | `src/state.ts` | `~/.pipa/state.json` 原子读写 |
+| `src/outbox.ts` | Worker 终态汇报的落盘与补送（崩溃安全的投递） |
+| `src/audit.ts` | 追加式审计日志：按月分文件、脱敏、人的改动的归因 |
 | `src/bus.ts` | 内核事件 → SSE |
 | `src/clock.ts` | 本地墙钟与时间戳 |
 | `src/vault.ts` | frontmatter 解析、局部原子写入、目录监听 |

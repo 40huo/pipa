@@ -1,10 +1,11 @@
 // 前后端共用的接口契约。前端只经 HTTP 与 SSE 访问内核，不 import 任何内核模块。
+import type { AuditEvent } from "../audit.ts";
 import type { Assignment, ConnectorHealth, Decision } from "../state.ts";
 import type { ScheduleInfo } from "../scheduler.ts";
 import type { TranscriptItem } from "../kernel.ts";
 
 // 页面也要渲染这些类型，一并转出。
-export type { Assignment, ConnectorHealth, Decision, TranscriptItem };
+export type { Assignment, AuditEvent, ConnectorHealth, Decision, TranscriptItem };
 
 export interface TaskView {
   id: string;
@@ -18,6 +19,8 @@ export interface TaskView {
   url?: string;
   updated?: string;
   created?: string;
+  /** 在等哪些任务先完成（frontmatter 的 blocked_by）；都在 done / dropped 时内核会清掉。 */
+  blockedBy?: string[];
 }
 
 export interface ConnectorView {

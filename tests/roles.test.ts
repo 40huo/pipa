@@ -49,9 +49,9 @@ describe("角色继承编译", () => {
     expect(compiled.skills[0].endsWith("s9")).toBe(true);
   });
 
-  test("maxMinutes 与 model 沿链覆盖", () => {
-    role("base", { name: "base", model: "p/m1", maxMinutes: 60 });
-    role("child", { name: "child", extends: "base", maxMinutes: 20 });
+  test("max_minutes 与 model 沿链覆盖（角色文件的键是 snake_case，对齐模板与文档）", () => {
+    role("base", { name: "base", model: "p/m1", max_minutes: 60 });
+    role("child", { name: "child", extends: "base", max_minutes: 20 });
     const compiled = new Roles(dir).compile("child", defaults);
     expect(compiled.model).toBe("p/m1");
     expect(compiled.maxMinutes).toBe(20);

@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
 import { api } from "./api.ts"
-import type { ModelsInfo, RouterInfo, StateSnapshot, TaskDetail, TranscriptItem } from "@server/web/contract.ts"
+import type { AuditEvent, ModelsInfo, RouterInfo, StateSnapshot, TaskDetail, TranscriptItem } from "@server/web/contract.ts"
 
 /** queryKey 统一在这里定义，SSE 失效与页面查询用同一份键。 */
 export const qk = {
@@ -9,6 +9,7 @@ export const qk = {
   transcript: (id: string) => ["transcript", id] as const,
   router: ["router"] as const,
   models: ["models"] as const,
+  audit: ["audit"] as const,
 }
 
 export function useSnapshot() {
@@ -39,4 +40,14 @@ export function useRouterInfo() {
 
 export function useModels() {
   return useQuery({ queryKey: qk.models, queryFn: () => api<ModelsInfo>("/api/models") })
+}
+
+/** 审计日志的只读视图，最新的在后。只记事实，所以直接渲染。 */
+export function useAudit(limit = 100) {
+  return useQuery({
+    queryKey: [...qk.audit, limit],
+    queryFn: () => api<{ events: AuditEvent[] }>(`/api/audit?limit=${limit}`),
+    // 一页最多几百条短文本，进页面和点刷新时拉就够了。
+    refetchOnWindowFocus: false,
+  })
 }
