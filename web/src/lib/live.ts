@@ -36,6 +36,11 @@ const notifs = createStore<{ list: (NotifData & { id: string; at: string })[]; u
 const routerError = createStore<string | null>(null)
 /** 正在执行的工具调用（router_tool 事件）；没有在跑的为 null。 */
 const liveTool = createStore<{ name: string; args?: unknown; end?: boolean } | null>(null)
+const disconnected = createStore(false)
+
+export function useDisconnected() {
+  return useSyncExternalStore(disconnected.subscribe, disconnected.get)
+}
 
 export function useLiveText() {
   return useSyncExternalStore(liveText.subscribe, liveText.get)
@@ -68,6 +73,7 @@ export function startEvents(queryClient: QueryClient, navigate: (to: string) => 
     liveThinking,
     liveTool,
     routerError,
+    disconnected,
     notifs,
     browserNotify(n: NotifItem) {
       if (n.level !== "info" && typeof Notification !== "undefined" && Notification.permission === "granted") {
@@ -94,5 +100,5 @@ export function startEvents(queryClient: QueryClient, navigate: (to: string) => 
     cancel: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
   })
 
-  connect(bridge.onEvent, bridge.onOpen)
+  connect(bridge.onEvent, bridge.onOpen, bridge.onDisconnect)
 }

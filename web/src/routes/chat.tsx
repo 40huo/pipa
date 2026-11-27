@@ -24,7 +24,7 @@ import { Suggestions } from "@/components/chat/Suggestions"
 import { toast } from "@/components/ui/toast"
 import { qk, useRouterInfo, useSnapshot } from "@/lib/queries.ts"
 import { post } from "@/lib/api.ts"
-import { useLiveText, useLiveThinking, useRouterError, useLiveTool } from "@/lib/live.ts"
+import { useDisconnected, useLiveText, useLiveThinking, useRouterError, useLiveTool } from "@/lib/live.ts"
 import { mergeTranscript, toolIcon, argsSummary, TranscriptRow, OrphanResults, ThinkingRow, ActivityTrace } from "@/components/Transcript.tsx"
 import { AskCard } from "@/components/chat/AskCard.tsx"
 import { AssistantMessage } from "@/components/chat/AssistantMessage.tsx"
@@ -53,7 +53,8 @@ function ChatThread() {
   const [text, setText] = useState("")
   const qc = useQueryClient()
   const { scrollToEnd } = useMessageScroller()
-  const busy = info?.busy ?? false
+  const disconnected = useDisconnected()
+  const busy = !disconnected && (info?.busy ?? false)
 
   const send = useMutation({
     mutationFn: (v: string) => post("/api/router/message", { text: v, mode: busy ? "steer" : "auto" }),
@@ -98,7 +99,7 @@ function ChatThread() {
                       <EmptyDescription>让 Router 查看进度、创建任务或安排下一步。</EmptyDescription>
                     </EmptyHeader>
                     <EmptyContent>
-                      <Suggestions disabled={send.isPending} onSelect={(prompt) => send.mutate(prompt)} />
+                      <Suggestions disabled={disconnected || send.isPending} onSelect={(prompt) => send.mutate(prompt)} />
                     </EmptyContent>
                   </Empty>
                 )}
@@ -169,6 +170,7 @@ function ChatThread() {
           onChange={setText}
           onSend={() => { if (text.trim()) send.mutate(text.trim()) }}
           pending={send.isPending}
+          disconnected={disconnected}
         />
       </div>
     </div>

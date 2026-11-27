@@ -293,6 +293,7 @@ describe("SSE 事件桥", () => {
       liveThinking: createStreamText(100, s),
       liveTool: mkStore<{ name: string } | null>(null),
       routerError: mkStore<string | null>(null),
+      disconnected: mkStore(false),
       notifs: mkStore<{ list: (NotifItem & { id: string; at: string })[]; unread: number }>({ list: [], unread: 0 }),
       browserNotify: (n) => notified.push(`${n.level}:${n.title}`),
       toastError: (m) => toasts.push(m),
@@ -390,17 +391,38 @@ describe("SSE 事件桥", () => {
     expect(f.invalidated).toEqual(["state"])
   })
 
-  test("连接语义：首次连接什么都不失效；真重连才全量重拉并丢掉半截文本", () => {
+  test("连接语义：正常首连不重拉；断线立即清半截流，重连全量重拉", () => {
     const f = fixture()
-    f.bridge.onOpen() // 首次连接
+    f.bridge.onOpen()
     expect(f.invalidated).toEqual([])
-    f.bridge.onEvent(ev("router_delta", { delta: "流到一半的文本，SSE 断了" }))
-    f.s.advance(100)
-    f.bridge.onOpen() // 重连
+    expect(f.deps.disconnected.get()).toBe(false)
+    f.bridge.onEvent(ev("router", { busy: true }))
+    f.bridge.onEvent(ev("router_delta", { delta: "流到一半的文本" }))
+    f.bridge.onEvent(ev("router_thinking", { delta: "流到一半的思考" }))
+    f.bridge.onEvent(ev("router_tool", { name: "read" }))
+    f.bridge.onEvent(ev("task", { id: "T-1" }))
+    f.bridge.onDisconnect()
+    f.bridge.onDisconnect()
+    expect(f.deps.disconnected.get()).toBe(true)
     expect(f.liveText.get()).toBe("")
+    expect(f.deps.liveTool.get()).toBe(null)
+    f.s.advance(300)
+    expect(f.invalidated).toEqual([])
+    expect(f.tasks).toEqual([])
+    f.bridge.onOpen()
+    expect(f.deps.disconnected.get()).toBe(false)
     expect(f.invalidated).toEqual(["all"])
-    // 之后再断再连，同样全量失效（opened 只认第一次）
+    f.bridge.onDisconnect()
     f.bridge.onOpen()
     expect(f.invalidated).toEqual(["all", "all"])
+  })
+
+  test("首连失败后连上也补拉，恢复可能失败的首屏查询", () => {
+    const f = fixture()
+    f.bridge.onDisconnect()
+    expect(f.deps.disconnected.get()).toBe(true)
+    f.bridge.onOpen()
+    expect(f.deps.disconnected.get()).toBe(false)
+    expect(f.invalidated).toEqual(["all"])
   })
 })

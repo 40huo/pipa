@@ -1,4 +1,5 @@
 import { Outlet, Link, useRouterState } from "@tanstack/react-router"
+import { useQueryClient } from "@tanstack/react-query"
 import type { CSSProperties } from "react"
 import {
   Sidebar,
@@ -15,11 +16,14 @@ import {
   SidebarProvider,
   SidebarTrigger,
 } from "@/components/ui/sidebar"
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert"
+import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
 import { Badge } from "@/components/ui/badge"
 import { Spinner } from "@/components/ui/spinner"
 import { TooltipProvider } from "@/components/ui/tooltip"
-import { BirdIcon, CalendarCheckIcon, Columns3Icon, MessageSquareIcon, SettingsIcon } from "lucide-react"
+import { BirdIcon, CalendarCheckIcon, CircleAlertIcon, Columns3Icon, MessageSquareIcon, RotateCwIcon, SettingsIcon } from "lucide-react"
+import { useDisconnected } from "@/lib/live.ts"
 import { useSnapshot } from "@/lib/queries.ts"
 import { NotifyBell } from "./NotifyBell.tsx"
 import { ThemeToggle } from "./ThemeToggle.tsx"
@@ -65,10 +69,12 @@ function NavLink({ to, label, icon: Icon }: { to: string; label: string; icon: t
 }
 
 export function AppShell() {
-  const { data: snap } = useSnapshot()
+  const { data: snap, isError, isFetching } = useSnapshot()
+  const disconnected = useDisconnected()
+  const qc = useQueryClient()
   const pathname = useRouterState({ select: (s) => s.location.pathname })
   const pending = snap?.decisions.filter((d) => d.status === "pending").length ?? 0
-  const routerBusy = snap?.system.routerBusy ?? false
+  const routerBusy = !disconnected && (snap?.system.routerBusy ?? false)
 
   return (
     <TooltipProvider>
@@ -150,6 +156,21 @@ export function AppShell() {
               </div>
             </div>
           </header>
+          {(disconnected || isError) && (
+            <div className="shrink-0 px-4 pt-2 lg:px-6">
+              <Alert>
+                <CircleAlertIcon data-icon />
+                <AlertTitle>{disconnected ? "与内核的连接已断开" : "暂时无法刷新内核状态"}</AlertTitle>
+                <AlertDescription>{disconnected ? "正在尝试重连；已加载的内容仍可查看。" : "当前显示上次成功加载的内容。"}</AlertDescription>
+                <AlertAction>
+                  <Button variant="outline" size="xs" disabled={isFetching} onClick={() => void qc.invalidateQueries()}>
+                    <RotateCwIcon data-icon="inline-start" />
+                    重试
+                  </Button>
+                </AlertAction>
+              </Alert>
+            </div>
+          )}
           {/* inset 限高，header 常驻；路由切换的淡入由 tw-animate-css 提供。 */}
           <main key={pathname} className="min-h-0 flex-1 animate-in fade-in overflow-y-auto duration-150">
             <Outlet />

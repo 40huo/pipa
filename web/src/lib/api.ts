@@ -51,9 +51,10 @@ export async function downloadArtifact(taskId: string, path: string): Promise<vo
   setTimeout(() => URL.revokeObjectURL(url), 30_000)
 }
 
-export function connect(onEvent: (event: BusEvent) => void, onOpen?: () => void): () => void {
+export function connect(onEvent: (event: BusEvent) => void, onOpen: () => void, onError: () => void): () => void {
   const es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`)
-  if (onOpen) es.onopen = () => onOpen()
+  es.onopen = () => onOpen()
+  es.onerror = () => onError()
   es.onmessage = (m) => {
     try {
       onEvent(JSON.parse(m.data) as BusEvent)

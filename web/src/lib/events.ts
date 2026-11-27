@@ -34,6 +34,7 @@ export interface BridgeDeps {
   liveThinking: PushReset
   liveTool: SetStore<{ name: string; args?: unknown; end?: boolean } | null>
   routerError: SetStore<string | null>
+  disconnected: SetStore<boolean>
   notifs: SetStore<NotifState>
   /** 弹浏览器通知（含点击跳转）。 */
   browserNotify(n: NotifItem): void
@@ -55,9 +56,9 @@ export interface WireEvent {
 const asData = <T>(event: WireEvent): T => event.data as T
 
 /**
- * 事件桥。onEvent 喂 SSE 事件，onOpen 接 EventSource 的 open：
- * 首次连接不清缓存（页面刚挂上，各查询本来就拉过一轮）；
- * 真重连才全量失效并丢掉流到一半的文本——SSE 不回放，接着拼会拼出一句不存在的话。
+ * 事件桥。onEvent 喂 SSE 事件，onOpen / onDisconnect 接 EventSource 的 open / error：
+ * 正常首连不清缓存；断线时立即撤掉冻结的半截文本，连上后重新拉取快照和转录。
+ * 即使是首连，只要此前失败过，也需要补拉（页面初始查询可能也失败了）。
  */
 export function createEventBridge(deps: BridgeDeps) {
   const DEBOUNCE_MS = 300
@@ -84,11 +85,21 @@ export function createEventBridge(deps: BridgeDeps) {
     deps.liveTool.set(null)
   }
 
+  const onDisconnect = () => {
+    if (deps.disconnected.get()) return
+    generation++
+    busy = false
+    deps.cancel(stateTimer)
+    pendingTasks.clear()
+    resetLive()
+    deps.disconnected.set(true)
+  }
+
   const onOpen = () => {
-    if (!opened) {
-      opened = true
-      return
-    }
+    const refresh = opened || deps.disconnected.get()
+    opened = true
+    if (deps.disconnected.get()) deps.disconnected.set(false)
+    if (!refresh) return
     generation++
     busy = false
     resetLive()
@@ -155,5 +166,5 @@ export function createEventBridge(deps: BridgeDeps) {
     invalidateState()
   }
 
-  return { onEvent, onOpen }
+  return { onEvent, onOpen, onDisconnect }
 }

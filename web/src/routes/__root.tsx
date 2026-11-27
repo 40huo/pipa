@@ -69,30 +69,31 @@ function RootInner() {
     // 只挂一次；断线重连由 EventSource 自己处理。
   }, [qc, router])
 
-  const { data: snap, isPending, isError, error, refetch } = useSnapshot()
+  const { data: snap, isError, isFetching, error, refetch } = useSnapshot()
+
+  // 后台刷新失败时 Query 仍保留上次的快照，不能把整页错误插到应用壳前面。
+  if (snap) return snap.setup ? <SetupPage /> : <AppShell />
+
+  if (isError) {
+    return (
+      <div className="mx-auto max-w-lg p-8">
+        <Alert>
+          <CircleAlertIcon data-icon />
+          <AlertTitle>连不上内核</AlertTitle>
+          <AlertDescription>{error instanceof Error ? error.message : String(error)}</AlertDescription>
+        </Alert>
+        <Button variant="outline" className="mt-4" disabled={isFetching} onClick={() => void refetch()}>
+          <RotateCwIcon data-icon="inline-start" />
+          重试
+        </Button>
+      </div>
+    )
+  }
 
   return (
-    <>
-      {isPending && (
-        <div className="flex min-h-svh flex-col items-center justify-center gap-3 text-muted-foreground">
-          <Spinner className="size-6" />
-          <p className="text-sm">正在连上 pipa…</p>
-        </div>
-      )}
-      {isError && (
-        <div className="mx-auto max-w-lg p-8">
-          <Alert>
-            <CircleAlertIcon data-icon />
-            <AlertTitle>连不上内核</AlertTitle>
-            <AlertDescription>{error instanceof Error ? error.message : String(error)}</AlertDescription>
-          </Alert>
-          <Button variant="outline" className="mt-4" onClick={() => void refetch()}>
-            <RotateCwIcon data-icon="inline-start" />
-            重试
-          </Button>
-        </div>
-      )}
-      {snap && (snap.setup ? <SetupPage /> : <AppShell />)}
-    </>
+    <div className="flex min-h-svh flex-col items-center justify-center gap-3 text-muted-foreground">
+      <Spinner className="size-6" />
+      <p className="text-sm">正在连上 pipa…</p>
+    </div>
   )
 }

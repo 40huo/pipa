@@ -16,7 +16,7 @@ import { post } from "@/lib/api.ts"
 import { qk, useModels } from "@/lib/queries.ts"
 
 /** 模型选择：官方 chatbot 模板的 ModelSelect 范式（Select 单选，选完即切换 Router 的模型）。 */
-function ModelSelect() {
+function ModelSelect({ disabled }: { disabled: boolean }) {
   const qc = useQueryClient()
   const { data } = useModels()
   const current = data?.current
@@ -43,7 +43,7 @@ function ModelSelect() {
         if (typeof next === "string" && next !== current) setModel.mutate(next)
       }}
     >
-      <SelectTrigger aria-label="模型" className="bg-background" disabled={setModel.isPending}>
+      <SelectTrigger aria-label="模型" className="bg-background" disabled={disabled || setModel.isPending}>
         <SelectValue placeholder="默认模型" />
       </SelectTrigger>
       <SelectContent alignItemWithTrigger={false}>
@@ -66,17 +66,19 @@ export function ChatInput({
   onChange,
   onSend,
   pending,
+  disconnected,
 }: {
   busy: boolean
   value: string
   onChange: (v: string) => void
   onSend: () => void
   pending: boolean
+  disconnected: boolean
 }) {
   function handleSubmit(event?: React.FormEvent) {
     event?.preventDefault()
     const text = value.trim()
-    if (!text || pending) return
+    if (!text || pending || disconnected) return
     onSend()
   }
 
@@ -98,21 +100,21 @@ export function ChatInput({
           }}
         />
         <InputGroupAddon align="block-end">
-          <ModelSelect />
+          <ModelSelect disabled={disconnected} />
           <InputGroupButton
             type="submit"
             size="icon-sm"
             variant="default"
             aria-label={pending ? "发送中" : "发送"}
             className="ml-auto"
-            disabled={pending || !value.trim()}
+            disabled={disconnected || pending || !value.trim()}
           >
             {pending ? <Spinner /> : <ArrowUpIcon />}
           </InputGroupButton>
         </InputGroupAddon>
       </InputGroup>
       <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 px-1 pt-2 text-xs text-muted-foreground">
-        <span role="status">{busy ? "Router 正在处理；新消息会插入当前轮次" : "发给 Router"}</span>
+        <span role="status">{disconnected ? "连接恢复后可发送" : busy ? "Router 正在处理；新消息会插入当前轮次" : "发给 Router"}</span>
         <span className="hidden sm:inline">Enter 发送 · Shift + Enter 换行</span>
       </div>
     </form>
