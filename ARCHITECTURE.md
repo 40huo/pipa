@@ -3,7 +3,7 @@
 > **基于 pi 的个人 Agent：定时采集 → 晨报筛选 → 看板派发 → 角色化执行 → 知识落库 → 日报反思**
 >
 > 版本 v0.4.5 · 状态：开发中
-> v0.4.5 变更：默认低权限，角色和连接器需从本机显式授权；使用真实 pi SDK 与假模型验证文件工具；任务修订保护人的决定；终态按派工 ID 补送和对账；修复 Web 产物鉴权下载（§11–12）。
+> v0.4.5 变更：默认低权限，角色和连接器需从本机显式授权；使用真实 pi SDK 与假模型验证文件工具；任务修订保护人的决定；终态按派工 ID 补送和对账；修复 Web 产物鉴权下载（§11–12）；启动时自动重建过期的前端产物（§2）。
 > 对话页沿用 shadcn 聊天组件，区分用户消息、Router 回复和可展开的运行详情；流式回复只在底部自动跟随，待回答问题独立放进抽屉（§10.2）。
 > v0.4.4 变更：审计日志——谁在何时改了哪个任务、跑了什么命令、问过什么，追加进 `~/.pipa/audit/`，守卫每次裁决记规则码，`status()` 汇总今天撞了几次守卫，设置页有只读面板（§11、§12）；前端流式——增量 100ms 合并首帧立即，历史行与写完的块 memo，重连只在真重连时全量重拉并丢掉冻结的半截文本（§10.2）。
 > v0.4.3 变更：任务之间的阻塞——`blocked_by` 记录在等谁，都结束时内核叫 Router 一声 `[解除]`（§4、§5.2、§11）；用量记账——每次 Worker 尝试的用量进派工账本与任务笔记的 `tokens`，`status()` 汇总今天用了多少（§11）；调度幂等锚写清楚——账本记计划时刻，`every` 锚在固定刻度并只补最近一次（修复两处存量缺陷：没有历史的 `every` 日程此前永远不到点；休眠回来后每 tick 只前进一格，§9）。
@@ -75,7 +75,7 @@ flowchart TB
 ## 2. 运行时与进程
 
 - **一个 Bun 进程。** 内核、pi SDK 会话、Hono 服务、前端都在里面，通过 `Bun.serve` 对外提供 HTTP 与 SSE。首次启动自动打开浏览器。没有 CLI，没有终端界面。
-- **前端是 TanStack Start（SPA 模式）**：React + shadcn/ui（Nova 主题）+ TanStack Router/Query/Form，Lucide 图标，Motion 动画。开发用 `bun dev:web` 起 Vite dev server（HMR，`/api` 代理到 7420）；生产 `bun run build:web` 用 Vite 构建成静态产物（`web-dist/`），仍由 Hono 在同一进程托管——生产不需要第二个进程。改后端用 `bun dev`（--hot）；改前端用 `dev:web` 或重新构建。
+- **前端是 TanStack Start（SPA 模式）**：React + shadcn/ui（Nova 主题）+ TanStack Router/Query/Form，Lucide 图标，Motion 动画。开发用 `bun dev:web` 起 Vite dev server（HMR，`/api` 代理到 7420）；生产 `bun run build:web` 用 Vite 构建成静态产物（`web-dist/`），仍由 Hono 在同一进程托管——生产不需要第二个进程。改后端用 `bun dev`（--hot）；改前端用 `dev:web` 或重新构建。`bun start` 在静态产物缺失或比前端源码、构建配置、锁文件旧时自动重建。
 - **pi 精确锁定在 1.6.1**，只用它的 SDK（`createAgentSession()`）。会话用 pipa 自己的空 `agentDir`，你日常用的 pi 的扩展、设置、包不进来；凭证与模型由 `ModelRuntime.create({ authPath, modelsPath, modelsStorePath })` 指向你现有的 `~/.pi/agent/`，pipa 的缓存写在别处，不动你的目录 ✅。
 - **pi 官方支持 Bun** 📄：SDK 文档写明可以嵌在 "Node.js or Bun process" 里。pi 给 Bun 准备的两步（注册 Bun 的 OAuth 流、挂上 Bedrock 的懒加载模块）pipa 照做 ✅。
 - **服务端依赖只有三个**：`@earendil-works/pi-coding-agent`、`hono`、`croner`。YAML、测试、HTTP 服务都是 Bun 自带的。前端在 `web/` 独立包里，依赖是 React 生态那一套（@tanstack/react-start、@tanstack/react-query、@tanstack/react-form、shadcn、react、lucide-react、motion）。

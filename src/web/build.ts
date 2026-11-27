@@ -1,9 +1,8 @@
-import { existsSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const dist = join(root, "web-dist");
 
 /** 前端是一个 TanStack Start（SPA 模式）应用，由 Vite 构建到 web-dist。 */
 export async function buildWeb(): Promise<void> {
@@ -12,10 +11,25 @@ export async function buildWeb(): Promise<void> {
   if (code !== 0) throw new Error(`前端构建失败（exit ${code}）`);
 }
 
-/** 启动时保证产物存在；改了前端后跑 bun run build:web，或删掉 web-dist 再启动。 */
+// TanStack Start 的壳在构建完成时写入；旧 checkout 留下的产物不能只看它是否存在。
+const buildInputs = ["web/src", "web/public", "web/vite.config.ts", "web/tsconfig.json", "web/tsr.config.json", "web/package.json", "package.json", "bun.lock"];
+
+function changedSince(path: string, builtAt: number): boolean {
+  const info = statSync(path, { throwIfNoEntry: false });
+  if (!info) return false;
+  // 目录的修改时间也要看：删除页面时，留下的文件可能都比产物旧。
+  if (info.mtimeMs > builtAt) return true;
+  return info.isDirectory() && readdirSync(path).some((name) => changedSince(join(path, name), builtAt));
+}
+
+export function needsWebBuild(projectRoot: string): boolean {
+  const shell = statSync(join(projectRoot, "web-dist", "_shell.html"), { throwIfNoEntry: false });
+  return !shell?.isFile() || buildInputs.some((path) => changedSince(join(projectRoot, path), shell.mtimeMs));
+}
+
+/** 启动时只重建缺失或过期的产物，不要求更新代码后另跑构建。 */
 export async function ensureWeb(): Promise<void> {
-  if (existsSync(join(dist, "_shell.html"))) return;
-  await buildWeb();
+  if (needsWebBuild(root)) await buildWeb();
 }
 
 if (import.meta.main) {
