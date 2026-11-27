@@ -14,7 +14,7 @@
 > v0.2 变更：运行时由"pi 子进程 + RPC"改为"pi SDK 进程内会话"。
 > 前身：dsh-sun-space（DeepSeek Harness 插件，v0.4.3）。
 
-**标注约定**：✅ 2026-11-25 在本机实测；⏳ 尚未验证。证据清单见附录 C。
+**标注约定**：✅ 已在本机实测；⏳ 尚未验证。日期和证据见附录 C。
 
 ---
 
@@ -224,7 +224,7 @@ sequenceDiagram
     R->>V: 写反思与提案，由人审阅并应用
 ```
 
-**筛选**：`ask` 带 `kind: triage` 与任务 ID 列表时，"今日"页渲染成勾选清单，模型建议的项预勾上。人提交后，内核把选中的置为 `ready`，其余可一并置为 `dropped`，然后把选择结果交回模型，由它继续分派。
+**筛选**：`ask` 带 `kind: triage` 与任务 ID 列表时，「今日」页渲染成勾选清单。模型在问题文字里给建议，选项默认不勾。人提交后，内核把选中的置为 `ready`，其余默认保留为 `candidate`，也可以由人一并置为 `dropped`；选择结果交回模型，由它继续分派。
 
 **分派**：`dispatch` 默认接着上一次的 Worker 会话（它记得上下文），`fresh: true` 才新开。退回重做因此很自然。
 
@@ -485,8 +485,8 @@ pipa/
 
 ## 16. 路线
 
-1. **走路骨架**（进行中）：内核、Router 会话、五个工具、Web 五页、vault 模板。验收：从「今日」新建任务、让 Router 派给 Worker、Worker 写产物、Router 验收；`ask` 在页面上出现并能回答。
-2. **单日闭环**：采集、晨报筛选、日报。验收：手动触发跑通全流程。
+1. **走路骨架**（✅ 已验收）：从「今日」新建任务，经 Router 派给默认 Worker；在页面回答 Worker 的 `ask`，下载产物，并由 Router 验收。另验证终态落盘后强制退出，重启可补送且不重复计量。
+2. **单日闭环**（✅ 手动触发已验收）：固定 JSON 采集去重、晨报人工筛选、只派选中任务、日报和反馈提案落盘。真实来源及休眠补跑留待生产化验证。
 3. **生产化**：登录自启、休眠补跑、轮换、更多角色与来源。
 
 ---
@@ -539,6 +539,17 @@ pipa/
 6. 之前在 Node 下的同类实测：三个配置不同的会话共存于一个进程，互不串扰；进程不新增全局信号处理器。
 7. 旧版现场：`sun-vault` 里 198 个 `poll-failed.json`，最后一条 `fails: 477`；homevault 只有 3 个 meta 文件。
 
-**⏳ 尚未验证**：`noSkills` 与 `additionalSkillPaths` 的组合；按角色注册 MCP server；假 provider 之外的真实模型端到端；休眠后的定时器行为；浏览器通知在本机 Chrome 与 Safari 上的表现；PWA 安装与登录启动；真实会话里的用量累加（按 pi 类型定义里的 `message_end` 实现，只用假事件测过）；终态 outbox 与会话恢复门控在真实模型会话上的表现（只用假宿主与真实 `SessionManager` 测过）。
+**✅ 2026-11-27 骨架端到端验收（Bun 1.4.4、pi 1.6.1、真实模型 GLM-5.3-Flash，独立实例与临时 Vault）**
+
+- `T-20261127-01`：从「今日」建任务，不勾直接派工；在对话页请求 Router 派给默认 `generalist`。Worker 用 `ask` 等候，在页面选择「绿」后写出 `回执.md`。浏览器可下载中文文件名，下载内容与 Vault 一致，未鉴权返回 401。Router 读产物并将任务从 `review` 改为 `done`。
+- `T-20261127-02`：任务进入 `review`、终态写入 outbox 后，在 Router 确认前强制退出临时实例。重启后同一派工 ID 留下一次 `outbox.replay`，Router 读产物并将任务推进到 `done`，确认后 outbox 清空。账本仅一次派工，笔记的输入／输出 token（12,095／723）和账本用量在重启前后不变。
+
+**✅ 2026-11-27 单日闭环验收（同一真实模型，另起独立实例与临时 Vault，仅启用手动触发）**
+
+- 在设置页对固定 JSON 连接器点两次「立即采集」：第一次生成两条 `candidate`，第二次新增零条。手动运行 `digest` 后，Router 把晨报写入当日日记并等人筛选；只勾选物料盘点，另一条仍为 `candidate`，且全程只派工一次。
+- Router 的派工指令要求 Worker 另存一份到产物目录外，守卫用 `not_own_note` 拒绝。经页面确认只保留产物目录内的文件后，清单交付，Router 验收并将 `review` 改为 `done`。本次 Worker 在收尾前也曾将状态写为 `done`，内核收尾时将其置回 `review`；这是后续应避免的状态跳变。
+- 手动运行 `eod` 后，Router 在同一日记追加日报和 Router／Worker 用量。页面回答日报反馈后，Router 在 `90-Meta/proposals/` 写出待人审阅的交付路径提案；原 `runbook.md`、`memory.md` 未改动。
+
+**⏳ 尚未验证**：真实连接器来源；`noSkills` 与 `additionalSkillPaths` 的组合；按角色注册 MCP server；休眠后的定时器行为；浏览器通知在本机 Chrome 与 Safari 上的表现；PWA 安装与登录启动；真实模型会话损坏或权限收紧时的恢复门控（已有假宿主与真实 `SessionManager` 用例）。
 
 **📄 依据**：pi 1.6.1 随包文档（`sdk.md`、`extensions.md`、`skills.md`、`mcp.md`）与 `dist/bun/`；`dsh-superagent-prototype` 的 docs 000、001、003；`dsh-sun-space` 的 ARCHITECTURE 与 HANDOFF。
