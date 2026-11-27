@@ -76,7 +76,7 @@ flowchart TB
 
 - **一个 Bun 进程。** 内核、pi SDK 会话、Hono 服务、前端都在里面，通过 `Bun.serve` 对外提供 HTTP 与 SSE。首次启动自动打开浏览器。没有 CLI，没有终端界面。
 - **前端是 TanStack Start（SPA 模式）**：React + shadcn/ui（Nova 主题）+ TanStack Router/Query/Form，Lucide 图标，Motion 动画。开发用 `bun dev:web` 起 Vite dev server（HMR，`/api` 代理到 7420）；生产 `bun run build:web` 用 Vite 构建成静态产物（`web-dist/`），仍由 Hono 在同一进程托管——生产不需要第二个进程。改后端用 `bun dev`（--hot）；改前端用 `dev:web` 或重新构建。
-- **pi 精确锁定在 1.6.0**，只用它的 SDK（`createAgentSession()`）。会话用 pipa 自己的空 `agentDir`，你日常用的 pi 的扩展、设置、包不进来；凭证与模型由 `ModelRuntime.create({ authPath, modelsPath, modelsStorePath })` 指向你现有的 `~/.pi/agent/`，pipa 的缓存写在别处，不动你的目录 ✅。
+- **pi 精确锁定在 1.6.1**，只用它的 SDK（`createAgentSession()`）。会话用 pipa 自己的空 `agentDir`，你日常用的 pi 的扩展、设置、包不进来；凭证与模型由 `ModelRuntime.create({ authPath, modelsPath, modelsStorePath })` 指向你现有的 `~/.pi/agent/`，pipa 的缓存写在别处，不动你的目录 ✅。
 - **pi 官方支持 Bun** 📄：SDK 文档写明可以嵌在 "Node.js or Bun process" 里。pi 给 Bun 准备的两步（注册 Bun 的 OAuth 流、挂上 Bedrock 的懒加载模块）pipa 照做 ✅。
 - **服务端依赖只有三个**：`@earendil-works/pi-coding-agent`、`hono`、`croner`。YAML、测试、HTTP 服务都是 Bun 自带的。前端在 `web/` 独立包里，依赖是 React 生态那一套（@tanstack/react-start、@tanstack/react-query、@tanstack/react-form、shadcn、react、lucide-react、motion）。
 
@@ -532,7 +532,7 @@ pipa/
 **✅ 2026-11-25 在本机实测（Bun 1.4.4）**
 
 1. Bun 1.4.4；`Bun.YAML` 内置可用。
-2. pi 1.6.0 的 SDK 在 Bun 下创建会话：工具白名单含自定义工具、`appendSystemPrompt` 生效、`bindExtensions` 正常；`ModelRuntime.create` 接受显式的 `authPath`、`modelsPath`、`modelsStorePath`，能列出 magpie 的 7 个模型。
+2. pi 1.6.1 的 SDK 在 Bun 下创建会话：工具白名单含自定义工具、`appendSystemPrompt` 生效、`bindExtensions` 正常；`ModelRuntime.create` 接受显式的 `authPath`、`modelsPath`、`modelsStorePath`，能列出 magpie 的 7 个模型。
 3. `DefaultResourceLoader` 在 `noExtensions: true` 时仍加载 `extensionFactories`（含 `createMcpExtension()` 与守卫）。
 4. `SessionManager.create(cwd, dir, { id })` 支持自定义会话 ID。
 5. Hono 4.13.21 挂在 `Bun.serve` 上，JSON 与 SSE 正常。
@@ -541,4 +541,4 @@ pipa/
 
 **⏳ 尚未验证**：`noSkills` 与 `additionalSkillPaths` 的组合；按角色注册 MCP server；假 provider 之外的真实模型端到端；休眠后的定时器行为；浏览器通知在本机 Chrome 与 Safari 上的表现；PWA 安装与登录启动；真实会话里的用量累加（按 pi 类型定义里的 `message_end` 实现，只用假事件测过）；终态 outbox 与会话恢复门控在真实模型会话上的表现（只用假宿主与真实 `SessionManager` 测过）。
 
-**📄 依据**：pi 1.6.0 随包文档（`sdk.md`、`extensions.md`、`skills.md`、`mcp.md`）与 `dist/bun/`；`dsh-superagent-prototype` 的 docs 000、001、003；`dsh-sun-space` 的 ARCHITECTURE 与 HANDOFF。
+**📄 依据**：pi 1.6.1 随包文档（`sdk.md`、`extensions.md`、`skills.md`、`mcp.md`）与 `dist/bun/`；`dsh-superagent-prototype` 的 docs 000、001、003；`dsh-sun-space` 的 ARCHITECTURE 与 HANDOFF。

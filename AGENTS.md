@@ -20,7 +20,7 @@
 不经人的明确同意不得违反。动手前先读这一节。
 
 1. **模型判断，代码胶水。** `src/` 里不允许出现需要理解内容的逻辑（排序、筛选、验收、值不值得做、问什么）；代码只做不看内容也能做的事：计时、读写文件、起会话、计数、校验取值合法、原子写入。判断规则写进 runbook，不写进代码。
-2. **pi 只从固定几个文件接触。** `@earendil-works/pi-*` 锁精确版本（当前 1.6.0），import 只许出现在 `src/host.ts`、`src/kernel.ts`、`src/tools.ts`；目标是收敛到 host.ts 一个文件（kernel.ts 的 `SessionManager`、tools.ts 的 `ToolDefinition` 类型是已知欠债，见 host.ts 顶部注释与现实的不一致）。升级 pi 时只允许 host.ts 坏。
+2. **pi 只从固定几个文件接触。** `@earendil-works/pi-*` 锁精确版本（当前 1.6.1），import 只许出现在 `src/host.ts`、`src/kernel.ts`、`src/tools.ts`；目标是收敛到 host.ts 一个文件（kernel.ts 的 `SessionManager`、tools.ts 的 `ToolDefinition` 类型是已知欠债，见 host.ts 顶部注释与现实的不一致）。升级 pi 时只允许 host.ts 坏。
 3. **模型的全部自定义能力是五个工具，唯一出口是 `makeTools()`。** Router 恒带五个（`status` 仅 Router 有）；Worker 只有 set_task / ask / notify，且 set_task 钉死在自己的任务上（`opts.taskId`）。给模型加任何新能力，必须先改这份清单并补用例。
 4. **任务 frontmatter 只能经 `set_task` 改；守卫必须在真实工具路径生效。** Router 无命令、MCP、skills；默认 Worker 同样无命令，只读自己的任务、产物和本机授权目录。Worker 只能通过文件工具写自己的任务正文和产物。能力文件、runbook、memory 只有人能应用更改。显式授权的宿主命令仍受 `DENY` 约束，但这只是纵深防御，绝不是沙箱。
 5. **vault 是事实。** 任务状态每次从文件读，不另存任务账本；派工与筛选仅保存预期修订用于冲突判断。`state.json` 只放内核运行事实；`~/.pipa/outbox/` 保存未确认的 Worker 终态，Router 成功处理后才删。
