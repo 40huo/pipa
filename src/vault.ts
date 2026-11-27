@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, watch, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Clock } from "./clock.ts";
+import { scopedPath } from "./paths.ts";
 
 /** 任务状态。含义写在 vault 的 runbook 里；代码只校验取值。 */
 export const STATUSES = ["candidate", "ready", "running", "review", "waiting", "done", "blocked", "failed", "dropped"] as const;
@@ -89,6 +90,8 @@ export function frontmatterLines(meta: Record<string, unknown>): string[] {
 
 export function readNote(path: string): Note | undefined {
   if (!existsSync(path)) return undefined;
+  const stat = lstatSync(path);
+  if (!stat.isFile() || stat.nlink !== 1) return undefined;
   const raw = readFileSync(path, "utf8");
   return { ...parseNote(raw), path, name: basename(path) };
 }
@@ -104,9 +107,19 @@ export function listNotes(dir: string, filter: RegExp = /\.md$/): Note[] {
 
 export function atomicWrite(path: string, content: string): void {
   mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.tmp-${process.pid}`;
-  writeFileSync(tmp, content);
-  renameSync(tmp, path);
+  const tmp = `${path}.tmp-${process.pid}-${crypto.randomUUID()}`;
+  const fd = openSync(tmp, "wx", 0o600);
+  try {
+    try {
+      writeFileSync(fd, content);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, path);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
 }
 
 export function yamlBlock(key: string, value: unknown): string[] {
@@ -166,7 +179,7 @@ export function taskPath(vault: string, id: string): string {
 }
 
 export function findNote(vault: string, id: string): Note | undefined {
-  return readNote(taskPath(vault, id));
+  return readNote(scopedPath(vault, taskPath(vault, id)));
 }
 
 /** Worker 的工作目录，也就是产物目录。 */

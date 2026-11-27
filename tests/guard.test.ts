@@ -5,7 +5,7 @@ import { runGuard } from "../src/kernel.ts";
 import { artifactDir, createNote, taskPath } from "../src/vault.ts";
 
 // 守卫矩阵：pibot 调研报告里的 G 组不变量，逐格对照。
-// 已知缺口按现状断言（G-7 重定向、G-22 符号链接），修好时改测试要留痕。
+// 受信角色的 bash 仍只有纵深防御，默认角色没有命令能力。
 
 let vault = "";
 
@@ -24,10 +24,13 @@ afterEach(() => {
 
 const own = "T-20261125-01";
 const router = (toolName: string, input: Record<string, unknown>) => runGuard("router", undefined, { vault, cwd: vault }, { toolName, input });
-const worker = (toolName: string, input: Record<string, unknown>) => runGuard("worker", own, { vault, cwd: artifactDir(vault, own) }, { toolName, input });
+const worker = (toolName: string, input: Record<string, unknown>) => runGuard("worker", own, { vault, cwd: artifactDir(vault, own), trusted: toolName === "bash" }, { toolName, input });
 const blocked = (r: { block?: boolean } | undefined) => r?.block === true;
 
 describe("守卫矩阵 · bash", () => {
+  test("默认角色连普通命令也拒绝", () => {
+    expect(runGuard("worker", own, { vault, cwd: artifactDir(vault, own) }, { toolName: "bash", input: { command: "pwd" } })?.rule).toBe("untrusted_bash");
+  });
   test("G-1 Router 任何命令都拦", () => {
     const r = router("bash", { command: "ls" });
     expect(blocked(r)).toBe(true);
@@ -73,23 +76,23 @@ describe("守卫矩阵 · 能力文件", () => {
   test("G-8 Router 改角色文件拦", () => {
     const r = router("write", { path: "90-Meta/roles/coder.md", content: "---\nname: coder\n---\n" });
     expect(blocked(r)).toBe(true);
-    expect(r?.reason).toContain("只能由人修改");
+    expect(r?.reason).toContain("只能由人应用");
     expect(r?.rule).toBe("capability_file");
   });
 
   test("G-9 Worker 改 connectors.yaml 拦（从产物目录逃逸过去也一样）", () => {
     const r = worker("edit", { path: "../../../90-Meta/connectors.yaml", oldText: "a", newText: "b" });
     expect(blocked(r)).toBe(true);
-    expect(r?.reason).toContain("只能由人修改");
+    expect(r?.reason).toContain("只能由人应用");
     expect(r?.rule).toBe("capability_file");
   });
 
-  test("G-10 Router 改 memory.md 放行（设计如此：memory 由 Router 读写）", () => {
-    expect(blocked(router("edit", { path: "90-Meta/memory.md", oldText: "a", newText: "b" }))).toBe(false);
+  test("G-10 Router 不直接改 memory.md", () => {
+    expect(blocked(router("edit", { path: "90-Meta/memory.md", oldText: "a", newText: "b" }))).toBe(true);
   });
 
-  test("G-11 Router 改 runbook.md 放行（自改进闭环：改前经人同意是模型层规则）", () => {
-    expect(blocked(router("write", { path: "90-Meta/runbook.md", content: "# runbook" }))).toBe(false);
+  test("G-11 Router 只能提案，不直接改 runbook.md", () => {
+    expect(blocked(router("write", { path: "90-Meta/runbook.md", content: "# runbook" }))).toBe(true);
   });
 });
 
@@ -114,9 +117,8 @@ describe("守卫矩阵 · 任务笔记", () => {
   });
 
   test("G-14 Worker 写 vault 之外拦", () => {
-    const r = worker("write", { path: "/etc/passwd", content: "x" });
+    const r = worker("write", { path: join(vault, "../outside.md"), content: "x" });
     expect(blocked(r)).toBe(true);
-    expect(r?.reason).toContain("只能写自己的产物目录");
     expect(r?.rule).toBe("worker_scope");
   });
 
@@ -170,7 +172,6 @@ describe("守卫矩阵 · vault 边界", () => {
   test("G-21 Router 写 vault 外的绝对路径拦（2026-11-26 拍板）", () => {
     const r = router("write", { path: "/etc/passwd", content: "x" });
     expect(blocked(r)).toBe(true);
-    expect(r?.reason).toContain("vault");
     expect(r?.rule).toBe("router_outside_vault");
   });
 
@@ -192,13 +193,14 @@ describe("守卫矩阵 · vault 边界", () => {
 });
 
 describe("守卫矩阵 · 其他工具与已知缺口", () => {
-  test("G-24 Worker 读 vault 任意文件放行（设计如此）", () => {
-    expect(blocked(worker("read", { path: "../../../90-Meta/runbook.md" }))).toBe(false);
+  test("G-24 默认 Worker 只读自己任务及授权范围", () => {
+    expect(worker("read", { path: `../../../50-Tasks/T-20261125-02.md` })?.rule).toBe("read_scope");
+    expect(blocked(worker("read", { path: `../../../50-Tasks/${own}.md` }))).toBe(false);
   });
 
-  test("G-22 产物目录内符号链接指向外面，resolve 不跟软链，目前放行（已知缺口 X-4）", () => {
+  test("G-22 产物目录内的符号链接拒绝写入", () => {
     const link = join(artifactDir(vault, own), "escape.md");
     symlinkSync("/tmp/pipa-guard-target.md", link);
-    expect(blocked(worker("write", { path: "escape.md", content: "x" }))).toBe(false);
+    expect(blocked(worker("write", { path: "escape.md", content: "x" }))).toBe(true);
   });
 });

@@ -1,12 +1,12 @@
-import { existsSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { FailureReason, TokenUsage } from "./state.ts";
-import { atomicWrite, readFileIfExists } from "./vault.ts";
+import { atomicWrite, readFileIfExists, TASK_ID_RE } from "./vault.ts";
 
 /**
  * Worker 终态报告的落盘与补送。从 Worker 结束到 Router 收到这条汇报之间，
- * 进程可能死在任何一步：先原子地写进 outbox，Router 收到（wake 已递交）才删。
- * 重启或 Router 重开后由内核冲刷，消息注明是补送。
+ * 记录先落盘，直到 Router 一轮正常结束才删；失败、重启和重开都能重试。
+ * 重放用同一个派工 ID，任务投影不重复累加。
  */
 export interface OutboxEntry {
   assignmentId: string;
@@ -17,6 +17,9 @@ export interface OutboxEntry {
   lastText?: string;
   usage?: TokenUsage;
   endedAt: string;
+  taskRevision?: string;
+  /** 新记录缺少修订意味着没启动，不允许据此改任务状态。 */
+  version?: 1;
 }
 
 const outboxDir = (home: string) => join(home, "outbox");
@@ -39,10 +42,14 @@ export function listOutboxEntries(home: string): OutboxEntry[] {
     const raw = readFileIfExists(join(dir, name));
     if (!raw) continue;
     try {
-      out.push(JSON.parse(raw) as OutboxEntry);
+      const entry = JSON.parse(raw) as OutboxEntry;
+      if (!entry || `${entry.assignmentId}.json` !== name || !TASK_ID_RE.test(entry.taskId) || (entry.outcome !== "done" && entry.outcome !== "failed") || typeof entry.endedAt !== "string") {
+        throw new Error("终态记录不合法");
+      }
+      out.push(entry);
     } catch {
-      // 解析不了的条目留着只会反复失败；删掉，反正终态已经写进任务笔记。
-      rmSync(join(dir, name), { force: true });
+      // 损坏不是已投递；隔离文件，留给人检查而不是删除证据。
+      renameSync(join(dir, name), join(dir, `${name}.corrupt`));
     }
   }
   return out;

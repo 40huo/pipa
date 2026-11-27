@@ -1,5 +1,5 @@
 import http from "node:http";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -7,6 +7,7 @@ import { Audit } from "../src/audit.ts";
 import { Bus } from "../src/bus.ts";
 import { Clock } from "../src/clock.ts";
 import type { Config } from "../src/config.ts";
+import type { ConnectorDef } from "../src/connectors.ts";
 import { Store } from "../src/state.ts";
 import { createNote, taskPath } from "../src/vault.ts";
 import { startServer, type ServerDeps } from "../src/web/server.ts";
@@ -33,7 +34,7 @@ function freePort(): number {
 }
 
 /** 起一个隔离实例。noVault 时模拟首次启动、还没做过 setup；seed 往 vault 里放任务笔记。 */
-function serve(o: { noVault?: boolean; webDist?: string; seed?: (vault: string) => void } = {}): number {
+function serve(o: { noVault?: boolean; webDist?: string; seed?: (vault: string) => void; connector?: ConnectorDef } = {}): number {
   const dir = `/tmp/pipa-web-test-${crypto.randomUUID().slice(0, 8)}`;
   mkdirSync(join(dir, "50-Tasks"), { recursive: true });
   roots.push(dir);
@@ -58,7 +59,7 @@ function serve(o: { noVault?: boolean; webDist?: string; seed?: (vault: string) 
     audit: lastAudit,
     kernel: () => undefined,
     scheduler: () => undefined,
-    connectors: () => ({ list: [] }),
+    connectors: () => ({ list: o.connector ? [o.connector] : [] }),
     onSetup: async () => {},
     webDist: o.webDist,
   };
@@ -118,6 +119,47 @@ describe("Web 边界", () => {
     expect(r.status).toBe(200);
     expect(r.body).toContain("shell-marker");
     expect(r.body).not.toContain("ROOT-SECRET");
+  });
+
+  test("W-9 产物只走鉴权下载，保留中文文件名，不执行 HTML", async () => {
+    const id = "T-20261125-01";
+    const filename = "报告 #1.html";
+    const port = serve({ seed(vault) {
+      const folder = join(vault, "50-Tasks", "artifacts", id, "nested");
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(join(folder, filename), "<h1>产物</h1>");
+    } });
+    const url = `http://127.0.0.1:${port}/api/tasks/${id}/artifacts/nested/${encodeURIComponent(filename)}`;
+    expect((await fetch(url)).status).toBe(401);
+    const response = await fetch(url, { headers: { authorization: `Bearer ${TOKEN}` } });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/octet-stream");
+    expect(response.headers.get("content-disposition")).toBe(`attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
+    expect(await response.text()).toBe("<h1>产物</h1>");
+    expect((await fetch(url.replace(/\/[^/]+$/, "/missing"), { headers: { authorization: `Bearer ${TOKEN}` } })).status).toBe(404);
+  });
+
+  test("W-10 不提供符号链接形式的产物目录", async () => {
+    const id = "T-20261125-01";
+    const port = serve({ seed(vault) {
+      const root = join(vault, "50-Tasks", "artifacts");
+      mkdirSync(root);
+      mkdirSync(join(vault, "other"));
+      writeFileSync(join(vault, "other", "note.txt"), "not an artifact");
+      symlinkSync(join(vault, "other"), join(root, id));
+    } });
+    const r = await get(port, `/api/tasks/${id}/artifacts/note.txt`, { authorization: `Bearer ${TOKEN}` });
+    expect(r.status).toBe(400);
+    expect(r.body).not.toContain("not an artifact");
+  });
+
+  test("W-11 没有显式授权的连接器不能从 Web 启动", async () => {
+    const port = serve({ connector: { id: "fixture", run: "exit 1", map: { id: "id", title: "title" } } });
+    const base = `http://127.0.0.1:${port}/api`;
+    const headers = { authorization: `Bearer ${TOKEN}` };
+    const state = await (await fetch(`${base}/state`, { headers })).json() as { connectors: { health: { skipped: string } }[] };
+    expect(state.connectors[0].health.skipped).toContain("未在本机授权");
+    expect((await fetch(`${base}/connectors/fixture/run`, { method: "POST", headers })).status).toBe(400);
   });
 
   test("W-6 未 setup 时 /api/state 给 setup 快照，不炸", async () => {

@@ -1,10 +1,10 @@
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Audit } from "./audit.ts";
 import { Bus } from "./bus.ts";
 import { Clock } from "./clock.ts";
-import { PIPA_HOME, loadConfig, saveConfig } from "./config.ts";
+import { PIPA_HOME, connectorAuthorized, loadConfig, saveConfig } from "./config.ts";
 import { type ConnectorDef, loadConnectors, runConnector } from "./connectors.ts";
 import { Kernel } from "./kernel.ts";
 import { type ScheduleDef, Scheduler } from "./scheduler.ts";
@@ -42,6 +42,7 @@ function expandHome(input: string): string {
 /** 执行全部采集来源，按顺序，互不影响。 */
 async function intakeAll(): Promise<void> {
   for (const def of connectorDefs) {
+    if (!connectorAuthorized(config, def.id, def.run)) continue;
     await runConnector(def, { vault: config.vault!, clock, state: store, bus, audit }).catch((error: unknown) =>
       console.error(`[intake] 来源 ${def.id} 执行失败：`, error),
     );
@@ -63,8 +64,12 @@ async function boot(): Promise<void> {
   const vault = expandHome(config.vault);
   ensureVault(vault);
 
+  const root = realpathSync(vault);
+  config.vault = root;
   kernel = new Kernel({
-    vault,
+    vault: root,
+    trustedRoles: config.trustedRoles,
+    workerReadRoots: config.workerReadRoots,
     home: PIPA_HOME,
     clock,
     state: store,
@@ -134,8 +139,7 @@ const server = startServer({
 });
 
 const url = `http://${config.host === "127.0.0.1" ? "127.0.0.1" : config.host}:${server.port}/#token=${config.token}`;
-console.log(`pipa 已启动：${url.replace(/#token=.*/, "#token=…")}（完整地址见下方，也可以直接点开）`);
-console.log(url);
+console.log(`pipa 已启动：http://127.0.0.1:${server.port}（首次登录链接会直接交给浏览器；令牌不写入日志）`);
 
 if (config.openBrowser && !process.env.PIPA_NO_BROWSER) {
   try {

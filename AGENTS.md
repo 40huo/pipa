@@ -22,10 +22,10 @@
 1. **模型判断，代码胶水。** `src/` 里不允许出现需要理解内容的逻辑（排序、筛选、验收、值不值得做、问什么）；代码只做不看内容也能做的事：计时、读写文件、起会话、计数、校验取值合法、原子写入。判断规则写进 runbook，不写进代码。
 2. **pi 只从固定几个文件接触。** `@earendil-works/pi-*` 锁精确版本（当前 1.6.0），import 只许出现在 `src/host.ts`、`src/kernel.ts`、`src/tools.ts`；目标是收敛到 host.ts 一个文件（kernel.ts 的 `SessionManager`、tools.ts 的 `ToolDefinition` 类型是已知欠债，见 host.ts 顶部注释与现实的不一致）。升级 pi 时只允许 host.ts 坏。
 3. **模型的全部自定义能力是五个工具，唯一出口是 `makeTools()`。** Router 恒带五个（`status` 仅 Router 有）；Worker 只有 set_task / ask / notify，且 set_task 钉死在自己的任务上（`opts.taskId`）。给模型加任何新能力，必须先改这份清单并补用例。
-4. **任务 frontmatter 只能经 `set_task` 改；`kernel.guard` 的每条拦截都要保持住。** Router 无 bash（守卫拦，不依赖角色文件），写与改都收在 vault 内；Worker 的 bash 过 `DENY` 清单；能力文件（`90-Meta/roles/**`、`connectors.yaml`、`mcp.json`）只有人能改；Worker 只能写自己的产物目录与自己的任务笔记（vault 外经 bash 触达，同样只受 `DENY` 约束）。`DENY` 是纵深防御，不是安全边界——不许在任何文档或提示词里把它说成安全保证，只许收紧。
-5. **vault 是事实。** 任务状态每次从文件读，不在内存里另存任务账本。`state.json` 只放内核离开它就无法工作的事实（Router 会话文件、待决项、派工账本、日程运行记录、连接器健康、毒会话名单）。`~/.pipa/outbox/` 只放还没送到的 Worker 终态汇报，送掉即删。
+4. **任务 frontmatter 只能经 `set_task` 改；守卫必须在真实工具路径生效。** Router 无命令、MCP、skills；默认 Worker 同样无命令，只读自己的任务、产物和本机授权目录。Worker 只能通过文件工具写自己的任务正文和产物。能力文件、runbook、memory 只有人能应用更改。显式授权的宿主命令仍受 `DENY` 约束，但这只是纵深防御，绝不是沙箱。
+5. **vault 是事实。** 任务状态每次从文件读，不另存任务账本；派工与筛选仅保存预期修订用于冲突判断。`state.json` 只放内核运行事实；`~/.pipa/outbox/` 保存未确认的 Worker 终态，Router 成功处理后才删。
 6. **写入原子、局部。** frontmatter 局部更新走 `writeMeta`，落盘走 `atomicWrite`（临时文件 + rename）；不许整文件重写任务正文。正文追加走 `appendUnderHeading`。
-7. **本地边界。** 服务只绑回环；每个 `/api` 请求过 token + Host/Origin 校验；产物与静态文件服务必须校验解析后的路径不越界（`resolve` + 前缀检查）。
+7. **本地边界。** 服务只绑回环；每个 `/api` 请求过 token + Host/Origin 校验；产物与静态文件校验真实目标、禁止符号链接，产物仅以附件下载。
 8. **密钥与机器本地信息不进 vault、不进 state.json、不进日志**；日志不含笔记正文与完整 prompt。
 9. **时间一律走 `src/clock.ts` 的本地墙钟**，无时区后缀；内核发出的唤醒消息默认带时间戳头，人发的消息不带。
 10. **测试三不：** 不碰真实网络、真实 key、真实的 `~/.pi` 与用户 vault。用临时目录与注入的假实现。

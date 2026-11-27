@@ -105,7 +105,7 @@ type NotifyInput = Static<typeof NotifyParams>;
  * 模型看到的全部接口就是这五个工具。
  * Worker 只拿到其中三个，并且 set_task 被钉死在它自己的任务上。
  */
-export function makeTools(api: KernelApi, opts: { taskId?: string } = {}): ToolDefinition[] {
+export function makeTools(api: KernelApi, opts: { taskId?: string; setTask?: (id: string, patch: TaskPatch) => Promise<Record<string, unknown>> } = {}): ToolDefinition[] {
   const own = (id: string) => {
     if (!opts.taskId) return id;
     if (id !== opts.taskId) throw new Error(`你只能改自己的任务 ${opts.taskId}`);
@@ -117,8 +117,11 @@ export function makeTools(api: KernelApi, opts: { taskId?: string } = {}): ToolD
       label: "改任务",
       description: "改任务笔记的属性（frontmatter）。任务的每一次状态变化都经它记录。正文用 edit / write 直接写。",
       parameters: SetTaskParams,
-      execute: async (_callId, p: SetTaskInput) =>
-        run(() => api.setTask(own(p.id), clean({ status: p.status, title: p.title, priority: p.priority, planned: p.planned, role: p.role, tags: p.tags, blocked_by: p.blocked_by }), opts.taskId ? "worker" : "router")),
+      execute: async (_callId, p: SetTaskInput) => run(() => {
+        const id = own(p.id);
+        const patch = clean({ status: p.status, title: p.title, priority: p.priority, planned: p.planned, role: p.role, tags: p.tags, blocked_by: p.blocked_by });
+        return opts.setTask ? opts.setTask(id, patch) : api.setTask(id, patch, opts.taskId ? "worker" : "router");
+      }),
     },
   ];
   if (!opts.taskId) {

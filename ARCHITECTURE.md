@@ -2,8 +2,9 @@
 
 > **基于 pi 的个人 Agent：定时采集 → 晨报筛选 → 看板派发 → 角色化执行 → 知识落库 → 日报反思**
 >
-> 版本 v0.4.5 · 2026-11-27 · 状态：开发中
-> v0.4.5 变更：对话页沿用 shadcn 聊天组件，区分用户消息、Router 回复和可展开的运行详情；流式回复只在底部自动跟随，待回答问题独立放进抽屉（§10.2）。
+> 版本 v0.4.5 · 状态：开发中
+> v0.4.5 变更：默认低权限，角色和连接器需从本机显式授权；使用真实 pi SDK 与假模型验证文件工具；任务修订保护人的决定；终态按派工 ID 补送和对账；修复 Web 产物鉴权下载（§11–12）。
+> 对话页沿用 shadcn 聊天组件，区分用户消息、Router 回复和可展开的运行详情；流式回复只在底部自动跟随，待回答问题独立放进抽屉（§10.2）。
 > v0.4.4 变更：审计日志——谁在何时改了哪个任务、跑了什么命令、问过什么，追加进 `~/.pipa/audit/`，守卫每次裁决记规则码，`status()` 汇总今天撞了几次守卫，设置页有只读面板（§11、§12）；前端流式——增量 100ms 合并首帧立即，历史行与写完的块 memo，重连只在真重连时全量重拉并丢掉冻结的半截文本（§10.2）。
 > v0.4.3 变更：任务之间的阻塞——`blocked_by` 记录在等谁，都结束时内核叫 Router 一声 `[解除]`（§4、§5.2、§11）；用量记账——每次 Worker 尝试的用量进派工账本与任务笔记的 `tokens`，`status()` 汇总今天用了多少（§11）；调度幂等锚写清楚——账本记计划时刻，`every` 锚在固定刻度并只补最近一次（修复两处存量缺陷：没有历史的 `every` 日程此前永远不到点；休眠回来后每 tick 只前进一格，§9）。
 > v0.4.2 变更：可靠性三件——Worker 失败结构化为 `failure_reason`（§4、§11）；终态 outbox，Worker 结束的汇报崩溃不丢、重启补送（§11）；会话恢复门控，续会话前验证可打开，坏文件进毒名单，Router 的会话坏了不再让内核起不来（§11、§13）。另修复：角色的 `max_minutes` 此前从未生效（roles.ts 误读驼峰键名，时限一直默默用默认 45 分钟）。
@@ -61,11 +62,11 @@ flowchart TB
 | **状态流转**：每一次改任务状态都由模型（或人）决定 | 只校验状态取值合法，然后原子地写 frontmatter |
 | **验收**：Worker 结束后，判断是完成、退回重做、还是问人 | Worker 结束时把最后回复转给 Router |
 | **巡检**：读 `status()`，判断是否异常、要不要提醒人或重派 | 提供运行事实；对卡死的 Worker 计时并终止 |
-| **日报与反思**：写日报、要反馈、写反思、提案、经人同意后改 runbook 与 memory | 到点唤醒 |
+| **日报与反思**：写日报、要反馈、写反思、提出规则与记忆的修改 | 到点唤醒；人审阅、应用提案 |
 | **闲时整理**：归档、补链、整理索引 | 空闲时唤醒 |
 | **问什么、什么时候问**：一条消息只问一件事，只在需要人行动时开口 | 登记问题、送到浏览器、把回答送回模型 |
 | **采集后的语义**：这条待办值不值得做 | 执行连接器声明的命令，按 `source_id` 去重，把原始数据写成候选笔记 |
-| **记忆**：`memory.md` 由 Router 直接读写 | 无 |
+| **记忆**：Router 阅读 `memory.md`、提出候选更新 | 只允许人应用更新 |
 
 **分界线**：需要理解内容才能做的，交给模型；不看内容也能做的（计时、读写文件、起会话、计数），交给代码。
 
@@ -105,7 +106,7 @@ flowchart TB
 ├── 60-Archive/
 └── 90-Meta/
     ├── runbook.md            # 行为规则：晨报 / 分派 / 验收 / 巡检 / 日报 / 反思 / 边界
-    ├── memory.md             # 关于人的长期事实，Router 读写
+    ├── memory.md             # 关于人的长期事实，Router 只读
     ├── roles/                # router.md  base.md  与自定义角色
     ├── schedules.yaml        # 定时与闲时
     ├── connectors.yaml       # 采集来源：一条输出 JSON 的命令
@@ -152,7 +153,7 @@ tokens:                       # 各次 Worker 尝试的用量之和，内核在 
 **写入纪律**
 
 - 任务笔记的 frontmatter 只能经 `set_task` 改（人或模型都一样），由内核原子地改目标行，不重写正文。
-- 正文、日记、记忆、反思、提案：模型用 pi 原生的 `write` 与 `edit` 直接写，就像在一个目录里干活的普通 agent。
+- 正文、日记、反思、提案：模型可用 pi 文件工具在授权范围写入；runbook 和记忆由人应用提案，不由模型直接写。
 - 人在 Obsidian 里改状态同样有效：vault 是事实，内核监听文件变化并刷新页面。
 - 时间一律本地墙钟、无时区后缀；机器本地信息（会话路径、运行态）不进 vault。
 
@@ -220,7 +221,7 @@ sequenceDiagram
     R->>V: 写日记的日报
     R->>U: ask（要一条改进建议）
     U-->>R: 反馈
-    R->>V: 写反思与提案，经同意后改 runbook、memory
+    R->>V: 写反思与提案，由人审阅并应用
 ```
 
 **筛选**：`ask` 带 `kind: triage` 与任务 ID 列表时，"今日"页渲染成勾选清单，模型建议的项预勾上。人提交后，内核把选中的置为 `ready`，其余可一并置为 `dropped`，然后把选择结果交回模型，由它继续分派。
@@ -256,7 +257,7 @@ max_minutes: 45
 - Router 的工具里没有 `bash`，并且永远带着五个工具。
 - Worker 的工具只能比父角色少；没有 `dispatch`，所以派生深度恒为 1。
 - skill 只来自角色的清单（pi 会自动发现 `~/.agents/skills/` ✅，所以必须显式过滤）。
-- MCP server 按角色注册，未列出的不连接。
+- 默认和受信角色的差异见 §12；角色声明不能自行获得额外能力。
 
 选角色是模型的判断：Router 读各角色的 `description` 来决定，也可以由人在任务上指定 `role`。
 
@@ -285,7 +286,7 @@ connectors:
 2. 新条目写成 `status: candidate` 的任务笔记，标题取自 `title`，原始 JSON 放进正文的数据块。
 3. 连续失败 3 次才发一条通知，然后指数退避，最长 6 小时。
 
-没有专门的适配器类，dws 也只是某几条命令的前提条件。新接一个来源，是加一条 YAML，再在 runbook 里写一句话。
+没有专门的适配器类，dws 只是一项可选前提。新接一个来源，增加 YAML 声明，并在机器本地配置 `trustedConnectors` 授权确切的命令文本（附录 A）。
 
 ---
 
@@ -323,7 +324,7 @@ schedules:
 | `POST /api/tasks/:id/status`、`POST /api/tasks/:id/dispatch`、`POST /api/tasks/:id/abort` | 改状态、派工、中止 |
 | `POST /api/tasks/:id/message` | 给 Worker 插话或续话 |
 | `POST /api/decisions/:id/answer` | 回答 |
-| `GET /api/router/transcript`、`POST /api/router/message` | 与 Router 对话 |
+| `GET /api/router`、`POST /api/router/message` | Router 快照（含转录），以及与 Router 对话 |
 | `POST /api/schedules/:id/run`、`POST /api/schedules/:id/toggle` | 立即运行、启停 |
 | `POST /api/setup` | 首次启动：指定 vault 目录 |
 
@@ -351,7 +352,7 @@ SSE 事件经 TanStack Query 失效驱动页面刷新（300ms 防抖）。对话
 
 ### 10.4 本地访问
 
-默认只绑定 `127.0.0.1`；首次打开的 URL 带一枚随机会话令牌，页面保存在 `localStorage` 并经 `Authorization` 头发送；服务端校验 `Host` 与 `Origin`。
+默认仅绑定 `127.0.0.1`。首次打开的 URL fragment 带随机令牌；前端保存后清除 fragment，普通 API 走 `Authorization`，仅 EventSource 使用查询参数。服务端校验 `Host` 与 `Origin`。产物通过鉴权请求下载，禁止跟随符号链接、作为附件而非同源页面打开。
 
 ---
 
@@ -359,7 +360,7 @@ SSE 事件经 TanStack Query 失效驱动页面刷新（300ms 防抖）。对话
 
 - **`ask` 是阻塞的。** 模型发问后停在那里等，回答到了就地继续。等待期间会话保持"忙"，其他唤醒消息排队。
 - **超时即关闭。** `ask` 等到超时就返回 `answered: false`，问题置为 `expired`，不再挂在"今日"页的待决项里；事后补答会得到"这个问题已经关闭了"。
-- **终态 outbox。** Worker 结束的汇报先原子落进 `~/.pipa/outbox/`（一次派工一个 JSON），Router 收到（wake 已递交）才删；没送到的在 Router 启动或重开时补送，消息注明是补送，先于 `[恢复]` 对账——Worker 干完了活、内核却死在汇报前，结果不丢。
+- **终态 outbox。** Worker 结束先按派工 ID 保存报告。账本和笔记按该 ID 对账；笔记在同一次原子更新中写累计用量和投影标记，补送不重记。Router 空闲时串行处理，模型正常返回后才删除；中断或失败保留并重试。发生在确认前的崩溃仍可能让 Router 看到同一 ID 两次，不承诺恰好一次。
 - **会话恢复门控。** 续用上次会话前先验证文件真的能打开：打不开就换新会话、在派工提示里明说"连续性中断"（让它从任务笔记读起）、坏文件进 `state.json` 的毒名单不再重试。Router 自己的会话文件坏了也一样——换新会话并向人说明记忆丢失，不再让整个内核起不来。
 - **失败结构化。** 置 `failed` 一律写 `failure_reason`（事实代码，不判断内容）；含义与处置写在 runbook。
 - **任务之间的阻塞。** `blocked_by` 记录一个任务在等哪些任务。内核只认事实：等的任务都到了 done / dropped，就唤醒 Router 一声 `[解除]`，然后把字段清掉——所以只会叫一次。failed 不算结束，找不到笔记的更不算（一个手写错的 ID 不会让任务悄悄放开）。`set_task`、文件监听（人在 Obsidian 里改）、启动扫描三条路都通向同一个判断。接不接着做由 Router 决定，内核不拦派工。
@@ -367,9 +368,9 @@ SSE 事件经 TanStack Query 失效驱动页面刷新（300ms 防抖）。对话
 - **审计日志。** 谁在何时做了什么，追加进 `~/.pipa/audit/YYYY-MM.jsonl`（一月一文件，权限 0600，坏行跳过、断电留下的半截行下次写入时自愈）：改任务记前后状态（其余字段只记名字）、派工记派给谁、守卫每次裁决记规则码、Worker 的 bash 记脱敏后的命令、问人与回答只留脱敏短片段。正文、完整 prompt、密钥与绝对路径从不进日志；写不进去不挡正事但会报错。人在 Obsidian 里的改动按「不是内核/连接器/agent 刚写过的」归因——自己人的写入窗口内不记，宁可漏一条，不把 agent 的写入记到人头上。`status()` 汇总今天撞了几次守卫（`guardBlocks`），设置页有只读面板（`GET /api/audit`）。
 - **Router 忙时排队，闲时才启动新一轮。** 内核用 `followUp` 与 `prompt` 区分。
 - **vault 是事实。** 内核与页面每次从文件读任务状态；Web 断线重连后重新拉快照。
-- **重启**：账本里还在跑的 Worker 一律置为 `failed`，然后唤醒 Router：`[恢复] …`，由它决定是否重派。
+- **人的决定优先。** 排队与运行保存预期任务修订；比较任务 frontmatter 中的业务属性，不比较正文与记账字段。人工取消、改期等改动使旧派工或筛选失效；旧终态保留产物和用量，只报告事实。运行中重复派工返回现有 ID。重启时先对账，再标记被打断的派工；任务已改动则保留其现状。
 - **超时与停滞**：Worker 超过角色的 `max_minutes`，或 15 分钟没有任何活动，内核终止它，置 `failed` 并唤醒 Router。
-- **Router 轮换**：会话超过 30 天时，内核请它写交接摘要，然后带着摘要新开会话。
+- **Router 轮换（计划中）**：会话超过 30 天写交接摘要后新开会话，尚未实现。
 - **诚实边界**：外部副作用不保证恰好发生一次，所以 runbook 要求重复外部写操作之前先核对。
 
 ---
@@ -378,19 +379,21 @@ SSE 事件经 TanStack Query 失效驱动页面刷新（300ms 防抖）。对话
 
 | 边界 | 实现 |
 |---|---|
-| Router 不能执行 | 工具白名单里没有 `bash` |
-| Router 的写与改收在 vault 内 | 守卫拦 vault 之外的 `write` / `edit`（`relative(vault, path)` 以 `..` 开头即拦）；vault 之外的事派给 Worker 经 bash 触达 |
-| Worker 不能再派生 | 它的工具里没有 `dispatch`（`makeTools` 对 Worker 只给 set_task / ask / notify） |
-| 任务 frontmatter 只能经 `set_task` | 守卫拦截对 `50-Tasks/*.md` frontmatter 的直接 `write` / `edit`；重写正文时必须键序无关地带回同一份 frontmatter，整个丢掉也算改了属性 |
-| 能力文件只有人能改 | Router 不能 `write` / `edit` `90-Meta/roles/`、`connectors.yaml`、`mcp` 定义 |
-| Worker 的 `bash` | 一小份外部写黑名单（发消息、审批、删除、推送） |
+| Router | 无 bash、MCP 和 skills；可用文件工具在 vault 范围访问非隐藏资料 |
+| 默认 Worker | 无 bash、MCP 和 skills；读取自己的任务、产物及本机授权资料；只写自己的任务正文和产物 |
+| Worker 不能再派生 | `makeTools` 只给 set_task / ask / notify |
+| 任务 frontmatter 只能经 `set_task` 改 | 预检归一化后的 `edits[]`，写入前再检查实际目标与结果；拒绝符号链接和硬链接 |
+| 只有人应用配置与规则 | 拦角色、skills、schedules、connectors、mcp、runbook、memory；Router 只能写提案 |
+| 显式授权 | `trustedRoles` 才能启用角色声明的额外能力；`trustedConnectors` 绑定来源 ID 与命令文本，默认均为空 |
 
-**如实说明限度。** Worker 以你的 OS 用户身份运行并且有 `bash`，黑名单是纵深防御，挡不住刻意绕过（例如重定向 `>` 写任意路径、产物目录里的符号链接绕过前缀检查）。真正的边界是前两条。把边界做实需要沙箱，留待以后。守卫的全部规则是 `kernel.ts` 里的纯函数 `runGuard`，`tests/guard.test.ts` 的守卫矩阵逐格对照，每条拦截带一个稳定规则码（审计与巡检按它统计）：
+**不是 OS 沙箱。** 显式授权的角色和连接器仍以当前 OS 用户运行。`DENY` 只是纵深防御，不是动作级审批；生产化前仍需文件、进程与网络隔离。读到的数据可能发给配置的模型服务商；审计脱敏不等于转录脱敏。守卫回归由 `tests/guard.test.ts` 与 `tests/host.test.ts` 覆盖：
 
 | rule | 拦的是什么 |
 |---|---|
 | `router_bash` | Router 调 bash |
-| `deny_bash` | Worker 的 bash 命中 DENY 清单 |
+| `untrusted_bash` | 默认 Worker 的任意命令 |
+| `read_scope` | 文件读取、列表超出授权范围或目标无效 |
+| `deny_bash` | 受信 Worker 的 bash 命中 DENY 清单 |
 | `router_outside_vault` | Router 写 / 改 vault 之外的文件 |
 | `capability_file` | 改角色、connectors.yaml、mcp.json |
 | `not_own_note` | Worker 改别的任务的笔记 |
@@ -482,7 +485,7 @@ pipa/
 
 ## 16. 路线
 
-1. **走路骨架**（进行中）：内核、Router 会话、五个工具、Web 五页、vault 模板。验收：在对话页让 Router 建任务、派给 Worker、Worker 把文件写进产物目录、Router 验收；`ask` 在页面上出现并能回答。
+1. **走路骨架**（进行中）：内核、Router 会话、五个工具、Web 五页、vault 模板。验收：从「今日」新建任务、让 Router 派给 Worker、Worker 写产物、Router 验收；`ask` 在页面上出现并能回答。
 2. **单日闭环**：采集、晨报筛选、日报。验收：手动触发跑通全流程。
 3. **生产化**：登录自启、休眠补跑、轮换、更多角色与来源。
 
@@ -503,8 +506,10 @@ pipa/
 `~/.pipa/config.json`，由首次启动页写入：
 
 ```json
-{ "vault": "~/Workspace/pipa-vault", "timezone": "Asia/Shanghai", "port": 7420, "maxWorkers": 3 }
+{ "vault": "~/Workspace/pipa-vault", "timezone": "Asia/Shanghai", "port": 7420, "maxWorkers": 3, "trustedRoles": [], "trustedConnectors": {}, "workerReadRoots": [] }
 ```
+
+升级不覆写已有 Vault。若要恢复一个经过审查的连接器，在 `trustedConnectors` 配置该条目的 ID 与 `run` 原文并重启。`workerReadRoots` 接收 Vault 下的相对目录，只授权确实需要的资料；`trustedRoles` 只用于用户完全信任、愿意承担宿主权限风险的自定义角色。旧高权限 Worker 的转录不会续接到降权会话。
 
 ## 附录 B：runbook 的章节
 

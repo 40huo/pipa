@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SessionManager, type AgentSession, type ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -6,11 +6,11 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Audit, type AuditEvent } from "../src/audit.ts";
 import { Bus } from "../src/bus.ts";
 import { Clock } from "../src/clock.ts";
-import { Kernel, type HostApi } from "../src/kernel.ts";
+import { Kernel, taskRevision, type HostApi } from "../src/kernel.ts";
 import { listOutboxEntries, writeOutboxEntry } from "../src/outbox.ts";
 import { Store } from "../src/state.ts";
 import { makeTools } from "../src/tools.ts";
-import { createNote, findNote, taskPath } from "../src/vault.ts";
+import { createNote, findNote, taskPath, writeMeta } from "../src/vault.ts";
 
 // 内核编排（K 组）。注入假 Host：不碰真实 pi 目录、网络与 key，
 // 只验证编排事实——状态流转、排队、超时、恢复、唤醒消息。
@@ -30,8 +30,9 @@ const today = () => clock.date();
 
 beforeEach(() => {
   vault = `/tmp/pipa-kernel-test-${crypto.randomUUID().slice(0, 8)}`;
-  home = `${vault}-home`;
   mkdirSync(join(vault, "50-Tasks"), { recursive: true });
+  vault = realpathSync(vault);
+  home = `${vault}-home`;
   cpSync(rolesTemplate, join(vault, "90-Meta", "roles"), { recursive: true });
   bus = new Bus();
   store = new Store(join(home, "state.json"), bus);
@@ -64,25 +65,29 @@ interface FakeHost {
   /** 每个 Worker 会话一个；挂起式 prompt 的释放函数放在最后，emit 用来回放会话事件（如用量）。 */
   workers: { prompted: string[]; release: () => void; emit: (event: unknown) => void }[];
   /** 每次开会的规格：角色、会话文件、注入的系统提示词（S 组看这些）、守卫回调（A 组直接调它）。 */
-  specs: { role: string; sessionFile?: string; extraSystem?: string[]; guard: (event: { toolName: string; input: Record<string, unknown> }) => Promise<unknown> }[];
+  specs: { role: string; tools: ToolDefinition[]; builtins: string[]; sessionFile?: string; extraSystem?: string[]; guard: (event: { toolName: string; input: Record<string, unknown> }) => Promise<unknown> }[];
   /** Router 会话的事件回调：回放 message_end 就能让内核看到 Router 的用量。 */
   routerEmit: (event: unknown) => void;
 }
 
 /** 假宿主：Router 会话记录唤醒；Worker 会话的 prompt 行为由用例决定。 */
-function makeFakeHost(o: { workerPrompt?: () => Promise<unknown>; workerLastText?: string } = {}): FakeHost {
+function makeFakeHost(o: { workerPrompt?: () => Promise<unknown>; workerLastText?: string; routerPrompt?: (text: string) => Promise<unknown> } = {}): FakeHost {
   const routerPrompted: string[] = [];
   const workers: FakeHost["workers"] = [];
   const specs: FakeHost["specs"] = [];
   let routerEmit: (event: unknown) => void = () => {};
-  const mkSession = (log: string[]): AgentSession =>
-    ({
+  const settled = () => ({ role: "assistant", stopReason: "stop", content: [] } as const);
+  const mkSession = (log: string[]): AgentSession => {
+    const messages: unknown[] = [];
+    return ({
       sessionFile: join(home, `fake-${crypto.randomUUID().slice(0, 8)}.jsonl`),
       isStreaming: false,
-      messages: [],
+      messages,
       model: undefined,
       async prompt(text: string) {
         log.push(text);
+        if (log === routerPrompted) await o.routerPrompt?.(text);
+        messages.push(settled());
         return undefined;
       },
       async steer(text: string) {
@@ -101,12 +106,13 @@ function makeFakeHost(o: { workerPrompt?: () => Promise<unknown>; workerLastText
       async setModel() {},
       subscribe() {},
     }) as unknown as AgentSession;
+  };
 
   const routerSession = mkSession(routerPrompted);
   // 假宿主只实现 Kernel 用到的成员；ModelRuntime 之类的完整类型不伪造，整体断言。
   const host = {
-    open: async (spec: { role: { name: string }; sessionManager: { sessionFile?: string }; extraSystem?: string[]; onEvent: (event: unknown) => void; guard: never }) => {
-      specs.push({ role: spec.role.name, sessionFile: spec.sessionManager?.sessionFile, extraSystem: spec.extraSystem, guard: spec.guard });
+    open: async (spec: { role: { name: string; tools: string[] }; tools: ToolDefinition[]; sessionManager: { sessionFile?: string }; extraSystem?: string[]; onEvent: (event: unknown) => void; guard: never }) => {
+      specs.push({ role: spec.role.name, tools: spec.tools, builtins: spec.role.tools, sessionFile: spec.sessionManager?.sessionFile, extraSystem: spec.extraSystem, guard: spec.guard });
       if (spec.role.name === "router") {
         routerEmit = spec.onEvent;
         return routerSession;
@@ -119,9 +125,9 @@ function makeFakeHost(o: { workerPrompt?: () => Promise<unknown>; workerLastText
         async prompt(text: string) {
           entry.prompted.push(text);
           // 用例给了行为就用行为（如立即返回），否则挂到用例释放为止。
-          if (o.workerPrompt) return o.workerPrompt();
-          await new Promise<void>((r) => (entry.release = r));
-          return undefined;
+          if (o.workerPrompt) await o.workerPrompt();
+          else await new Promise<void>((r) => (entry.release = r));
+          if (session.messages.at(-1)?.role !== "assistant") session.messages.push(settled() as never);
         },
       } as AgentSession;
     },
@@ -144,10 +150,10 @@ function noteTitles(): () => string[] {
   return () => out;
 }
 
-async function start(o: { maxWorkers?: number; workerPrompt?: () => Promise<unknown>; workerLastText?: string } = {}): Promise<FakeHost> {
-  const fake = makeFakeHost({ workerPrompt: o.workerPrompt, workerLastText: o.workerLastText });
+async function start(o: { trustedRoles?: string[]; maxWorkers?: number; workerPrompt?: () => Promise<unknown>; workerLastText?: string; routerPrompt?: (text: string) => Promise<unknown> } = {}): Promise<FakeHost> {
+  const fake = makeFakeHost(o);
   lastFake = fake;
-  kernel = new Kernel({ vault, home, clock, state: store, bus, audit, maxWorkers: o.maxWorkers ?? 3, host: fake.host });
+  kernel = new Kernel({ vault, home, clock, state: store, bus, audit, maxWorkers: o.maxWorkers ?? 3, host: fake.host, trustedRoles: o.trustedRoles });
   await kernel.start(); // 生产里 main 也是 await 完 start 才派工；不 await 会与 recover 竞态
   return fake;
 }
@@ -221,15 +227,15 @@ describe("内核编排 · 恢复与派工", () => {
     expect(fake.routerPrompted.join("\n")).toContain("T-20261125-01");
   });
 
-  test("K-5 同一任务并发派两次，第二个排队不并行", async () => {
+  test("K-5 重复派工返回同一次运行，不重复排队", async () => {
     task("T-20261125-01");
     await start(); // worker prompt 默认挂起
     const first = await kernel!.dispatch("T-20261125-01", { instructions: "干活" });
     const second = await kernel!.dispatch("T-20261125-01", { instructions: "再干" });
     expect(first.status).toBe("running");
-    expect(second.status).toBe("queued");
+    expect(second.assignmentId).toBe(first.assignmentId);
     const active = store.get().assignments.filter((a) => a.status === "running" || a.status === "queued");
-    expect(active.length).toBe(2);
+    expect(active.length).toBe(1);
     expect(active.filter((a) => a.status === "running").length).toBe(1);
   });
 
@@ -350,13 +356,114 @@ describe("内核编排 · 终态 outbox", () => {
   });
 });
 
+describe("可信执行 · 修订与终态", () => {
+  const a = "T-20261125-01";
+  const b = "T-20261125-02";
+
+  test("只有本机信任的角色才保留角色声明的 bash", async () => {
+    task(a);
+    writeFileSync(join(vault, "90-Meta", "roles", "fixture.md"), "---\nname: fixture\nextends: base\ntools: [read, bash]\n---\nfixture\n");
+    const fake = await start();
+    await kernel!.dispatch(a, { role: "fixture", instructions: "测试权限" });
+    expect(fake.specs.find((s) => s.role === "fixture")?.builtins).toEqual(["read"]);
+  });
+
+  test("默认 Worker 没有 bash；人的改动优先于 Worker 的状态写入和收尾", async () => {
+    task(a);
+    const fake = await start();
+    const dispatch = await kernel!.dispatch(a, { instructions: "写产物" });
+    await until(() => !!fake.workers[0]?.prompted.length);
+    const worker = fake.specs.find((s) => s.role === "generalist")!;
+    expect(worker.builtins).not.toContain("bash");
+    // 模拟在 Obsidian 直接取消。
+    writeMeta(taskPath(vault, a), { status: "dropped" });
+    const setTask = worker.tools.find((t) => t.name === "set_task")!;
+    const result = await setTask.execute("fixture", { id: a, status: "done" } as never, undefined, undefined, undefined as never);
+    expect(result.isError).toBe(true);
+    fake.workers[0].release();
+    await until(() => store.get().assignments.find((r) => r.id === dispatch.assignmentId)?.status === "done");
+    expect(findNote(vault, a)?.meta.status).toBe("dropped");
+    expect(fake.routerPrompted.at(-1)).toContain("历史汇报");
+  });
+
+  test("排队期间被改动的任务不启动；重复派工不新增运行", async () => {
+    task(a);
+    task(b);
+    const fake = await start({ maxWorkers: 1 });
+    await kernel!.dispatch(a, { instructions: "第一件" });
+    await until(() => !!fake.workers[0]?.prompted.length);
+    const queued = await kernel!.dispatch(b, { instructions: "第二件" });
+    expect(queued.status).toBe("queued");
+    await kernel!.setTask(b, { status: "dropped" }, "human");
+    fake.workers[0].release();
+    await until(() => store.get().assignments.some((r) => r.id === queued.assignmentId && r.status === "aborted"));
+    expect(fake.workers).toHaveLength(1);
+    expect(findNote(vault, b)?.meta.status).toBe("dropped");
+  });
+
+  test("过期的晨报不覆盖新的人工改动，回答明确返回冲突", async () => {
+    task(a, "candidate");
+    task(b, "candidate");
+    await start();
+    const pending = kernel!.ask({ kind: "triage", options: [a, b], multi: true, question: "选什么？" });
+    await kernel!.setTask(a, { status: "dropped" }, "human");
+    kernel!.answer(store.get().decisions[0].id, { selected: [a, b] });
+    expect(await pending).toEqual({ answered: true, answer: { selected: [b], dropRest: false, conflicts: [a] } });
+    expect(findNote(vault, a)?.meta.status).toBe("dropped");
+    expect(findNote(vault, b)?.meta.status).toBe("ready");
+  });
+
+  test("Router 拒绝本轮时终态不被删除，下一次确认后清理", async () => {
+    task(a);
+    let reject = true;
+    const fake = await start({ workerPrompt: async () => {}, routerPrompt: async () => {
+      if (reject) throw new Error("fixture: router unavailable");
+    } });
+    await kernel!.dispatch(a, { instructions: "写产物" });
+    await until(() => fake.routerPrompted.length === 1);
+    expect(listOutboxEntries(home)).toHaveLength(1);
+    reject = false;
+    await (kernel as unknown as { deliverOutbox: () => Promise<void> }).deliverOutbox();
+    expect(fake.routerPrompted).toHaveLength(2);
+    expect(listOutboxEntries(home)).toEqual([]);
+  });
+
+  test("Router 未确认时 outbox 保留；重启补送不覆盖人或重记用量", async () => {
+    task(a, "running");
+    const run = "A-pending-ack";
+    const usage = { input: 17, output: 5, cacheRead: 0, cacheWrite: 0, cost: 0.01 };
+    const revision = taskRevision(findNote(vault, a)!.meta);
+    store.update((s) => { s.assignments.push({ id: run, taskId: a, role: "generalist", status: "running", createdAt: clock.stamp(), taskRevision: revision }); });
+    writeOutboxEntry(home, { assignmentId: run, taskId: a, outcome: "done", usage, taskRevision: revision, version: 1, endedAt: clock.stamp() });
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => { release = r; });
+    const first = await start({ routerPrompt: async () => held });
+    expect(first.routerPrompted.at(-1)).toContain(run);
+    expect(listOutboxEntries(home)).toHaveLength(1);
+    expect(findNote(vault, a)?.meta.tokens).toMatchObject({ input: 17 });
+    await kernel!.stop();
+    release();
+    // 模拟账本写前被杀：Vault 有投影标识，旧账本不知道这次用量已计入。
+    store.update((s) => { const r = s.assignments.find((x) => x.id === run)!; r.status = "running"; r.terminalProjected = undefined; r.terminalRevision = undefined; });
+    writeMeta(taskPath(vault, a), { status: "dropped" });
+    store = new Store(join(home, "state.json"), bus);
+    store.load();
+    const next = await start();
+    await until(() => listOutboxEntries(home).length === 0);
+    expect(next.routerPrompted.at(-1)).toContain("历史汇报");
+    expect(findNote(vault, a)?.meta.status).toBe("dropped");
+    expect(findNote(vault, a)?.meta.tokens).toMatchObject({ input: 17 });
+    expect(store.get().assignments.find((r) => r.id === run)?.usage?.input).toBe(17);
+  });
+});
+
 describe("内核编排 · 会话恢复门控", () => {
   test("S-1 上次会话文件坏了：不炸、换新会话、明说连续性中断、进毒名单", async () => {
     task("T-20261125-01");
     const corrupt = join(home, "corrupt.jsonl");
     await Bun.write(corrupt, "这不是会话文件，就是乱码");
     store.update((s) => {
-      s.assignments.push({ id: "A-old", taskId: "T-20261125-01", role: "generalist", status: "failed", createdAt: clock.stamp(), sessionFile: corrupt });
+      s.assignments.push({ id: "A-old", taskId: "T-20261125-01", role: "generalist", status: "failed", createdAt: clock.stamp(), sessionFile: corrupt, permissionProfile: "restricted" });
     });
     const notes = noteTitles();
     const fake = await start();
@@ -375,7 +482,7 @@ describe("内核编排 · 会话恢复门控", () => {
     await Bun.write(corrupt, "乱码");
     store.update((s) => {
       s.poisonedSessions = [corrupt];
-      s.assignments.push({ id: "A-old", taskId: "T-20261125-01", role: "generalist", status: "failed", createdAt: clock.stamp(), sessionFile: corrupt });
+      s.assignments.push({ id: "A-old", taskId: "T-20261125-01", role: "generalist", status: "failed", createdAt: clock.stamp(), sessionFile: corrupt, permissionProfile: "restricted" });
     });
     const notes = noteTitles();
     const fake = await start();
@@ -404,7 +511,7 @@ describe("内核编排 · 会话恢复门控", () => {
     await Bun.write(good, "");
     SessionManager.open(good, undefined, join(vault, "50-Tasks", "artifacts", "T-20261125-01")); // 空文件被初始化成合法会话
     store.update((s) => {
-      s.assignments.push({ id: "A-old", taskId: "T-20261125-01", role: "generalist", status: "done", createdAt: clock.stamp(), sessionFile: good });
+      s.assignments.push({ id: "A-old", taskId: "T-20261125-01", role: "generalist", status: "done", createdAt: clock.stamp(), sessionFile: good, permissionProfile: "restricted" });
     });
     const fake = await start();
     await kernel!.dispatch("T-20261125-01", { instructions: "继续上次的" });
@@ -589,7 +696,7 @@ describe("内核编排 · 用量", () => {
       usage: { input: 800, output: 120, cacheRead: 0, cacheWrite: 0, cost: 0.002 },
       endedAt: clock.stamp(),
     });
-    (kernel as unknown as { flushOutbox: () => void }).flushOutbox();
+    await (kernel as unknown as { deliverOutbox: () => Promise<void> }).deliverOutbox();
     expect(findNote(vault, T)!.meta.tokens).toMatchObject({ input: 800, output: 120 });
     expect(audit.on(today()).filter((e) => e.action === "outbox.replay").length).toBe(2);
   });
@@ -649,21 +756,24 @@ describe("审计日志", () => {
     await start();
     const router = fakeGuard("router");
     await router({ toolName: "bash", input: { command: "ls" } });
+    writeFileSync(join(vault, "90-Meta", "runbook.md"), "规则");
     await router({ toolName: "read", input: { path: "90-Meta/runbook.md" } });
-    await router({ toolName: "edit", input: { path: "90-Meta/runbook.md", oldText: "a", newText: "b" } }); // 放行，但留下「Router 改过 runbook」
+    await router({ toolName: "edit", input: { path: "90-Meta/runbook.md", oldText: "a", newText: "b" } });
+    await router({ toolName: "edit", input: { path: "40-Journal/today.md", oldText: "a", newText: "b" } });
     await router({ toolName: "write", input: { path: join(home, "outside.md"), content: "x" } });
     expect(actions("guard.block").map((e) => [e.actor, e.tool, e.rule])).toEqual([
       ["router", "bash", "router_bash"],
+      ["router", "edit", "capability_file"],
       ["router", "write", "router_outside_vault"],
     ]);
-    expect(actions("edit").map((e) => [e.actor, e.path])).toEqual([["router", "90-Meta/runbook.md"]]);
+    expect(actions("edit").map((e) => [e.actor, e.path])).toEqual([["router", "40-Journal/today.md"]]);
     expect(actions("read")).toEqual([]);
     expect(auditText()).not.toContain(home);
   });
 
   test("A-5 Worker 侧的守卫：放行的 bash 记命令并脱敏，DENY 拦下的记规则，vault 之外的目标只记文件名，MCP 工具只记名字", async () => {
     task(A);
-    const fake = await start();
+    const fake = await start({ trustedRoles: ["generalist"] });
     await kernel!.dispatch(A, { instructions: "干活" });
     await until(() => fake.specs.some((s) => s.role === "generalist"));
     const worker = fakeGuard("generalist");

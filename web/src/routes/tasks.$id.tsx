@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { createFileRoute, Link } from "@tanstack/react-router"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { ArrowLeftIcon, ExternalLinkIcon, SendIcon, SquareIcon, PlayIcon } from "lucide-react"
+import { ArrowLeftIcon, DownloadIcon, ExternalLinkIcon, SendIcon, SquareIcon, PlayIcon } from "lucide-react"
 import { STATUSES, STATUS_LABEL } from "@server/web/contract.ts"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
@@ -32,7 +32,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton"
 import { toast } from "@/components/ui/toast"
 import { useSnapshot, useTaskDetail, useTranscript, qk } from "@/lib/queries.ts"
-import { post } from "@/lib/api.ts"
+import { downloadArtifact, post } from "@/lib/api.ts"
 import { Pill } from "@/components/Pill.tsx"
 import { Markdown } from "@/components/Markdown.tsx"
 import { Transcript } from "@/components/Transcript.tsx"
@@ -88,6 +88,11 @@ function TaskPage() {
       invalidate()
     },
     onError: (e) => toast.add({ title: "失败", description: e instanceof Error ? e.message : String(e) }),
+  })
+
+  const download = useMutation({
+    mutationFn: (path: string) => downloadArtifact(id, path),
+    onError: (e) => toast.add({ title: "下载失败", description: e instanceof Error ? e.message : String(e) }),
   })
 
   if (!detail) {
@@ -161,9 +166,10 @@ function TaskPage() {
           <Card>
             <CardContent className="flex flex-col gap-1">
               {detail.artifacts.map((f) => (
-                <a key={f} href={`/api/tasks/${id}/artifacts/${f}`} target="_blank" className="font-mono text-xs text-primary underline-offset-2 hover:underline">
-                  {f}
-                </a>
+                <Button key={f} variant="outline" size="sm" className="justify-start" disabled={download.isPending} onClick={() => download.mutate(f)}>
+                  <DownloadIcon data-icon="inline-start" />
+                  <span className="truncate">{f}</span>
+                </Button>
               ))}
             </CardContent>
           </Card>

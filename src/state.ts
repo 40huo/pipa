@@ -1,6 +1,6 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync } from "node:fs";
 import type { Bus } from "./bus.ts";
+import { atomicWrite } from "./vault.ts";
 
 /**
  * Worker 失败的结构化原因。代码只记事实，含义与该重派还是问人写在 runbook。
@@ -23,6 +23,8 @@ export interface Decision {
   /** expired：等到超时，不再可答。 */
   status: "pending" | "answered" | "cancelled" | "expired";
   answer?: unknown;
+  /** 筛选展示时各任务的修订；防止旧选项覆盖后来的人工作业。 */
+  triageRevisions?: Record<string, string>;
   answeredAt?: string;
 }
 
@@ -48,6 +50,12 @@ export interface Assignment {
   createdAt: string;
   startedAt?: string;
   endedAt?: string;
+  /** 启动前、进入 running 后的预期任务修订。 */
+  queuedRevision?: string;
+  taskRevision?: string;
+  terminalProjected?: boolean;
+  terminalRevision?: string;
+  permissionProfile?: "trusted" | "restricted";
   reason?: string;
   /** 失败的结构化原因；done 时没有。 */
   failureReason?: FailureReason;
@@ -117,10 +125,7 @@ export class Store {
     // 只留最近的一批历史，未回答的问题永远保留。
     this.data.decisions = this.data.decisions.filter((d) => d.status === "pending").concat(this.data.decisions.filter((d) => d.status !== "pending").slice(-200));
     this.data.assignments = this.data.assignments.filter((a) => a.status === "queued" || a.status === "running").concat(this.data.assignments.filter((a) => a.status !== "queued" && a.status !== "running").slice(-200));
-    mkdirSync(dirname(this.file), { recursive: true });
-    const tmp = `${this.file}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.data, null, 1));
-    renameSync(tmp, this.file);
+    atomicWrite(this.file, JSON.stringify(this.data, null, 1));
     this.bus.emit("state", undefined);
   }
 }

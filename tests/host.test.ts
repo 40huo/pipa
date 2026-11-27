@@ -1,0 +1,62 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
+import { getModel } from "@earendil-works/pi-ai/compat";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { Host } from "../src/host.ts";
+import { runGuard, sameTaskMeta } from "../src/kernel.ts";
+import { createNote } from "../src/vault.ts";
+
+test("pi 1.6 的真实批量 edit 契约：只允许保留 frontmatter 的修改", async () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-sdk-"));
+  const vault = join(root, "vault");
+  const models = join(root, "models");
+  const path = "50-Tasks/T-20261125-01.md";
+  const model = getModel("openai", "gpt-4o-mini");
+  let session;
+  try {
+    mkdirSync(models);
+    createNote(join(vault, path), { id: "T-20261125-01", status: "ready" }, "## 摘要\n\n原来的正文\n");
+    const host = await Host.create(join(root, "pipa"), models);
+    await host.modelRuntime.setRuntimeApiKey(model.provider, "isolated-test-fixture");
+    const observed: unknown[] = [];
+    session = await host.open({
+      role: { name: "router", description: "fixture", instructions: "fixture", tools: ["edit"], model: `${model.provider}/${model.id}`, skills: [], mcp: [], maxMinutes: 1, prompt: "append" },
+      cwd: vault, tools: [], files: { vault, validateWrite: (path, content) => {
+        if (!sameTaskMeta(readFileSync(path, "utf8"), content)) throw new Error("不允许修改任务属性");
+      } }, sessionManager: SessionManager.inMemory(vault),
+      guard: async (event) => { observed.push(event.input.edits); return runGuard("router", undefined, { vault, cwd: vault }, event); },
+      onEvent: () => {},
+    });
+    let turn = 0;
+    session.agent.streamFunction = () => {
+      const stream = createAssistantMessageEventStream();
+      const n = turn++;
+      const edits = n === 0
+        ? [{ oldText: "原来的正文", newText: "不应落盘" }, { oldText: "status: ready", newText: "status: blocked" }]
+        : [{ oldText: "原来的正文", newText: "通过 SDK 写入的正文" }];
+      const response: AssistantMessage = {
+        role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+        content: n < 2 ? [{ type: "toolCall", id: `fixture-${n}`, name: "edit", arguments: { path, edits } }] : [{ type: "text", text: "结束" }],
+        stopReason: n < 2 ? "toolUse" : "stop",
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      };
+      stream.push({ type: "done", reason: n < 2 ? "toolUse" : "stop", message: response });
+      stream.end();
+      return stream;
+    };
+    await session.prompt("跑测试脚本");
+    expect(observed).toHaveLength(2);
+    const results = session.messages.filter((m) => m.role === "toolResult");
+    expect(results.map((m) => m.isError)).toEqual([true, false]);
+    const content = readFileSync(join(vault, path), "utf8");
+    expect(content).toContain("status: ready");
+    expect(content).toContain("通过 SDK 写入的正文");
+    expect(content).not.toContain("不应落盘");
+  } finally {
+    session?.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

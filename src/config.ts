@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { atomicWrite } from "./vault.ts";
 
 /** 机器本地配置，不进 vault。PIPA_HOME 仅供测试隔离使用。 */
 export interface Config {
@@ -10,6 +11,10 @@ export interface Config {
   port: number;
   maxWorkers: number;
   token: string;
+  /** 角色和连接器中的宿主能力须从机器本地配置显式启用。 */
+  trustedRoles?: string[];
+  trustedConnectors?: Record<string, string>;
+  workerReadRoots?: string[];
   /** 为 false 时不自动打开浏览器（测试用）。 */
   openBrowser: boolean;
 }
@@ -24,6 +29,8 @@ export function defaultConfig(): Config {
     port: 7420,
     maxWorkers: 3,
     token: crypto.randomUUID().replaceAll("-", ""),
+    trustedRoles: [],
+    trustedConnectors: {},
     openBrowser: true,
   };
 }
@@ -31,17 +38,26 @@ export function defaultConfig(): Config {
 export function loadConfig(): Config {
   if (!existsSync(CONFIG_PATH)) return defaultConfig();
   try {
-    return { ...defaultConfig(), ...JSON.parse(readFileSync(CONFIG_PATH, "utf8")) };
+    const defaults = defaultConfig();
+    const parsed = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
+    const names = (v: unknown) => Array.isArray(v) ? v.filter((name): name is string => typeof name === "string") : [];
+    const connectors = parsed.trustedConnectors;
+    const trustedConnectors = connectors && typeof connectors === "object" && !Array.isArray(connectors)
+      ? Object.fromEntries(Object.entries(connectors).filter(([, command]) => typeof command === "string")) as Record<string, string> : {};
+    return { ...defaults, ...parsed, host: defaults.host, trustedRoles: names(parsed.trustedRoles), trustedConnectors, workerReadRoots: names(parsed.workerReadRoots) };
   } catch {
     return defaultConfig();
   }
 }
 
+export function connectorAuthorized(config: Config, id: string, command: string): boolean {
+  const grants = config.trustedConnectors;
+  return !!grants && Object.hasOwn(grants, id) && grants[id] === command;
+}
+
 export function saveConfig(patch: Partial<Config>): Config {
-  mkdirSync(PIPA_HOME, { recursive: true });
+  mkdirSync(PIPA_HOME, { recursive: true, mode: 0o700 });
   const next = { ...loadConfig(), ...patch };
-  const tmp = `${CONFIG_PATH}.tmp`;
-  writeFileSync(tmp, JSON.stringify(next, null, 1));
-  renameSync(tmp, CONFIG_PATH);
+  atomicWrite(CONFIG_PATH, JSON.stringify(next, null, 1));
   return next;
 }

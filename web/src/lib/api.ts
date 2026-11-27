@@ -31,6 +31,26 @@ export function post<T>(path: string, body?: unknown): Promise<T> {
   return api<T>(path, { method: "POST", body: JSON.stringify(body ?? {}) })
 }
 
+export async function downloadArtifact(taskId: string, path: string): Promise<void> {
+  const encoded = path.split("/").map(encodeURIComponent).join("/")
+  const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/artifacts/${encoded}`, {
+    headers: { authorization: `Bearer ${token}` },
+  })
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({})) as { error?: string }
+    throw new Error(body.error ?? `下载失败（${res.status}）`)
+  }
+  const url = URL.createObjectURL(await res.blob())
+  const link = document.createElement("a")
+  link.href = url
+  link.download = path.split("/").at(-1) ?? "artifact"
+  document.body.append(link)
+  link.click()
+  link.remove()
+  // 浏览器可能在这次事件处理结束后才读取下载地址。
+  setTimeout(() => URL.revokeObjectURL(url), 30_000)
+}
+
 export function connect(onEvent: (event: BusEvent) => void, onOpen?: () => void): () => void {
   const es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`)
   if (onOpen) es.onopen = () => onOpen()

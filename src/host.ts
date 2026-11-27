@@ -1,9 +1,11 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   createAgentSession,
+  createEditToolDefinition,
   createMcpExtension,
+  createWriteToolDefinition,
   DefaultResourceLoader,
   ModelRuntime,
   SessionManager,
@@ -20,6 +22,8 @@ import { registerBunOAuthFlows } from "@earendil-works/pi-ai/bun-oauth";
 import { setBedrockProviderModule } from "@earendil-works/pi-ai/compat";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { CompiledRole, McpDef } from "./roles.ts";
+import { containsPath, scopedPath } from "./paths.ts";
+import { atomicWrite } from "./vault.ts";
 
 /** 一次工具调用的守卫入参。 */
 export type GuardEvent = { toolName: string; input: Record<string, unknown> };
@@ -32,6 +36,7 @@ export interface SessionSpec {
   extraSystem?: string[];
   tools: ToolDefinition[];
   guard: Guard;
+  files?: { vault: string; validateWrite: (path: string, content: string) => void };
   sessionManager: SessionManager;
   onEvent: (event: AgentSessionEvent) => void;
 }
@@ -56,13 +61,13 @@ export class Host {
     this.piDir = piDir;
   }
 
-  static async create(home: string): Promise<Host> {
+  static async create(home: string, modelDir = join(homedir(), ".pi", "agent")): Promise<Host> {
     // pi 给 Bun 准备的两步，见 pi 包内 dist/bun/runtime-setup.js。
     registerBunOAuthFlows();
     setBedrockProviderModule(bedrockProviderModule);
     const agentDir = join(home, "pi-agent");
     mkdirSync(agentDir, { recursive: true });
-    const piDir = join(homedir(), ".pi", "agent");
+    const piDir = modelDir;
     const modelsJson = join(piDir, "models.json");
     const modelRuntime = await ModelRuntime.create({
       authPath: join(piDir, "auth.json"),
@@ -120,13 +125,37 @@ export class Host {
       noPromptTemplates: true,
       noThemes: true,
       additionalSkillPaths: role.skills,
-      systemPrompt: role.prompt === "replace" ? role.instructions : undefined,
+      systemPrompt: role.prompt === "replace" ? [role.instructions, ...(spec.extraSystem ?? [])].join("\n\n") : undefined,
       appendSystemPrompt: role.prompt === "replace" ? undefined : [role.instructions, ...(spec.extraSystem ?? [])],
       extensionFactories: factories as never,
     });
     await loader.reload();
 
     const expected = [...role.tools, ...toolNames];
+    const fsTools: ToolDefinition[] = [];
+    const files = spec.files;
+    if (files) {
+      const root = scopedPath(files.vault, files.vault);
+      const checked = (path: string) => scopedPath(containsPath(root, path) ? root : files.vault, path);
+      const regular = (path: string) => {
+        const st = lstatSync(path);
+        if (!st.isFile() || st.nlink !== 1) throw new Error("目标不是独立的普通文件");
+      };
+      const writeFile = async (path: string, content: string) => {
+        const safe = checked(path);
+        const exists = existsSync(safe);
+        if (exists) regular(safe);
+        files.validateWrite(safe, content);
+        atomicWrite(safe, content);
+      };
+      // SDK 的注册表接收异构 schema；抹去具体参数类型前，每个定义由原工具工厂完成类型校验。
+      if (expected.includes("write")) fsTools.push(createWriteToolDefinition(cwd, { operations: { mkdir: async (dir) => { mkdirSync(checked(dir), { recursive: true }); }, writeFile } }) as unknown as ToolDefinition);
+      if (expected.includes("edit")) fsTools.push(createEditToolDefinition(cwd, { operations: {
+        access: async (path) => { regular(checked(path)); },
+        readFile: async (path) => { const safe = checked(path); regular(safe); return readFileSync(safe); },
+        writeFile,
+      } }) as unknown as ToolDefinition);
+    }
     const model = await this.resolveModel(role.model);
     const { session } = await createAgentSession({
       cwd,
@@ -136,7 +165,7 @@ export class Host {
       thinkingLevel: role.thinking as never,
       resourceLoader: loader,
       tools: expected,
-      customTools: spec.tools,
+      customTools: [...spec.tools, ...fsTools],
       sessionManager: spec.sessionManager,
       settingsManager,
     });

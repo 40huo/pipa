@@ -1,15 +1,16 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { Audit } from "../audit.ts";
 import type { Bus } from "../bus.ts";
 import type { Clock } from "../clock.ts";
-import type { Config } from "../config.ts";
+import { connectorAuthorized, type Config } from "../config.ts";
 import type { ConnectorDef } from "../connectors.ts";
 import { runConnector } from "../connectors.ts";
 import type { Kernel } from "../kernel.ts";
+import { containsPath, scopedPath } from "../paths.ts";
 import type { Scheduler } from "../scheduler.ts";
 import type { Store } from "../state.ts";
 import { TASKS_DIR, artifactDir, findNote, listNotes } from "../vault.ts";
@@ -99,7 +100,7 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
       id: def.id,
       run: def.run,
       if: def.if,
-      health: s.connectors[def.id],
+      health: connectorAuthorized(config, def.id, def.run) ? s.connectors[def.id] : { fails: 0, skipped: "未在本机授权" },
     }));
     const active = s.assignments.filter((a) => a.status === "running" || a.status === "queued");
     const recent = s.assignments.filter((a) => a.status !== "running" && a.status !== "queued").slice(-20).reverse();
@@ -135,7 +136,8 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
     const expected = new Set([`127.0.0.1:${config.port}`, `localhost:${config.port}`, "[::1]:" + config.port]);
     if (!expected.has(host)) return c.text("forbidden host", 403);
     if (origin && !expected.has(new URL(origin).host)) return c.text("forbidden origin", 403);
-    const token = c.req.header("authorization")?.replace(/^Bearer /, "") ?? new URL(c.req.url).searchParams.get("token") ?? "";
+    const urlToken = c.req.method === "GET" && c.req.path === "/api/events" ? c.req.query("token") : undefined;
+    const token = c.req.header("authorization")?.replace(/^Bearer /, "") ?? urlToken ?? "";
     if (token !== config.token) return c.json({ error: "invalid token" }, 401);
     await next();
   });
@@ -174,12 +176,14 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
     const id = param(c, "id");
     const note = findNote(vault(), id);
     if (!note) throw new Error(`找不到任务 ${id}`);
+    let root: string;
+    try { root = scopedPath(vault(), artifactDir(vault(), id)); } catch { throw new Error("产物目录不可用"); }
     const detail: TaskDetail = {
       path: note.path,
       meta: note.meta,
       body: note.body,
       assignments: store.get().assignments.filter((a) => a.taskId === id).slice(-20).reverse(),
-      artifacts: listFiles(artifactDir(vault(), id)),
+      artifacts: listFiles(root),
       running: !!kernel && store.get().assignments.some((a) => a.taskId === id && a.status === "running"),
     };
     return Response.json(detail);
@@ -191,8 +195,18 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
     const id = param(c, "id");
     const root = artifactDir(vault(), id);
     const file = resolve(root, param(c, "path"));
-    if (!file.startsWith(root + "/")) throw new Error("路径越界");
-    return new Response(Bun.file(file));
+    if (file === root || !containsPath(root, file)) throw new Error("路径越界");
+    const safe = scopedPath(vault(), file);
+    if (!existsSync(safe)) return c.json({ error: "产物不存在" }, 404);
+    const stat = statSync(safe);
+    if (!stat.isFile() || stat.nlink !== 1) return c.json({ error: "产物不是独立的普通文件" }, 404);
+    const filename = encodeURIComponent(basename(file)).replace(/['()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16)}`);
+    return new Response(Bun.file(safe), { headers: {
+      "Content-Type": "application/octet-stream",
+      "Content-Disposition": `attachment; filename*=UTF-8''${filename}`,
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "no-store",
+    } });
   }));
 
   app.post("/api/tasks", handler(async (c) => {
@@ -288,6 +302,7 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
   app.post("/api/connectors/:id/run", handler(async (c) => {
     const def = deps.connectors().list.find((x) => x.id === param(c, "id"));
     if (!def) throw new Error("没有这个来源");
+    if (!connectorAuthorized(config, def.id, def.run)) throw new Error("这个来源未在本机授权");
     deps.audit.add("human", "connector.run", { id: def.id });
     const result = await runConnector(def, { vault: vault(), clock, state: store, bus, audit: deps.audit });
     return Response.json(result);
@@ -315,8 +330,11 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
   const serveFile = (pathname: string): Response => {
     const clean = decodeURIComponent(pathname).replace(/\0/g, "")
     const file = resolve(webDist, `.${clean}`)
-    if (file.startsWith(webDist + "/") && existsSync(file) && statSync(file).isFile()) {
-      return new Response(Bun.file(file))
+    if (file !== webDist && containsPath(webDist, file)) {
+      try {
+        const safe = scopedPath(webDist, file);
+        if (existsSync(safe) && statSync(safe).isFile()) return new Response(Bun.file(safe))
+      } catch { /* 非静态目标，走 SPA 回退。 */ }
     }
     return new Response(Bun.file(join(webDist, "_shell.html")))
   }
