@@ -1,4 +1,4 @@
-import { memo, useMemo } from "react"
+import { memo, useMemo, type ReactNode } from "react"
 import {
   BellIcon,
   BookOpenIcon,
@@ -22,10 +22,11 @@ import {
   type LucideIcon,
 } from "lucide-react"
 import type { TranscriptItem } from "@server/web/contract.ts"
-import { CodeBlock, CodeBlockContent } from "@/components/ui/code-block"
+import { CodeBlock, CodeBlockContent, CodeBlockHeader, CodeBlockTitle } from "@/components/ui/code-block"
 import { Bubble, BubbleContent } from "@/components/ui/bubble"
 import { Marker, MarkerContent, MarkerIcon } from "@/components/ui/marker"
-import { Message, MessageContent } from "@/components/ui/message"
+import { Message, MessageContent, MessageHeader } from "@/components/ui/message"
+import { AssistantMessage } from "@/components/chat/AssistantMessage"
 import {
   Trace,
   TraceCollapsible,
@@ -108,29 +109,28 @@ const WAKE_ICON: Record<string, LucideIcon> = {
 
 /** 把扁平的转录项归并：toolResult 按 toolCallId 挂回它的调用行（官方范式：调用与结果同行）。 */
 export function mergeTranscript(items: TranscriptItem[]): {
-  rows: { item: TranscriptItem; calls: MergedCall[] }[]
+  rows: { item: TranscriptItem; calls: MergedCall[]; index: number }[]
   orphans: TranscriptItem[]
 } {
   const results = new Map<string, { text: string; isError?: boolean }>()
+  const called = new Set<string>()
   for (const item of items) {
+    for (const call of item.calls ?? []) called.add(call.id)
     if (item.role === "toolResult" && item.toolCallId) results.set(item.toolCallId, { text: item.text, isError: item.isError })
   }
-  const consumed = new Set<string>()
-  const rows: { item: TranscriptItem; calls: MergedCall[] }[] = []
+  const rows: { item: TranscriptItem; calls: MergedCall[]; index: number }[] = []
   const orphans: TranscriptItem[] = []
-  for (const item of items) {
+  for (const [index, item] of items.entries()) {
     if (item.role === "assistant") {
       const calls: MergedCall[] = (item.calls ?? []).map((c) => {
-        const result = results.get(c.id)
-        if (result) consumed.add(c.id)
-        return { id: c.id, name: c.name, args: c.args, result }
+        return { id: c.id, name: c.name, args: c.args, result: results.get(c.id) }
       })
-      rows.push({ item, calls })
+      rows.push({ item, calls, index })
     } else if (item.role === "toolResult") {
-      if (item.toolCallId && consumed.has(item.toolCallId)) continue
+      if (item.toolCallId && called.has(item.toolCallId)) continue
       orphans.push(item)
     } else {
-      rows.push({ item, calls: [] })
+      rows.push({ item, calls: [], index })
     }
   }
   // 没被调用行认领的结果（如历史会话里调用信息缺失）排在最后，保持不丢内容。
@@ -155,18 +155,17 @@ export function Transcript({ items }: { items: TranscriptItem[] }) {
 /**
  * 转录里的一行。chat 页逐行包进 MessageScrollerItem 时直接用它；
  * 该行的工具调用结果已按 toolCallId 合并进 calls。
- * 消息结构对齐官方 chatbot 模板：没有头像，助手正文直接铺在 MessageContent 里。
- *
  * memo 是流式渲染的关键一环：对话页每来一帧增量都会重渲染，历史行不该跟着重新解析一遍 Markdown。
  */
-export const TranscriptRow = memo(function TranscriptRow({ item, calls }: { item: TranscriptItem; calls: MergedCall[] }) {
+export const TranscriptRow = memo(function TranscriptRow({ item, calls, showAuthor }: { item: TranscriptItem; calls: MergedCall[]; showAuthor?: boolean }) {
   if (item.role === "user") {
     const wake = wakeOf(item)
     if (wake) return <WakeMarker wake={wake} />
     return (
       <Message align="end">
         <MessageContent>
-          <Bubble variant="muted" align="end">
+          {showAuthor && <MessageHeader>你</MessageHeader>}
+          <Bubble variant="secondary" align="end">
             <BubbleContent className="whitespace-pre-wrap">{item.text}</BubbleContent>
           </Bubble>
         </MessageContent>
@@ -176,22 +175,21 @@ export const TranscriptRow = memo(function TranscriptRow({ item, calls }: { item
   if (item.role === "assistant") {
     const hasText = !!item.text
     const hasThinking = !!item.thinking
-    return (
-      <Message align="start">
-        <MessageContent>
-          {(hasThinking || calls.length > 0) && (
-            <Trace>
-              {hasThinking && <ThinkingRow text={item.thinking!} />}
-              {calls.map((c) => (
-                <CallRow key={c.id} call={c} />
-              ))}
-            </Trace>
-          )}
-          {hasText && <Markdown text={item.text} />}
-          {hasText && <MessageActions text={item.text} />}
-        </MessageContent>
-      </Message>
+    const content = (
+      <>
+        {(hasThinking || calls.length > 0) && (
+          <ActivityTrace>
+            {hasThinking && <ThinkingRow text={item.thinking!} />}
+            {calls.map((c) => <CallRow key={c.id} call={c} />)}
+          </ActivityTrace>
+        )}
+        {hasText && <Markdown text={item.text} />}
+        {hasText && <MessageActions text={item.text} />}
+      </>
     )
+    return showAuthor === undefined
+      ? <Message><MessageContent>{content}</MessageContent></Message>
+      : <AssistantMessage showAuthor={showAuthor}>{content}</AssistantMessage>
   }
   // 单独到达的 toolResult（未合并）——理论上 mergeCalls 已处理，兜底不渲染。
   return null
@@ -214,67 +212,57 @@ function WakeMarker({ wake }: { wake: { tag: string; body: string; at?: string }
   )
 }
 
-/** 官方 Reasoning 范式：思考中转圈，思考完对勾收进一行，点开看原文。 */
+export function ActivityTrace({ children }: { children: ReactNode }) {
+  return <Trace className="rounded-md border px-3 py-2">{children}</Trace>
+}
+
+/** 默认收起，避免长思考挤走正在阅读的正文。 */
 export function ThinkingRow({ text, running = false }: { text: string; running?: boolean }) {
   return (
-    <TraceCollapsible defaultOpen={false}>
+    <TraceCollapsible>
       <TraceCollapsibleTrigger>
         <TraceLine status={running ? "running" : undefined}>
           <TraceIcon>
             <StatusIcon status={running ? "running" : undefined} />
           </TraceIcon>
-          <TraceTitle>{running ? "思考中" : "思考"}</TraceTitle>
+          <TraceTitle>{running ? "思考中" : "思考过程"}</TraceTitle>
         </TraceLine>
       </TraceCollapsibleTrigger>
-      <TraceCollapsibleContent className="whitespace-pre-wrap">{text}</TraceCollapsibleContent>
+      <TraceCollapsibleContent className="max-h-48 overflow-y-auto whitespace-pre-wrap text-sm">{text}</TraceCollapsibleContent>
     </TraceCollapsible>
   )
 }
 
-/** 官方 Tool 范式：跑完的调用收进一行，失败自动展开；参数与结果都在里面。 */
+/** 调用状态常显，参数与结果按需展开。 */
 function CallRow({ call }: { call: MergedCall }) {
   const failed = call.result?.isError === true
   const Icon = toolIcon(call.name)
   const args = prettyArgs(call.args)
   const summary = argsSummary(safeParse(call.args))
-  // 结果还没到的历史行（如中断的轮次）：如实记一行，不当失败处理。
-  if (!call.result) {
-    return (
-      <TraceLine>
-        <TraceIcon>
-          <Icon />
-        </TraceIcon>
-        <TraceTitle>调用了 {call.name}()</TraceTitle>
-        <TraceDescription>没有结果</TraceDescription>
-      </TraceLine>
-    )
-  }
   return (
-    <TraceCollapsible defaultOpen={failed}>
+    <TraceCollapsible>
       <TraceCollapsibleTrigger>
         <TraceLine status={failed ? "error" : undefined}>
-          <TraceIcon>
-            <Icon />
-          </TraceIcon>
-          <TraceTitle>{failed ? `调用 ${call.name}() 失败` : `调用了 ${call.name}()`}</TraceTitle>
-          {summary && <TraceDescription className="max-w-56 truncate">{summary}</TraceDescription>}
+          <TraceIcon><Icon /></TraceIcon>
+          <TraceTitle>{call.name}</TraceTitle>
+          <TraceDescription>{failed ? "失败" : call.result ? "已完成" : "无结果"}</TraceDescription>
+          {summary && <TraceDescription className="hidden min-w-0 shrink truncate sm:block">{summary}</TraceDescription>}
         </TraceLine>
       </TraceCollapsibleTrigger>
       <TraceCollapsibleContent className="flex flex-col gap-2">
-        {args && (
-          <CodeBlock size="sm" className="not-typeset">
-            <CodeBlockContent wrap className="max-h-40">
-              {args}
-            </CodeBlockContent>
-          </CodeBlock>
-        )}
-        <CodeBlock size="sm" variant={failed ? "destructive" : undefined} className="not-typeset">
-          <CodeBlockContent wrap className="max-h-64">
-            {call.result.text}
-          </CodeBlockContent>
-        </CodeBlock>
+        {args && <ToolDetail label="参数" text={args} />}
+        {call.result && <ToolDetail label="结果" text={call.result.text || "（无输出）"} failed={failed} />}
       </TraceCollapsibleContent>
     </TraceCollapsible>
+  )
+}
+
+function ToolDetail({ label, text, failed }: { label: string; text: string; failed?: boolean }) {
+  return (
+    <CodeBlock size="sm" variant={failed ? "destructive" : undefined}>
+      <CodeBlockHeader><CodeBlockTitle>{label}</CodeBlockTitle></CodeBlockHeader>
+      <CodeBlockContent wrap className="max-h-48">{text}</CodeBlockContent>
+    </CodeBlock>
   )
 }
 
@@ -291,24 +279,11 @@ export function OrphanResults({ items }: { items: Parameters<typeof mergeTranscr
   return (
     <Message align="start">
       <MessageContent>
-        <Trace>
-          {items.map((o, i) => {
-            const Icon = toolIcon(o.toolName ?? "")
-            return (
-              <TraceCollapsible key={i} defaultOpen={o.isError}>
-                <TraceCollapsibleTrigger>
-                  <TraceLine status={o.isError ? "error" : undefined}>
-                    <TraceIcon>
-                      <Icon />
-                    </TraceIcon>
-                    <TraceTitle>{o.isError ? `调用 ${o.toolName ?? "工具"}() 失败` : `调用了 ${o.toolName ?? "工具"}()`}</TraceTitle>
-                  </TraceLine>
-                </TraceCollapsibleTrigger>
-                <TraceCollapsibleContent className="whitespace-pre-wrap text-xs">{o.text}</TraceCollapsibleContent>
-              </TraceCollapsible>
-            )
-          })}
-        </Trace>
+        <ActivityTrace>
+          {items.map((o, i) => (
+            <CallRow key={i} call={{ id: o.toolCallId ?? "", name: o.toolName ?? "工具", args: "", result: o }} />
+          ))}
+        </ActivityTrace>
       </MessageContent>
     </Message>
   )

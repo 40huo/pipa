@@ -8,11 +8,11 @@ const suggestions = [
   { label: "建个任务", prompt: "我想建一个新任务，先问我标题和要做的事。" },
 ]
 
-export function Suggestions({ onSelect }: { onSelect: (prompt: string) => void }) {
+export function Suggestions({ onSelect, disabled }: { onSelect: (prompt: string) => void; disabled?: boolean }) {
   return (
     <div className="flex flex-wrap justify-center gap-2">
       {suggestions.map((suggestion) => (
-        <Button key={suggestion.label} variant="outline" size="sm" onClick={() => onSelect(suggestion.prompt)}>
+        <Button key={suggestion.label} variant="outline" size="sm" disabled={disabled} onClick={() => onSelect(suggestion.prompt)}>
           {suggestion.label}
         </Button>
       ))}

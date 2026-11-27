@@ -296,7 +296,7 @@ describe("SSE 事件桥", () => {
       notifs: mkStore<{ list: (NotifItem & { id: string; at: string })[]; unread: number }>({ list: [], unread: 0 }),
       browserNotify: (n) => notified.push(`${n.level}:${n.title}`),
       toastError: (m) => toasts.push(m),
-      invalidate: (target) => invalidated.push(target),
+      invalidate: (target) => { invalidated.push(target) },
       invalidateTask: (id) => tasks.push(id),
       later: (fn, ms) => s.set(fn, ms),
       cancel: (handle) => s.clear(handle),
@@ -327,6 +327,33 @@ describe("SSE 事件桥", () => {
     expect(f.deps.routerError.get()).toBe(null)
     f.bridge.onEvent(ev("router", { busy: false }))
     expect(f.invalidated).toContain("router")
+  })
+
+  test("转录刷新期间保留流式回复；排队插话不清空它", async () => {
+    const f = fixture()
+    let finish!: () => void
+    f.deps.invalidate = () => new Promise<void>((resolve) => { finish = resolve })
+    f.bridge.onEvent(ev("router", { busy: true }))
+    f.bridge.onEvent(ev("router_delta", { delta: "接近结束的回复" }))
+    f.bridge.onEvent(ev("router", { busy: true, queued: true }))
+    expect(f.liveText.get()).toBe("接近结束的回复")
+    f.bridge.onEvent(ev("router", { busy: false }))
+    expect(f.liveText.get()).toBe("接近结束的回复")
+    finish()
+    await Promise.resolve()
+    expect(f.liveText.get()).toBe("")
+  })
+
+  test("上一轮转录的迟到响应不清空新一轮文本", async () => {
+    const f = fixture()
+    let finish!: () => void
+    f.deps.invalidate = () => new Promise<void>((resolve) => { finish = resolve })
+    f.bridge.onEvent(ev("router", { busy: false }))
+    f.bridge.onEvent(ev("router", { busy: true }))
+    f.bridge.onEvent(ev("router_delta", { delta: "新一轮的回复" }))
+    finish()
+    await Promise.resolve()
+    expect(f.liveText.get()).toBe("新一轮的回复")
   })
 
   test("工具行：开始显示、end 清掉；错误：记下并弹 toast、清流、失效转录", () => {

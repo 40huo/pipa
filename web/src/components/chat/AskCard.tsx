@@ -4,6 +4,7 @@ import { CheckIcon } from "lucide-react"
 import type { Decision } from "@server/web/contract.ts"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
+import { Card, CardContent } from "@/components/ui/card"
 import { toast } from "@/components/ui/toast"
 import {
   Questionnaire,
@@ -21,8 +22,7 @@ import { post } from "@/lib/api.ts"
 import { qk, useSnapshot } from "@/lib/queries.ts"
 
 /**
- * Router 挂在对话里的问题：官方 chatbot 模板的悬浮 QuestionCard 范式——
- * sticky 卡片浮在输入框上方（bg-popover + 圆角 + 投影），里面是官方 Questionnaire。
+ * 待回答问题放在聊天抽屉里，不占用消息滚动区。
  * 单选/自由答走 Questionnaire；晨报筛选（多选 + “其余不做”）保留勾选清单。
  */
 export function AskCard({ d }: { d: Decision }) {
@@ -43,9 +43,8 @@ export function AskCard({ d }: { d: Decision }) {
   const timeout = d.timeoutAt ? `等回答（超时 ${d.timeoutAt.slice(5, 16).replace("T", " ")}）` : "等回答"
 
   return (
-    <div className="sticky bottom-2 isolate z-50 mx-auto w-full max-w-2xl px-6 pt-2">
-      {/* 高度封顶：问题再长也不许吞掉消息区（短窗口下整个屏都会被它占满）。 */}
-      <div className="scrollbar-thin max-h-[45vh] w-full overflow-y-auto rounded-3xl bg-popover p-4 text-sm text-popover-foreground shadow-lg ring-1 ring-foreground/5 dark:ring-foreground/10">
+    <Card size="sm">
+      <CardContent>
         {d.multi && d.options ? (
           <MultiChoice id={d.id} question={d.question} options={d.options} optionLabel={optionLabel} timeout={timeout} onSubmit={(v) => answer.mutate(v)} busy={answer.isPending} />
         ) : (
@@ -77,8 +76,8 @@ export function AskCard({ d }: { d: Decision }) {
             </QuestionnaireActions>
           </Questionnaire>
         )}
-      </div>
-    </div>
+      </CardContent>
+    </Card>
   )
 }
 

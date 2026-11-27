@@ -1,6 +1,7 @@
 import * as React from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { ArrowUpIcon } from "lucide-react"
+import { Spinner } from "@/components/ui/spinner"
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from "@/components/ui/input-group"
 import {
   Select,
@@ -83,8 +84,9 @@ export function ChatInput({
     <form onSubmit={handleSubmit}>
       <InputGroup>
         <InputGroupTextarea
-          placeholder={busy ? "Router 在忙，这条会插进它正在做的事…" : "对 Router 说…"}
-          className="p-3.5"
+          aria-label="发给 Router 的消息"
+          placeholder="发消息给 Router…"
+          className="max-h-[25svh] overflow-y-auto"
           value={value}
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={(event) => {
@@ -101,14 +103,18 @@ export function ChatInput({
             type="submit"
             size="icon-sm"
             variant="default"
-            aria-label="发送"
+            aria-label={pending ? "发送中" : "发送"}
             className="ml-auto"
             disabled={pending || !value.trim()}
           >
-            <ArrowUpIcon />
+            {pending ? <Spinner /> : <ArrowUpIcon />}
           </InputGroupButton>
         </InputGroupAddon>
       </InputGroup>
+      <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 px-1 pt-2 text-xs text-muted-foreground">
+        <span role="status">{busy ? "Router 正在处理；新消息会插入当前轮次" : "发给 Router"}</span>
+        <span className="hidden sm:inline">Enter 发送 · Shift + Enter 换行</span>
+      </div>
     </form>
   )
 }

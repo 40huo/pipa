@@ -39,7 +39,7 @@ export interface BridgeDeps {
   browserNotify(n: NotifItem): void
   toastError(message: string): void
   /** 失效查询。 */
-  invalidate(target: "state" | "router" | "all"): void
+  invalidate(target: "state" | "router" | "all"): void | Promise<unknown>
   invalidateTask(id: string): void
   /** 防抖定时器，注入以便测试。 */
   later(fn: () => void, ms: number): unknown
@@ -76,15 +76,22 @@ export function createEventBridge(deps: BridgeDeps) {
   }
 
   let opened = false
+  let generation = 0
+  let busy = false
+  const resetLive = () => {
+    deps.liveText.reset()
+    deps.liveThinking.reset()
+    deps.liveTool.set(null)
+  }
 
   const onOpen = () => {
     if (!opened) {
       opened = true
       return
     }
-    deps.liveText.reset()
-    deps.liveThinking.reset()
-    deps.liveTool.set(null)
+    generation++
+    busy = false
+    resetLive()
     deps.invalidate("all")
   }
 
@@ -101,14 +108,18 @@ export function createEventBridge(deps: BridgeDeps) {
       return
     }
     if (event.type === "router") {
-      const data = asData<{ busy: boolean }>(event)
-      deps.liveText.reset()
-      deps.liveThinking.reset()
-      deps.liveTool.set(null)
+      const data = asData<{ busy: boolean; queued?: boolean }>(event)
       if (!data.busy) {
-        // 一轮结束：正文进了转录，失效后重取。
-        deps.invalidate("router")
-      } else {
+        busy = false
+        const ended = ++generation
+        // 先拿到正式转录再撤掉流式行，避免回复消失后又出现。
+        void Promise.resolve(deps.invalidate("router")).finally(() => {
+          if (generation === ended) resetLive()
+        })
+      } else if (!busy && !data.queued) {
+        busy = true
+        generation++
+        resetLive()
         deps.routerError.set(null)
       }
       invalidateState()
@@ -123,9 +134,7 @@ export function createEventBridge(deps: BridgeDeps) {
     if (event.type === "router_error") {
       const message = asData<{ message: string }>(event).message
       deps.routerError.set(message)
-      deps.liveText.reset()
-      deps.liveThinking.reset()
-      deps.liveTool.set(null)
+      resetLive()
       deps.invalidate("router")
       deps.toastError(message)
       return

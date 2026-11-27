@@ -82,9 +82,9 @@ export function startEvents(queryClient: QueryClient, navigate: (to: string) => 
       toast.add({ title: "Router 这轮失败了", description: message.slice(0, 200) })
     },
     invalidate(target) {
-      if (target === "all") void queryClient.invalidateQueries()
-      else if (target === "router") void queryClient.invalidateQueries({ queryKey: qk.router })
-      else void queryClient.invalidateQueries({ queryKey: qk.state })
+      if (target === "all") return queryClient.invalidateQueries()
+      if (target === "router") return queryClient.invalidateQueries({ queryKey: qk.router })
+      return queryClient.invalidateQueries({ queryKey: qk.state })
     },
     invalidateTask(id: string) {
       void queryClient.invalidateQueries({ queryKey: qk.task(id) })
