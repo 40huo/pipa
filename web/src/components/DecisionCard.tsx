@@ -9,8 +9,9 @@ import { RadioGroup } from "@/components/arc/radio-group/radio-group"
 import { toast } from "@/lib/toast.ts"
 import { post } from "@/lib/api.ts"
 import { qk } from "@/lib/queries.ts"
+import styles from "./DecisionCard.module.css"
 
-const KIND_LABEL: Record<string, string> = {
+export const DECISION_KIND_LABEL: Record<string, string> = {
   triage: "晨报",
   feedback: "日报反馈",
   question: "提问",
@@ -24,7 +25,7 @@ function titlesOf(snap: StateSnapshot): Record<string, string> {
 }
 
 /** 模型发来的待决项：筛选清单 / 单选 / 自由回答。控件全部来自 Arc。 */
-export function DecisionCard({ d, snap }: { d: Decision; snap: StateSnapshot }) {
+export function DecisionCard({ d, snap, inline = false }: { d: Decision; snap: StateSnapshot; inline?: boolean }) {
   const qc = useQueryClient()
   const titles = titlesOf(snap)
 
@@ -38,35 +39,31 @@ export function DecisionCard({ d, snap }: { d: Decision; snap: StateSnapshot }) 
       toast.add({ title: "回答失败", description: e instanceof Error ? e.message : String(e), type: "error" }),
   })
 
+  const input = d.multi && d.options ? (
+    <MultiChoice d={d} titles={titles} onSubmit={(v) => answer.mutate(v)} busy={answer.isPending} compact={inline} />
+  ) : d.options ? (
+    <RadioGroup
+      label="选择一项"
+      value=""
+      options={d.options.map((opt) => ({ value: opt, label: titles[opt] ?? opt }))}
+      onValueChange={(value) => answer.mutate(value)}
+    />
+  ) : (
+    <FreeText onSubmit={(v) => answer.mutate(v)} busy={answer.isPending} />
+  )
+  if (inline) return input
+
   return (
     <section
       className="grid gap-3 rounded-[var(--radius-panel)] border border-[color:var(--border)] bg-[color:var(--surface-raised)] p-4 shadow-[var(--shadow-resting)]"
-      aria-label={KIND_LABEL[d.kind] ?? "提问"}
+      aria-label={DECISION_KIND_LABEL[d.kind] ?? "提问"}
     >
       <header className="flex items-baseline gap-2">
-        <b className="text-[13px] font-medium">{KIND_LABEL[d.kind] ?? "提问"}</b>
+        <b className="text-[13px] font-medium">{DECISION_KIND_LABEL[d.kind] ?? "提问"}</b>
         <time className="ml-auto text-xs tabular-nums text-[color:var(--text-muted)]">{fmt(d.createdAt)}</time>
       </header>
-
       <p className="m-0 whitespace-pre-wrap text-sm leading-relaxed">{d.question}</p>
-
-      {d.multi && d.options ? (
-        <MultiChoice
-          d={d}
-          titles={titles}
-          onSubmit={(v) => answer.mutate(v)}
-          busy={answer.isPending}
-        />
-      ) : d.options ? (
-        <RadioGroup
-          label="选择一项"
-          value=""
-          options={d.options.map((opt) => ({ value: opt, label: titles[opt] ?? opt }))}
-          onValueChange={(value) => answer.mutate(value)}
-        />
-      ) : (
-        <FreeText onSubmit={(v) => answer.mutate(v)} busy={answer.isPending} />
-      )}
+      {input}
     </section>
   )
 }
@@ -76,11 +73,13 @@ function MultiChoice({
   titles,
   onSubmit,
   busy,
+  compact,
 }: {
   d: Decision
   titles: Record<string, string>
   onSubmit: (value: { selected: string[]; dropRest: boolean }) => void
   busy: boolean
+  compact: boolean
 }) {
   const [picked, setPicked] = useState<Set<string>>(new Set())
   const [dropRest, setDropRest] = useState(false)
@@ -92,26 +91,30 @@ function MultiChoice({
   }
   return (
     <div className="grid gap-2">
-      {d.options!.map((opt) => (
-        <div key={opt} className="grid gap-1">
-          <Checkbox
-            label={titles[opt] ?? opt}
-            checked={picked.has(opt)}
-            disabled={busy}
-            onCheckedChange={(checked) => toggle(opt, checked === true)}
-          />
-          <p className="m-0 pl-6 text-xs tabular-nums text-[color:var(--text-muted)]">{opt}</p>
-        </div>
-      ))}
+      <div className={compact ? styles.compactChoices : "grid gap-2"}>
+        {d.options!.map((opt) => (
+          <div key={opt} className={compact ? styles.choice : "grid gap-1"}>
+            <Checkbox
+              label={titles[opt] ?? opt}
+              checked={picked.has(opt)}
+              disabled={busy}
+              title={compact && titles[opt] ? opt : undefined}
+              onCheckedChange={(checked) => toggle(opt, checked === true)}
+            />
+            {!compact && <p className="m-0 pl-6 text-xs tabular-nums text-[color:var(--text-muted)]">{opt}</p>}
+          </div>
+        ))}
+      </div>
 
-      <div className="mt-1 flex flex-wrap items-center gap-3">
+      <div className={compact ? "flex flex-wrap items-center gap-x-3" : "mt-1 flex flex-wrap items-center gap-3"}>
         <Button
           size="sm"
+          className={compact ? styles.confirm : undefined}
           disabled={busy || picked.size === 0}
           onClick={() => onSubmit({ selected: [...picked], dropRest })}
         >
-          <Check size={14} />
-          确认这 {picked.size} 项
+          <Check size={14} aria-hidden="true" />
+          {compact && picked.size === 0 ? "确认安排" : `确认这 ${picked.size} 项`}
         </Button>
         <Checkbox
           label="其余今天不做"

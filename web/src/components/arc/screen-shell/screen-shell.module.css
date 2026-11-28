@@ -107,7 +107,7 @@ button.search { cursor: pointer; }
 .item:active { background: var(--ss-hover); color: var(--foreground); }
 .item[aria-current] { color: var(--foreground); }
 /* One calm full-row fill marks the open page and glides between rows; the icon takes the accent. */
-.itemActive { position: absolute; z-index: 0; inset: 0; border-radius: inherit; background: var(--ss-active); }
+.itemActive { position: absolute; z-index: 0; inset: 0; border-radius: inherit; background: var(--screen-shell-selected-fill, var(--ss-active)); }
 .itemMarker { display: grid; width: 16px; height: 16px; flex: none; place-items: center; }
 .itemIcon { color: var(--text-muted); }
 .item[aria-current] .itemIcon { color: var(--accent); }

@@ -10,6 +10,7 @@ import { Badge } from "@/components/arc/badge/badge"
 import { useDisconnected } from "@/lib/live.ts"
 import { useSnapshot } from "@/lib/queries.ts"
 import { ThemeToggle } from "./ThemeToggle.tsx"
+import styles from "./AppShell.module.css"
 
 const pages = [
   { id: "/", label: "今日", icon: CalendarCheck },
@@ -30,11 +31,20 @@ export function WorkspaceShell({ header, children }: { header: ScreenShellHeader
   const active = pathname.startsWith("/tasks/") ? "/board" : pathname
 
   return (
-    <ScreenShell workspace={{ name: "pipa" }} aria-label="pipa 工作区"
+    <ScreenShell workspace={{ name: "pipa", mark: <span className={styles.mark} aria-hidden="true">p</span> }}
+      className={styles.shell} variant="flat" aria-label="pipa 工作区"
       nav={pages.map((page) => ({ ...page, count: page.id === "/" ? pending || undefined : undefined }))}
       activeId={active} onNavigate={(id) => void navigate({ to: id })} search={false}
       scroll={false} padding="none"
-      header={{ ...header, actions: <>{header.actions}{!disconnected && snap?.system.routerBusy && <Badge size="sm">Router 运行中</Badge>}<ThemeToggle /></> }}>
+      header={{ ...header, actions: <>
+        {header.actions}
+        {!disconnected && !isError && snap && (
+          <Badge size="sm" dot tone={snap.system.routerBusy ? "info" : "success"}>
+            {snap.system.routerBusy ? "Router 运行中" : "Router 就绪"}
+          </Badge>
+        )}
+        <ThemeToggle />
+      </> }}>
       {(disconnected || isError) && (
         <Alert tone="warning" title={disconnected ? "与内核的连接已断开" : "暂时无法刷新内核状态"}>
           <Button size="sm" variant="ghost" disabled={isFetching}
@@ -51,7 +61,7 @@ export function AppShell() {
   const taskWorkspace = useMatch({ from: "/_task-workspace", shouldThrow: false })
   if (taskWorkspace) return <div className="h-svh"><Outlet /></div>
 
-  const title = pages.find((page) => page.id === pathname)?.label ?? "pipa"
+  const title = pathname === "/" ? null : pages.find((page) => page.id === pathname)?.label ?? "pipa"
   return (
     <div className="h-svh">
       <WorkspaceShell header={{ title }}>

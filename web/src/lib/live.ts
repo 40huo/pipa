@@ -32,12 +32,24 @@ const liveText = createStreamText()
 /** Router 这轮的思考文本；与正文分开成行展示。 */
 const liveThinking = createStreamText()
 const notifs = createStore<{ list: (NotifData & { id: string; at: string })[]; unread: number }>({ list: [], unread: 0 })
+const inboxRead = createStore<ReadonlySet<string>>(new Set())
 /** 最近一次模型调用失败的错误；新的一轮开始时清空。 */
 const routerError = createStore<string | null>(null)
 /** 当前 Router 回复的工具调用，包括本轮已结束的调用。 */
 const liveTools = createStore<LiveToolCall[]>([])
 const routerStream = createStore({ round: 0, busy: false })
 const disconnected = createStore(false)
+
+export function useInboxUpdates() {
+  const notifications = useSyncExternalStore(notifs.subscribe, notifs.get)
+  const read = useSyncExternalStore(inboxRead.subscribe, inboxRead.get)
+  return { notifications: notifications.list, read }
+}
+
+export function markInboxRead(ids: string[]) {
+  // 只记当前浏览器会话里的展示偏好，避免反复切页恢复已读项。
+  inboxRead.set(new Set([...inboxRead.get(), ...ids].slice(-200)))
+}
 
 export function useDisconnected() {
   return useSyncExternalStore(disconnected.subscribe, disconnected.get)

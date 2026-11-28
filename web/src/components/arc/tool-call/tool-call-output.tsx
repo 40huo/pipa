@@ -98,7 +98,7 @@ function Fold({ total, visible, row, head = 0, unit, children }: { total: number
 }
 
 export function OutputView({ output }: { output: ToolCallOutput }) {
-  if (output.type === "text") return <p className={styles.text}>{output.text}</p>;
+  if (output.type === "text") return <pre className={styles.text}>{output.text}</pre>;
 
   if (output.type === "json") {
     const lines = (JSON.stringify(output.value, null, 2) ?? "").split("\n");

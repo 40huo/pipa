@@ -339,6 +339,7 @@ describe("SSE 事件桥", () => {
     for (let i = 0; i < 40; i++) f.bridge.onEvent(ev("notification", { level: "info", title: `第 ${i} 条`, text: "" }))
     expect(f.deps.notifs.get().list.length).toBe(30)
     expect(f.deps.notifs.get().list[0].title).toBe("第 39 条") // 新的在前
+    expect(new Set(f.deps.notifs.get().list.map((notice) => notice.id)).size).toBe(30)
   })
 
   test("Router 开始新一轮：清空上一轮的文本与思考、清错误；结束：失效转录并重取", () => {
@@ -421,6 +422,14 @@ describe("SSE 事件桥", () => {
     expect(f.invalidated).toEqual([]) // 还没到点
     f.s.advance(300)
     expect(f.tasks).toEqual(["T-1", "T-2"]) // Set 去重：同一任务一个窗口只失效一次
+    expect(f.invalidated).toEqual(["state"])
+  })
+
+  test("派工结束事件刷新对应的任务详情和会话查询", () => {
+    const f = fixture()
+    f.bridge.onEvent(ev("assignment", { taskId: "T-1", status: "done" }))
+    f.s.advance(300)
+    expect(f.tasks).toEqual(["T-1"])
     expect(f.invalidated).toEqual(["state"])
   })
 

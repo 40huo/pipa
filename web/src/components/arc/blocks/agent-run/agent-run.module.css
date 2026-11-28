@@ -1,0 +1,84 @@
+/* UIArc Pro Agent Run 的受控执行卡。 */
+.root {
+  --hover: color-mix(in oklab, var(--foreground) 5%, transparent);
+  --gutter: 24px;
+  position: relative;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 720px;
+  min-width: 0;
+  margin-inline: auto;
+  overflow: clip;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+  color: var(--foreground);
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  letter-spacing: var(--tracking-body);
+  container: agent-run / inline-size;
+}
+.root *, .root *::before, .root *::after { box-sizing: border-box; }
+
+/* ---------- Header ---------- */
+.header { display: grid; gap: 4px; padding: 16px 16px 14px var(--gutter); border-bottom: 1px solid var(--border); }
+.titleRow { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.task { flex: 1; min-width: 0; margin: 0; font-size: var(--text-base); font-weight: 500; line-height: 1.35; text-wrap: balance; }
+.metaRow { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; padding-right: 8px; color: var(--text-secondary); }
+.model { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.statusLine { display: inline-flex; flex: none; align-items: center; gap: 10px; }
+.status { color: var(--text-secondary); }
+.statusIcon { flex: none; }
+.status[data-status="done"] .statusIcon { color: var(--success); }
+.status[data-status="idle"] .statusIcon, .status[data-status="stopped"] .statusIcon { color: var(--text-muted); }
+.timer { min-width: 4ch; color: var(--text-muted); font-variant-numeric: tabular-nums; text-align: right; }
+
+/* ---------- Label swap ---------- */
+.swap { position: relative; display: inline-flex; white-space: nowrap; }
+.swap[data-sizing] { clip-path: inset(-6px 0 -6px 0); }
+.swapItem { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+
+/* Folded steps once the run ends. */
+.fold {
+  --focus-outline-offset: -2px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 12px 0 16px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) { .fold:hover { background: var(--hover); } }
+.fold > span:first-of-type { flex: 1; font-variant-numeric: tabular-nums; }
+.fold[aria-expanded="true"] .chevron { transform: rotate(180deg); }
+
+.controls { padding: var(--space-3) var(--gutter); border-bottom: 1px solid var(--border-subtle); }
+.stepsArea { padding: var(--space-1) var(--space-2); }
+.stepIcon, .chevron { flex: none; color: var(--text-muted); }
+.chevron { transition: transform var(--duration-standard) var(--ease-standard); }
+.collapse { overflow: clip; }
+.activity { min-width: 0; padding: var(--space-2) var(--space-2) var(--space-3); }
+.result { display: grid; gap: var(--space-3); padding: var(--space-3) var(--gutter); border-top: 1px solid var(--border-subtle); overflow-wrap: anywhere; }
+.status[data-status="failed"] svg { color: var(--danger); }
+.status[data-status="done"] svg { color: var(--success); }
+.spin { animation: agent-run-spin 1s linear infinite; }
+@keyframes agent-run-spin { to { transform: rotate(360deg); } }
+@container agent-run (max-width: 420px) {
+  .header { padding: var(--space-3) var(--space-4); }
+  .metaRow { padding-right: 0; }
+  .controls, .result { padding-inline: var(--space-4); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chevron { transition: none; }
+  .spin { animation: none; }
+}

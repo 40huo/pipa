@@ -1,63 +1,117 @@
+import { useMemo, useRef, useState } from "react"
 import { createFileRoute } from "@tanstack/react-router"
-import { useQueryClient } from "@tanstack/react-query"
-import { RefreshCw } from "lucide-react"
+import { ChevronRight, RefreshCw } from "lucide-react"
+import type { AuditEvent } from "@server/web/contract.ts"
+import { Alert } from "@/components/arc/alert/alert"
+import { Badge, type BadgeColor } from "@/components/arc/badge/badge"
 import { Button } from "@/components/arc/button/button"
-import { Card } from "@/components/arc/card/card"
-import { EmptyState } from "@/components/arc/empty-state/empty-state"
+import { Dialog, DialogContent } from "@/components/arc/dialog/dialog"
+import { SearchField } from "@/components/arc/search-field/search-field"
+import { Select } from "@/components/arc/select/select"
 import { SortableDataTable, type DataColumn } from "@/components/arc/sortable-data-table/sortable-data-table"
 import { useAudit } from "@/lib/queries.ts"
 import { ACTOR_LABEL, describeEvent } from "@/lib/audit-text.ts"
+import styles from "./audit.module.css"
 
 export const Route = createFileRoute("/audit")({ component: AuditPage })
 
-const fmt = (ts: string) => ts.slice(5, 19).replace("T", " ")
+const limit = 100
+const actorColors: Partial<Record<string, BadgeColor>> = { router: "violet", worker: "sky", kernel: "teal" }
+const displayTime = (stamp: string) => stamp.replace("T", " ")
 
 interface AuditRow extends Record<string, unknown> {
   key: string
   t: string
   actor: string
+  actorId: string
   what: string
   target: string
   detail: string
 }
 
+function auditRows(events: AuditEvent[]): AuditRow[] {
+  const occurrences = new Map<string, number>()
+  return events.map((event) => {
+    const { t, actor, action } = event
+    const formatted = describeEvent(event)
+    const group = JSON.stringify([t, actor, action, formatted.target])
+    const index = occurrences.get(group) ?? 0
+    occurrences.set(group, index + 1)
+    return { ...formatted, key: group + ":" + index, t, actor: ACTOR_LABEL[actor] ?? actor, actorId: actor }
+  }).reverse()
+}
+
 function AuditPage() {
-  const audit = useAudit(100)
-  const qc = useQueryClient()
-  const events = (audit.data?.events ?? []).slice().reverse()
-  const rows: AuditRow[] = events.map((e, i) => {
-    const d = describeEvent(e)
-    return { key: `${e.t}-${i}`, t: fmt(e.t), actor: ACTOR_LABEL[e.actor] ?? e.actor, what: d.what, target: d.target, detail: d.detail }
-  })
+  const audit = useAudit(limit)
+  const [query, setQuery] = useState("")
+  const [actor, setActor] = useState("all")
+  const [selected, setSelected] = useState<AuditRow | null>(null)
+  const detailTrigger = useRef<HTMLButtonElement>(null)
+  const searchField = useRef<HTMLInputElement>(null)
+  const rows = useMemo(() => auditRows(audit.data?.events ?? []), [audit.data])
+  const actors = useMemo(() => [{ value: "all", label: "全部执行者" },
+    ...Array.from(new Map(rows.map((row) => [row.actorId, row.actor])).entries(), ([value, label]) => ({ value, label })),
+  ], [rows])
+  const activeActor = actors.some((option) => option.value === actor) ? actor : "all"
+  const keyword = query.trim().toLocaleLowerCase()
+  const filtered = useMemo(() => rows.filter((row) =>
+    (activeActor === "all" || activeActor === row.actorId) && (!keyword || [row.actor, row.what, row.target, row.detail].some((value) =>
+      value.toLocaleLowerCase().includes(keyword),
+    )),
+  ), [rows, activeActor, keyword])
+
   const columns: DataColumn<AuditRow>[] = [
-    { key: "t", label: "时间", sortable: true, width: 130 },
-    { key: "actor", label: "谁", sortable: true, width: 90 },
-    { key: "what", label: "做了什么", sortable: true },
-    { key: "target", label: "对象" },
-    { key: "detail", label: "细节", render: (_, row) => (
-      <span className="block max-w-56 truncate text-[color:var(--text-muted)]" title={row.detail}>{row.detail}</span>
-    ) },
+    { key: "t", label: "时间", width: 170, render: (_, row) => <time className={styles.time} dateTime={row.t}>{displayTime(row.t)}</time> },
+    { key: "actor", label: "执行者", width: 94, render: (_, row) => <Badge size="sm" color={actorColors[row.actorId]}>{row.actor}</Badge> },
+    { key: "what", label: "操作", width: 126 },
+    { key: "target", label: "对象", width: 132, render: (_, row) => row.target || "—" },
+    { key: "detail", label: "详情", sortable: false, render: (_, row) => row.detail ? (
+      <button type="button" className={styles.detailButton} aria-label={"查看详情：" + row.what}
+        onClick={(event) => { detailTrigger.current = event.currentTarget; setSelected(row) }}>
+        <span>{row.detail}</span><ChevronRight size={14} aria-hidden="true" />
+      </button>
+    ) : "—" },
   ]
 
-  return (
-    <div className="mx-auto grid max-w-3xl gap-4 p-5 sm:p-6">
-      <Card
-        title="审计记录"
-        description="谁在何时改了哪个任务、跑了什么命令、问过什么。完整记录在 ~/.pipa/audit/。"
-        action={
-          <Button size="sm" variant="ghost" disabled={audit.isFetching}
-            onClick={() => void qc.invalidateQueries({ queryKey: ["audit"] })}>
-            <RefreshCw size={13} />刷新
-          </Button>
-        }
-      >
-        {rows.length === 0 ? (
-          <EmptyState title="还没有记录" description="内核有动作后，这里会按时间列出。" />
-        ) : (
-          <SortableDataTable rows={rows} columns={columns} rowKey="key" caption="审计记录"
-            defaultSort={{ key: "t", direction: "desc" }} itemName={{ one: "条记录", other: "条记录" }} />
-        )}
-      </Card>
+  return <main className={styles.page}>
+    <header className={styles.header}>
+      <div><h1>审计记录</h1><p>最近最多 {limit} 条记录。完整日志在 ~/.pipa/audit/。</p></div>
+      <Button size="sm" variant="secondary" loading={audit.isFetching} disabled={audit.isFetching} onClick={() => void audit.refetch()}>
+        <RefreshCw size={14} aria-hidden="true" />刷新
+      </Button>
+    </header>
+    <div className={styles.filters}>
+      <SearchField ref={searchField} label="搜索记录" placeholder="搜索操作、对象或详情" value={query} onValueChange={setQuery} />
+      <Select label="执行者" value={activeActor} options={actors} onValueChange={setActor} />
     </div>
-  )
+    {audit.isError && <Alert tone="danger" title="无法读取审计记录">{audit.error.message}</Alert>}
+    {audit.isPending && <p role="status" className={styles.status}>正在读取审计记录…</p>}
+    {audit.data && <>
+      <p role="status" className={styles.status}>显示 {filtered.length} / {rows.length} 条</p>
+      <div className={styles.table}>
+        <SortableDataTable rows={filtered} columns={columns} rowKey="key" caption="审计记录"
+          defaultSort={{ key: "t", direction: "desc" }}
+          emptyMessage={rows.length ? "没有符合筛选条件的记录。" : "还没有审计记录。"} />
+      </div>
+    </>}
+
+    <Dialog open={selected !== null} onOpenChange={(open) => { if (!open) setSelected(null) }}>
+      <DialogContent title={selected?.what ?? "审计详情"} description="审计记录"
+        onCloseAutoFocus={(event) => {
+          event.preventDefault()
+          if (detailTrigger.current?.isConnected) detailTrigger.current.focus()
+          else searchField.current?.focus()
+          detailTrigger.current = null
+        }}>
+        {selected && <>
+          <dl className={styles.details}>
+            <dt>时间</dt><dd><time dateTime={selected.t}>{displayTime(selected.t)}</time></dd>
+            <dt>执行者</dt><dd>{selected.actor}</dd>
+            {selected.target && <><dt>对象</dt><dd>{selected.target}</dd></>}
+          </dl>
+          <p className={styles.fullDetail}>{selected.detail}</p>
+        </>}
+      </DialogContent>
+    </Dialog>
+  </main>
 }

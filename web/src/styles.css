@@ -1,8 +1,32 @@
-/* 全站只有一个设计体系：UIArc foundation。这里只留 Tailwind 布局工具类、字体与全局底色。 */
+/* 在 UIArc foundation 的语义令牌上定义 pipa 的页面色，组件共用同一套变量。 */
 @import "tailwindcss";
 @import "@fontsource-variable/inter";
 @import "@fontsource-variable/geist";
 @import "./components/arc/foundation.css";
+
+:root {
+  --background: oklch(98% .004 255);
+  --surface-muted: oklch(95.5% .008 255);
+  --foreground: oklch(26% .024 255);
+  --text-secondary: oklch(42% .026 255);
+  --text-muted: oklch(48% .024 255);
+  --border: oklch(91% .009 255);
+  --border-subtle: oklch(93% .007 255);
+  --border-strong: oklch(76% .018 255);
+}
+
+:root[data-theme="dark"] {
+  --background: oklch(21% .021 255);
+  --surface: oklch(24% .025 255);
+  --surface-raised: oklch(28% .027 255);
+  --surface-muted: oklch(30% .027 255);
+  --foreground: oklch(95% .01 255);
+  --text-secondary: oklch(80% .027 255);
+  --text-muted: oklch(69% .028 255);
+  --border: oklch(36% .027 255);
+  --border-subtle: oklch(32% .026 255);
+  --border-strong: oklch(48% .033 255);
+}
 
 body {
   margin: 0;

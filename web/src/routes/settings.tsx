@@ -1,29 +1,47 @@
 import { useState } from "react"
-import { createFileRoute } from "@tanstack/react-router"
+import { createFileRoute, Link } from "@tanstack/react-router"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { RefreshCw } from "lucide-react"
+import { Bell, CalendarClock, Monitor, Palette, Plug, RefreshCw } from "lucide-react"
+import { LayoutGroup, motion, useReducedMotion } from "motion/react"
 import type { ConnectorHealth } from "@server/web/contract.ts"
 import { Alert } from "@/components/arc/alert/alert"
-import { Badge } from "@/components/arc/badge/badge"
+import { AgentRoutines } from "@/components/arc/blocks/agent-routines/agent-routines"
 import { Button } from "@/components/arc/button/button"
-import { Card } from "@/components/arc/card/card"
+import { Select } from "@/components/arc/select/select"
 import { SortableDataTable, type DataColumn } from "@/components/arc/sortable-data-table/sortable-data-table"
 import { toast } from "@/lib/toast.ts"
 import { post } from "@/lib/api.ts"
+import { accentOptions, appearanceModes, setAccent, setAppearanceMode, useAccent, useAppearanceMode } from "@/lib/appearance.ts"
 import { qk, useSnapshot } from "@/lib/queries.ts"
 
-export const Route = createFileRoute("/settings")({ component: SettingsPage })
+import { motionTokens } from "@/components/arc/lib/motion-tokens"
+import styles from "./settings.module.css"
+
+const sections = [
+  { id: "appearance", label: "外观", Icon: Palette, description: "设置立即应用到当前浏览器。" },
+  { id: "schedules", label: "日程", Icon: CalendarClock, description: "在 Obsidian 的 90-Meta/schedules.yaml 编辑调度规则。" },
+  { id: "connectors", label: "采集来源", Icon: Plug, description: "在 Obsidian 的 90-Meta/connectors.yaml 编辑采集来源。" },
+  { id: "notifications", label: "通知", Icon: Bell, description: "浏览器通知只发送到打开的页面。待决事项也可在收件箱和今日页处理。" },
+  { id: "system", label: "系统", Icon: Monitor, description: "" },
+] as const
+
+export const Route = createFileRoute("/settings")({
+  validateSearch: (search: Record<string, unknown>) => ({
+    section: sections.find((item) => item.id === search.section)?.id,
+  }),
+  component: SettingsPage,
+})
+
+const notificationLabels = {
+  granted: "已开启",
+  denied: "已被浏览器阻止，请在站点权限中开启。",
+  default: "尚未开启",
+  unsupported: "当前浏览器不支持通知。",
+}
 
 const fmt = (ts?: string) => (ts ? ts.slice(5, 16).replace("T", " ") : "")
 
-interface ScheduleRow extends Record<string, unknown> {
-  key: string
-  id: string
-  time: string
-  last: string
-  next: string
-  disabled: boolean
-}
+type ScheduleAction = { id: string; kind: "run" } | { id: string; kind: "toggle"; enabled: boolean }
 
 interface ConnectorRow extends Record<string, unknown> {
   id: string
@@ -31,11 +49,15 @@ interface ConnectorRow extends Record<string, unknown> {
   health: ConnectorHealth | undefined
 }
 
-/** 设置页：官方 Card 与 SortableDataTable 承载全部区块。 */
 function SettingsPage() {
+  const { section } = Route.useSearch()
+  const active = sections.find((item) => item.id === section) ?? sections[0]
+  const reduce = useReducedMotion()
   const { data: snap } = useSnapshot()
   const qc = useQueryClient()
-  const [notifyState, setNotifyState] = useState(() =>
+  const mode = useAppearanceMode()
+  const accent = useAccent()
+  const [notifyState, setNotifyState] = useState<NotificationPermission | "unsupported">(() =>
     typeof Notification !== "undefined" ? Notification.permission : "unsupported",
   )
 
@@ -48,53 +70,45 @@ function SettingsPage() {
     onError: (e) => toast.add({ title: "失败", description: e instanceof Error ? e.message : String(e), type: "error" }),
   })
 
+  const scheduleAction = useMutation({
+    mutationFn: (action: ScheduleAction) => {
+      const base = "/api/schedules/" + encodeURIComponent(action.id)
+      return action.kind === "run" ? post(base + "/run") : post(base + "/toggle", { disabled: !action.enabled })
+    },
+    onSuccess: (_, action) => {
+      toast.add({ title: action.kind === "run" ? "已触发日程" : action.enabled ? "已启用日程" : "已停用日程" })
+      return qc.invalidateQueries({ queryKey: qk.state })
+    },
+  })
+
   if (!snap) return null
 
-  const scheduleRows: ScheduleRow[] = snap.schedules.map((s) => ({
-    key: s.def.id,
-    id: s.def.id + (!s.def.wake ? " · 只采集" : ""),
-    time: s.def.cron ?? `${s.def.every ?? ""}${s.def.idle ? " 闲时" : ""}`,
-    last: fmt(s.lastRun) || "—",
-    next: fmt(s.nextRun) || "—",
-    disabled: !!s.disabled,
+  const routines = snap.schedules.map(({ def, lastRun, nextRun, disabled }) => ({
+    id: def.id,
+    schedule: def.cron ?? (def.every ? "每 " + def.every : "闲时运行"),
+    lastRun,
+    nextRun,
+    enabled: !disabled,
+    wake: def.wake,
+    windows: def.idle?.windows ?? (def.window ? [def.window] : []),
+    modes: [def.idle && "闲时", def.intake && "采集", def.reconcile && "对账", def.wake && "唤醒 Router"].filter((mode): mode is string => Boolean(mode)),
   }))
-  const scheduleColumns: DataColumn<ScheduleRow>[] = [
-    { key: "id", label: "id", sortable: true },
-    { key: "time", label: "时间" },
-    { key: "last", label: "上次" },
-    { key: "next", label: "下次" },
-    { key: "disabled", label: "状态", sortable: true, render: (_, row) => (
-      <Badge size="sm">{row.disabled ? "已停用" : "启用中"}</Badge>
-    ) },
-    { key: "actions", label: "操作", width: 190, render: (_, row) => (
-      <span className="flex justify-end gap-1.5">
-        <Button size="sm" variant="ghost" disabled={row.disabled || act.isPending}
-          onClick={() => act.mutate(() => post(`/api/schedules/${row.key}/run`))}>
-          <RefreshCw size={13} />立即运行
-        </Button>
-        <Button size="sm" variant="secondary" disabled={act.isPending}
-          onClick={() => act.mutate(() => post(`/api/schedules/${row.key}/toggle`, { disabled: !row.disabled }))}>
-          {row.disabled ? "启用" : "停用"}
-        </Button>
-      </span>
-    ) },
-  ]
 
   const connectorRows: ConnectorRow[] = snap.connectors.map((c) => ({ id: c.id, run: c.run, health: c.health }))
   const connectorColumns: DataColumn<ConnectorRow>[] = [
     { key: "id", label: "id", sortable: true },
     { key: "run", label: "命令" },
-    { key: "health", label: "健康", render: (_, row) => {
+    { key: "health", label: "健康", sortable: false, render: (_, row) => {
       const health = row.health
       if (health?.skipped) return <span className="text-xs text-[color:var(--text-muted)]">{health.skipped}</span>
       if (health?.fails) return <span className="text-xs text-[color:var(--danger)]">失败 {health.fails}：{health.lastError}</span>
       if (health?.lastOk) return <span className="text-xs text-[color:var(--success)]">● {fmt(health.lastOk)}</span>
       return <span className="text-xs text-[color:var(--text-muted)]">未运行</span>
     } },
-    { key: "actions", label: "操作", width: 130, render: (_, row) => (
+    { key: "actions", label: "操作", sortable: false, width: 116, render: (_, row) => (
       <span className="flex justify-end">
         <Button size="sm" variant="ghost" disabled={act.isPending}
-          onClick={() => act.mutate(() => post(`/api/connectors/${row.id}/run`))}>
+          onClick={() => act.mutate(() => post(`/api/connectors/${encodeURIComponent(row.id)}/run`))}>
           <RefreshCw size={13} />立即采集
         </Button>
       </span>
@@ -102,60 +116,81 @@ function SettingsPage() {
   ]
 
   return (
-    <div className="mx-auto grid max-w-3xl gap-5 p-5 sm:p-6">
-      {act.isError && <Alert tone="danger" title="操作失败">{act.error.message}</Alert>}
+    <main className={styles.page}>
+      <LayoutGroup>
+        <div className={styles.layout}>
+          <nav className={styles.sidebar} aria-label="设置分区">
+            <ul className={styles.navList}>
+              {sections.map(({ id, label, Icon }) => <li key={id}>
+                <Link to="/settings" search={{ section: id === "appearance" ? undefined : id }}
+                  activeOptions={{ exact: true, includeSearch: true }} className={styles.navItem}
+                  aria-current={active.id === id ? "page" : undefined}>
+                  {active.id === id && <motion.span className={styles.highlight} layoutId="settings-section"
+                    transition={reduce ? { duration: 0 } : motionTokens.spring.smooth} aria-hidden="true" />}
+                  <Icon size={16} strokeWidth={1.75} aria-hidden="true" />
+                  <span className={styles.navLabel}>{label}</span>
+                </Link>
+              </li>)}
+            </ul>
+          </nav>
 
-      <Card title="日程" description="改 cron 与唤醒语在 Obsidian 里编辑 90-Meta/schedules.yaml。">
-        <SortableDataTable rows={scheduleRows} columns={scheduleColumns} rowKey="key"
-          caption="日程" emptyMessage="没有日程（或解析失败）。" itemName={{ one: "条日程", other: "条日程" }} />
-      </Card>
+          <motion.section key={active.id} className={styles.pane} aria-labelledby="settings-section-heading"
+            initial={reduce ? false : { opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: reduce ? 0 : motionTokens.duration.fast }}>
+            <header className={styles.paneHead}>
+              <h1 id="settings-section-heading">{active.label}</h1>
+              {active.description && <p>{active.description}</p>}
+            </header>
 
-      <Card title="采集来源" description="加来源在 Obsidian 里编辑 90-Meta/connectors.yaml。">
-        <SortableDataTable rows={connectorRows} columns={connectorColumns} rowKey="id"
-          caption="采集来源" emptyMessage="没有来源（或解析失败）。" itemName={{ one: "个来源", other: "个来源" }} />
-      </Card>
+            {active.id === "appearance" && <div className={styles.fields}>
+              <Select label="外观模式" value={mode} options={[...appearanceModes]} onValueChange={setAppearanceMode} />
+              <Select label="强调色" value={accent} options={[...accentOptions]} onValueChange={setAccent} />
+            </div>}
 
-      <Card title="通知" description="通知只发到打开着的页面；页面没开时，问题都留在「今日」页。">
-        <div className="flex flex-wrap items-center gap-3">
-          {notifyState === "granted" ? (
-            <span className="text-xs text-[color:var(--success)]">● 浏览器通知已开启</span>
-          ) : notifyState === "denied" ? (
-            <span className="text-xs text-[color:var(--danger)]">通知被拒绝，请在浏览器设置里恢复</span>
-          ) : (
-            <>
-              <span className="text-xs text-[color:var(--text-muted)]">浏览器通知还没开启</span>
-              <Button size="sm" variant="secondary" onClick={() => void Notification.requestPermission().then(setNotifyState)}>
+            {active.id === "schedules" && <>
+              {(scheduleAction.isError || snap.system.scheduleError) && <div className={styles.feedback}>
+                {scheduleAction.isError && <Alert tone="danger" title="日程操作失败">{scheduleAction.error.message}</Alert>}
+                {snap.system.scheduleError && <Alert tone="danger" title="无法读取日程">{snap.system.scheduleError}</Alert>}
+              </div>}
+              <AgentRoutines routines={routines} pending={scheduleAction.isPending ? scheduleAction.variables : undefined}
+                onRun={(id) => scheduleAction.mutate({ kind: "run", id })}
+                onToggle={(id, enabled) => scheduleAction.mutate({ kind: "toggle", id, enabled })} />
+            </>}
+
+            {active.id === "connectors" && <>
+              {(act.isError || snap.system.connectorError) && <div className={styles.feedback}>
+                {act.isError && <Alert tone="danger" title="采集操作失败">{act.error.message}</Alert>}
+                {snap.system.connectorError && <Alert tone="danger" title="无法读取采集来源">{snap.system.connectorError}</Alert>}
+              </div>}
+              <SortableDataTable rows={connectorRows} columns={connectorColumns} rowKey="id"
+                caption="采集来源" emptyMessage="暂无采集来源。" />
+            </>}
+
+            {active.id === "notifications" && <div className={styles.settingRow}>
+              <div>
+                <h2>浏览器通知</h2>
+                <p>{notificationLabels[notifyState]}</p>
+              </div>
+              {notifyState === "default" && <Button size="sm" variant="secondary"
+                onClick={() => void Notification.requestPermission().then(setNotifyState).catch(() => {
+                  toast.add({ title: "无法开启浏览器通知", type: "error" })
+                })}>
                 开启通知
-              </Button>
-            </>
-          )}
-        </div>
-      </Card>
+              </Button>}
+            </div>}
 
-      <Card title="系统">
-        <dl className="grid grid-cols-[6rem_1fr] items-baseline gap-x-4 gap-y-2 text-[13px]">
-          <dt className="text-[color:var(--text-muted)]">知识库</dt>
-          <dd className="m-0 min-w-0 truncate">{snap.vault}</dd>
-          <dt className="text-[color:var(--text-muted)]">模型</dt>
-          <dd className="m-0">{snap.system.model ?? "—"}</dd>
-          <dt className="text-[color:var(--text-muted)]">pi / Bun</dt>
-          <dd className="m-0">{snap.system.pi} / Bun {snap.system.bun}</dd>
-          <dt className="text-[color:var(--text-muted)]">Worker 槽</dt>
-          <dd className="m-0">
-            {snap.assignments.filter((a) => a.status === "running").length} / {snap.system.maxWorkers}
-          </dd>
-          <dt className="text-[color:var(--text-muted)]">角色</dt>
-          <dd className="m-0">
-            {snap.system.roles.map((r) => r.name + (r.description ? `（${r.description}）` : "")).join("、") || "—"}
-          </dd>
-          {snap.system.scheduleError && (
-            <><dt className="text-[color:var(--text-muted)]">日程</dt><dd className="m-0 text-[color:var(--danger)]">{snap.system.scheduleError}</dd></>
-          )}
-          {snap.system.connectorError && (
-            <><dt className="text-[color:var(--text-muted)]">来源</dt><dd className="m-0 text-[color:var(--danger)]">{snap.system.connectorError}</dd></>
-          )}
-        </dl>
-      </Card>
-    </div>
+            {active.id === "system" && <dl className={styles.system}>
+              <div><dt>知识库</dt><dd>{snap.vault ?? "—"}</dd></div>
+              <div><dt>模型</dt><dd>{snap.system.model ?? "—"}</dd></div>
+              <div><dt>pi / Bun</dt><dd>{snap.system.pi} / Bun {snap.system.bun}</dd></div>
+              <div><dt>Worker 槽</dt><dd>{snap.assignments.filter((a) => a.status === "running").length} / {snap.system.maxWorkers}</dd></div>
+              <div><dt>角色</dt><dd>{snap.system.roles.map((r) => r.name + (r.description ? "（" + r.description + "）" : "")).join("、") || "—"}</dd></div>
+              {snap.system.scheduleError && <div><dt>日程</dt><dd className={styles.danger}>{snap.system.scheduleError}</dd></div>}
+              {snap.system.connectorError && <div><dt>采集来源</dt><dd className={styles.danger}>{snap.system.connectorError}</dd></div>}
+            </dl>}
+          </motion.section>
+        </div>
+      </LayoutGroup>
+    </main>
   )
 }

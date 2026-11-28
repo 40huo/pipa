@@ -1,151 +1,148 @@
-import { useState } from "react"
+import { useEffect, useId, useState } from "react"
 import { createFileRoute, Link } from "@tanstack/react-router"
-import { Plus } from "lucide-react"
-import type { Assignment, TaskView as TaskT } from "@server/web/contract.ts"
+import { ChevronDown, ChevronRight, Plus } from "lucide-react"
+import type { Assignment, Decision, StateSnapshot, TaskView } from "@server/web/contract.ts"
 import { STATUS_LABEL } from "@server/web/contract.ts"
-import { Badge } from "@/components/arc/badge/badge"
+import { Badge, type BadgeTone } from "@/components/arc/badge/badge"
 import { Button } from "@/components/arc/button/button"
-import { Dialog, DialogContent } from "@/components/arc/dialog/dialog"
+import { Dialog, DialogContent, DialogTrigger } from "@/components/arc/dialog/dialog"
 import { EmptyState } from "@/components/arc/empty-state/empty-state"
 import { useSnapshot } from "@/lib/queries.ts"
-import { DecisionCard } from "@/components/DecisionCard.tsx"
+import { DECISION_KIND_LABEL, DecisionCard } from "@/components/DecisionCard.tsx"
 import { NewTaskForm } from "@/components/NewTaskForm.tsx"
+import styles from "./today.module.css"
 
 export const Route = createFileRoute("/")({ component: TodayPage })
 
-function elapsed(since?: string): string {
-  if (!since) return ""
-  const ms = Date.now() - new Date(since).getTime()
-  if (ms < 0) return ""
-  const s = Math.floor(ms / 1000)
-  if (s < 60) return `${s}s`
-  const m = Math.floor(s / 60)
-  if (m < 60) return `${m}m${String(s % 60).padStart(2, "0")}s`
-  return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}m`
+const dateLabel = new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", weekday: "long", timeZone: "UTC" })
+const taskTones: Record<string, BadgeTone> = {
+  running: "info", review: "warning", waiting: "warning", done: "success", blocked: "danger", failed: "danger",
 }
 
-function Section({ title, count, hint, action, children }: {
-  title: string
-  count?: number
-  hint?: string
-  action?: React.ReactNode
-  children: React.ReactNode
-}) {
-  return (
-    <section className="grid gap-3">
-      <div className="flex items-baseline gap-2">
-        <h2 className="m-0 text-base font-medium">{title}</h2>
-        {count !== undefined && count > 0 && (
-          <span className="text-sm tabular-nums text-[color:var(--text-muted)]">{count}</span>
-        )}
-        {hint && <span className="text-xs text-[color:var(--text-muted)]">{hint}</span>}
-        {action && <div className="ml-auto">{action}</div>}
-      </div>
-      {children}
-    </section>
-  )
+function elapsed(snapshotAt: string, since: string, age: number): string {
+  // 两个服务端时间都是 vault 时区的墙钟，用同一基准相减，避免受浏览器时区影响。
+  const ms = Date.parse(snapshotAt + "Z") - Date.parse(since + "Z") + age
+  if (!Number.isFinite(ms) || ms < 0) return ""
+  const minutes = Math.floor(ms / 60_000)
+  if (minutes < 1) return "运行不到 1 分钟"
+  if (minutes < 60) return "已运行 " + minutes + " 分钟"
+  const hours = Math.floor(minutes / 60)
+  const remainder = minutes % 60
+  return "已运行 " + hours + " 小时" + (remainder ? " " + remainder + " 分钟" : "")
 }
 
-/** 今日任务卡：状态、角色与依赖一眼可读，整卡进入详情。 */
-function TaskCard({ t }: { t: TaskT }) {
-  const meta = [t.role, t.source].filter(Boolean) as string[]
+function TaskRow({ task, run, runtime }: { task: TaskView; run?: Assignment; runtime?: string }) {
+  const meta = [run?.role ?? task.role, task.source, runtime].filter(Boolean).join(" · ")
   return (
-    <Link to="/tasks/$id" params={{ id: t.id }} className="block no-underline">
-      <div className="grid gap-1.5 rounded-[var(--radius-control)] border border-[color:var(--border)] bg-[color:var(--surface)] p-3 transition-colors hover:border-[color:var(--border-strong)]">
-        <div className="flex items-center gap-2">
-          <span className="text-xs tabular-nums text-[color:var(--text-muted)]">{t.id.slice(-2)}</span>
-          <Badge size="sm" className="ml-auto">{STATUS_LABEL[t.status] ?? t.status}</Badge>
+    <li>
+      <Link to="/tasks/$id" params={{ id: task.id }} className={styles.taskRow}>
+        <div className={styles.taskCopy}>
+          <span className={styles.taskTitle}>{task.title}</span>
+          {meta && <p className={styles.taskMeta}>{meta}</p>}
+          {!!task.blockedBy?.length && <p className={styles.dependency}>等待 {task.blockedBy.join("、")}</p>}
         </div>
-        <p className="m-0 line-clamp-2 text-[13px] font-medium leading-snug">{t.title}</p>
-        {(meta.length > 0 || (t.blockedBy?.length ?? 0) > 0) && (
-          <p className="m-0 flex items-center gap-1.5 border-t border-[color:var(--border-subtle)] pt-1.5 text-xs text-[color:var(--text-muted)]">
-            <span className="min-w-0 truncate">{meta.join(" · ")}</span>
-            {(t.blockedBy?.length ?? 0) > 0 && (
-              <span className="ml-auto shrink-0 text-[color:var(--danger)]">等 {t.blockedBy!.join("、")}</span>
-            )}
-          </p>
-        )}
-      </div>
-    </Link>
+        <Badge size="sm" tone={taskTones[task.status] ?? "neutral"}>{STATUS_LABEL[task.status] ?? task.status}</Badge>
+        <ChevronRight size={14} className={styles.taskArrow} aria-hidden="true" />
+      </Link>
+    </li>
   )
 }
 
-function RunningRow({ run, titleOf }: { run: Assignment; titleOf: (id: string) => string }) {
+function DecisionRow({ decision, snap, open, onOpen }: {
+  decision: Decision; snap: StateSnapshot; open: boolean; onOpen: () => void
+}) {
+  const id = useId()
   return (
-    <Link to="/tasks/$id" params={{ id: run.taskId }} className="block no-underline">
-      <div className="flex items-center gap-2 rounded-[var(--radius-control)] border border-[color:var(--border)] bg-[color:var(--surface)] px-3 py-2 text-[13px] transition-colors hover:border-[color:var(--border-strong)]">
-        <span className="text-[color:var(--success)]">●</span>
-        <span className="min-w-0 truncate font-medium">{titleOf(run.taskId)}</span>
-        <span className="ml-auto shrink-0 text-xs tabular-nums text-[color:var(--text-muted)]">
-          {run.role} · {elapsed(run.createdAt)}
-        </span>
+    <div className={styles.decisionRow}>
+      <h3 className={styles.decisionHeading}>
+        <button type="button" className={styles.decisionTrigger} aria-expanded={open} aria-controls={id} onClick={onOpen}>
+          <span className={styles.decisionCopy}>
+            <span className={styles.decisionKind}>{DECISION_KIND_LABEL[decision.kind]}</span>
+            <span className={styles.question}>{decision.question}</span>
+          </span>
+          <time dateTime={decision.createdAt}>{decision.createdAt.slice(11, 16)}</time>
+          <ChevronDown size={16} aria-hidden="true" />
+        </button>
+      </h3>
+      <div id={id} className={styles.decisionContent} hidden={!open}>
+        <DecisionCard d={decision} snap={snap} inline />
       </div>
-    </Link>
+    </div>
   )
 }
 
 function TodayPage() {
-  const { data: snap } = useSnapshot()
+  const { data: snap, dataUpdatedAt } = useSnapshot()
   const [newOpen, setNewOpen] = useState(false)
-  if (!snap) return null
+  const [selected, setSelected] = useState<string | null>()
+  const [now, setNow] = useState(Date.now)
+  const running = new Map(snap?.assignments.filter((a) => a.status === "running").map((run) => [run.taskId, run]))
+  const hasRunning = running.size > 0
+  useEffect(() => {
+    if (!hasRunning) return
+    const timer = window.setInterval(() => setNow(Date.now()), 15_000)
+    return () => window.clearInterval(timer)
+  }, [hasRunning])
 
+  if (!snap) return null
   const pending = snap.decisions.filter((d) => d.status === "pending")
-  const today = snap.tasks.filter(
-    (t) => t.planned === snap.today || ["running", "waiting", "review"].includes(t.status),
+  const hasPending = pending.length > 0
+  const current = selected === null ? undefined : pending.find((d) => d.id === selected) ?? pending[0]
+  const selection = hasPending && selected === null ? null : current?.id
+  // 新的待决项到达时，保留用户正在处理的事项或手动收起的状态。
+  if (selection !== selected) setSelected(selection)
+  const today = snap.tasks.filter((t) =>
+    t.planned === snap.today || ["running", "waiting", "review"].includes(t.status) || running.has(t.id),
   )
-  const running = snap.assignments.filter((a) => a.status === "running")
-  const titleOf = (id: string) => snap.tasks.find((t) => t.id === id)?.title ?? id
+  const age = Math.max(0, now - dataUpdatedAt)
 
   return (
-    <div className="mx-auto grid max-w-4xl gap-6 px-4 pb-8 pt-5 sm:px-5">
-      {pending.length > 0 && (
-        <Section title="等你决定" count={pending.length} hint="决定后自动派给 Worker">
-          <div className="grid gap-3">
-            {pending.map((d) => (
-              <DecisionCard key={d.id} d={d} snap={snap} />
-            ))}
-          </div>
-        </Section>
-      )}
+    <main className={styles.page}>
+      <header className={styles.intro}>
+        <div>
+          <h1>今日</h1>
+          <time dateTime={snap.today}>{dateLabel.format(new Date(snap.today + "T00:00:00Z"))}</time>
+        </div>
+        <Dialog open={newOpen} onOpenChange={setNewOpen}>
+          <DialogTrigger asChild>
+            <Button variant={hasPending ? "secondary" : "primary"}><Plus size={16} aria-hidden="true" />新建任务</Button>
+          </DialogTrigger>
+          <DialogContent title="新建任务" description="填写要做的事，可选择立即派给 Worker。">
+            <NewTaskForm onSuccess={() => setNewOpen(false)} />
+          </DialogContent>
+        </Dialog>
+      </header>
 
-      <Section
-        title="今天"
-        count={today.length}
-        action={
-          <Button size="sm" variant="secondary" onClick={() => setNewOpen(true)}>
-            <Plus size={14} />新建任务
-          </Button>
-        }
-      >
-        {today.length === 0 ? (
-          <EmptyState
-            title="今天还没有安排"
-            description="晨报之后，模型会提出今天做哪几项。"
-          />
-        ) : (
-          <div className="grid gap-2.5 [grid-template-columns:repeat(auto-fill,minmax(228px,1fr))]">
-            {today.map((t) => (
-              <TaskCard key={t.id} t={t} />
-            ))}
-          </div>
+      <div className={styles.columns} data-decisions={hasPending ? "" : undefined}>
+        {hasPending && (
+          <section className={styles.section} aria-labelledby="today-decisions">
+            <h2 id="today-decisions">等你决定 <span>{pending.length}</span></h2>
+            <div className={styles.panel}>
+              {pending.map((decision) => (
+                <DecisionRow key={decision.id} decision={decision} snap={snap} open={current?.id === decision.id}
+                  onOpen={() => setSelected(current?.id === decision.id ? null : decision.id)} />
+              ))}
+            </div>
+          </section>
         )}
-      </Section>
 
-      {running.length > 0 && (
-        <Section title="正在跑" count={running.length}>
-          <div className="grid gap-2">
-            {running.map((a) => (
-              <RunningRow key={a.id} run={a} titleOf={titleOf} />
-            ))}
-          </div>
-        </Section>
-      )}
-
-      <Dialog open={newOpen} onOpenChange={setNewOpen}>
-        <DialogContent title="新建任务" description="填写要做的事，可选择立即派给 Worker。">
-          <NewTaskForm onSuccess={() => setNewOpen(false)} />
-        </DialogContent>
-      </Dialog>
-    </div>
+        <section className={styles.section} aria-labelledby="today-tasks">
+          <h2 id="today-tasks">今日任务 <span>{today.length}</span></h2>
+          {today.length === 0 ? (
+            <div className={styles.panel}>
+              <EmptyState title="今天还没有安排" description="晨报之后，模型会提出今天做哪几项。" />
+            </div>
+          ) : (
+            <ul className={styles.panel}>
+              {today.map((task) => {
+                const run = running.get(task.id)
+                return <TaskRow key={task.id} task={task} run={run}
+                  runtime={run && elapsed(snap.now, run.startedAt ?? run.createdAt, age)} />
+              })}
+            </ul>
+          )}
+        </section>
+      </div>
+    </main>
   )
 }

@@ -1,11 +1,14 @@
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
+import type { ReactNode } from "react"
 import { Link } from "@tanstack/react-router"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { Download } from "lucide-react"
-import type { TranscriptItem } from "@server/web/contract.ts"
+import type { Assignment, TranscriptItem } from "@server/web/contract.ts"
 import { STATUS_LABEL } from "@server/web/contract.ts"
 import { TranscriptToolGroup, transcriptTool } from "@/components/TranscriptToolGroup.tsx"
 import { Markdown } from "@/components/arc/blocks/ai-chat/chat-markdown"
+import { AgentRun } from "@/components/arc/blocks/agent-run/agent-run"
+import { KanbanStatusPicker, type KanbanColumn } from "@/components/arc/blocks/kanban-board/kanban-board"
 import { Alert } from "@/components/arc/alert/alert"
 import { Button } from "@/components/arc/button/button"
 import { Checkbox } from "@/components/arc/checkbox/checkbox"
@@ -39,7 +42,34 @@ function WorkerTranscript({ items }: { items: TranscriptItem[] }) {
   )
 }
 
-import { KanbanStatusPicker, type KanbanColumn } from "@/components/arc/blocks/kanban-board/kanban-board"
+function WorkerRunCard({ run, now, updatedAt, activity, artifacts, controls }: {
+  run: Assignment; now?: string; updatedAt: number; activity: ReactNode; artifacts: ReactNode; controls: ReactNode
+}) {
+  const [observedAt, setObservedAt] = useState(Date.now)
+  useEffect(() => {
+    if (run.status !== "running") return
+    const timer = window.setInterval(() => setObservedAt(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [run.status])
+
+  const end = run.status === "running" ? now : run.endedAt
+  // 派工和快照都用内核墙钟，浏览器只增加快照之后经过的时间。
+  const age = run.status === "running" ? Math.max(0, observedAt - updatedAt) : 0
+  const elapsed = end && run.startedAt ? Date.parse(end + "Z") - Date.parse(run.startedAt + "Z") + age : NaN
+  const hasResult = run.reason || run.lastText || run.usage || artifacts
+  return <AgentRun role={run.role} status={run.status} elapsedMs={Number.isFinite(elapsed) ? Math.max(0, elapsed) : undefined}
+    activity={activity} controls={controls} result={hasResult && <>
+      {run.reason && <p className="m-0 whitespace-pre-wrap text-[color:var(--text-secondary)]">{run.reason}</p>}
+      {run.lastText && <details>
+        <summary className="cursor-pointer font-medium">Worker 汇报</summary>
+        <Markdown source={run.lastText} />
+      </details>}
+      {run.usage && <p className="m-0 text-xs text-[color:var(--text-muted)]">
+        输入 {run.usage.input.toLocaleString()} · 输出 {run.usage.output.toLocaleString()} tokens
+      </p>}
+      {artifacts}
+    </>} />
+}
 
 export function TaskDetails({ id, columns, onStatusChange, statusBusy }: {
   id: string
@@ -47,7 +77,7 @@ export function TaskDetails({ id, columns, onStatusChange, statusBusy }: {
   onStatusChange: (from: string, to: string) => void
   statusBusy: boolean
 }) {
-  const { data: snap } = useSnapshot()
+  const { data: snap, dataUpdatedAt } = useSnapshot()
   const { data: detail, isError, error, refetch } = useTaskDetail(id)
   const { data: transcript, isError: transcriptError, refetch: retryTranscript } = useTranscript(id, detail?.running ?? false)
   const qc = useQueryClient()
@@ -87,9 +117,45 @@ export function TaskDetails({ id, columns, onStatusChange, statusBusy }: {
     detail: run.usage ? "输入 " + run.usage.input.toLocaleString() + " · 输出 " + run.usage.output.toLocaleString() : undefined,
   }))
   const busy = act.isPending || statusBusy
+  const run = detail.assignments.find((entry) => entry.status === "running") ?? detail.assignments[0]
+  const activity = transcriptError ? (
+    <Button size="sm" variant="ghost" onClick={() => void retryTranscript()}>重新加载会话</Button>
+  ) : transcript ? <WorkerTranscript items={transcript.items} /> : <p role="status" className="m-0">正在读取会话…</p>
+  const artifacts = detail.artifacts.length ? <div className="grid gap-2">
+    <h4 className="m-0 font-medium">任务产物 <span className="text-[color:var(--text-muted)]">{detail.artifacts.length}</span></h4>
+    {detail.artifacts.map((file) => (
+      <Button key={file} variant="ghost" size="sm" disabled={download.isPending} onClick={() => download.mutate(file)}>
+        <Download size={14} aria-hidden="true" /><span className="min-w-0 truncate" title={file}>{file}</span>
+      </Button>
+    ))}
+    {download.isError && <Alert tone="danger" title="下载失败">{download.error.message}</Alert>}
+  </div> : null
+
+  const workerControls = detail.running && <form className="grid gap-3" onSubmit={(event) => {
+    event.preventDefault()
+    if (!message.trim() || busy) return
+    act.mutate(async () => { await post(endpoint + "/message", { text: message.trim() }); setMessage("") })
+  }}>
+    <Input label="给 Worker 插句话" value={message} onChange={(event) => setMessage(event.target.value)} />
+    <div className="flex flex-wrap gap-2">
+      <Button type="submit" size="sm" loading={act.isPending} disabled={!message.trim() || busy}>发送补充</Button>
+      <Dialog open={stopOpen} onOpenChange={setStopOpen}>
+        <DialogTrigger asChild><Button type="button" size="sm" variant="danger" disabled={busy}>停止 Worker</Button></DialogTrigger>
+        <DialogContent title="停止这个 Worker？" description="任务会标记为失败，Router 会收到通知。">
+          <Button size="sm" variant="danger" loading={act.isPending} onClick={() => act.mutate(async () => {
+            await post(endpoint + "/abort")
+            setStopOpen(false)
+          })}>确认停止</Button>
+          {act.isError && <Alert tone="danger" title="停止失败">{act.error.message}</Alert>}
+        </DialogContent>
+      </Dialog>
+    </div>
+  </form>
 
   return (
     <>
+      {run && <WorkerRunCard key={run.id} run={run} now={snap?.now} updatedAt={dataUpdatedAt}
+        activity={activity} artifacts={artifacts} controls={workerControls} />}
       <dl className={styles.props}>
         <div><dt>状态</dt><dd>{detail.running ? STATUS_LABEL[status] ?? status :
           <KanbanStatusPicker columns={columns} value={status} disabled={busy}
@@ -104,28 +170,7 @@ export function TaskDetails({ id, columns, onStatusChange, statusBusy }: {
       </dl>
 
       {act.isError && <Alert tone="danger" title="任务操作失败">{act.error.message}</Alert>}
-      {detail.running && <section className={styles.peekSection}>
-        <form className="grid gap-3" onSubmit={(event) => {
-          event.preventDefault()
-          if (!message.trim() || busy) return
-          act.mutate(async () => { await post(endpoint + "/message", { text: message.trim() }); setMessage("") })
-        }}>
-          <Input label="给 Worker 插句话" value={message} onChange={(event) => setMessage(event.target.value)} />
-          <div className="flex flex-wrap gap-2">
-            <Button type="submit" size="sm" loading={act.isPending} disabled={!message.trim() || busy}>发送补充</Button>
-            <Dialog open={stopOpen} onOpenChange={setStopOpen}>
-              <DialogTrigger asChild><Button type="button" size="sm" variant="danger" disabled={busy}>停止 Worker</Button></DialogTrigger>
-              <DialogContent title="停止这个 Worker？" description="任务会标记为失败，Router 会收到通知。">
-                <Button size="sm" variant="danger" loading={act.isPending} onClick={() => act.mutate(async () => {
-                  await post(endpoint + "/abort")
-                  setStopOpen(false)
-                })}>确认停止</Button>
-                {act.isError && <Alert tone="danger" title="停止失败">{act.error.message}</Alert>}
-              </DialogContent>
-            </Dialog>
-          </div>
-        </form>
-      </section>}
+      {!run && workerControls && <section className={styles.peekSection}>{workerControls}</section>}
 
       {!detail.running && canDispatch && <section className={styles.peekSection}>
         <div className={styles.sectionHead}><h3>派工</h3></div>
@@ -146,22 +191,11 @@ export function TaskDetails({ id, columns, onStatusChange, statusBusy }: {
         <div className={styles.sectionHead}><h3>笔记</h3></div>
         <Markdown source={detail.body} />
       </section>
-      {!!detail.artifacts.length && <section className={styles.peekSection}>
-        <div className={styles.sectionHead}><h3>产物</h3></div>
-        <div className="grid gap-2">
-          {detail.artifacts.map((file) => (
-            <Button key={file} variant="ghost" size="sm" disabled={download.isPending} onClick={() => download.mutate(file)}>
-              <Download size={14} /><span className="min-w-0 truncate" title={file}>{file}</span>
-            </Button>
-          ))}
-          {download.isError && <Alert tone="danger" title="下载失败">{download.error.message}</Alert>}
-        </div>
-      </section>}
-      <section className={styles.peekSection}>
+      {!run && <section className={styles.peekSection}>
         <div className={styles.sectionHead}><h3>Worker 会话</h3></div>
-        {transcriptError ? <Button size="sm" variant="ghost" onClick={() => void retryTranscript()}>重新加载会话</Button>
-          : <WorkerTranscript items={transcript?.items ?? []} />}
-      </section>
+        {activity}
+        {artifacts}
+      </section>}
       {!!history.length && <section className={styles.peekSection}>
         <div className={styles.sectionHead}><h3>派工记录</h3></div>
         <Timeline events={history} now={Date.now()} label="派工记录" locale="zh-CN" timeZone={Intl.DateTimeFormat().resolvedOptions().timeZone} />

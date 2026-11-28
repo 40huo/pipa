@@ -6,6 +6,7 @@ import { Alert } from "@/components/arc/alert/alert"
 import { Button } from "@/components/arc/button/button"
 import { AppToaster } from "@/components/AppToaster.tsx"
 import { initToken } from "@/lib/api.ts"
+import { appearanceScript, watchSystemTheme } from "@/lib/appearance.ts"
 import { useSnapshot } from "@/lib/queries.ts"
 import { startEvents } from "@/lib/live.ts"
 import { queryClient } from "@/router.tsx"
@@ -35,15 +36,12 @@ export const Route = createRootRoute({
   component: RootApp,
 })
 
-/** 首帧脚本：按已存的偏好切暗色，避免闪色。Arc 用 data-theme，旧页面的 .dark 一并同步。 */
-const themeScript = `try{var t=localStorage.getItem("pipa-theme");var d=t?t==="dark":matchMedia("(prefers-color-scheme: dark)").matches;document.documentElement.dataset.theme=d?"dark":"light";if(d)document.documentElement.classList.add("dark")}catch(e){}`
-
 function RootDocument({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="zh-CN">
+    <html lang="zh-CN" suppressHydrationWarning>
       <head>
         <HeadContent />
-        <script dangerouslySetInnerHTML={{ __html: themeScript }} />
+        <script dangerouslySetInnerHTML={{ __html: appearanceScript }} />
       </head>
       <body>
         {children}
@@ -54,6 +52,7 @@ function RootDocument({ children }: { children: React.ReactNode }) {
 }
 
 function RootApp() {
+  useEffect(watchSystemTheme, [])
   return (
     <QueryClientProvider client={queryClient}>
       <RootInner />

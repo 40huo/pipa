@@ -1,0 +1,15 @@
+.compactChoices {
+  max-height: 15rem;
+  overflow-y: auto;
+  border-block: 1px solid var(--border-subtle);
+}
+
+.choice + .choice {
+  border-top: 1px solid var(--border-subtle);
+}
+
+button.confirm {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-foreground);
+}

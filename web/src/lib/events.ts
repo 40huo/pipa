@@ -60,6 +60,7 @@ export interface BridgeDeps {
 export interface WireEvent {
   type: string
   data?: unknown
+  t?: string
 }
 
 const asData = <T>(event: WireEvent): T => event.data as T
@@ -87,6 +88,7 @@ export function createEventBridge(deps: BridgeDeps) {
 
   let opened = false
   let generation = 0
+  let notificationSequence = 0
   const setRouterIdle = () => deps.routerStream.set({ ...deps.routerStream.get(), busy: false })
   const resetLive = () => {
     deps.liveText.reset()
@@ -120,7 +122,7 @@ export function createEventBridge(deps: BridgeDeps) {
       const n = asData<NotifItem>(event)
       const cur = deps.notifs.get()
       deps.notifs.set({
-        list: [{ ...n, id: `${Date.now()}-${cur.list.length}`, at: new Date().toLocaleTimeString() }, ...cur.list].slice(0, NOTIF_KEEP),
+        list: [{ ...n, id: String(++notificationSequence), at: event.t?.slice(11, 16) ?? new Date().toLocaleTimeString() }, ...cur.list].slice(0, NOTIF_KEEP),
         unread: cur.unread + 1,
       })
       // info 只进列表不弹窗：要不要弹是事件策略，浏览器权限与窗口是 DOM 细节（留在 live.ts）。
@@ -175,6 +177,8 @@ export function createEventBridge(deps: BridgeDeps) {
     if (event.type === "worker_delta" || event.type === "worker_tool" || event.type === "worker_thinking") return
     if (event.type === "task") {
       pendingTasks.add(asData<{ id: string }>(event).id)
+    } else if (event.type === "assignment") {
+      pendingTasks.add(asData<{ taskId: string }>(event).taskId)
     }
     invalidateState()
   }

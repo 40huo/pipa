@@ -939,14 +939,16 @@ function HeaderBar({ header, panelToggle }: { header: ScreenShellHeader; panelTo
   return <header className={styles.header}>
     <div className={styles.headerRow}>
       <ScreenShellMenuButton />
-      <nav className={styles.crumbs} aria-label="Breadcrumb">
-        {header.breadcrumbs?.map(crumb => <span key={crumb.id} className={styles.crumb}>
-          {crumb.onSelect ? <button type="button" className={styles.crumbButton} onClick={crumb.onSelect}>{crumb.label}</button> : <span className={styles.crumbText}>{crumb.label}</span>}
-          <ChevronRight size={13} strokeWidth={1.75} className={styles.crumbSep} aria-hidden="true" />
-        </span>)}
-        <span className={styles.title} aria-current="page">{header.title}</span>
-        {header.meta && <span className={styles.meta}>{header.meta}</span>}
-      </nav>
+      {(header.title != null || !!header.breadcrumbs?.length || header.meta != null) && (
+        <nav className={styles.crumbs} aria-label="Breadcrumb">
+          {header.breadcrumbs?.map(crumb => <span key={crumb.id} className={styles.crumb}>
+            {crumb.onSelect ? <button type="button" className={styles.crumbButton} onClick={crumb.onSelect}>{crumb.label}</button> : <span className={styles.crumbText}>{crumb.label}</span>}
+            <ChevronRight size={13} strokeWidth={1.75} className={styles.crumbSep} aria-hidden="true" />
+          </span>)}
+          {header.title != null && <span className={styles.title} aria-current="page">{header.title}</span>}
+          {header.meta && <span className={styles.meta}>{header.meta}</span>}
+        </nav>
+      )}
       {(header.actions || panelToggle) && <div className={styles.headerActions}>
         {header.actions}
         {panelToggle && <button type="button" className={styles.iconButton} aria-label={panelToggle.open ? `Hide ${panelToggle.label.toLowerCase()}` : `Show ${panelToggle.label.toLowerCase()}`} aria-pressed={panelToggle.open} onClick={panelToggle.onToggle}><PanelRight size={16} strokeWidth={1.75} aria-hidden="true" /></button>}
