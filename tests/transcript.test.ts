@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { toTranscript } from "../src/kernel.ts";
+import { Clock } from "../src/clock.ts";
 
 describe("转录转换", () => {
   test("assistant 的 thinking 块被保留，被脱敏的不外传", () => {
@@ -25,6 +26,22 @@ describe("转录转换", () => {
         calls: [{ id: "c1", name: "read", args: '{"path":"a.md"}' }],
       },
       { role: "toolResult", toolCallId: "c1", toolName: "read", text: "文件内容", isError: false },
+    ]);
+  });
+
+  test("只转出可核对的本地消息时间、耗时、状态和 token 用量", () => {
+    const timestamp = Date.UTC(2026, 10, 28, 3, 18, 59);
+    const items = toTranscript([
+      { role: "user", content: "开始", timestamp },
+      { role: "assistant", content: "已完成", timestamp, durationMs: 1500, stopReason: "stop",
+        usage: { input: 100, output: 15, cacheRead: 80, cacheWrite: 0, cost: { total: 0.02 } } },
+      { role: "user", content: "旧消息", timestamp: Infinity },
+    ], new Clock("Asia/Shanghai"));
+    expect(items).toEqual([
+      { role: "user", text: "开始", at: "2026-11-28T11:18:59" },
+      { role: "assistant", text: "已完成", thinking: undefined, calls: [], at: "2026-11-28T11:19:00",
+        durationMs: 1500, outcome: "stop", usage: { input: 100, output: 15, cacheRead: 80, cacheWrite: 0 } },
+      { role: "user", text: "旧消息" },
     ]);
   });
 

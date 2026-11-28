@@ -10,6 +10,7 @@ web-dist/
 .env
 .env.*
 *.local
+.mcp.json
 
 # 日志与系统文件
 *.log

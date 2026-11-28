@@ -28,6 +28,12 @@ const DENY: RegExp[] = [
 export interface TranscriptItem {
   role: "user" | "assistant" | "toolResult";
   text: string;
+  /** 转录的本地墙钟时间，旧记录可能没有。 */
+  at?: string;
+  /** 单次模型响应的实测时间与用量，供对话页合计。 */
+  durationMs?: number;
+  outcome?: "stop" | "error" | "aborted";
+  usage?: Omit<TokenUsage, "cost">;
   /** 模型的思考文本（被安全策略脱敏的思考不外传），仅 assistant 行有。 */
   thinking?: string;
   calls?: { id: string; name: string; args: string }[];
@@ -81,12 +87,12 @@ function textOf(content: unknown): string {
     .join("\n");
 }
 
-export function toTranscript(messages: unknown[]): TranscriptItem[] {
+export function toTranscript(messages: unknown[], clock?: Clock): TranscriptItem[] {
   const items: TranscriptItem[] = [];
   for (const raw of messages) {
-    const m = raw as { role?: string; content?: unknown; toolCallId?: string; toolName?: string; isError?: boolean };
+    const m = raw as { role?: string; content?: unknown; timestamp?: number; durationMs?: number; stopReason?: string; toolCallId?: string; toolName?: string; isError?: boolean };
     if (m.role === "user") {
-      items.push({ role: "user", text: textOf(m.content) });
+      items.push({ role: "user", text: textOf(m.content), ...transcriptTime(clock, m.timestamp) });
     } else if (m.role === "assistant") {
       const blocks = Array.isArray(m.content) ? (m.content as { type?: string }[]) : [];
       const calls = blocks
@@ -101,12 +107,29 @@ export function toTranscript(messages: unknown[]): TranscriptItem[] {
         .join("\n")
         .trim();
       const text = textOf(m.content);
-      if (text || calls.length || thinking) items.push({ role: "assistant", text, thinking: thinking || undefined, calls });
+      if (text || calls.length || thinking) {
+        const usage = usageOf(raw);
+        const duration = finite(m.durationMs);
+        const outcome = m.stopReason === "stop" || m.stopReason === "error" || m.stopReason === "aborted" ? m.stopReason : undefined;
+        items.push({
+          role: "assistant", text, thinking: thinking || undefined, calls,
+          ...transcriptTime(clock, m.timestamp, duration),
+          ...(duration > 0 ? { durationMs: duration } : {}),
+          ...(outcome && { outcome }),
+          ...(usage && { usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite } }),
+        });
+      }
     } else if (m.role === "toolResult") {
       items.push({ role: "toolResult", toolCallId: m.toolCallId, toolName: m.toolName, text: textOf(m.content).slice(0, 6000), isError: m.isError === true });
     }
   }
   return items;
+}
+
+function transcriptTime(clock: Clock | undefined, timestamp: number | undefined, duration = 0): { at?: string } {
+  if (!clock || typeof timestamp !== "number") return {};
+  const time = new Date(timestamp + Math.max(0, duration));
+  return Number.isFinite(time.getTime()) ? { at: clock.stamp(time) } : {};
 }
 
 const taskIdOf = (note: Note) => note.name.replace(/\.md$/, "");
@@ -508,7 +531,7 @@ export class Kernel implements KernelApi {
   }
 
   routerTranscript(): TranscriptItem[] {
-    return this.router ? toTranscript(this.router.messages) : this.transcriptFromFile(this.o.state.get().router.sessionFile);
+    return this.router ? toTranscript(this.router.messages, this.o.clock) : this.transcriptFromFile(this.o.state.get().router.sessionFile);
   }
 
   // ---------- 任务 ----------
@@ -961,7 +984,7 @@ export class Kernel implements KernelApi {
 
   taskTranscript(taskId: string): TranscriptItem[] {
     const run = [...this.workers.values()].find((w) => w.assignment.taskId === taskId);
-    if (run?.session) return toTranscript(run.session.messages);
+    if (run?.session) return toTranscript(run.session.messages, this.o.clock);
     const file = [...this.o.state.get().assignments].reverse().find((a) => a.taskId === taskId && a.sessionFile)?.sessionFile;
     return this.transcriptFromFile(file);
   }
@@ -969,7 +992,7 @@ export class Kernel implements KernelApi {
   private transcriptFromFile(file: string | undefined): TranscriptItem[] {
     if (!file || !existsSync(file)) return [];
     try {
-      return toTranscript(SessionManager.open(file).getBranch().flatMap((e) => (e.type === "message" ? [(e as { message: unknown }).message] : [])));
+      return toTranscript(SessionManager.open(file).getBranch().flatMap((e) => (e.type === "message" ? [(e as { message: unknown }).message] : [])), this.o.clock);
     } catch {
       return [];
     }

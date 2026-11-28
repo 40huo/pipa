@@ -12,6 +12,7 @@ const PARTS: Intl.DateTimeFormatOptions = {
 
 export class Clock {
   readonly tz: string;
+  private formatter?: Intl.DateTimeFormat;
 
   constructor(tz: string) {
     this.tz = tz;
@@ -19,7 +20,8 @@ export class Clock {
 
   parts(d: Date = new Date()) {
     const o: Record<string, string> = {};
-    for (const p of new Intl.DateTimeFormat("en-US", { timeZone: this.tz, ...PARTS }).formatToParts(d)) o[p.type] = p.value;
+    this.formatter ??= new Intl.DateTimeFormat("en-US", { timeZone: this.tz, ...PARTS });
+    for (const p of this.formatter.formatToParts(d)) o[p.type] = p.value;
     return { y: o.year, mo: o.month, d: o.day, h: o.hour, mi: o.minute, s: o.second, wd: o.weekday };
   }
 
