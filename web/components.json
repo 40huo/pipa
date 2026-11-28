@@ -21,5 +21,11 @@
   },
   "menuColor": "default",
   "menuAccent": "subtle",
-  "registries": {}
+  "registries": {
+    "@uiarc": "https://uiarc.dev/r/{name}.json",
+    "@uiarc-pro": {
+      "url": "https://uiarc.dev/r/pro/{name}.json",
+      "headers": { "Authorization": "Bearer ${ARC_PRO_TOKEN}" }
+    }
+  }
 }

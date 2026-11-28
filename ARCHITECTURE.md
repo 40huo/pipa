@@ -2,7 +2,10 @@
 
 > **基于 pi 的个人 Agent：定时采集 → 晨报筛选 → 看板派发 → 角色化执行 → 知识落库 → 日报反思**
 >
-> 版本 v0.4.5 · 状态：开发中
+> 版本 v0.4.8 · 状态：开发中
+> v0.4.8 变更：前端整体换用 UIArc 官方设计体系——共用导航与任务看板用 Pro Kanban Board（同屏详情面板沿用原深链，拖动经既有接口提交状态），Router 对话换 Pro AI Chat（SSE 经 respond 桥接，历史以服务端转录为准），今日、设置、审计、首次设置全部换 Arc 原件，删除 shadcn/@base-ui 组件层与旧主题令牌；`bun start` 不再自动打开浏览器（§2、§10.2）。
+> v0.4.7 变更：参考 DeepSeek Harness 的 Web 对话布局重做 Router 对话和 Worker 转录，应用浅色主题改为白底、冷灰和蓝色强调；连续的助手活动可按组展开，转录附有 pi 已记录的本地时间、响应耗时和 token 用量（§10）。
+> v0.4.6 变更：前端视觉层按 Dracula/Alucard 设计稿重写——色彩 token 从设计稿 hex 精确换算（OKLCh），字体换 Inter/JetBrains Mono，应用壳去掉 shadcn Sidebar 改为自写侧栏，晨报卡/任务卡/看板/对话 composer 逐一对齐设计稿尺寸（§10.2）；纯视觉变更，内核与 API 不变。
 > v0.4.5 变更：默认低权限，角色和连接器需从本机显式授权；使用真实 pi SDK 与假模型验证文件工具；任务修订保护人的决定；终态按派工 ID 补送和对账；修复 Web 产物鉴权下载（§11–12）；启动时自动重建过期的前端产物（§2）。
 > 对话页沿用 shadcn 聊天组件，区分用户消息、Router 回复和可展开的运行详情；流式回复只在底部自动跟随，待回答问题独立放进抽屉。服务断线时保留历史和草稿，重连后自动刷新（§10.2）。
 > v0.4.4 变更：审计日志——谁在何时改了哪个任务、跑了什么命令、问过什么，追加进 `~/.pipa/audit/`，守卫每次裁决记规则码，`status()` 汇总今天撞了几次守卫，设置页有只读面板（§11、§12）；前端流式——增量 100ms 合并首帧立即，历史行与写完的块 memo，重连只在真重连时全量重拉并丢掉冻结的半截文本（§10.2）。
@@ -74,11 +77,11 @@ flowchart TB
 
 ## 2. 运行时与进程
 
-- **一个 Bun 进程。** 内核、pi SDK 会话、Hono 服务、前端都在里面，通过 `Bun.serve` 对外提供 HTTP 与 SSE。首次启动自动打开浏览器。没有 CLI，没有终端界面。
-- **前端是 TanStack Start（SPA 模式）**：React + shadcn/ui（Nova 主题）+ TanStack Router/Query/Form，Lucide 图标，Motion 动画。开发用 `bun dev:web` 起 Vite dev server（HMR，`/api` 代理到 7420）；生产 `bun run build:web` 用 Vite 构建成静态产物（`web-dist/`），仍由 Hono 在同一进程托管——生产不需要第二个进程。改后端用 `bun dev`（--hot）；改前端用 `dev:web` 或重新构建。`bun start` 在静态产物缺失或比前端源码、构建配置、锁文件旧时自动重建。
+- **一个 Bun 进程。** 内核、pi SDK 会话、Hono 服务、前端都在里面，通过 `Bun.serve` 对外提供 HTTP 与 SSE。没有 CLI，没有终端界面。
+- **前端是 TanStack Start（SPA 模式）**：React + Tailwind v4（仅作布局工具类）+ UIArc 官方组件体系（`web/src/components/arc/`，foundation 令牌 + CSS Modules，Pro 的 Kanban Board 与 AI Chat 经源码接入）+ TanStack Router/Query，Lucide 图标，Motion 动效。开发用 `bun dev:web` 起 Vite dev server（HMR，`/api` 代理到 7420）；生产 `bun run build:web` 用 Vite 构建成静态产物（`web-dist/`），仍由 Hono 在同一进程托管——生产不需要第二个进程。改后端用 `bun dev`（--hot）；改前端用 `dev:web` 或重新构建。`bun start` 在静态产物缺失或比前端源码、构建配置、锁文件旧时自动重建。
 - **pi 精确锁定在 1.6.1**，只用它的 SDK（`createAgentSession()`）。会话用 pipa 自己的空 `agentDir`，你日常用的 pi 的扩展、设置、包不进来；凭证与模型由 `ModelRuntime.create({ authPath, modelsPath, modelsStorePath })` 指向你现有的 `~/.pi/agent/`，pipa 的缓存写在别处，不动你的目录 ✅。
 - **pi 官方支持 Bun** 📄：SDK 文档写明可以嵌在 "Node.js or Bun process" 里。pi 给 Bun 准备的两步（注册 Bun 的 OAuth 流、挂上 Bedrock 的懒加载模块）pipa 照做 ✅。
-- **服务端依赖只有三个**：`@earendil-works/pi-coding-agent`、`hono`、`croner`。YAML、测试、HTTP 服务都是 Bun 自带的。前端在 `web/` 独立包里，依赖是 React 生态那一套（@tanstack/react-start、@tanstack/react-query、@tanstack/react-form、shadcn、react、lucide-react、motion）。
+- **服务端依赖只有三个**：`@earendil-works/pi-coding-agent`、`hono`、`croner`。YAML、测试、HTTP 服务都是 Bun 自带的。前端在 `web/` 独立包里，依赖是 React 生态那一套（@tanstack/react-start、@tanstack/react-query、@radix-ui 原语、@uiarc 组件源码、lucide-react、motion、tailwindcss）。
 
 ---
 
@@ -330,19 +333,23 @@ schedules:
 
 ### 10.2 页面
 
-布局：顶部栏 + 侧栏。侧栏四个菜单——**今日 `/`、看板 `/board`、对话 `/chat`、设置 `/settings`**；任务详情 `/tasks/:id` 从卡片点入。顶栏放 Router 忙碌指示、通知铃铛（最近通知 + 未读角标）、亮暗主题切换。未配置 vault 时整页只显示初始化向导。
+共用布局采用 UIArc Pro Kanban Board 自带的 `ScreenShell`，窄屏由顶部按钮打开导航。主入口为**今日 `/`、看板 `/board`、对话 `/chat`、设置 `/settings`、审计 `/audit`**。打开 `/tasks/:id` 会在同一个看板上显示详情面板。顶栏放 Router 忙碌指示、通知和亮暗主题切换。未配置 vault 时整页只显示初始化向导。
 
 | 页面 | 内容 | 人的动作 |
 |---|---|---|
 | 今日 | 等你的决定（含筛选清单）、今天的任务、正在跑的 Worker、快速新建 | 回答、勾选 |
-| 看板 | 按状态分组的任务卡 | 打开任务 |
-| 任务 | 笔记、产物、Worker 的会话转录 | 派工、插话、停止、改状态 |
-| 对话 | 与 Router 的对话（流式渲染） | 发消息（忙时是插话） |
+| 看板 | 九列任务卡，可按角色查看泳道，可按优先级、来源和角色筛选 | 搜索、新建、打开任务、在状态看板拖动改状态 |
+| 任务面板 | 笔记、产物、Worker 会话和派工时间线 | 派工、插话、停止、改状态 |
+| 对话 | Router 流式对话与运行轨迹 | 发消息、插话、查看思考与工具详情、换模型、新建任务、回答 |
 | 设置 | 日程、来源、通知、系统状态 | 启停、立即运行、立即采集 |
+
+看板与任务深链共用路由布局。卡片从快照渲染，拖动只在放下时提交状态，成功或失败都重新读取服务端数据；活跃 Worker 的任务可在详情面板内插话或停止。Arc 组件沿用官方 foundation 和 CSS Modules，迁移中的页面使用独立的旧主题变量。
 
 SSE 事件经 TanStack Query 失效驱动页面刷新（300ms 防抖）。对话页的流式文本走单独的订阅通道：增量按 100ms 合并、空闲后的第一帧立即（`web/src/lib/stream.ts`，纯模块可单测）；正文按空行切块渲染，写完的块 memo 掉，每帧只有最后一块在重新解析，历史行也不跟着重渲（`TranscriptRow` / `Markdown` memo，合并结果按 items 缓存保证引用稳定）。断线由 EventSource 自动重连：断开时撤掉未完成的流式行，应用壳内显示提示，保留已加载的内容和对话草稿，暂时不能发送。正常首连不全量重拉；断线（含首连失败）后恢复连接时刷新所有活跃查询。每个任务带"在 Obsidian 中打开"的链接。配置文件与笔记正文在 Obsidian 里改。
 
-对话页使用 shadcn 的 `MessageScroller` 跟随底部，不把新用户消息或内核唤醒强制滚到顶部；向上看历史时保留当前位置，可点「回到最新消息」。流式行等正式转录刷新后再撤掉，忙时插话不清空当前流。用户消息用右侧气泡，Router 正文在左侧；思考和工具调用用默认收起的 `Trace`，参数与结果用 `CodeBlock`。Router 的待回答问题收进输入区旁的 `Sheet`，不参与消息区的滚动布局。
+对话页采用 UIArc Pro 的 AI Chat Block：消息排版、思考折叠、工具行、Markdown 与流式滚动都来自原件；`respond` 桥把 SSE 增量喂给原件，历史以服务端转录为准（空闲时转录有变化即整屏重建，流式中的本地线程不动）。忙时发送转为补充，不另起一轮。Router 与 Worker 的工具行共用 Pro `tool-call`。待回答问题以决策卡形式挂在对话上方。
+
+转录可选字段 `at`、`durationMs`、`outcome` 和 `usage` 来自 pi 已记录的消息。`at` 走 Pipa 配置时区，耗时是已记录的模型响应时间，token 统计按显示组的模型步骤累加。缺少这些字段的旧记录照常显示正文和工具详情。
 
 ### 10.3 浏览器通知
 

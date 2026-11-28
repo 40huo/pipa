@@ -1,108 +1,76 @@
+import { useState } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { useForm } from "@tanstack/react-form"
-import { ListPlusIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Checkbox } from "@/components/ui/checkbox"
-import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
-import { Input } from "@/components/ui/input"
-import { Textarea } from "@/components/ui/textarea"
-import { toast } from "@/components/ui/toast"
+import { Alert } from "@/components/arc/alert/alert"
+import { Button } from "@/components/arc/button/button"
+import { Checkbox } from "@/components/arc/checkbox/checkbox"
+import { Input } from "@/components/arc/input/input"
+import { Textarea } from "@/components/arc/textarea/textarea"
+import { toast } from "@/lib/toast.ts"
 import { post } from "@/lib/api.ts"
 import { qk } from "@/lib/queries.ts"
 
-/** 今日页的快速新建。 */
-export function NewTaskForm() {
-  const qc = useQueryClient()
-  const create = useMutation({
-    mutationFn: (v: { title: string; instructions: string; dispatch: boolean }) =>
-      post<{ id: string }>("/api/tasks", { title: v.title, instructions: v.instructions || undefined, dispatch: v.dispatch }),
-    onSuccess: () => {
-      toast.add({ title: "已记下" })
-      void qc.invalidateQueries({ queryKey: qk.state })
-    },
-    onError: (e) => toast.add({ title: "没记上", description: e instanceof Error ? e.message : String(e) }),
-  })
+interface NewTaskFormProps {
+  onSuccess?: (id: string) => void
+  defaultDispatch?: boolean
+}
 
-  const form = useForm({
-    defaultValues: { title: "", instructions: "", dispatch: true },
-    onSubmit: ({ value }) => {
-      create.mutate(value)
-      form.reset()
+export function NewTaskForm({ onSuccess, defaultDispatch = true }: NewTaskFormProps = {}) {
+  const qc = useQueryClient()
+  const [title, setTitle] = useState("")
+  const [instructions, setInstructions] = useState("")
+  const [dispatch, setDispatch] = useState(defaultDispatch)
+  const finish = (id: string) => {
+    toast.add({ title: "已记下" })
+    onSuccess?.(id)
+  }
+
+  const start = useMutation({
+    mutationFn: ({ id, instructions }: { id: string; instructions?: string }) => post(
+      `/api/tasks/${encodeURIComponent(id)}/dispatch`,
+      { instructions: instructions || "请先读任务笔记，完成它。", fresh: true },
+    ),
+    onSuccess: (_, { id }) => finish(id),
+    onSettled: (_, __, { id }) => {
+      void qc.invalidateQueries({ queryKey: qk.state })
+      void qc.invalidateQueries({ queryKey: qk.task(id) })
     },
   })
+  const create = useMutation({
+    // 派工失败时任务已经落盘，重试只派工，避免再建一件同名任务。
+    mutationFn: (input: { title: string; instructions?: string; dispatch: boolean }) =>
+      post<{ id: string }>("/api/tasks", { title: input.title, instructions: input.instructions }),
+    onSuccess: ({ id }, input) => {
+      void qc.invalidateQueries({ queryKey: qk.state })
+      if (input.dispatch) start.mutate({ id, instructions: input.instructions })
+      else finish(id)
+    },
+  })
+  const busy = create.isPending || start.isPending
+
+  if (start.isError && start.variables) {
+    const request = start.variables
+    return (
+      <div className="grid gap-3">
+        <Alert title="任务已建，派工失败" tone="warning">{start.error.message}</Alert>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" onClick={() => start.mutate(request)}>重试派工</Button>
+          <Button size="sm" variant="secondary" onClick={() => finish(request.id)}>完成</Button>
+        </div>
+      </div>
+    )
+  }
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="text-sm">记一件新任务</CardTitle>
-        <CardDescription>一句话写清要做什么；勾上派工就直接开工。</CardDescription>
-      </CardHeader>
-      <CardContent>
-        <form
-          className="flex flex-col gap-4"
-          onSubmit={(e) => {
-            e.preventDefault()
-            e.stopPropagation()
-            void form.handleSubmit()
-          }}
-        >
-          <FieldGroup>
-            <form.Field name="title">
-              {(field) => (
-                <Field data-invalid={!field.state.value.trim() && field.state.meta.isTouched}>
-                  <FieldLabel htmlFor="new-task-title">要做什么</FieldLabel>
-                  <Input
-                    id="new-task-title"
-                    placeholder="一句话"
-                    value={field.state.value}
-                    onBlur={field.handleBlur}
-                    onChange={(e) => field.handleChange(e.target.value)}
-                  />
-                </Field>
-              )}
-            </form.Field>
-            <form.Field name="instructions">
-              {(field) => (
-                <Field>
-                  <FieldLabel htmlFor="new-task-instructions">怎么算完成（可选）</FieldLabel>
-                  <Textarea
-                    id="new-task-instructions"
-                    placeholder="验收标准、边界、要参考的文件…"
-                    className="min-h-16"
-                    value={field.state.value}
-                    onBlur={field.handleBlur}
-                    onChange={(e) => field.handleChange(e.target.value)}
-                  />
-                </Field>
-              )}
-            </form.Field>
-            <form.Field name="dispatch">
-              {(field) => (
-                <Field>
-                  <label htmlFor="new-task-dispatch" className="flex items-center gap-2 text-sm">
-                    <Checkbox
-                      id="new-task-dispatch"
-                      checked={field.state.value}
-                      onCheckedChange={(c) => field.handleChange(c === true)}
-                    />
-                    建完立刻派给 Worker
-                  </label>
-                  <FieldDescription>会真实起一个模型会话，确认这条值得跑再勾。</FieldDescription>
-                </Field>
-              )}
-            </form.Field>
-          </FieldGroup>
-          <form.Subscribe selector={(s) => s.values.title}>
-            {(title) => (
-              <Button type="submit" size="sm" disabled={create.isPending || !title.trim()}>
-                <ListPlusIcon data-icon="inline-start" />
-                记下
-              </Button>
-            )}
-          </form.Subscribe>
-        </form>
-      </CardContent>
-    </Card>
+    <form className="grid gap-4" onSubmit={(event) => {
+      event.preventDefault()
+      if (!title.trim() || busy || create.isSuccess) return
+      create.mutate({ title: title.trim(), instructions: instructions.trim() || undefined, dispatch })
+    }}>
+      <Input label="要做什么" value={title} onChange={(event) => setTitle(event.target.value)} disabled={busy} required />
+      <Textarea label="怎么算完成（可选）" value={instructions} onChange={(event) => setInstructions(event.target.value)} disabled={busy} />
+      <Checkbox label="建完立刻派给 Worker" checked={dispatch} disabled={busy} onCheckedChange={(value) => setDispatch(value === true)} />
+      {create.isError && <Alert tone="danger" title="提交任务失败">{create.error.message}</Alert>}
+      <Button type="submit" disabled={!title.trim() || create.isSuccess} loading={busy}>新建任务</Button>
+    </form>
   )
 }

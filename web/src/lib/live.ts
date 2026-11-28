@@ -4,7 +4,7 @@ import { connect } from "./api.ts"
 import { qk } from "./queries.ts"
 import { createStreamText } from "./stream.ts"
 import { createEventBridge, type NotifItem, type SetStore } from "./events.ts"
-import { toast } from "@/components/ui/toast"
+import { toast } from "@/lib/toast.ts"
 import type { Notification as NotifData } from "@server/web/contract.ts"
 
 /** 模块级小状态：一个 aspect 一个 store，互不牵连着重渲染。 */
@@ -35,7 +35,7 @@ const notifs = createStore<{ list: (NotifData & { id: string; at: string })[]; u
 /** 最近一次模型调用失败的错误；新的一轮开始时清空。 */
 const routerError = createStore<string | null>(null)
 /** 正在执行的工具调用（router_tool 事件）；没有在跑的为 null。 */
-const liveTool = createStore<{ name: string; args?: unknown; end?: boolean } | null>(null)
+const liveTool = createStore<{ name: string; args?: unknown; end?: boolean; isError?: boolean } | null>(null)
 const disconnected = createStore(false)
 
 export function useDisconnected() {
@@ -56,6 +56,13 @@ export function useRouterError() {
 }
 export function useLiveTool() {
   return useSyncExternalStore(liveTool.subscribe, liveTool.get)
+}
+/** 非组件代码（对话的 respond 桥）读当前流的入口；订阅请用上面的 hooks。 */
+export const readLive = {
+  text: () => liveText.get(),
+  thinking: () => liveThinking.get(),
+  tool: () => liveTool.get(),
+  error: () => routerError.get(),
 }
 export function markNotifsRead() {
   notifs.set({ ...notifs.get(), unread: 0 })

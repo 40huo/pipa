@@ -1,61 +1,21 @@
-import { MoonIcon, SunIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu"
 import { useSyncExternalStore } from "react"
+import { ThemeSwitch, type Theme } from "@/components/arc/theme-switch/theme-switch"
 
-type Theme = "light" | "dark"
-
-let current: Theme = "light"
 const listeners = new Set<() => void>()
-
-function readInitial(): Theme {
-  if (typeof document === "undefined") return "light"
-  if (document.documentElement.classList.contains("dark")) return "dark"
-  if (typeof matchMedia !== "undefined" && matchMedia("(prefers-color-scheme: dark)").matches) return "dark"
-  return "light"
+const subscribe = (listener: () => void) => {
+  listeners.add(listener)
+  return () => { listeners.delete(listener) }
 }
-
-/** 根 class 由首帧脚本先置好；这里读回真值并同步状态（预渲染时是 light）。 */
-current = readInitial()
+const readTheme = (): Theme => document.documentElement.dataset.theme === "dark" ? "dark" : "light"
 
 function setTheme(theme: Theme) {
-  current = theme
   localStorage.setItem("pipa-theme", theme)
+  document.documentElement.dataset.theme = theme
   document.documentElement.classList.toggle("dark", theme === "dark")
-  for (const l of listeners) l()
-}
-
-function subscribe(l: () => void) {
-  listeners.add(l)
-  return () => listeners.delete(l)
+  for (const listener of listeners) listener()
 }
 
 export function ThemeToggle() {
-  const theme = useSyncExternalStore(subscribe, () => current)
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger
-        render={
-          <Button variant="ghost" size="icon" aria-label="切换主题">
-            {theme === "dark" ? <MoonIcon /> : <SunIcon />}
-          </Button>
-        }
-      />
-      <DropdownMenuContent align="end">
-        <DropdownMenuRadioGroup
-          value={theme}
-          onValueChange={(v) => setTheme(v as Theme)}
-        >
-          <DropdownMenuRadioItem value="light">浅色</DropdownMenuRadioItem>
-          <DropdownMenuRadioItem value="dark">深色</DropdownMenuRadioItem>
-        </DropdownMenuRadioGroup>
-      </DropdownMenuContent>
-    </DropdownMenu>
-  )
+  const theme = useSyncExternalStore(subscribe, readTheme, () => "light" as const)
+  return <ThemeSwitch theme={theme} onThemeChange={setTheme} label="切换主题" iconOnly />
 }

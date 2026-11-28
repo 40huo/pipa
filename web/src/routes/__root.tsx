@@ -1,11 +1,10 @@
 import { useEffect } from "react"
 import { HeadContent, Scripts, createRootRoute, useRouter } from "@tanstack/react-router"
 import { QueryClientProvider, useQueryClient } from "@tanstack/react-query"
-import { Toaster } from "@/components/ui/toast"
-import { Spinner } from "@/components/ui/spinner"
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { Button } from "@/components/ui/button"
-import { CircleAlertIcon, RotateCwIcon } from "lucide-react"
+import { RotateCw } from "lucide-react"
+import { Alert } from "@/components/arc/alert/alert"
+import { Button } from "@/components/arc/button/button"
+import { AppToaster } from "@/components/AppToaster.tsx"
 import { initToken } from "@/lib/api.ts"
 import { useSnapshot } from "@/lib/queries.ts"
 import { startEvents } from "@/lib/live.ts"
@@ -29,13 +28,15 @@ export const Route = createRootRoute({
       { rel: "stylesheet", href: appCss },
     ],
   }),
-  notFoundComponent: () => <div className="p-8 text-muted-foreground">没有这个页面。</div>,
+  notFoundComponent: () => (
+    <p className="p-8 text-[color:var(--text-secondary)]">没有这个页面。</p>
+  ),
   shellComponent: RootDocument,
   component: RootApp,
 })
 
-/** 首帧脚本：按已存的偏好切暗色，避免闪白。 */
-const themeScript = `try{var t=localStorage.getItem("pipa-theme");var d=t?t==="dark":matchMedia("(prefers-color-scheme: dark)").matches;if(d)document.documentElement.classList.add("dark")}catch(e){}`
+/** 首帧脚本：按已存的偏好切暗色，避免闪色。Arc 用 data-theme，旧页面的 .dark 一并同步。 */
+const themeScript = `try{var t=localStorage.getItem("pipa-theme");var d=t?t==="dark":matchMedia("(prefers-color-scheme: dark)").matches;document.documentElement.dataset.theme=d?"dark":"light";if(d)document.documentElement.classList.add("dark")}catch(e){}`
 
 function RootDocument({ children }: { children: React.ReactNode }) {
   return (
@@ -56,7 +57,7 @@ function RootApp() {
   return (
     <QueryClientProvider client={queryClient}>
       <RootInner />
-      <Toaster />
+      <AppToaster />
     </QueryClientProvider>
   )
 }
@@ -76,24 +77,20 @@ function RootInner() {
 
   if (isError) {
     return (
-      <div className="mx-auto max-w-lg p-8">
-        <Alert>
-          <CircleAlertIcon data-icon />
-          <AlertTitle>连不上内核</AlertTitle>
-          <AlertDescription>{error instanceof Error ? error.message : String(error)}</AlertDescription>
-        </Alert>
-        <Button variant="outline" className="mt-4" disabled={isFetching} onClick={() => void refetch()}>
-          <RotateCwIcon data-icon="inline-start" />
-          重试
-        </Button>
+      <div className="mx-auto grid max-w-lg gap-4 p-8">
+        <Alert tone="danger" title="连不上内核">{error instanceof Error ? error.message : String(error)}</Alert>
+        <div>
+          <Button variant="secondary" disabled={isFetching} onClick={() => void refetch()}>
+            <RotateCw size={14} />重试
+          </Button>
+        </div>
       </div>
     )
   }
 
   return (
-    <div className="flex min-h-svh flex-col items-center justify-center gap-3 text-muted-foreground">
-      <Spinner className="size-6" />
-      <p className="text-sm">正在连上 pipa…</p>
+    <div className="grid min-h-svh place-content-center justify-items-center gap-3 text-[color:var(--text-secondary)]">
+      <p role="status">正在连上 pipa…</p>
     </div>
   )
 }
