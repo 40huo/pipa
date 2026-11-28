@@ -138,16 +138,7 @@ const server = startServer({
   },
 });
 
-const url = `http://${config.host === "127.0.0.1" ? "127.0.0.1" : config.host}:${server.port}/#token=${config.token}`;
-console.log(`pipa 已启动：http://127.0.0.1:${server.port}（首次登录链接会直接交给浏览器；令牌不写入日志）`);
-
-if (config.openBrowser && !process.env.PIPA_NO_BROWSER) {
-  try {
-    Bun.spawn(["open", url]);
-  } catch {
-    // 打不开浏览器就只打印地址。
-  }
-}
+console.log(`pipa 已启动：http://127.0.0.1:${server.port}/#token=${config.token}（令牌不写入日志）`);
 
 const shutdown = () => {
   console.log("\n[pipa] 正在退出…");

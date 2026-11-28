@@ -49,7 +49,6 @@ function serve(o: { noVault?: boolean; webDist?: string; seed?: (vault: string) 
     port: freePort(),
     maxWorkers: 1,
     token: TOKEN,
-    openBrowser: false,
   };
   const deps: ServerDeps = {
     config,

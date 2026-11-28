@@ -15,8 +15,6 @@ export interface Config {
   trustedRoles?: string[];
   trustedConnectors?: Record<string, string>;
   workerReadRoots?: string[];
-  /** 为 false 时不自动打开浏览器（测试用）。 */
-  openBrowser: boolean;
 }
 
 export const PIPA_HOME = process.env.PIPA_HOME ?? join(homedir(), ".pipa");
@@ -31,7 +29,6 @@ export function defaultConfig(): Config {
     token: crypto.randomUUID().replaceAll("-", ""),
     trustedRoles: [],
     trustedConnectors: {},
-    openBrowser: true,
   };
 }
 
