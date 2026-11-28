@@ -4,6 +4,7 @@ import { DECISION_KIND_LABEL, DecisionCard } from "@/components/DecisionCard.tsx
 import { CatchUp, type CatchUpItem } from "@/components/arc/blocks/catch-up/catch-up"
 import { markInboxRead, useInboxUpdates } from "@/lib/live.ts"
 import { useSnapshot } from "@/lib/queries.ts"
+import { PageContainer, PageHeader, PageSkeleton } from "@/components/Page.tsx"
 
 export const Route = createFileRoute("/inbox")({ component: InboxPage })
 
@@ -17,7 +18,7 @@ const meta = (...parts: (string | undefined)[]) => parts.filter(Boolean).join(" 
 function InboxPage() {
   const { data: snap } = useSnapshot()
   const { notifications, read } = useInboxUpdates()
-  if (!snap) return null
+  if (!snap) return <PageSkeleton label="正在加载收件箱" narrow />
 
   const tasks = new Map(snap.tasks.map((task) => [task.id, task]))
   const decisions = new Set(snap.decisions.map((decision) => decision.id))
@@ -63,7 +64,8 @@ function InboxPage() {
     })
   }
 
-  return <main className="p-4 sm:p-6">
+  return <PageContainer narrow>
+    <PageHeader title="收件箱" description="需要你决定的事、今天的交付和通知。" />
     <CatchUp items={items} read={read} onMarkRead={markInboxRead} />
-  </main>
+  </PageContainer>
 }

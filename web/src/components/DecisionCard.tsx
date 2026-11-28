@@ -55,11 +55,11 @@ export function DecisionCard({ d, snap, inline = false }: { d: Decision; snap: S
 
   return (
     <section
-      className="grid gap-3 rounded-[var(--radius-panel)] border border-[color:var(--border)] bg-[color:var(--surface-raised)] p-4 shadow-[var(--shadow-resting)]"
+      className="grid gap-3 rounded-[var(--radius-panel)] border border-[color:var(--border)] bg-[color:var(--surface-raised)] p-4"
       aria-label={DECISION_KIND_LABEL[d.kind] ?? "提问"}
     >
       <header className="flex items-baseline gap-2">
-        <b className="text-[13px] font-medium">{DECISION_KIND_LABEL[d.kind] ?? "提问"}</b>
+        <b className="text-[length:var(--text-sm)] font-medium">{DECISION_KIND_LABEL[d.kind] ?? "提问"}</b>
         <time className="ml-auto text-xs tabular-nums text-[color:var(--text-muted)]">{fmt(d.createdAt)}</time>
       </header>
       <p className="m-0 whitespace-pre-wrap text-sm leading-relaxed">{d.question}</p>

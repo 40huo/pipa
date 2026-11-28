@@ -11,6 +11,7 @@ import { Select } from "@/components/arc/select/select"
 import { SortableDataTable, type DataColumn } from "@/components/arc/sortable-data-table/sortable-data-table"
 import { useAudit } from "@/lib/queries.ts"
 import { ACTOR_LABEL, describeEvent } from "@/lib/audit-text.ts"
+import { PageContainer, PageHeader } from "@/components/Page.tsx"
 import styles from "./audit.module.css"
 
 export const Route = createFileRoute("/audit")({ component: AuditPage })
@@ -61,25 +62,25 @@ function AuditPage() {
   ), [rows, activeActor, keyword])
 
   const columns: DataColumn<AuditRow>[] = [
-    { key: "t", label: "时间", width: 170, render: (_, row) => <time className={styles.time} dateTime={row.t}>{displayTime(row.t)}</time> },
+    { key: "t", label: "时间", width: 196, render: (_, row) => <time className={styles.time} dateTime={row.t}>{displayTime(row.t)}</time> },
     { key: "actor", label: "执行者", width: 94, render: (_, row) => <Badge size="sm" color={actorColors[row.actorId]}>{row.actor}</Badge> },
     { key: "what", label: "操作", width: 126 },
-    { key: "target", label: "对象", width: 132, render: (_, row) => row.target || "—" },
+    { key: "target", label: "对象", width: 132, render: (_, row) => row.target || "无" },
     { key: "detail", label: "详情", sortable: false, render: (_, row) => row.detail ? (
       <button type="button" className={styles.detailButton} aria-label={"查看详情：" + row.what}
         onClick={(event) => { detailTrigger.current = event.currentTarget; setSelected(row) }}>
         <span>{row.detail}</span><ChevronRight size={14} aria-hidden="true" />
       </button>
-    ) : "—" },
+    ) : "无" },
   ]
 
-  return <main className={styles.page}>
-    <header className={styles.header}>
-      <div><h1>审计记录</h1><p>最近最多 {limit} 条记录。完整日志在 ~/.pipa/audit/。</p></div>
+  return <PageContainer>
+    <PageHeader title="审计记录" description={`最近最多 ${limit} 条记录。完整日志在 ~/.pipa/audit/。`} actions={
       <Button size="sm" variant="secondary" loading={audit.isFetching} disabled={audit.isFetching} onClick={() => void audit.refetch()}>
         <RefreshCw size={14} aria-hidden="true" />刷新
       </Button>
-    </header>
+    } />
+    <div className={styles.body}>
     <div className={styles.filters}>
       <SearchField ref={searchField} label="搜索记录" placeholder="搜索操作、对象或详情" value={query} onValueChange={setQuery} />
       <Select label="执行者" value={activeActor} options={actors} onValueChange={setActor} />
@@ -94,6 +95,7 @@ function AuditPage() {
           emptyMessage={rows.length ? "没有符合筛选条件的记录。" : "还没有审计记录。"} />
       </div>
     </>}
+    </div>
 
     <Dialog open={selected !== null} onOpenChange={(open) => { if (!open) setSelected(null) }}>
       <DialogContent title={selected?.what ?? "审计详情"} description="审计记录"
@@ -113,5 +115,5 @@ function AuditPage() {
         </>}
       </DialogContent>
     </Dialog>
-  </main>
+  </PageContainer>
 }

@@ -6,6 +6,8 @@
 
 :root {
   --background: oklch(98% .004 255);
+  --surface: oklch(99.5% .003 255);
+  --surface-raised: oklch(99.5% .003 255);
   --surface-muted: oklch(95.5% .008 255);
   --foreground: oklch(26% .024 255);
   --text-secondary: oklch(42% .026 255);
@@ -26,6 +28,23 @@
   --border: oklch(36% .027 255);
   --border-subtle: oklch(32% .026 255);
   --border-strong: oklch(48% .033 255);
+}
+
+/* Arc 的字体栈和字距是按拉丁字母调的：Inter / Geist 没有中文字形，-0.03em 的标题字距会把汉字挤在一起。
+   这里补中文回退字体、把字距归零、放宽行高，并把两档小字各抬一级（12→13、13→14），让中文元信息读得清。
+   写在 foundation 之后覆盖令牌，不改安装进来的 Arc 文件，升级 Arc 时不会丢。 */
+:root {
+  --font-body: var(--font-inter, "Inter Variable"), "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --font-display: var(--font-geist, "Geist Variable"), "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --text-xs: .8125rem;
+  --text-sm: .875rem;
+}
+
+:root:lang(zh) {
+  --tracking-display: 0;
+  --tracking-body: 0;
+  --leading-body: 1.55;
+  --leading-display: 1.25;
 }
 
 body {

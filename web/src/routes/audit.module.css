@@ -1,28 +1,5 @@
-.page {
-  display: grid;
-  gap: var(--space-4);
-  max-width: 72rem;
-  margin-inline: auto;
-  padding: clamp(var(--space-4), 3vw, var(--space-8));
-}
+.body { display: grid; gap: var(--space-4); min-width: 0; }
 
-.header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: start;
-  justify-content: space-between;
-  gap: var(--space-3);
-}
-
-.header h1 {
-  margin: 0;
-  font-family: var(--font-display);
-  font-size: var(--text-3xl);
-  font-weight: 500;
-  line-height: var(--leading-display);
-}
-
-.header p { margin: var(--space-2) 0 0; color: var(--text-secondary); }
 .filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(9rem, 12rem); align-items: end; gap: var(--space-3); }
 .status { margin: 0; color: var(--text-secondary); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .table { min-width: 0; }
@@ -30,7 +7,10 @@
 
 .detailButton {
   display: flex;
-  width: 100%;
+  /* 单元格自带 16px 内边距，按钮再有 8px 内边距会让文字比「无」多缩进 8px；
+     负外边距把点击区向两侧外扩，文字仍对齐单元格左缘。button 的 auto 宽度是收缩的，所以宽度要写明。 */
+  width: calc(100% + var(--space-4));
+  margin-inline: calc(-1 * var(--space-2));
   min-height: var(--control-height-sm);
   align-items: center;
   justify-content: space-between;
@@ -56,5 +36,8 @@
 @media (max-width: 620px) {
   .filters { grid-template-columns: minmax(0, 1fr); }
   .table td[data-label="详情"] { flex: 1 0 100%; }
-  .detailButton { min-height: var(--control-height-md); padding-inline: 0; }
+  /* 手机上单元格没有内边距，不需要外扩。 */
+  .detailButton { width: 100%; margin-inline: 0; min-height: var(--control-height-md); padding-inline: 0; }
+  /* 手机上表头变成排序条；不可排序的列（详情）只会占位并把后面的列挤出屏幕，这里不显示。 */
+  .table th:not([data-sortable]) { display: none; }
 }

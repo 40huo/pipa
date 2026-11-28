@@ -5,6 +5,7 @@ import { STATUSES, STATUS_LABEL } from "@server/web/contract.ts"
 import { KanbanBoard } from "@/components/arc/blocks/kanban-board/kanban-board"
 import type { KanbanCard, KanbanLabel, KanbanStatusKind } from "@/components/arc/blocks/kanban-board/kanban-board"
 import { Alert } from "@/components/arc/alert/alert"
+import { ScreenShellButton } from "@/components/arc/screen-shell/screen-shell"
 import { Dialog, DialogContent } from "@/components/arc/dialog/dialog"
 import { post } from "@/lib/api.ts"
 import { qk, useSnapshot } from "@/lib/queries.ts"
@@ -16,7 +17,9 @@ const kinds: Record<(typeof STATUSES)[number], KanbanStatusKind> = {
   candidate: "backlog", ready: "unstarted", running: "started", review: "review", waiting: "review",
   done: "done", blocked: "unstarted", failed: "unstarted", dropped: "backlog",
 }
-const columns = STATUSES.map((id) => ({ id, name: STATUS_LABEL[id], kind: kinds[id] }))
+const allColumns = STATUSES.map((id) => ({ id, name: STATUS_LABEL[id], kind: kinds[id] }))
+// 完成与放弃是终态，默认折叠成一个计数；失败和阻塞需要人处理，始终显示。
+const closedStatuses = new Set<string>(["done", "dropped"])
 const roleId = (role?: string) => role ? "role:" + encodeURIComponent(role) : "unassigned"
 const priorityMap: Record<string, KanbanCard["priority"]> = { urgent: "urgent", high: "high", normal: "medium", medium: "medium", low: "low" }
 
@@ -27,6 +30,7 @@ export function TaskBoard() {
   const router = useRouter()
   const qc = useQueryClient()
   const [newOpen, setNewOpen] = useState(false)
+  const [showClosed, setShowClosed] = useState(false)
   const moving = useRef(false)
   const openedFromBoard = useRef(false)
   const dialogOrigin = useRef<HTMLElement | null>(null)
@@ -46,8 +50,16 @@ export function TaskBoard() {
     const people = [...roles].map((name) => ({ id: roleId(name), name }))
     if (cards.some((card) => card.assignee === roleId())) people.push({ id: roleId(), name: "未分派" })
     const labels: KanbanLabel[] = [...sources].map((name) => ({ id: name, name, tone: "sky" }))
-    return { cards, people, labels }
+    const closedCount = cards.filter((card) => closedStatuses.has(card.column)).length
+    return { cards, people, labels, closedCount }
   }, [snap?.tasks])
+
+  const { closedCount, ...boardData } = board
+  const openStatus = id ? snap?.tasks.find((task) => task.id === id)?.status : undefined
+  // 打开的任务在被折叠的列里时自动展开，否则详情面板找不到对应的卡片。
+  const expanded = showClosed || (openStatus !== undefined && closedStatuses.has(openStatus))
+  const visibleColumns = expanded ? allColumns : allColumns.filter((column) => !closedStatuses.has(column.id))
+  const visibleCards = expanded ? boardData.cards : boardData.cards.filter((card) => !closedStatuses.has(card.column))
 
   const status = useMutation({
     mutationFn: ({ taskId, to }: { taskId: string; to: string }) => post(
@@ -86,12 +98,19 @@ export function TaskBoard() {
 
   return (
     <>
-      <KanbanBoard columns={columns} {...board} selectedId={id} onSelect={select} canMove={canMove} onMove={move}
+      <KanbanBoard columns={visibleColumns} {...boardData} cards={visibleCards} selectedId={id} onSelect={select} canMove={canMove} onMove={move}
         onNew={() => { dialogOrigin.current = document.activeElement as HTMLElement | null; setNewOpen(true) }}
-        renderDetails={(taskId) => <TaskDetails id={taskId} columns={columns}
+        renderDetails={(taskId) => <TaskDetails id={taskId} columns={allColumns}
           onStatusChange={(from, to) => move(taskId, from, to)} statusBusy={status.isPending}
         />}
-        renderShell={(header, content) => <WorkspaceShell header={header}>
+        renderShell={(header, content) => <WorkspaceShell header={{ ...header, actions: <>
+          {closedCount > 0 && (
+            <ScreenShellButton variant="secondary" onClick={() => setShowClosed((value) => !value)}>
+              {expanded ? "收起已结束" : "显示已结束 " + closedCount}
+            </ScreenShellButton>
+          )}
+          {header.actions}
+        </> }}>
           {status.isError && <Alert title="状态更新失败" tone="danger" onDismiss={status.reset}>{status.error.message}</Alert>}
           {content}
         </WorkspaceShell>}

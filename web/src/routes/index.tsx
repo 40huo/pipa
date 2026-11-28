@@ -7,9 +7,11 @@ import { Badge, type BadgeTone } from "@/components/arc/badge/badge"
 import { Button } from "@/components/arc/button/button"
 import { Dialog, DialogContent, DialogTrigger } from "@/components/arc/dialog/dialog"
 import { EmptyState } from "@/components/arc/empty-state/empty-state"
+import { MetricCard } from "@/components/arc/metric-card/metric-card"
 import { useSnapshot } from "@/lib/queries.ts"
 import { DECISION_KIND_LABEL, DecisionCard } from "@/components/DecisionCard.tsx"
 import { NewTaskForm } from "@/components/NewTaskForm.tsx"
+import { PageContainer, PageHeader, PageSkeleton } from "@/components/Page.tsx"
 import styles from "./today.module.css"
 
 export const Route = createFileRoute("/")({ component: TodayPage })
@@ -84,7 +86,7 @@ function TodayPage() {
     return () => window.clearInterval(timer)
   }, [hasRunning])
 
-  if (!snap) return null
+  if (!snap) return <PageSkeleton label="正在加载今日" />
   const pending = snap.decisions.filter((d) => d.status === "pending")
   const hasPending = pending.length > 0
   const current = selected === null ? undefined : pending.find((d) => d.id === selected) ?? pending[0]
@@ -95,14 +97,18 @@ function TodayPage() {
     t.planned === snap.today || ["running", "waiting", "review"].includes(t.status) || running.has(t.id),
   )
   const age = Math.max(0, now - dataUpdatedAt)
+  const delivered = snap.assignments.filter((a) => a.status === "done" && a.endedAt?.startsWith(snap.today)).length
+  const reviewing = today.filter((t) => !running.has(t.id) && t.status !== "running" && (t.status === "review" || t.status === "waiting"))
+  // 同一件任务只进一组：有活跃派工或任务状态为 running 的进「运行中」。
+  const groups = [
+    { id: "running", title: "运行中", tasks: today.filter((t) => running.has(t.id) || t.status === "running") },
+    { id: "waiting", title: "验收与等待", tasks: reviewing },
+    { id: "planned", title: "计划中", tasks: today.filter((t) => !running.has(t.id) && t.status !== "running" && !reviewing.includes(t)) },
+  ].filter((group) => group.tasks.length > 0)
 
   return (
-    <main className={styles.page}>
-      <header className={styles.intro}>
-        <div>
-          <h1>今日</h1>
-          <time dateTime={snap.today}>{dateLabel.format(new Date(snap.today + "T00:00:00Z"))}</time>
-        </div>
+    <PageContainer>
+      <PageHeader title="今日" description={<time dateTime={snap.today}>{dateLabel.format(new Date(snap.today + "T00:00:00Z"))}</time>} actions={
         <Dialog open={newOpen} onOpenChange={setNewOpen}>
           <DialogTrigger asChild>
             <Button variant={hasPending ? "secondary" : "primary"}><Plus size={16} aria-hidden="true" />新建任务</Button>
@@ -111,7 +117,17 @@ function TodayPage() {
             <NewTaskForm onSuccess={() => setNewOpen(false)} />
           </DialogContent>
         </Dialog>
-      </header>
+      } />
+
+      <div className={styles.stats}>
+        <MetricCard label="运行中" value={running.size}
+          context={"Worker 上限 " + snap.system.maxWorkers + (running.size ? "，正在执行" : "，当前空闲")} />
+        <MetricCard label="等你决定" value={pending.length}
+          context={pending.length ? "晨报和提问等你回答" : "没有待回答的事项"} />
+        <MetricCard label="今日任务" value={today.length}
+          context={reviewing.length ? reviewing.length + " 项在验收或等待" : "没有待验收的任务"} />
+        <MetricCard label="今日交付" value={delivered} context="Worker 今天完成的派工" />
+      </div>
 
       <div className={styles.columns} data-decisions={hasPending ? "" : undefined}>
         {hasPending && (
@@ -133,16 +149,23 @@ function TodayPage() {
               <EmptyState title="今天还没有安排" description="晨报之后，模型会提出今天做哪几项。" />
             </div>
           ) : (
-            <ul className={styles.panel}>
-              {today.map((task) => {
-                const run = running.get(task.id)
-                return <TaskRow key={task.id} task={task} run={run}
-                  runtime={run && elapsed(snap.now, run.startedAt ?? run.createdAt, age)} />
-              })}
-            </ul>
+            <div className={styles.groups}>
+              {groups.map((group) => (
+                <div key={group.id} role="group" aria-labelledby={"today-group-" + group.id}>
+                  <h3 id={"today-group-" + group.id} className={styles.groupTitle}>{group.title} <span>{group.tasks.length}</span></h3>
+                  <ul className={styles.panel}>
+                    {group.tasks.map((task) => {
+                      const run = running.get(task.id)
+                      return <TaskRow key={task.id} task={task} run={run}
+                        runtime={run && elapsed(snap.now, run.startedAt ?? run.createdAt, age)} />
+                    })}
+                  </ul>
+                </div>
+              ))}
+            </div>
           )}
         </section>
       </div>
-    </main>
+    </PageContainer>
   )
 }

@@ -34,7 +34,7 @@ function providerMark(provider: string): ChatModel["mark"] {
     return (
       <svg viewBox="0 0 24 24" role="img" aria-label={title} {...rest}>
         <rect x="1" y="1" width="22" height="22" rx="7" fill="var(--accent)" />
-        <text x="12" y="16.5" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--accent-foreground)">{letter}</text>
+        <text x="12" y="16.5" textAnchor="middle" fontSize="12" fontWeight="500" fill="var(--accent-foreground)">{letter}</text>
       </svg>
     )
   }

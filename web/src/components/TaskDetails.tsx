@@ -29,7 +29,7 @@ function WorkerTranscript({ items }: { items: TranscriptItem[] }) {
   return (
     <div className="grid gap-3">
       {groups.map((group) => group.kind === "user" ? (
-        <p key={group.index} className="m-0 whitespace-pre-wrap rounded-[var(--radius-control)] bg-[color:var(--surface-muted)] px-3 py-2 text-[13px]">
+        <p key={group.index} className="m-0 whitespace-pre-wrap rounded-[var(--radius-control)] bg-[color:var(--surface-muted)] px-3 py-2 text-[length:var(--text-sm)]">
           {group.item.text}
         </p>
       ) : (
