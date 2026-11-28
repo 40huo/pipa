@@ -179,7 +179,7 @@ export function RouterChat() {
           greeting={busy ? "Router 正在忙，可以先发补充。" : "要聊点什么？"}
           placeholder={busy ? "发送补充给 Router…" : "发消息或创建任务"}
           onModelChange={onModelChange}
-          className="h-full"
+          className="arc-fill"
         />
       </div>
     </div>

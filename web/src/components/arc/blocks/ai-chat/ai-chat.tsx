@@ -3,13 +3,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { AnimatePresence, motion, useInView } from "motion/react";
-import * as Menu from "@radix-ui/react-dropdown-menu";
-import { Activity, ArrowDown, Check, ChevronDown, Database, Search, SquarePen, Timer } from "lucide-react";
-import { Tooltip } from "../../tooltip/tooltip";
+import { Activity, ArrowDown, Database, Search, Timer } from "lucide-react";
 import { createSampleResponder, demoPrompts, sampleHistory, sampleModels, sampleSuggestions, titleFor } from "./chat-data";
 import type { AiChatAttachment, AiChatHistoryItem, AiChatMessage, ChatModel, ChatRespond, ChatSuggestion } from "./chat-data";
 import { nextCut } from "./chat-markdown";
-import { Composer, ModelMenu, Swap, cx, useReduced } from "./chat-parts";
+import { Composer, ModelMenu, cx, useReduced } from "./chat-parts";
 import { TurnView } from "./chat-thread";
 import type { ThreadActions } from "./chat-thread";
 import { appendTurn, emptyThread, messagesUpTo, newReply, patchReply, patchTurn, replyMessage, threadFrom, upsertTool, walk } from "./chat-state";
@@ -73,7 +71,7 @@ function seed(props: AiChatProps, model: string, demo: boolean): Chat[] {
  * simulated replies; pass `respond` to stream real ones.
  */
 export function AiChat(props: AiChatProps) {
-  const { models = sampleModels, respond, suggestions = sampleSuggestions, greeting = "What are we working on?", placeholder = "Ask anything", onFeedback, onModelChange, onNewChat, className } = props;
+  const { models = sampleModels, respond, suggestions = sampleSuggestions, greeting = "What are we working on?", placeholder = "Ask anything", onFeedback, onModelChange, className } = props;
   const reduced = useReduced();
   const playDemo = props.autoPlay ?? (!respond && !props.initialMessages?.length);
   const simulated = !respond;
@@ -84,7 +82,7 @@ export function AiChat(props: AiChatProps) {
   const modelFor = useCallback((id: string) => models.find(item => item.id === id) ?? sampleModels.find(item => item.id === id) ?? models[0], [models]);
 
   const [chats, setChats] = useState<Chat[]>(() => seed(props, props.defaultModel ?? models[0]?.id ?? "", playDemo));
-  const [currentId, setCurrentId] = useState(() => chats[0].id);
+  const [currentId] = useState(() => chats[0].id);
   const chatsRef = useRef(chats);
   const currentRef = useRef(currentId);
   const [draft, setDraft] = useState("");
@@ -265,37 +263,6 @@ export function AiChat(props: AiChatProps) {
     announce(`${next.name} selected. New replies use it.`);
   }
 
-  function saveScroll() {
-    const scroller = scrollerRef.current;
-    if (scroller) scrollMemory.current.set(currentRef.current, { top: scroller.scrollTop, bottom: stuck.current });
-  }
-
-  function openChat(id: string) {
-    if (id === currentRef.current) return;
-    cancelDemo();
-    saveScroll();
-    currentRef.current = id;
-    setCurrentId(id);
-    const next = chatsRef.current.find(item => item.id === id);
-    announce(`Opened ${next?.title || "untitled chat"}`);
-  }
-
-  function newChat() {
-    cancelDemo();
-    const blank = chatsRef.current.find(item => !item.thread.root && !item.title);
-    if (blank) openChat(blank.id);
-    else {
-      const id = makeId("chat");
-      saveScroll();
-      commit(list => [{ id, title: "", group: "Today", thread: emptyThread }, ...list]);
-      currentRef.current = id;
-      setCurrentId(id);
-      announce("New chat");
-    }
-    onNewChat?.();
-    requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
-  }
-
   /** Runs when a conversation's pane mounts: back to where the reader left it, or the latest message. */
   function restoreScroll(id: string) {
     const scroller = scrollerRef.current;
@@ -399,43 +366,12 @@ export function AiChat(props: AiChatProps) {
 
   /* Render -------------------------------------------------------------------------------------------------------- */
 
-  const groups = useMemo(() => {
-    const order: string[] = [];
-    const byGroup = new Map<string, Chat[]>();
-    for (const item of chats) {
-      if (!byGroup.has(item.group)) { byGroup.set(item.group, []); order.push(item.group); }
-      byGroup.get(item.group)!.push(item);
-    }
-    return order.map(name => ({ name, chats: byGroup.get(name)! }));
-  }, [chats]);
-  const title = chat.title || "New chat";
 
   return <section ref={rootRef} className={cx(styles.root, className)} aria-label="AI chat">
+    {/* pipa 的 Router 会话永远是同一个，头部只留模型菜单。 */}
     <header className={styles.header}>
-      <Menu.Root modal={false}>
-        <Menu.Trigger className={styles.titleButton} aria-label={`Chats, current: ${title}`}>
-          <Swap swapKey={`${chat.id}:${title}`} reduced={reduced} className={styles.titleSwap}><span className={styles.titleText}>{title}</span></Swap>
-          <ChevronDown className={styles.chipChevron} size={14} strokeWidth={1.75} aria-hidden="true" />
-        </Menu.Trigger>
-        <Menu.Portal>
-          <Menu.Content className={cx(styles.menu, styles.chatMenu)} align="start" sideOffset={6} collisionPadding={12} loop>
-            <Menu.Item className={styles.menuItem} onSelect={newChat}><SquarePen size={15} strokeWidth={1.75} aria-hidden="true" /><span className={styles.menuName}>New chat</span></Menu.Item>
-            <Menu.Separator className={styles.menuSeparator} />
-            {groups.map(group => <Menu.RadioGroup key={group.name} value={chat.id} onValueChange={openChat}>
-              <Menu.Label className={styles.menuLabel}>{group.name}</Menu.Label>
-              {group.chats.map(item => <Menu.RadioItem key={item.id} value={item.id} className={styles.menuItem}>
-                <span className={styles.menuName}>{item.title || "Untitled chat"}</span>
-                <span className={styles.menuCheck}><Menu.ItemIndicator><Check size={15} strokeWidth={1.75} aria-hidden="true" /></Menu.ItemIndicator></span>
-              </Menu.RadioItem>)}
-            </Menu.RadioGroup>)}
-          </Menu.Content>
-        </Menu.Portal>
-      </Menu.Root>
       <span className={styles.spacer} />
       {model && <ModelMenu models={models} value={model} onChange={changeModel} reduced={reduced} />}
-      <Tooltip content="New chat" side="bottom">
-        <button type="button" className={styles.iconButton} aria-label="New chat" onClick={newChat}><SquarePen size={18} strokeWidth={1.75} aria-hidden="true" /></button>
-      </Tooltip>
     </header>
 
     <div className={styles.body}>

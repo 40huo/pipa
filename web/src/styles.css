@@ -17,3 +17,5 @@ body {
 
 /* 长中文词与任务编号的换行 */
 .wrap-anywhere { overflow-wrap: anywhere; }
+/* AI Chat 根元素默认 100dvh；嵌在页面里时改为填满父容器 */
+.arc-fill { --chat-height: 100%; }
