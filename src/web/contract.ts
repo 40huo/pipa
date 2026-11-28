@@ -134,7 +134,7 @@ export interface ClientEvents {
   router_delta: { delta: string };
   /** Router 思考文本的增量。 */
   router_thinking: { delta: string };
-  router_tool: { name: string; args?: unknown; end?: boolean; isError?: boolean };
+  router_tool: { id: string; name: string; args?: unknown; end?: boolean; isError?: boolean };
   router_error: { message: string };
   /** 某个任务的 Worker 回复的文本增量。 */
   worker_delta: { taskId: string; assignmentId: string; delta: string };

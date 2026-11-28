@@ -13,6 +13,7 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as TaskWorkspaceRouteImport } from './routes/_task-workspace'
 import { Route as AuditRouteImport } from './routes/audit'
 import { Route as ChatRouteImport } from './routes/chat'
+import { Route as InboxRouteImport } from './routes/inbox'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as TaskWorkspaceBoardRouteImport } from './routes/_task-workspace.board'
 import { Route as TaskWorkspaceTasksIdRouteImport } from './routes/_task-workspace.tasks.$id'
@@ -36,6 +37,11 @@ const ChatRoute = ChatRouteImport.update({
   path: '/chat',
   getParentRoute: () => rootRouteImport,
 } as any)
+const InboxRoute = InboxRouteImport.update({
+  id: '/inbox',
+  path: '/inbox',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const SettingsRoute = SettingsRouteImport.update({
   id: '/settings',
   path: '/settings',
@@ -56,6 +62,7 @@ export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/audit': typeof AuditRoute
   '/chat': typeof ChatRoute
+  '/inbox': typeof InboxRoute
   '/settings': typeof SettingsRoute
   '/board': typeof TaskWorkspaceBoardRoute
   '/tasks/$id': typeof TaskWorkspaceTasksIdRoute
@@ -64,6 +71,7 @@ export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/audit': typeof AuditRoute
   '/chat': typeof ChatRoute
+  '/inbox': typeof InboxRoute
   '/settings': typeof SettingsRoute
   '/board': typeof TaskWorkspaceBoardRoute
   '/tasks/$id': typeof TaskWorkspaceTasksIdRoute
@@ -74,21 +82,25 @@ export interface FileRoutesById {
   '/_task-workspace': typeof TaskWorkspaceRouteWithChildren
   '/audit': typeof AuditRoute
   '/chat': typeof ChatRoute
+  '/inbox': typeof InboxRoute
   '/settings': typeof SettingsRoute
   '/_task-workspace/board': typeof TaskWorkspaceBoardRoute
   '/_task-workspace/tasks/$id': typeof TaskWorkspaceTasksIdRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/audit' | '/chat' | '/settings' | '/board' | '/tasks/$id'
+  fullPaths:
+    '/' | '/audit' | '/chat' | '/inbox' | '/settings' | '/board' | '/tasks/$id'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/audit' | '/chat' | '/settings' | '/board' | '/tasks/$id'
+  to:
+    '/' | '/audit' | '/chat' | '/inbox' | '/settings' | '/board' | '/tasks/$id'
   id:
     | '__root__'
     | '/'
     | '/_task-workspace'
     | '/audit'
     | '/chat'
+    | '/inbox'
     | '/settings'
     | '/_task-workspace/board'
     | '/_task-workspace/tasks/$id'
@@ -99,6 +111,7 @@ export interface RootRouteChildren {
   TaskWorkspaceRoute: typeof TaskWorkspaceRouteWithChildren
   AuditRoute: typeof AuditRoute
   ChatRoute: typeof ChatRoute
+  InboxRoute: typeof InboxRoute
   SettingsRoute: typeof SettingsRoute
 }
 
@@ -130,6 +143,13 @@ declare module '@tanstack/react-router' {
       path: '/chat'
       fullPath: '/chat'
       preLoaderRoute: typeof ChatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/inbox': {
+      id: '/inbox'
+      path: '/inbox'
+      fullPath: '/inbox'
+      preLoaderRoute: typeof InboxRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/settings': {
@@ -175,6 +195,7 @@ const rootRouteChildren: RootRouteChildren = {
   TaskWorkspaceRoute: TaskWorkspaceRouteWithChildren,
   AuditRoute: AuditRoute,
   ChatRoute: ChatRoute,
+  InboxRoute: InboxRoute,
   SettingsRoute: SettingsRoute,
 }
 export const routeTree = rootRouteImport

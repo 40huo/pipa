@@ -1,0 +1,59 @@
+/* 来自 UIArc Pro AI Composer 的输入区、模型菜单与发送键样式。 */
+.srOnly { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.composer {
+  --hover: color-mix(in oklab, var(--foreground) 6%, transparent);
+  --press: color-mix(in oklab, var(--foreground) 10%, transparent);
+  position: relative;
+  font-family: var(--font-body);
+}
+.surface { position: relative; display: flex; flex-direction: column; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-panel); background: var(--surface-raised); cursor: text; transition: border-color var(--duration-fast) var(--ease-standard); }
+@media (hover: hover) and (pointer: fine) { .surface:hover { border-color: color-mix(in oklab, var(--border), var(--border-strong) 45%); } }
+.surface:focus-within { border-color: var(--border-strong); }
+.field { position: relative; }
+.backdrop { position: absolute; inset: 0; overflow: hidden; pointer-events: none; scrollbar-gutter: stable; }
+.mirror, .input { margin: 0; padding: 8px 8px 8px; border: 0; font: inherit; font-size: var(--text-base); font-weight: 400; letter-spacing: var(--tracking-body); line-height: 1.5; white-space: pre-wrap; overflow-wrap: break-word; word-break: normal; tab-size: 4; font-kerning: normal; font-variant-ligatures: normal; }
+.mirror { color: var(--foreground); }
+.input { position: relative; z-index: 1; display: block; width: 100%; resize: none; background: transparent; color: var(--foreground); caret-color: var(--foreground); outline: none; scrollbar-gutter: stable; scrollbar-width: thin; transition: height var(--duration-fast) var(--ease-standard); }
+.input::placeholder { color: var(--text-muted); -webkit-text-fill-color: var(--text-muted); opacity: 1; }
+.input::selection { background: color-mix(in oklab, var(--accent) 24%, transparent); }
+.toolbar { display: flex; min-width: 0; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 2px; }
+.modelChip { display: inline-flex; height: var(--control-height-sm); min-width: 0; align-items: center; gap: 6px; padding: 0 8px 0 10px; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-sm); white-space: nowrap; cursor: pointer; transition: background-color var(--duration-instant) var(--ease-standard); }
+@media (hover: hover) and (pointer: fine) { .modelChip:hover { background: var(--hover); } }
+.modelChip:active, .modelChip[data-state="open"] { background: var(--press); }
+.modelMark { display: grid; place-items: center; width: 16px; height: 16px; flex: none; }
+.modelMark svg { width: 100%; height: 100%; }
+.modelText { justify-content: flex-start; }
+.modelName { color: var(--foreground); font-weight: 500; }
+.chevron { width: 14px; height: 14px; flex: none; color: var(--text-muted); stroke-width: 2; transition: transform var(--duration-spring) var(--ease-spring); }
+.modelChip[data-state="open"] .chevron { transform: rotate(180deg); }
+.morph { position: relative; display: inline-flex; min-width: 0; overflow: hidden; }
+.morphInner { display: inline-flex; flex: none; align-items: center; gap: 6px; white-space: nowrap; }
+.send { position: relative; display: grid; width: var(--control-height-sm); height: var(--control-height-sm); flex: none; place-items: center; padding: 0; border: 0; border-radius: var(--radius-pill); background: var(--surface-muted); color: var(--text-muted); cursor: default; transition: background-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard); }
+.send[data-state="ready"] { background: var(--accent); color: var(--accent-foreground); cursor: pointer; }
+.sendGlyph { display: grid; grid-area: 1 / 1; place-items: center; }
+.sendGlyph svg { width: 20px; height: 20px; stroke-width: 2; }
+.menu { --menu-y: 5px; position: relative; z-index: 60; min-width: 13.5rem; max-width: min(19rem, var(--radix-dropdown-menu-content-available-width)); padding: 5px; border: 1px solid var(--border); border-radius: var(--radius-panel); background: var(--surface-raised); box-shadow: var(--shadow-floating); color: var(--foreground); font-family: var(--font-body); font-size: var(--text-sm); letter-spacing: var(--tracking-body); line-height: var(--leading-body); transform-origin: var(--radix-dropdown-menu-content-transform-origin); transition: opacity var(--duration-fast) var(--ease-enter), transform var(--duration-spring) var(--ease-spring); }
+.menu[data-side="bottom"] { --menu-y: -5px; }
+.menu[data-state="closed"] { opacity: 0; transform: translateY(calc(var(--menu-y) * .5)) scale(.985); transition: opacity var(--duration-instant) var(--ease-standard), transform var(--duration-instant) var(--ease-standard); animation: menu-exit var(--duration-instant) linear both; pointer-events: none; }
+@keyframes menu-exit { to { opacity: 0; } }
+.menuItem { position: relative; display: flex; min-height: 36px; align-items: center; gap: 10px; padding: 0 11px; border-radius: calc(var(--radius-panel) - 6px); color: var(--foreground); cursor: pointer; outline: none; user-select: none; transition: background-color var(--duration-instant) var(--ease-standard); }
+.menuItem[data-highlighted] { background: var(--surface-muted); }
+.modelMenu { width: 18.5rem; }
+.modelItem { min-height: 48px; padding: 6px 10px 6px 11px; }
+.modelItemText { display: flex; min-width: 0; flex: 1; flex-direction: column; }
+.modelItemName { color: var(--foreground); }
+.modelItemNote { overflow: hidden; color: var(--text-muted); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
+.modelCheck { display: inline-grid; place-items: center; color: var(--foreground); }
+.modelCheck svg { width: 16px; height: 16px; stroke-width: 2; }
+
+/* 复用官方的隐藏镜像测量高度，正文由 textarea 绘制以保留输入法预编辑文本。 */
+.backdrop { visibility: hidden; }
+.input { font-size: max(var(--text-base), var(--text-field-floor)); }
+.mirror { font-size: max(var(--text-base), var(--text-field-floor)); }
+.input:focus-visible { outline: none; }
+.modelChip:disabled { cursor: default; }
+.modelText .modelName { overflow: hidden; text-overflow: ellipsis; }
+.menu { box-sizing: border-box; min-width: min(13.5rem, var(--radix-dropdown-menu-content-available-width)); max-height: var(--radix-dropdown-menu-content-available-height); overflow: auto; }
+@media (prefers-reduced-motion: reduce) {
+  .input, .chevron, .menu { transition: none; }
+}

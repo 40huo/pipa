@@ -666,7 +666,8 @@ export function KanbanBoard({ columns, people, cards, labels: labelList, selecte
         onPointerDownCapture={() => { if (instant) setInstant(false); }}
         onClick={event => { if (openId && !(event.target as HTMLElement).closest("[data-card-id], button, a, input, textarea, form, [data-peek], [data-kb-picker]")) closeCard(); }}>
         <LayoutGroup id={uid}>
-          <motion.div ref={scrollerRef} layoutScroll className={styles.scroller} data-fade={groupBy === "assignee" ? "xy" : "x"} data-mode={groupBy}>
+          <motion.div ref={scrollerRef} layoutScroll className={styles.scroller} role="region" aria-label="任务状态列" tabIndex={0}
+            data-fade={groupBy === "assignee" ? "xy" : "x"} data-mode={groupBy}>
             <div className={styles.board} style={{ ["--cols" as string]: columns.length }} data-mode={groupBy}>
               <div className={styles.headRow}>
                 {columns.map((column, index) => {

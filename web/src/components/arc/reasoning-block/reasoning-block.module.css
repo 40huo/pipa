@@ -1,0 +1,78 @@
+/* 标题、流式预览和思考步骤共用起始位置，连接线沿模型图标列的中心延伸。 */
+.root { --rb-pad: 16px; --rb-col: 20px; --rb-gap: 10px; position: relative; width: 100%; min-width: 0; color: var(--foreground); font-family: var(--font-body); font-size: var(--text-sm); letter-spacing: var(--tracking-body); line-height: 20px; }
+.root[data-variant="card"] { border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface); }
+.root[data-variant="plain"] { --rb-pad: 0px; }
+.srOnly { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+
+/* 用下层的同一个按钮覆盖标题和预览，键盘和触屏可操作同一入口。 */
+.top { position: relative; padding-bottom: 12px; border-radius: calc(var(--radius-control) - 1px); }
+.root[data-variant="plain"] .top { padding-bottom: 8px; }
+.root[data-open] .top { border-radius: calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 8px 8px; }
+.toggle { position: absolute; inset: 0; z-index: 0; margin: 0; border: 0; padding: 0; border-radius: inherit; background: transparent; cursor: pointer; -webkit-tap-highlight-color: transparent; --focus-outline-offset: -2px; transition: background-color var(--duration-fast) var(--ease-standard); }
+.top > :not(.toggle) { position: relative; z-index: 1; pointer-events: none; }
+.root[data-variant="card"] .toggle:active { background: var(--surface-muted); }
+@media (hover: hover) and (pointer: fine) {
+  .root[data-variant="card"] .toggle:hover { background: color-mix(in oklab, var(--surface-muted) 70%, transparent); }
+  .toggle:hover ~ .head .chevron { color: var(--text-secondary); }
+}
+
+.head { display: grid; grid-template-columns: var(--rb-col) minmax(0, 1fr) 16px; align-items: center; column-gap: var(--rb-gap); height: 32px; padding: 12px var(--rb-pad) 0; }
+.root[data-variant="plain"] .head { height: 36px; padding-top: 8px; }
+.mark { display: grid; width: var(--rb-col); height: 20px; place-items: center; }
+.mark svg { display: block; width: 18px; height: 18px; }
+
+.label { position: relative; display: flex; min-width: 0; align-items: center; height: 20px; }
+.labelInner { display: inline-flex; min-width: 0; align-items: center; gap: 6px; white-space: nowrap; }
+.labelText { overflow: hidden; text-overflow: ellipsis; }
+.root[data-status="done"] .labelText, .root[data-status="stopped"] .labelText { color: var(--text-secondary); }
+.shimmer { color: var(--foreground); }
+.root[data-status="error"] .labelText { color: var(--danger); }
+.counter { display: inline-grid; min-width: 3.4ch; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.counterValue { grid-area: 1 / 1; }
+
+.chevron { color: var(--text-muted); transition: transform var(--duration-standard) var(--ease-standard), color var(--duration-fast) var(--ease-standard); }
+.root[data-open] .chevron { transform: rotate(180deg); }
+
+/* 溢出时让上边缘淡出，保留预览底部的最新文字。 */
+.liveClip { overflow: hidden; }
+.live { position: relative; height: calc(var(--reasoning-preview-space, 44px) - 4px); margin: 4px var(--rb-pad) 0 calc(var(--rb-pad) + var(--rb-col) + var(--rb-gap)); color: var(--text-muted); }
+.liveLayer { position: absolute; inset: 0; }
+.liveSlot { position: absolute; inset: 0; display: flex; overflow: hidden; flex-direction: column; justify-content: flex-end; }
+.liveSlot[data-overflow] { -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 16px); mask-image: linear-gradient(to bottom, transparent 0, #000 16px); }
+.liveTail { flex: none; min-height: 100%; overflow-wrap: anywhere; }
+
+.chunk { animation: rb-chunk var(--duration-fast) var(--ease-standard, ease-out) both; }
+@keyframes rb-chunk { from { opacity: 0; } }
+
+.panelClip { overflow: hidden; }
+.panel { padding: 4px var(--rb-pad) 16px; }
+.root[data-variant="plain"] .panel { padding-block: 4px 8px; }
+.steps { display: grid; gap: 16px; margin: 0; padding: 0; list-style: none; }
+/* 连接线在最后一个步骤结束，避免延伸到完成提示。 */
+.step:not(:last-child)::before { content: ""; position: absolute; top: 10px; bottom: -26px; left: calc(var(--rb-col) / 2); width: 1px; background: var(--border); }
+.step { position: relative; min-width: 0; padding-left: calc(var(--rb-col) + var(--rb-gap)); }
+.dot { position: absolute; z-index: 1; top: 7px; left: calc(var(--rb-col) / 2 - 3px); width: 7px; height: 7px; border-radius: 50%; background: var(--surface); box-shadow: inset 0 0 0 1.5px var(--text-muted); transition: box-shadow var(--duration-standard) var(--ease-standard); }
+.root[data-variant="plain"] .dot { background: var(--background); }
+.step[data-current] .dot { box-shadow: inset 0 0 0 1.5px var(--foreground), 0 0 0 3px color-mix(in oklab, var(--foreground) 8%, transparent); }
+.stepTitle { margin: 0; color: var(--foreground); font-size: var(--text-sm); font-weight: 500; line-height: 20px; letter-spacing: inherit; }
+.para { margin: 2px 0 0; color: var(--text-secondary); line-height: 22px; overflow-wrap: anywhere; text-wrap: pretty; white-space: pre-wrap; }
+.para + .para { margin-top: 8px; }
+/* 没有标题时，让圆点和正文第一行对齐。 */
+.dot + .para { margin-top: 0; }
+
+.foot { display: grid; grid-template-columns: var(--rb-col) minmax(0, 1fr) auto; align-items: center; column-gap: var(--rb-gap); min-height: 28px; margin-top: 12px; color: var(--text-secondary); font-size: var(--text-xs); }
+.footIcon { display: grid; place-items: center; }
+.foot[data-status="done"] .footIcon { color: var(--success); }
+.foot[data-status="stopped"] .footIcon { color: var(--text-muted); }
+.foot[data-status="error"] .footIcon { color: var(--danger); }
+.footText { min-width: 0; }
+.copy { margin-block: -4px; margin-right: -8px; color: var(--text-muted); }
+
+@media (prefers-reduced-motion: reduce) {
+  .chunk { animation: none; }
+  .chevron, .dot, .toggle { transition: none; }
+}
+@media (forced-colors: active) {
+  .dot { border: 1px solid CanvasText; box-shadow: none; }
+  .step::before { background: CanvasText; }
+}

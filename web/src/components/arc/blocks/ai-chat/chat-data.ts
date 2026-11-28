@@ -30,11 +30,12 @@ export interface ChatTool {
   name: string;
   /** Running label, such as "Searching the web". */
   activeName?: string;
-  status: "running" | "done" | "error";
+  status: "running" | "done" | "error" | "unknown";
   /** Short result after the name, such as "4 sources" or "40,213,880 rows". */
   summary?: string;
   /** What the tool ran: search queries, or a query or command shown in mono. */
   input?: string[];
+  parameters?: unknown;
   output?: string;
   sources?: ChatSource[];
   icon?: "search" | "database" | "code" | "file";

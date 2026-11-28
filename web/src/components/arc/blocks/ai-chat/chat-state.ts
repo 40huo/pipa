@@ -69,24 +69,34 @@ export function messagesUpTo(thread: Thread, turnId: string): AiChatMessage[] {
   return messages;
 }
 
-/** Builds a settled thread from flat messages. A trailing user message gets a pending reply. */
-export function threadFrom(messages: AiChatMessage[], model: string, prefix: string): Thread {
+/** 转录以服务端为准，同一条消息沿用界面标识和本次浏览器测得的思考耗时。 */
+export function threadFrom(messages: AiChatMessage[], model: string, prefix: string, previous?: Thread): Thread {
+  const prior = previous ? walk(previous) : [];
   const turns: Record<string, Turn> = {};
   let root: string | null = null;
   let last: Version | null = null;
+  let previousReply: Reply | undefined;
   let n = 0;
   for (const message of messages) {
     if (message.role === "user") {
-      const id = `${prefix}-t${n}`;
-      const version: Version = { id: `${prefix}-v${n}`, prompt: message.content, attachments: message.attachments, reply: newReply(`${prefix}-r${n}`, model), next: null };
+      const match = prior[n]?.version.prompt === message.content ? prior[n] : undefined;
+      previousReply = match?.version.reply;
+      const id = match?.turn.id ?? `${prefix}-t${n}`;
+      const version: Version = {
+        id: match?.version.id ?? `${prefix}-v${n}`, prompt: message.content, attachments: message.attachments,
+        reply: newReply(previousReply?.id ?? `${prefix}-r${n}`, previousReply?.model || model), next: null,
+      };
       turns[id] = { id, versions: [version], active: 0 };
       if (last) last.next = id; else root = id;
       last = version;
       n += 1;
     } else if (last) {
+      const reasoning = message.reasoning ?? "";
       last.reply = {
-        ...last.reply, id: message.id ?? last.reply.id, model: message.model ?? model, status: message.status ?? "done", text: message.content, shown: message.content.length,
-        streamDone: true, reasoning: message.reasoning ?? "", thoughtFor: message.thoughtFor, tools: message.tools ?? [], sources: message.sources ?? [], error: message.error,
+        ...last.reply, id: message.id ?? last.reply.id, model: message.model ?? last.reply.model,
+        status: message.status ?? "done", text: message.content, shown: message.content.length, streamDone: true,
+        reasoning, thoughtFor: message.thoughtFor ?? (previousReply?.reasoning === reasoning ? previousReply.thoughtFor : undefined),
+        tools: message.tools ?? [], sources: message.sources ?? [], error: message.error,
       };
     }
   }

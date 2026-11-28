@@ -1,10 +1,10 @@
 "use client";
 
 import { memo, useRef, useState } from "react";
-import type { FormEvent, KeyboardEvent, ReactNode } from "react";
+import type { ComponentType, FormEvent, KeyboardEvent, ReactNode } from "react";
 import { CircleAlert, FileText, Pencil, RotateCcw, Square, ThumbsDown, ThumbsUp } from "lucide-react";
 import { Button } from "../../button/button";
-import type { ChatModel } from "./chat-data";
+import type { ChatModel, ChatTool } from "./chat-data";
 import { Markdown, plainText } from "./chat-markdown";
 import { ActionButton, CopyAction, ReplyHead, Tools, VersionSwitch, cx, useHeightFlip } from "./chat-parts";
 import type { Turn, Version } from "./chat-state";
@@ -67,15 +67,25 @@ function UserMessage({ turnId, version, busy, reduced, actions }: { turnId: stri
   </div>;
 }
 
-function AssistantReply({ turn, version, model, busy, reduced, actions }: { turn: Turn; version: Version; model: ChatModel; busy: boolean; reduced: boolean; actions: ThreadActions }) {
+type RenderTools = ComponentType<{ tools: ChatTool[] }>;
+
+function AssistantReply({ turn, version, model, busy, reduced, actions, renderTools: ToolGroup }: { turn: Turn; version: Version; model: ChatModel; busy: boolean; reduced: boolean; actions: ThreadActions; renderTools?: RenderTools }) {
   const reply = version.reply;
   const pending = reply.status === "thinking" || reply.status === "streaming";
-  const thinking = reply.status === "thinking" && reply.thoughtFor === undefined && !reply.text;
+  const hasReasoning = Boolean(reply.reasoning.trim());
+  const thinking = (reply.status === "thinking" && reply.thoughtFor === undefined)
+    || (hasReasoning && reply.status === "streaming" && reply.shown === 0);
+  const reasoningStatus = thinking ? "thinking"
+    : reply.status === "error" && reply.thoughtFor === undefined ? "error"
+    : reply.status === "stopped" && !reply.text ? "stopped"
+    : "done";
   const settled = reply.status === "done" || reply.status === "stopped";
   const visible = reply.text.slice(0, reply.shown);
-  return <div className={styles.reply} aria-busy={pending || undefined} data-pending={pending || undefined}>
-    <ReplyHead key={reply.id} model={model} reasoning={reply.reasoning} thinking={thinking} thoughtFor={reply.thoughtFor} reduced={reduced} />
-    {reply.tools.length > 0 && <Tools key={`tools-${reply.id}`} tools={reply.tools} reduced={reduced} />}
+  return <div className={styles.reply} aria-busy={pending || undefined} data-pending={pending || undefined} data-reasoned={hasReasoning || undefined}>
+    <ReplyHead key={`reasoning-${reply.id}`} model={model} reasoning={reply.reasoning} status={reasoningStatus} thoughtFor={reply.thoughtFor} error={reply.error} />
+    {reply.tools.length > 0 && (ToolGroup
+      ? <ToolGroup key={reply.id} tools={reply.tools} />
+      : <Tools key={reply.id} tools={reply.tools} reduced={reduced} />)}
     {reply.shown > 0 && <Markdown source={reply.text} shown={reply.shown} marks={reply.marks} sources={reply.sources} />}
     {reply.status === "stopped" && <p className={cx(styles.statusLine, styles.fadeIn)}><Square size={11} strokeWidth={0} fill="currentColor" aria-hidden="true" />{reply.shown ? "已停止" : "还没回答就停止了"}</p>}
     {reply.status === "error" && <div className={cx(styles.error, styles.fadeIn)}>
@@ -99,14 +109,14 @@ function AssistantReply({ turn, version, model, busy, reduced, actions }: { turn
   </div>;
 }
 
-export const TurnView = memo(function TurnView({ turn, version, model, last, busy, reduced, actions }: { turn: Turn; version: Version; model: ChatModel; last: boolean; busy: boolean; reduced: boolean; actions: ThreadActions }) {
+export const TurnView = memo(function TurnView({ turn, version, model, last, busy, reduced, actions, renderTools }: { turn: Turn; version: Version; model: ChatModel; last: boolean; busy: boolean; reduced: boolean; actions: ThreadActions; renderTools?: RenderTools }) {
   const box = useRef<HTMLDivElement>(null);
   // Switching versions glides the turn to its new height and fades the new version in.
   useHeightFlip(box, version.id, reduced);
   return <article ref={box} className={styles.turn} data-last={last || undefined} aria-label="Message">
     <div key={version.id} className={cx(styles.turnBody, styles.fadeIn)}>
       <UserMessage turnId={turn.id} version={version} busy={busy} reduced={reduced} actions={actions} />
-      <AssistantReply turn={turn} version={version} model={model} busy={busy} reduced={reduced} actions={actions} />
+      <AssistantReply turn={turn} version={version} model={model} busy={busy} reduced={reduced} actions={actions} renderTools={renderTools} />
     </div>
   </article>;
 });

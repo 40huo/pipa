@@ -4,7 +4,7 @@ import { createContext, useContext, useEffect, useId, useRef, useState } from "r
 import type { ReactNode } from "react";
 import { AnimatePresence, animate, motion, useReducedMotion } from "motion/react";
 import type { AnimationPlaybackControls, Transition } from "motion/react";
-import { Ban, ChevronDown, CircleAlert, RotateCcw, ShieldQuestionMark } from "lucide-react";
+import { Ban, ChevronDown, CircleAlert, Minus, RotateCcw, ShieldQuestionMark } from "lucide-react";
 import { Button } from "../button/button";
 import { CopyButton } from "../copy-button/copy-button";
 import { TextShimmer } from "../text-shimmer/text-shimmer";
@@ -19,8 +19,6 @@ export type { ToolCallCustomTool, ToolCallData, ToolCallInput, ToolCallListItem,
 export { toolCallSampleList, toolCallSamples } from "./tool-call-data";
 
 const cx = (...names: (string | false | null | undefined)[]) => names.filter(Boolean).join(" ");
-const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
-const SIMULATED_DELAY = 900;
 
 /** 640ms, 1.2s, 12s: short and tabular, so a duration never shifts its neighbours. */
 export function formatDuration(ms?: number) {
@@ -38,10 +36,10 @@ function describe(call: ToolCallData, status: ToolCallStatus) {
   if (status === "success") return `${name}: ${[title, call.summary ?? summarize(call.output)].filter(Boolean).join(", ")}`;
   if (status === "error") return `${name}: ${title}. ${call.message ?? ""}`.trim();
   if (status === "approval") return `${name}: ${title} needs your approval`;
-  return `${name}: ${title}, denied`;
+  return `${name}：${title}，${statusLabel[status]}`;
 }
 
-const statusLabel: Record<ToolCallStatus, string> = { running: "Running", success: "Done", error: "Failed", approval: "Needs approval", denied: "Denied" };
+const statusLabel: Record<ToolCallStatus, string> = { running: "运行中", success: "已完成", error: "失败", approval: "等待批准", denied: "已拒绝", unknown: "结果未记录" };
 
 /* Height changes: one critically damped spring for every panel, row and fold, or an instant cut with reduced motion. */
 const heightTransition = (reduced: boolean): Transition => reduced ? { duration: 0 } : { height: motionTokens.spring.smooth, opacity: { duration: motionTokens.duration.fast, ease: [...motionTokens.ease.standard] } };
@@ -97,6 +95,7 @@ function StatusIcon({ status, reduced }: { status: ToolCallStatus; reduced: bool
     : status === "success" ? <DrawnCheck reduced={reduced} />
     : status === "error" ? <CircleAlert size={16} strokeWidth={1.75} />
     : status === "approval" ? <ShieldQuestionMark size={16} strokeWidth={1.75} />
+    : status === "unknown" ? <Minus size={16} strokeWidth={1.75} />
     : <Ban size={16} strokeWidth={1.75} />;
   return <span className={styles.status} aria-hidden="true">
     <AnimatePresence initial={false} mode="popLayout">
@@ -111,7 +110,7 @@ function Section({ label, copy, children }: { label: string; copy?: string; chil
   return <div className={styles.section} role="group" aria-label={label}>
     <div className={styles.sectionHead}>
       <span className={styles.sectionLabel} aria-hidden="true">{label}</span>
-      {copy ? <CopyButton value={copy} label={`Copy ${label.toLowerCase()}`} iconOnly variant="plain" className={styles.copy} /> : null}
+      {copy ? <CopyButton value={copy} label={`复制${label}`} iconOnly variant="plain" className={styles.copy} /> : null}
     </div>
     <div className={styles.well}>{children}</div>
   </div>;
@@ -133,21 +132,16 @@ interface CallRowProps {
   className?: string;
 }
 
-/** One call: the row and its Input and Output panel. Without handlers, Allow, Deny and Retry run a local simulation. */
-function CallRow({ call: source, flush = false, open: openProp, defaultOpen = false, onOpenChange, onApprove, onDeny, onRetry, renderOutput, className }: CallRowProps) {
+/** 只展示有实际回调的操作，转录里没有派发重试或批准的入口。 */
+function CallRow({ call, flush = false, open: openProp, defaultOpen = false, onOpenChange, onApprove, onDeny, onRetry, renderOutput, className }: CallRowProps) {
   const reduced = useReducedMotion() ?? false;
   const group = useContext(GroupContext);
   const id = useId();
   const [openState, setOpenState] = useState(defaultOpen);
   const open = openProp ?? openState;
-  // A simulated status only applies while the status it replaced is still the one passed in.
-  const [local, setLocal] = useState<{ base: ToolCallStatus; status: ToolCallStatus } | null>(null);
-  const status = local && local.base === source.status ? local.status : source.status;
-  const call = { ...source, status };
+  const { status } = call;
   const [seen, setSeen] = useState(status);
   const [announcement, setAnnouncement] = useState("");
-  const [simNote, setSimNote] = useState("");
-  const timer = useRef<number | undefined>(undefined);
   const { outer, inner } = useAutoHeight(reduced);
 
   if (seen !== status) {
@@ -155,25 +149,12 @@ function CallRow({ call: source, flush = false, open: openProp, defaultOpen = fa
     setAnnouncement(describe(call, status));
   }
 
-  useEffect(() => () => window.clearTimeout(timer.current), []);
-
-  const simulate = (first: ToolCallStatus, final: ToolCallStatus | undefined, note: string) => {
-    const base = source.status;
-    setLocal({ base, status: first });
-    setSimNote(note);
-    window.clearTimeout(timer.current);
-    if (final) timer.current = window.setTimeout(() => setLocal({ base, status: final }), SIMULATED_DELAY);
-  };
-
   const toggle = () => {
     group?.touch();
     const next = !open;
     if (openProp === undefined) setOpenState(next);
     onOpenChange?.(next);
   };
-  const approve = () => onApprove ? onApprove() : simulate("running", "success", "Allowed. This preview simulates the call, so nothing was sent.");
-  const deny = () => onDeny ? onDeny() : simulate("denied", undefined, "Denied. The call did not run.");
-  const retry = () => onRetry ? onRetry() : simulate("running", call.output ? "success" : "error", "Retrying. This preview simulates the call.");
 
   const title = titleFor(call, status);
   const summary = call.summary ?? summarize(call.output);
@@ -183,36 +164,39 @@ function CallRow({ call: source, flush = false, open: openProp, defaultOpen = fa
   const ids = { name: `${id}-name`, title: `${id}-title`, state: `${id}-state`, body: `${id}-body` };
   const stateText = status === "success" ? [statusLabel.success, summary, duration].filter(Boolean).join(", ") : status === "error" ? [statusLabel.error, call.message].filter(Boolean).join(": ") : statusLabel[status];
 
-  const asideKind = status === "approval" ? "approval" : status === "error" ? "error" : status === "denied" ? "denied" : status === "success" && (summary || duration) ? "meta" : null;
+  const asideKind = status === "approval" && (onApprove || onDeny) ? "approval"
+    : status === "error" && onRetry ? "retry"
+    : status === "unknown" || status === "denied" ? "status"
+    : status === "success" && (summary || duration) ? "meta" : null;
   const aside = asideKind === "approval"
     ? <span className={styles.actions}>
-      <Button variant="secondary" size="sm" className={styles.action} onClick={deny} aria-label={`Deny: ${title}`}>Deny</Button>
-      <Button variant="primary" size="sm" className={cx(styles.action, styles.allow)} onClick={approve} aria-label={`Allow: ${title}`}>Allow</Button>
+      {onDeny && <Button variant="secondary" size="sm" className={styles.action} onClick={onDeny} aria-label={`拒绝：${title}`}>拒绝</Button>}
+      {onApprove && <Button variant="primary" size="sm" className={cx(styles.action, styles.allow)} onClick={onApprove} aria-label={`批准：${title}`}>批准</Button>}
     </span>
-    : asideKind === "error"
+    : asideKind === "retry"
       ? <span className={styles.actions}>
-        <Button variant="secondary" size="sm" className={styles.action} onClick={retry} aria-label={`Retry: ${title}`}><RotateCcw size={14} strokeWidth={1.75} aria-hidden="true" />Retry</Button>
+        <Button variant="secondary" size="sm" className={styles.action} onClick={onRetry} aria-label={`重试：${title}`}><RotateCcw size={14} strokeWidth={1.75} aria-hidden="true" />重试</Button>
       </span>
       : asideKind === "meta"
         ? <span className={styles.meta} aria-hidden="true">
           {summary ? <span className={styles.metaSummary}>{summary}{duration ? <span className={styles.metaDot}>·</span> : null}</span> : null}
           {duration ? <span>{duration}</span> : null}
         </span>
-        : asideKind === "denied" ? <span className={styles.meta} aria-hidden="true">Denied</span> : null;
+        : asideKind === "status" ? <span className={styles.meta} aria-hidden="true">{statusLabel[status]}</span> : null;
 
   const custom = status === "success" ? renderOutput?.(call) : undefined;
-  const result = status === "running" ? { label: "Output", body: <TextShimmer className={styles.pending}>Waiting for the result</TextShimmer> }
-    : status === "approval" ? { label: "Output", body: <p className={styles.pending}>Runs after you allow it.</p> }
-    : status === "denied" ? { label: "Output", body: <p className={styles.pending}>Not run. You denied this call.</p> }
-    : status === "error" ? { label: "Error", body: <p className={styles.errorText}>{call.message ?? "The call failed without a reason."}</p>, copy: call.message }
-    : custom != null ? { label: "Output", body: custom }
-    : call.output ? { label: "Output", body: <OutputView output={call.output} />, copy: outputText(call.output) }
-    : { label: "Output", body: <p className={styles.pending}>No output.</p> };
+  const result = status === "running" ? { label: "结果", body: <TextShimmer className={styles.pending}>等待工具返回</TextShimmer> }
+    : status === "approval" ? { label: "结果", body: <p className={styles.pending}>等待批准后运行。</p> }
+    : status === "denied" ? { label: "结果", body: <p className={styles.pending}>调用被拒绝。</p> }
+    : call.output ? { label: status === "error" ? "错误详情" : "结果", body: custom ?? <OutputView output={call.output} />, copy: outputText(call.output) }
+    : custom != null ? { label: "结果", body: custom }
+    : status === "error" ? { label: "错误详情", body: <p className={styles.errorText}>{call.message ?? "工具执行失败"}</p>, copy: call.message }
+    : { label: "结果", body: <p className={styles.pending}>暂时没有记录到结果。</p> };
 
   return <div className={cx(styles.call, flush ? styles.flush : styles.standalone, className)} data-status={status} data-open={open || undefined}>
     <div ref={outer} className={styles.headClip}>
       <div ref={inner} className={styles.head}>
-        <button type="button" className={styles.toggle} aria-expanded={open} aria-controls={ids.body} aria-labelledby={`${ids.name} ${ids.title} ${ids.state}`} onClick={toggle} />
+        <button type="button" className={styles.toggle} aria-expanded={open} aria-controls={ids.body} aria-labelledby={name === title ? `${ids.title} ${ids.state}` : `${ids.name} ${ids.title} ${ids.state}`} onClick={toggle} />
         <ToolMark tool={call.tool} className={styles.mark} />
         <span className={styles.title} aria-hidden="true">
           <span id={ids.name} className={styles.srOnly}>{name}:</span>
@@ -232,12 +216,12 @@ function CallRow({ call: source, flush = false, open: openProp, defaultOpen = fa
     <AnimatePresence initial={false}>
       {open ? <motion.div key="body" id={ids.body} className={styles.bodyClip} initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={heightTransition(reduced)}>
         <div className={styles.body}>
-          {call.input && Object.keys(call.input).length ? <Section label="Input" copy={inputText(call.input)}><InputList input={call.input} /></Section> : null}
+          {call.input && Object.keys(call.input).length ? <Section label="参数" copy={inputText(call.input)}><InputList input={call.input} /></Section> : null}
           <Section label={result.label} copy={result.copy}>{result.body}</Section>
         </div>
       </motion.div> : null}
     </AnimatePresence>
-    <span className={styles.srOnly} role="status" aria-live="polite">{announcement}{simNote ? ` ${simNote}` : ""}</span>
+    <span className={styles.srOnly} role="status" aria-live="polite">{announcement}</span>
   </div>;
 }
 
@@ -247,11 +231,11 @@ export interface ToolCallProps extends Partial<ToolCallData> {
   /** Controls the panel. Pair with onOpenChange. */
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
-  /** Allow on a call awaiting approval. Without it the preview simulates the call. */
+  /** 批准等待中的工具调用。 */
   onApprove?: () => void;
-  /** Deny on a call awaiting approval. Without it the call is marked denied locally. */
+  /** 拒绝等待中的工具调用。 */
   onDeny?: () => void;
-  /** Retry on a failed call. Without it the preview simulates a successful retry. */
+  /** 重试失败的工具调用。 */
   onRetry?: () => void;
   /** Draws a custom result for a successful call. Return undefined to use the built in view. */
   renderOutput?: ToolCallRenderOutput;
@@ -308,8 +292,8 @@ export function ToolCallGroup({ calls = toolCallSampleList, active: activeProp, 
   const active = activeProp ?? running;
   const busy = running || asking || failed > 0 || active;
   const total = calls.reduce((sum, call) => sum + (call.status === "success" || call.status === "error" ? call.durationMs ?? 0 : 0), 0);
-  const label = asking && !running ? "Waiting for approval" : (running || active) && !failed ? `Using ${plural(calls.length, "tool")}` : `Used ${plural(calls.length, "tool")}`;
-  const meta = failed && !running ? `${failed} failed` : asking || running || active ? undefined : formatDuration(total);
+  const label = asking && !running ? "等待批准" : `工具调用 · ${calls.length} 项`;
+  const meta = failed ? `${failed} 项失败` : running || active ? "运行中" : formatDuration(total || undefined);
 
   const setOpen = (next: boolean, byPerson: boolean) => {
     if (byPerson) touched.current = true;

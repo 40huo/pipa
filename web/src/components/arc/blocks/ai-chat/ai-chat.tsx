@@ -1,12 +1,12 @@
 "use client";
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import type { ComponentType, ReactNode, RefObject } from "react";
 import { AnimatePresence, motion, useInView } from "motion/react";
 import { Activity, ArrowDown, Database, Search, Timer } from "lucide-react";
 import { createSampleResponder, demoPrompts, sampleHistory, sampleModels, sampleSuggestions, titleFor } from "./chat-data";
-import type { AiChatAttachment, AiChatHistoryItem, AiChatMessage, ChatModel, ChatRespond, ChatSuggestion } from "./chat-data";
-import { nextCut } from "./chat-markdown";
+import type { AiChatAttachment, AiChatHistoryItem, AiChatMessage, ChatModel, ChatRespond, ChatSuggestion, ChatTool } from "./chat-data";
+import { nextCut } from "@/lib/stream.ts";
 import { Composer, ModelMenu, cx, useReduced } from "./chat-parts";
 import { TurnView } from "./chat-thread";
 import type { ThreadActions } from "./chat-thread";
@@ -18,14 +18,24 @@ import { motionTokens } from "../../lib/motion-tokens";
 export type { AiChatAttachment, AiChatHistoryItem, AiChatMessage, ChatMark, ChatModel, ChatRespond, ChatRespondOptions, ChatSource, ChatStreamEvent, ChatSuggestion, ChatTool } from "./chat-data";
 export { createSampleResponder, sampleHistory, sampleModels, sampleSuggestions } from "./chat-data";
 
+interface ComposerSlot {
+  busy: boolean;
+  inputRef: RefObject<HTMLTextAreaElement | null>;
+  send: (text: string) => void;
+}
+
 export interface AiChatProps {
   /** Models in the header menu. The first is the default unless `defaultModel` names another. */
   models?: ChatModel[];
   defaultModel?: string;
+  modelId?: string;
   /** Streams a reply for the messages on screen. Without it the chat plays scripted, simulated replies. */
   respond?: ChatRespond;
   /** Messages the open conversation starts with. A trailing user message is answered on mount. */
   initialMessages?: AiChatMessage[];
+  /** 当前会话的服务端转录，流式回复显示完毕后原位同步。 */
+  transcript?: AiChatMessage[];
+  autoRespondToHistory?: boolean;
   /** Title of the open conversation. Defaults to one taken from its first message. */
   title?: string;
   /** Earlier conversations in the title menu. Defaults to sample chats only in the simulated preview. */
@@ -38,6 +48,9 @@ export interface AiChatProps {
   onFeedback?: (message: AiChatMessage, value: "up" | "down" | null) => void;
   onModelChange?: (model: ChatModel) => void;
   onNewChat?: () => void;
+  renderTools?: ComponentType<{ tools: ChatTool[] }>;
+  renderComposer?: (props: ComposerSlot) => ReactNode;
+  onSuggestion?: (text: string) => void;
   className?: string;
 }
 
@@ -50,12 +63,13 @@ const makeId = (prefix: string) => `${prefix}-${Date.now().toString(36)}${(count
 const SUGGESTION_ICON = { database: Database, timer: Timer, activity: Activity, search: Search };
 
 function seed(props: AiChatProps, model: string, demo: boolean): Chat[] {
-  const history = (props.history ?? (props.respond || props.initialMessages ? [] : sampleHistory))
+  const history = (props.history ?? (props.respond || props.transcript || props.initialMessages ? [] : sampleHistory))
     .map(item => ({ id: item.id, title: item.title, group: item.group ?? "Earlier", thread: threadFrom(item.messages, model, item.id) }));
   let current: Chat;
-  if (props.initialMessages?.length) {
-    const first = props.initialMessages.find(message => message.role === "user")?.content ?? "";
-    current = { id: "chat-current", title: props.title ?? titleFor(first), group: "Today", thread: threadFrom(props.initialMessages, model, "initial") };
+  const messages = props.transcript ?? props.initialMessages;
+  if (messages?.length) {
+    const first = messages.find(message => message.role === "user")?.content ?? "";
+    current = { id: "chat-current", title: props.title ?? titleFor(first), group: "Today", thread: threadFrom(messages, model, "initial") };
   } else if (demo) {
     current = { id: DEMO, title: props.title ?? titleFor(demoPrompts[0]), group: "Today", thread: threadFrom([{ role: "user", content: demoPrompts[0] }], model, "demo") };
   } else {
@@ -73,15 +87,16 @@ function seed(props: AiChatProps, model: string, demo: boolean): Chat[] {
 export function AiChat(props: AiChatProps) {
   const { models = sampleModels, respond, suggestions = sampleSuggestions, greeting = "What are we working on?", placeholder = "Ask anything", onFeedback, onModelChange, className } = props;
   const reduced = useReduced();
-  const playDemo = props.autoPlay ?? (!respond && !props.initialMessages?.length);
+  const playDemo = props.autoPlay ?? (!respond && !props.transcript && !props.initialMessages?.length);
   const simulated = !respond;
   const responder = useMemo(() => respond ?? createSampleResponder(), [respond]);
 
-  const [modelId, setModelId] = useState(() => props.defaultModel ?? models[0]?.id ?? "");
+  const [selectedModelId, setModelId] = useState(() => props.defaultModel ?? models[0]?.id ?? "");
+  const modelId = props.modelId ?? selectedModelId;
   const model = models.find(item => item.id === modelId) ?? models[0];
   const modelFor = useCallback((id: string) => models.find(item => item.id === id) ?? sampleModels.find(item => item.id === id) ?? models[0], [models]);
 
-  const [chats, setChats] = useState<Chat[]>(() => seed(props, props.defaultModel ?? models[0]?.id ?? "", playDemo));
+  const [chats, setChats] = useState<Chat[]>(() => seed(props, modelId, playDemo));
   const [currentId] = useState(() => chats[0].id);
   const chatsRef = useRef(chats);
   const currentRef = useRef(currentId);
@@ -96,6 +111,8 @@ export function AiChat(props: AiChatProps) {
   const contentRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const runRef = useRef<Run | null>(null);
+  const appliedTranscript = useRef(props.transcript);
+  const initialHistory = useRef<Thread | null>(null);
   const stuck = useRef(true);
   const follow = useRef<() => void>(() => {});
   const scrollMemory = useRef(new Map<string, { top: number; bottom: boolean }>());
@@ -276,6 +293,28 @@ export function AiChat(props: AiChatProps) {
 
   useEffect(() => { reducedRef.current = reduced; }, [reduced]);
 
+  // 等流式正文显示完再合入正式转录，让滚动容器和仍在查看的消息保持原位。
+  useLayoutEffect(() => {
+    const { transcript } = props;
+    if (!transcript || appliedTranscript.current === transcript || running || runRef.current) return;
+    const firstLoad = appliedTranscript.current === undefined;
+    appliedTranscript.current = transcript;
+    const prefix = makeId("transcript");
+    updateThread(currentId, thread => {
+      const next = threadFrom(transcript, modelId, prefix, thread);
+      if (firstLoad && !thread.root) initialHistory.current = next;
+      return next;
+    });
+  }, [currentId, modelId, props.transcript, running, updateThread]);
+
+  useLayoutEffect(() => {
+    // 首次加载的历史一次定位到末尾，后续刷新保留正在阅读的位置。
+    if (initialHistory.current !== chat.thread) return;
+    initialHistory.current = null;
+    const scroller = scrollerRef.current;
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  }, [chat.thread]);
+
   // The reveal clock: on a steady tick, show the next few whole words of whatever has arrived, and settle when done.
   useEffect(() => {
     if (!running) return;
@@ -353,7 +392,7 @@ export function AiChat(props: AiChatProps) {
 
   // A pending reply on first view (the scripted demo, or a trailing user message) starts once the card is visible.
   useEffect(() => {
-    if (!inView || runRef.current) return;
+    if (!inView || runRef.current || props.autoRespondToHistory === false) return;
     const current = chatsRef.current.find(item => item.id === currentRef.current);
     const last = current ? walk(current.thread).at(-1) : undefined;
     if (!current || !last || last.version.reply.status !== "thinking") return;
@@ -368,11 +407,10 @@ export function AiChat(props: AiChatProps) {
 
 
   return <section ref={rootRef} className={cx(styles.root, className)} aria-label="AI chat">
-    {/* pipa 的 Router 会话永远是同一个，头部只留模型菜单。 */}
-    <header className={styles.header}>
+    {!props.renderComposer && <header className={styles.header}>
       <span className={styles.spacer} />
       {model && <ModelMenu models={models} value={model} onChange={changeModel} reduced={reduced} />}
-    </header>
+    </header>}
 
     <div className={styles.body}>
       <div ref={scrollerRef} className={styles.scroller}>
@@ -381,13 +419,17 @@ export function AiChat(props: AiChatProps) {
             <ChatPane key={chat.id} id={chat.id} reduced={reduced} onShow={restoreScroll}>
               {path.length ? <div className={styles.thread}>
                 {path.map(({ turn, version }, index) => <TurnView key={turn.id} turn={turn} version={version} model={modelFor(version.reply.model)}
-                  last={index === path.length - 1} busy={busy} reduced={reduced} actions={actions} />)}
+                  last={index === path.length - 1} busy={busy} reduced={reduced} actions={actions} renderTools={props.renderTools} />)}
               </div> : <div className={styles.empty}>
                 <h2 className={styles.greeting}>{greeting}</h2>
                 <ul className={styles.suggestions}>
                   {suggestions.map(suggestion => {
                     const Icon = SUGGESTION_ICON[suggestion.icon ?? "search"];
-                    return <li key={suggestion.label}><button type="button" className={styles.suggestion} onClick={() => send(suggestion.prompt ?? suggestion.label, [])}>
+                    return <li key={suggestion.label}><button type="button" className={styles.suggestion} onClick={() => {
+                      const prompt = suggestion.prompt ?? suggestion.label;
+                      if (props.onSuggestion) { props.onSuggestion(prompt); inputRef.current?.focus(); }
+                      else send(prompt, []);
+                    }}>
                       <Icon size={16} strokeWidth={1.75} aria-hidden="true" />{suggestion.label}
                     </button></li>;
                   })}
@@ -408,11 +450,11 @@ export function AiChat(props: AiChatProps) {
     </div>
 
     <div className={styles.composerDock}>
-      <Composer value={draft} busy={busy} placeholder={placeholder} attachments={[]} inputRef={inputRef} reduced={reduced}
-        onChange={value => { cancelDemo(); setDraft(value); }}
-        onSubmit={() => send(draft)} onStop={stop}
-        
-        onRemove={id => setAttachments(current => current.filter(file => file.id !== id))} />
+      {props.renderComposer ? props.renderComposer({ busy, inputRef, send: (text) => send(text, []) })
+        : <Composer value={draft} busy={busy} placeholder={placeholder} attachments={[]} inputRef={inputRef} reduced={reduced}
+            onChange={value => { cancelDemo(); setDraft(value); }}
+            onSubmit={() => send(draft)} onStop={stop}
+            onRemove={id => setAttachments(current => current.filter(file => file.id !== id))} />}
     </div>
     <p className={styles.srOnly} role="status" aria-live="polite">{announcement.text}{announcement.n % 2 ? " " : ""}</p>
   </section>;

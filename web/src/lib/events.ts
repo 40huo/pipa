@@ -15,6 +15,14 @@ export interface SetStore<T> {
   set(next: T): void
 }
 
+export interface LiveToolCall {
+  id: string
+  name: string
+  args?: unknown
+  end?: boolean
+  isError?: boolean
+}
+
 /** 通知栏里的一条。 */
 export interface NotifItem {
   level: "info" | "ask" | "urgent"
@@ -32,7 +40,8 @@ interface NotifState {
 export interface BridgeDeps {
   liveText: PushReset
   liveThinking: PushReset
-  liveTool: SetStore<{ name: string; args?: unknown; end?: boolean } | null>
+  liveTools: SetStore<LiveToolCall[]>
+  routerStream: SetStore<{ round: number; busy: boolean }>
   routerError: SetStore<string | null>
   disconnected: SetStore<boolean>
   notifs: SetStore<NotifState>
@@ -78,17 +87,17 @@ export function createEventBridge(deps: BridgeDeps) {
 
   let opened = false
   let generation = 0
-  let busy = false
+  const setRouterIdle = () => deps.routerStream.set({ ...deps.routerStream.get(), busy: false })
   const resetLive = () => {
     deps.liveText.reset()
     deps.liveThinking.reset()
-    deps.liveTool.set(null)
+    deps.liveTools.set([])
   }
 
   const onDisconnect = () => {
     if (deps.disconnected.get()) return
     generation++
-    busy = false
+    setRouterIdle()
     deps.cancel(stateTimer)
     pendingTasks.clear()
     resetLive()
@@ -101,7 +110,7 @@ export function createEventBridge(deps: BridgeDeps) {
     if (deps.disconnected.get()) deps.disconnected.set(false)
     if (!refresh) return
     generation++
-    busy = false
+    setRouterIdle()
     resetLive()
     deps.invalidate("all")
   }
@@ -120,26 +129,30 @@ export function createEventBridge(deps: BridgeDeps) {
     }
     if (event.type === "router") {
       const data = asData<{ busy: boolean; queued?: boolean }>(event)
+      const router = deps.routerStream.get()
       if (!data.busy) {
-        busy = false
+        setRouterIdle()
         const ended = ++generation
         // 先拿到正式转录再撤掉流式行，避免回复消失后又出现。
         void Promise.resolve(deps.invalidate("router")).finally(() => {
           if (generation === ended) resetLive()
         })
-      } else if (!busy && !data.queued) {
-        busy = true
+      } else if (!router.busy && !data.queued) {
         generation++
         resetLive()
         deps.routerError.set(null)
+        deps.routerStream.set({ round: router.round + 1, busy: true })
       }
       invalidateState()
       return
     }
     if (event.type === "router_tool") {
-      const d = asData<{ name: string; args?: unknown; end?: boolean }>(event)
-      // 结束后行就消失；历史行等结算后的转录重取。
-      deps.liveTool.set(d.end ? null : { name: d.name, args: d.args })
+      const call = asData<LiveToolCall>(event)
+      const calls = deps.liveTools.get()
+      const index = calls.findIndex((entry) => entry.id === call.id)
+      // 保留本轮已结束的记录。同名调用以 ID 配对，结束事件也保留启动时的参数。
+      deps.liveTools.set(index < 0 ? [...calls, call]
+        : calls.map((entry, i) => i === index ? { ...entry, ...call } : entry))
       return
     }
     if (event.type === "router_error") {

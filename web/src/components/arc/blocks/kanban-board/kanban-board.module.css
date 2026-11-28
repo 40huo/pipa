@@ -23,10 +23,9 @@
   --kb-peek: var(--surface-raised);
 }
 
-/* ------------------------------------------------------------------ Edge fades (no scrollbars inside the screen) */
-
-.root [data-fade] { scrollbar-width: none; }
-.root [data-fade]::-webkit-scrollbar { display: none; }
+/* 列内滚动条沿用 Arc 样式，外层看板保留可拖动的横向滚动条。 */
+.root [data-fade]:not(.scroller) { scrollbar-width: none; }
+.root [data-fade]:not(.scroller)::-webkit-scrollbar { display: none; }
 .root [data-fade="x"] { --fl: 0px; --fr: 0px;
   -webkit-mask-image: linear-gradient(to right, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent 100%);
   mask-image: linear-gradient(to right, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent 100%); }
@@ -82,7 +81,7 @@
 
 .region { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .region[data-dragging] { cursor: grabbing; user-select: none; -webkit-user-select: none; }
-.scroller { flex: 1; min-width: 0; overflow-x: auto; overflow-y: hidden; overscroll-behavior: contain; }
+.scroller { --focus-outline-offset: -2px; flex: 1; min-width: 0; overflow-x: auto; overflow-y: hidden; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
 .scroller[data-mode="assignee"] { overflow-y: auto; }
 
 .board { --col-w: 264px; display: grid; width: max-content; min-width: 100%; align-content: start; gap: 10px; padding: 14px 20px 16px; }
@@ -119,7 +118,7 @@
 
 .cell { display: flex; min-width: 0; min-height: 92px; flex-direction: column; gap: 8px; border: 1px solid transparent; border-radius: 12px; padding: 6px; background: var(--kb-col); transition: border-color var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard); }
 .cell > * { flex: none; }
-.board[data-mode="status"] .cell { overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
+.board[data-mode="status"] .cell { overflow-x: hidden; overflow-y: auto; overscroll-behavior-y: contain; }
 .cell[data-target] { border-color: color-mix(in oklab, var(--accent) 34%, transparent); background: color-mix(in oklab, var(--accent) 4%, var(--kb-col)); }
 .cell[data-over] { background: color-mix(in oklab, var(--warning) 6%, var(--kb-col)); }
 

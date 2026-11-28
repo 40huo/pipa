@@ -22,7 +22,7 @@ export function argsSummary(args: unknown): string {
   return ""
 }
 
-interface MergedCall {
+export interface MergedCall {
   id: string
   name: string
   args: string

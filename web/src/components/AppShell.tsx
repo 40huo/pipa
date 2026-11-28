@@ -1,7 +1,7 @@
 import type { ReactNode } from "react"
 import { Outlet, useMatch, useNavigate, useRouterState } from "@tanstack/react-router"
 import { useQueryClient } from "@tanstack/react-query"
-import { CalendarCheck, Columns3, MessageSquare, Settings, ListChecks, RotateCw } from "lucide-react"
+import { CalendarCheck, Columns3, Inbox, MessageSquare, Settings, ListChecks, RotateCw } from "lucide-react"
 import { ScreenShell } from "@/components/arc/screen-shell/screen-shell"
 import type { ScreenShellHeader } from "@/components/arc/screen-shell/screen-shell"
 import { Alert } from "@/components/arc/alert/alert"
@@ -9,13 +9,13 @@ import { Button } from "@/components/arc/button/button"
 import { Badge } from "@/components/arc/badge/badge"
 import { useDisconnected } from "@/lib/live.ts"
 import { useSnapshot } from "@/lib/queries.ts"
-import { NotifyBell } from "./NotifyBell.tsx"
 import { ThemeToggle } from "./ThemeToggle.tsx"
 
 const pages = [
   { id: "/", label: "今日", icon: CalendarCheck },
   { id: "/board", label: "任务", icon: Columns3 },
   { id: "/chat", label: "Router 对话", icon: MessageSquare },
+  { id: "/inbox", label: "收件箱", icon: Inbox },
   { id: "/audit", label: "审计", icon: ListChecks },
   { id: "/settings", label: "设置", icon: Settings },
 ] as const
@@ -34,7 +34,7 @@ export function WorkspaceShell({ header, children }: { header: ScreenShellHeader
       nav={pages.map((page) => ({ ...page, count: page.id === "/" ? pending || undefined : undefined }))}
       activeId={active} onNavigate={(id) => void navigate({ to: id })} search={false}
       scroll={false} padding="none"
-      header={{ ...header, actions: <>{header.actions}{!disconnected && snap?.system.routerBusy && <Badge size="sm">Router 运行中</Badge>}<NotifyBell /><ThemeToggle /></> }}>
+      header={{ ...header, actions: <>{header.actions}{!disconnected && snap?.system.routerBusy && <Badge size="sm">Router 运行中</Badge>}<ThemeToggle /></> }}>
       {(disconnected || isError) && (
         <Alert tone="warning" title={disconnected ? "与内核的连接已断开" : "暂时无法刷新内核状态"}>
           <Button size="sm" variant="ghost" disabled={isFetching}

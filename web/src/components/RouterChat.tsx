@@ -1,26 +1,35 @@
-import { useCallback, useMemo, useRef } from "react"
-import { useQueryClient } from "@tanstack/react-query"
-import type { ChatModel, ChatRespond, ChatStreamEvent, ChatTool } from "@/components/arc/blocks/ai-chat/ai-chat"
+import { useCallback, useMemo, useRef, useState } from "react"
+import { useMutation, useQueryClient } from "@tanstack/react-query"
+import type { ModelsInfo } from "@server/web/contract.ts"
+import { AiComposer } from "@/components/arc/blocks/ai-composer/ai-composer"
+import { toast } from "@/lib/toast.ts"
+import type { ChatModel, ChatRespond, ChatStreamEvent } from "@/components/arc/blocks/ai-chat/ai-chat"
 import { AiChat } from "@/components/arc/blocks/ai-chat/ai-chat"
 import type { AiChatMessage } from "@/components/arc/blocks/ai-chat/ai-chat"
-import type { MarkProps } from "@/components/arc/blocks/ai-chat/ai-chat-marks"
+import { ClaudeMark, GeminiColorMark, GrokMark, MistralColorMark, OpenaiMark, type MarkProps } from "@/components/arc/blocks/ai-chat/ai-chat-marks"
 import { DecisionCard } from "@/components/DecisionCard.tsx"
+import { TranscriptToolGroup, toolIcon, transcriptTool } from "@/components/TranscriptToolGroup.tsx"
 import { post } from "@/lib/api.ts"
 import { readLive, useDisconnected } from "@/lib/live.ts"
+import type { LiveToolCall } from "@/lib/events.ts"
 import { argsSummary, mergeTranscript, toolLabel } from "@/lib/transcript.ts"
 import { qk, useModels, useRouterInfo, useSnapshot } from "@/lib/queries.ts"
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
-function iconFor(name: string): ChatTool["icon"] {
-  if (name === "bash") return "code"
-  if (["read", "grep", "find", "ls", "write", "edit"].includes(name)) return "file"
-  return "database"
-}
-
-/** 提供商标记：取提供商首字母，配一枚 Arc 语义色。 */
-function providerMark(ref: string): ChatModel["mark"] {
-  const letter = (ref.split("/")[0]?.[0] ?? "p").toUpperCase()
+/** 已有品牌标记时沿用 Arc 图标，其余提供商使用首字母。 */
+function providerMark(provider: string): ChatModel["mark"] {
+  switch (provider) {
+    case "anthropic": return ClaudeMark
+    case "google":
+    case "google-vertex":
+    case "google-gemini-cli": return GeminiColorMark
+    case "openai":
+    case "openai-codex": return OpenaiMark
+    case "mistral": return MistralColorMark
+    case "xai": return GrokMark
+  }
+  const letter = (provider[0] ?? "p").toUpperCase()
   return function Mark({ title, ...rest }: MarkProps) {
     return (
       <svg viewBox="0 0 24 24" role="img" aria-label={title} {...rest}>
@@ -43,16 +52,8 @@ function toChatMessage(groups: ReturnType<typeof mergeTranscript>["groups"]): Ai
     messages.push({
       role: "assistant",
       content: group.steps.map((step) => step.item.text).filter(Boolean).join("\n\n"),
-      reasoning: group.steps.map((step) => step.item.thinking ?? "").filter(Boolean).join("\n") || undefined,
-      tools: group.steps.flatMap((step) => (step.calls ?? []).map((call) => ({
-        id: call.id,
-        name: toolLabel(call.name),
-        status: (call.result?.isError ? "error" : "done") as ChatTool["status"],
-        summary: argsSummary(call.args) || undefined,
-        input: call.args ? [call.args.slice(0, 400)] : undefined,
-        output: call.result?.text.slice(0, 2000),
-        icon: iconFor(call.name),
-      }))),
+      reasoning: group.steps.map((step) => step.item.thinking ?? "").filter(Boolean).join("\n\n") || undefined,
+      tools: group.steps.flatMap((step) => step.calls.map(transcriptTool)),
       status: last?.item.outcome === "error" ? "error" : "done",
       error: last?.item.outcome === "error" ? "这一轮没有完成。" : undefined,
     })
@@ -74,88 +75,97 @@ export function RouterChat() {
   const { data: snap } = useSnapshot()
   const { data: modelsInfo } = useModels()
   const disconnected = useDisconnected()
+  const [draft, setDraft] = useState("")
   const busy = !disconnected && (snap?.system.routerBusy ?? false)
   const busyRef = useRef(busy)
   busyRef.current = busy
 
-  const items = info?.transcript ?? []
-  const { groups } = useMemo(() => mergeTranscript(items), [items])
-  const initial = useMemo(() => toChatMessage(groups), [groups])
+  const items = info?.transcript
+  const transcript = useMemo(() => items ? toChatMessage(mergeTranscript(items).groups) : undefined, [items])
   const asks = (snap?.decisions ?? []).filter((d) => d.status === "pending" && !d.taskId)
-
-  // 服务端转录是事实。空闲时转录有变化就整屏重建；流式中的本地线程保持不动。
-  const signature = info ? `${items.length}:${info.busy ? "busy" : "idle"}:${items.at(-1)?.at ?? ""}` : "loading"
 
   const chatModels = useMemo<ChatModel[]>(() => (modelsInfo?.models ?? []).map((model) => ({
     id: model.ref,
     name: model.label,
     note: model.provider,
-    mark: providerMark(model.ref),
+    mark: providerMark(model.provider),
   })), [modelsInfo])
+
+  const modelId = modelsInfo?.current ?? info?.model ?? snap?.system.model ?? ""
+  const composerModels = useMemo(() => chatModels.map(({ mark: Mark, ...model }) => ({
+    ...model, mark: <Mark aria-hidden="true" />,
+  })), [chatModels])
+  const currentModel = composerModels.find((model) => model.id === modelId)
+    ?? (modelId ? { id: modelId, name: modelId, mark: null } : undefined)
+
+  const { mutateAsync: postMessage, isPending: posting } = useMutation({
+    mutationFn: ({ text, mode }: { text: string; mode: "auto" | "steer" }) => post("/api/router/message", { text, mode }),
+    onSuccess: (_, { text }) => setDraft((current) => current.trim() === text ? "" : current),
+  })
+
+  const changeModel = useMutation({
+    mutationFn: (ref: string) => post("/api/router/model", { ref }),
+    onSuccess: (_, ref) => {
+      qc.setQueryData<ModelsInfo>(qk.models, (current) => current && { ...current, current: ref })
+      void qc.invalidateQueries({ queryKey: qk.models })
+    },
+    onError: (error) => toast.add({ type: "error", title: "切换模型失败", description: error.message }),
+  })
 
   const respond = useCallback<ChatRespond>(async function* (messages, { signal }) {
     const prompt = messages.at(-1)?.content ?? ""
-    const steer = busyRef.current
-    await post("/api/router/message", { text: prompt, mode: steer ? "steer" : "auto" })
-    // 忙时插话不另起一轮；其余等待 SSE 的增量，Router 转闲后收尾。
+    const previous = readLive.router()
+    const steer = busyRef.current || previous.busy
+    const expectedRound = previous.round + 1
+    await postMessage({ text: prompt, mode: steer ? "steer" : "auto" })
     if (steer) return
-    let sentText = readLive.text().length
-    let sentThinking = readLive.thinking().length
-    let announced = ""
-    let prevTool: { name: string; end?: boolean; isError?: boolean } | null = null
-    let seconds = 0
-    const started = Date.now()
-    await sleep(500)
+
+    let sentText = 0
+    let sentThinking = 0
+    const announcedTools = new Map<string, LiveToolCall>()
+    const started = performance.now()
     while (!signal.aborted) {
+      const { round, busy } = readLive.router()
+      const elapsed = performance.now() - started
+      if (round > expectedRound || elapsed > 5 * 60_000) break
+      if (round < expectedRound) {
+        // 按 SSE 的轮次找本轮首帧，避免把上一轮的缓冲带进来。
+        if (elapsed > 1200) break
+        await sleep(220)
+        continue
+      }
       const text = readLive.text()
       const thinking = readLive.thinking()
-      const tool = readLive.tool()
-      // bridge 在工具结束时立即清空 store；这里自持上一状态，把结束事件补给流。
-      if (text.length < sentText) sentText = 0
-      if (thinking.length < sentThinking) sentThinking = 0
       if (thinking.length > sentThinking) {
         yield { type: "reasoning", delta: thinking.slice(sentThinking) } as ChatStreamEvent
         sentThinking = thinking.length
-        seconds = Math.max(1, Math.round((Date.now() - started) / 1000))
       }
       if (text.length > sentText) {
         yield { type: "text", delta: text.slice(sentText) } as ChatStreamEvent
         sentText = text.length
       }
-      const ended: { name: string; end: true; isError?: boolean } | null = prevTool && !tool ? { name: prevTool.name, end: true, isError: prevTool.isError } : null
-      const shown: { name: string; end?: boolean; isError?: boolean } | null = tool ?? ended
-      const toolKey = shown ? `${shown.name}:${!!shown.end}` : ""
-      if (shown && toolKey !== announced) {
+      for (const call of readLive.tools()) {
+        if (announcedTools.get(call.id) === call) continue
+        announcedTools.set(call.id, call)
         yield {
           type: "tool",
           tool: {
-            id: `live-${shown.name}`,
-            name: toolLabel(shown.name),
-            activeName: toolLabel(shown.name),
-            status: shown.end ? (shown.isError ? "error" : "done") : "running",
-            icon: iconFor(shown.name),
+            id: call.id,
+            name: toolLabel(call.name),
+            status: call.end ? (call.isError ? "error" : "done") : "running",
+            parameters: call.args,
+            summary: argsSummary(call.args) || undefined,
+            icon: toolIcon(call.name),
           },
-        } as ChatStreamEvent
-        announced = toolKey
+        }
       }
-      prevTool = shown
       const streamError = readLive.error()
       if (streamError) throw new Error(streamError)
-      const routerBusy = (qc.getQueryData(qk.router) as { busy?: boolean } | undefined)?.busy ?? true
-      if (!routerBusy && Date.now() - started > 1200) break
-      if (Date.now() - started > 5 * 60_000) break
+      if (!busy) break
       await sleep(220)
     }
-    if (sentThinking > 0) yield { type: "reasoning-end", seconds } as ChatStreamEvent
     void qc.invalidateQueries({ queryKey: qk.router })
-  }, [qc])
-
-  const onModelChange = useCallback((model: ChatModel) => {
-    void post("/api/router/model", { ref: model.id }).then(() => {
-      void qc.invalidateQueries({ queryKey: qk.models })
-      void qc.invalidateQueries({ queryKey: qk.router })
-    })
-  }, [qc])
+  }, [postMessage, qc])
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -168,17 +178,34 @@ export function RouterChat() {
       )}
       <div className="min-h-0 flex-1">
         <AiChat
-          key={signature}
           models={chatModels.length ? chatModels : undefined}
-          defaultModel={modelsInfo?.current}
+          modelId={modelId}
           respond={respond}
-          initialMessages={initial}
+          renderTools={TranscriptToolGroup}
+          transcript={transcript}
+          autoRespondToHistory={false}
           title="Router 对话"
           history={[]}
           suggestions={SUGGESTIONS}
           greeting={busy ? "Router 正在忙，可以先发补充。" : "要聊点什么？"}
-          placeholder={busy ? "发送补充给 Router…" : "发消息或创建任务"}
-          onModelChange={onModelChange}
+          onSuggestion={setDraft}
+          renderComposer={({ busy: replying, send, inputRef }) => {
+            const steer = busy || replying
+            const disabled = disconnected || posting || changeModel.isPending
+            return <AiComposer value={draft} onChange={setDraft} inputRef={inputRef}
+              busy={steer} disabled={disabled}
+              placeholder={steer ? "补充给 Router 的消息…" : "发消息给 Router…"}
+              models={composerModels} model={currentModel}
+              onModel={(id) => { if (id !== modelId && !disabled) changeModel.mutate(id) }}
+              onSend={() => {
+                const text = draft.trim()
+                if (!text || disabled) return
+                if (steer) {
+                  void postMessage({ text, mode: "steer" }).catch((error: Error) =>
+                    toast.add({ type: "error", title: "发送补充失败", description: error.message }))
+                } else send(text)
+              }} />
+          }}
           className="arc-fill"
         />
       </div>

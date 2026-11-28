@@ -120,3 +120,53 @@ export function splitMarkdownBlocks(text: string): string[] {
   blocks.push(lines.slice(start).join("\n"))
   return blocks.filter((block) => block.trim() !== "")
 }
+
+export const chatFence = /^\s*```/
+
+const isSpace = (char: string | undefined) => char === " " || char === "\n" || char === "\t";
+
+const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\u3000-\u303f\uff01\uff0c\uff1a\uff1b\uff1f]/u;
+
+function cjkWidth(text: string, index: number) {
+  const point = text.codePointAt(index);
+  if (point === undefined || point < 0x80 || !cjk.test(String.fromCodePoint(point))) return 0;
+  return point > 0xffff ? 2 : 1;
+}
+
+function wordEnd(text: string, from: number, final: boolean) {
+  let start = from;
+  while (isSpace(text[start])) start += 1;
+  const width = cjkWidth(text, start);
+  if (width) return start + width;
+  let end = start;
+  while (end < text.length && !isSpace(text[end]) && !cjkWidth(text, end)) end += 1;
+  return end === text.length && !final ? start : end;
+}
+
+// 连续中文按字出现。保留代码围栏和列表标记的边界，避免正文块刚出现就换形态。
+export function nextCut(text: string, from: number, words: number, final: boolean): number {
+  let i = from;
+  for (let n = 0; n < words && i < text.length; n += 1) {
+    const end = wordEnd(text, i, final);
+    if (end === i) break;
+    i = end;
+  }
+  if (i <= from) return from;
+  for (let guard = 0; guard < 4; guard += 1) {
+    const lineStart = text.lastIndexOf("\n", i - 1) + 1;
+    const newline = text.indexOf("\n", lineStart);
+    const lineEnd = newline === -1 ? text.length : newline;
+    if (chatFence.test(text.slice(lineStart, lineEnd))) {
+      if (newline !== -1) return Math.max(i, newline + 1);
+      return final ? text.length : Math.max(from, lineStart);
+    }
+    if (/^\s*(\d+\.|[-*]|#{1,4})\s*$/.test(text.slice(lineStart, i))) {
+      const end = wordEnd(text, i, final);
+      if (!final && !text.slice(i, end).trim()) return Math.max(from, lineStart);
+      i = end;
+      continue;
+    }
+    break;
+  }
+  return i;
+}

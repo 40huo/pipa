@@ -1,12 +1,10 @@
-import { useMemo } from "react"
-import { useState } from "react"
+import { useMemo, useState } from "react"
 import { Link } from "@tanstack/react-router"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { Download, Wrench } from "lucide-react"
+import { Download } from "lucide-react"
 import type { TranscriptItem } from "@server/web/contract.ts"
 import { STATUS_LABEL } from "@server/web/contract.ts"
-import { ToolCall } from "@/components/arc/tool-call/tool-call"
-import type { ToolCallInput } from "@/components/arc/tool-call/tool-call-types"
+import { TranscriptToolGroup, transcriptTool } from "@/components/TranscriptToolGroup.tsx"
 import { Markdown } from "@/components/arc/blocks/ai-chat/chat-markdown"
 import { Alert } from "@/components/arc/alert/alert"
 import { Button } from "@/components/arc/button/button"
@@ -17,18 +15,9 @@ import { Select } from "@/components/arc/select/select"
 import { Textarea } from "@/components/arc/textarea/textarea"
 import { Timeline, type TimelineEvent } from "@/components/arc/timeline/timeline"
 import { downloadArtifact, post } from "@/lib/api.ts"
-import { argsSummary, mergeTranscript, toolLabel } from "@/lib/transcript.ts"
+import { mergeTranscript } from "@/lib/transcript.ts"
 import { qk, useSnapshot, useTaskDetail, useTranscript } from "@/lib/queries.ts"
 import styles from "@/components/arc/blocks/kanban-board/kanban-board.module.css"
-
-function parseArgs(args: string): ToolCallInput {
-  try {
-    const parsed = JSON.parse(args) as unknown
-    return (parsed && typeof parsed === "object" ? parsed : { input: args }) as ToolCallInput
-  } catch {
-    return { input: args }
-  }
-}
 
 /** Worker 会话：人的插话、Worker 正文与工具调用，用 Arc 原件呈现。 */
 function WorkerTranscript({ items }: { items: TranscriptItem[] }) {
@@ -42,24 +31,8 @@ function WorkerTranscript({ items }: { items: TranscriptItem[] }) {
         </p>
       ) : (
         <div key={group.index} className="grid gap-2">
-          {group.steps.map((step) => (
-            <div key={step.index} className="grid gap-2">
-              {step.item.text && <Markdown source={step.item.text} />}
-              {step.calls.map((call) => (
-                <ToolCall
-                  key={call.id}
-                  id={call.id}
-                  tool={{ name: toolLabel(call.name), mark: <Wrench size={13} strokeWidth={1.75} aria-hidden="true" /> }}
-                  title={toolLabel(call.name)}
-                  summary={argsSummary(call.args) || undefined}
-                  status={call.result?.isError ? "error" : "success"}
-                  message={call.result?.isError ? call.result.text.slice(0, 300) : undefined}
-                  input={parseArgs(call.args)}
-                  output={{ type: "text", text: call.result?.text.slice(0, 1200) ?? "" }}
-                />
-              ))}
-            </div>
-          ))}
+          <TranscriptToolGroup tools={group.steps.flatMap((step) => step.calls.map(transcriptTool))} />
+          {group.steps.map((step) => step.item.text && <Markdown key={step.index} source={step.item.text} />)}
         </div>
       ))}
     </div>

@@ -3,7 +3,7 @@ import type { QueryClient } from "@tanstack/react-query"
 import { connect } from "./api.ts"
 import { qk } from "./queries.ts"
 import { createStreamText } from "./stream.ts"
-import { createEventBridge, type NotifItem, type SetStore } from "./events.ts"
+import { createEventBridge, type LiveToolCall, type NotifItem, type SetStore } from "./events.ts"
 import { toast } from "@/lib/toast.ts"
 import type { Notification as NotifData } from "@server/web/contract.ts"
 
@@ -34,8 +34,9 @@ const liveThinking = createStreamText()
 const notifs = createStore<{ list: (NotifData & { id: string; at: string })[]; unread: number }>({ list: [], unread: 0 })
 /** 最近一次模型调用失败的错误；新的一轮开始时清空。 */
 const routerError = createStore<string | null>(null)
-/** 正在执行的工具调用（router_tool 事件）；没有在跑的为 null。 */
-const liveTool = createStore<{ name: string; args?: unknown; end?: boolean; isError?: boolean } | null>(null)
+/** 当前 Router 回复的工具调用，包括本轮已结束的调用。 */
+const liveTools = createStore<LiveToolCall[]>([])
+const routerStream = createStore({ round: 0, busy: false })
 const disconnected = createStore(false)
 
 export function useDisconnected() {
@@ -48,24 +49,16 @@ export function useLiveText() {
 export function useLiveThinking() {
   return useSyncExternalStore(liveThinking.subscribe, liveThinking.get)
 }
-export function useNotifications() {
-  return useSyncExternalStore(notifs.subscribe, notifs.get)
-}
 export function useRouterError() {
   return useSyncExternalStore(routerError.subscribe, routerError.get)
 }
-export function useLiveTool() {
-  return useSyncExternalStore(liveTool.subscribe, liveTool.get)
-}
 /** 非组件代码（对话的 respond 桥）读当前流的入口；订阅请用上面的 hooks。 */
 export const readLive = {
+  router: routerStream.get,
   text: () => liveText.get(),
   thinking: () => liveThinking.get(),
-  tool: () => liveTool.get(),
+  tools: () => liveTools.get(),
   error: () => routerError.get(),
-}
-export function markNotifsRead() {
-  notifs.set({ ...notifs.get(), unread: 0 })
 }
 
 let started = false
@@ -78,7 +71,8 @@ export function startEvents(queryClient: QueryClient, navigate: (to: string) => 
   const bridge = createEventBridge({
     liveText,
     liveThinking,
-    liveTool,
+    liveTools,
+    routerStream,
     routerError,
     disconnected,
     notifs,

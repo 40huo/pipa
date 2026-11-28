@@ -5,6 +5,7 @@ import type { FormEvent, KeyboardEvent, ReactNode, RefObject } from "react";
 import { AnimatePresence, animate, motion, useReducedMotion } from "motion/react";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import { ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Copy, Database, FileText, Globe, LoaderCircle, Paperclip, Search, Square, SquareTerminal, X } from "lucide-react";
+import { ReasoningBlock, type ReasoningStatus } from "../../reasoning-block/reasoning-block";
 import { TextShimmer } from "../../text-shimmer/text-shimmer";
 import { Tooltip } from "../../tooltip/tooltip";
 import type { AiChatAttachment, ChatModel, ChatSource, ChatTool } from "./chat-data";
@@ -166,26 +167,14 @@ export function CopyAction({ text, label = "复制", reduced, onCopied }: { text
 
 /* Reasoning ------------------------------------------------------------------------------------------------------- */
 
-export function ReplyHead({ model, reasoning, thinking, thoughtFor, reduced }: { model: ChatModel; reasoning: string; thinking: boolean; thoughtFor?: number; reduced: boolean }) {
-  const [open, setOpen] = useState(false);
-  const panelId = useId();
-  const label = thinking ? "思考中" : thoughtFor ? `已思考 ${thoughtFor}s` : reasoning ? "简短思考" : model.name;
-  const foldable = !!reasoning && !thinking || (thinking && !!reasoning);
-  return <div className={styles.reasoning}>
-    <div className={styles.replyHead}>
-      <Tooltip content={model.name}><span className={styles.replyMark}><ModelMark model={model} /></span></Tooltip>
-      <button type="button" className={styles.thoughtButton} aria-expanded={foldable ? open : undefined} aria-controls={open ? panelId : undefined} disabled={!foldable} onClick={() => setOpen(!open)}>
-        <Swap swapKey={thinking ? "thinking" : label} reduced={reduced}>{thinking ? <TextShimmer>思考中</TextShimmer> : label}</Swap>
-        <ChevronRight className={styles.thoughtChevron} data-open={open || undefined} data-hidden={!foldable || undefined} size={14} strokeWidth={1.75} aria-hidden="true" />
-      </button>
-    </div>
-    <AnimatePresence initial={false}>
-      {open && reasoning && <motion.div key="thoughts" id={panelId} className={styles.clip}
-        initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }}
-        transition={reduced ? { duration: 0 } : { height: FOLD, opacity: { duration: motionTokens.duration.fast, ease: EASE } }}>
-        <p className={styles.thoughtText}>{reasoning}</p>
-      </motion.div>}
-    </AnimatePresence>
+export function ReplyHead({ model, reasoning, status, thoughtFor, error }: { model: ChatModel; reasoning: string; status: ReasoningStatus; thoughtFor?: number; error?: string }) {
+  if (status === "thinking" || reasoning.trim()) {
+    return <ReasoningBlock variant="plain" model={{ name: model.name, mark: <ModelMark model={model} /> }}
+      reasoning={reasoning} status={status} seconds={thoughtFor} error={error} />;
+  }
+  return <div className={styles.replyHead}>
+    <Tooltip content={model.name}><span className={styles.replyMark}><ModelMark model={model} /></span></Tooltip>
+    <span>{model.name}</span>
   </div>;
 }
 

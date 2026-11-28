@@ -1287,7 +1287,7 @@ export class Kernel implements KernelApi {
   // ---------- 事件与恢复 ----------
 
   private onSessionEvent(who: "router" | "worker", assignmentId: string | undefined, event: AgentSessionEvent): void {
-    const e = event as { type: string; assistantMessageEvent?: { type?: string; delta?: string }; toolName?: string; args?: unknown; result?: unknown; isError?: boolean };
+    const e = event as { type: string; assistantMessageEvent?: { type?: string; delta?: string }; toolName?: string; toolCallId?: string; args?: unknown; result?: unknown; isError?: boolean };
     // 模型调用失败（如限流）被 SDK 静默重试；不让它无声无息地结束一轮。
     if (e.type === "auto_retry_start") {
       const r = event as unknown as { attempt: number; maxAttempts: number; errorMessage?: string };
@@ -1334,8 +1334,8 @@ export class Kernel implements KernelApi {
         void this.reopenRouterIfIdle();
       } else if (e.type === "message_update" && e.assistantMessageEvent?.type === "thinking_delta") this.o.bus.emit("router_thinking", { delta: e.assistantMessageEvent.delta });
       else if (e.type === "message_update" && e.assistantMessageEvent?.type === "text_delta") this.o.bus.emit("router_delta", { delta: e.assistantMessageEvent.delta });
-      else if (e.type === "tool_execution_start") this.o.bus.emit("router_tool", { name: e.toolName, args: e.args });
-      else if (e.type === "tool_execution_end") this.o.bus.emit("router_tool", { name: e.toolName, end: true, isError: e.isError === true });
+      else if (e.type === "tool_execution_start") this.o.bus.emit("router_tool", { id: e.toolCallId, name: e.toolName, args: e.args });
+      else if (e.type === "tool_execution_end") this.o.bus.emit("router_tool", { id: e.toolCallId, name: e.toolName, end: true, isError: e.isError === true });
       return;
     }
     const run = assignmentId ? this.workers.get(assignmentId) : undefined;

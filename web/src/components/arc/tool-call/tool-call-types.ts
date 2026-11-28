@@ -13,7 +13,7 @@ export type ToolCallTool = ToolCallToolId | ToolCallCustomTool;
  * - `approval`: waiting for the person to allow or deny it.
  * - `denied`: the person denied it, so it never ran.
  */
-export type ToolCallStatus = "running" | "success" | "error" | "approval" | "denied";
+export type ToolCallStatus = "running" | "success" | "error" | "approval" | "denied" | "unknown";
 
 export type ToolCallValue = string | number | boolean | null | ToolCallValue[] | { [key: string]: ToolCallValue };
 /** Arguments the model passed, shown as a key and value list. */

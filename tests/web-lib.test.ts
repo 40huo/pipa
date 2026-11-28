@@ -1,9 +1,31 @@
 import { describe, expect, test } from "bun:test";
 import { describeEvent } from "../web/src/lib/audit-text.ts";
-import { createStreamText, splitMarkdownBlocks, type Scheduler } from "../web/src/lib/stream.ts";
-import { createEventBridge, type BridgeDeps, type NotifItem } from "../web/src/lib/events.ts";
+import { createStreamText, nextCut, splitMarkdownBlocks, type Scheduler } from "../web/src/lib/stream.ts";
+import { createEventBridge, type BridgeDeps, type LiveToolCall, type NotifItem } from "../web/src/lib/events.ts";
+import { threadFrom, walk } from "../web/src/components/arc/blocks/ai-chat/chat-state.ts";
 
-// 前端的纯逻辑：流式写入的节奏、Markdown 分块、审计事件的文案。都不依赖 React 与 DOM。
+test("合入正式转录保留已绘制的消息标识和思考耗时", () => {
+  const user = { role: "user", content: "查看状态" } as const;
+  const live = { role: "assistant", content: "回复到一半", reasoning: "先检查任务", thoughtFor: 5 } as const;
+  const previous = threadFrom([user, live], "fake/model", "live");
+  const complete = { role: "assistant", content: "回复完整", reasoning: live.reasoning } as const;
+  const synced = threadFrom([user, complete, user], "fake/model", "server", previous);
+  const [first, second] = walk(synced);
+  const old = walk(previous)[0];
+  expect([first.turn.id, first.version.id, first.version.reply.id]).toEqual([old.turn.id, old.version.id, old.version.reply.id]);
+  expect(first.version.reply).toMatchObject({ text: complete.content, thoughtFor: 5 });
+  expect(second.turn.id).not.toBe(first.turn.id);
+});
+
+test("中文正文在流式结束前逐字显示，仍等待完整英文词与代码围栏", () => {
+  expect(nextCut("这是中文。", 0, 3, false)).toBe(3);
+  expect(nextCut("𠀀开头", 0, 1, false)).toBe(2);
+  expect(nextCut("hello wor", 0, 3, false)).toBe(6);
+  expect(nextCut("```ts ", 0, 3, false)).toBe(0);
+  expect(nextCut("# 标题", 0, 1, false)).toBe(3);
+});
+
+// 前端的纯逻辑：流式写入的节奏、Markdown 分块、审计事件的文案。都不依赖 DOM。
 
 /** 手动拨的假时钟：set 只登记，advance 按到期顺序执行。 */
 function manualScheduler() {
@@ -291,7 +313,8 @@ describe("SSE 事件桥", () => {
     const deps: BridgeDeps = {
       liveText,
       liveThinking: createStreamText(100, s),
-      liveTool: mkStore<{ name: string } | null>(null),
+      liveTools: mkStore<LiveToolCall[]>([]),
+      routerStream: mkStore({ round: 0, busy: false }),
       routerError: mkStore<string | null>(null),
       disconnected: mkStore(false),
       notifs: mkStore<{ list: (NotifItem & { id: string; at: string })[]; unread: number }>({ list: [], unread: 0 }),
@@ -326,8 +349,12 @@ describe("SSE 事件桥", () => {
     f.bridge.onEvent(ev("router", { busy: true }))
     expect(f.liveText.get()).toBe("")
     expect(f.deps.routerError.get()).toBe(null)
+    expect(f.deps.routerStream.get()).toEqual({ round: 1, busy: true })
     f.bridge.onEvent(ev("router", { busy: false }))
+    expect(f.deps.routerStream.get()).toEqual({ round: 1, busy: false })
     expect(f.invalidated).toContain("router")
+    f.bridge.onEvent(ev("router", { busy: true }))
+    expect(f.deps.routerStream.get()).toEqual({ round: 2, busy: true })
   })
 
   test("转录刷新期间保留流式回复；排队插话不清空它", async () => {
@@ -337,6 +364,7 @@ describe("SSE 事件桥", () => {
     f.bridge.onEvent(ev("router", { busy: true }))
     f.bridge.onEvent(ev("router_delta", { delta: "接近结束的回复" }))
     f.bridge.onEvent(ev("router", { busy: true, queued: true }))
+    expect(f.deps.routerStream.get()).toEqual({ round: 1, busy: true })
     expect(f.liveText.get()).toBe("接近结束的回复")
     f.bridge.onEvent(ev("router", { busy: false }))
     expect(f.liveText.get()).toBe("接近结束的回复")
@@ -357,17 +385,22 @@ describe("SSE 事件桥", () => {
     expect(f.liveText.get()).toBe("新一轮的回复")
   })
 
-  test("工具行：开始显示、end 清掉；错误：记下并弹 toast、清流、失效转录", () => {
+  test("同名工具按 ID 收尾，已结束行在本轮保留；Router 错误清空流", () => {
     const f = fixture()
-    f.bridge.onEvent(ev("router_tool", { name: "read", args: {} }))
-    expect(f.deps.liveTool.get()).toEqual({ name: "read", args: {} })
-    f.bridge.onEvent(ev("router_tool", { name: "read", args: {}, end: true }))
-    expect(f.deps.liveTool.get()).toBe(null)
+    const first = { id: "one", name: "read", args: { path: "one.md" } }
+    const second = { id: "two", name: "read", args: { path: "two.md" } }
+    f.bridge.onEvent(ev("router_tool", first))
+    f.bridge.onEvent(ev("router_tool", second))
+    f.bridge.onEvent(ev("router_tool", { id: "two", name: "read", end: true, isError: true }))
+    expect(f.deps.liveTools.get()).toEqual([first, { ...second, end: true, isError: true }])
+    f.bridge.onEvent(ev("router_tool", { id: "one", name: "read", end: true, isError: false }))
+    expect(f.deps.liveTools.get()).toEqual([{ ...first, end: true, isError: false }, { ...second, end: true, isError: true }])
     f.bridge.onEvent(ev("router_delta", { delta: "写到一半" }))
     f.s.advance(100)
     f.bridge.onEvent(ev("router_error", { message: "限流了" }))
     expect(f.deps.routerError.get()).toBe("限流了")
     expect(f.liveText.get()).toBe("")
+    expect(f.deps.liveTools.get()).toEqual([])
     expect(f.toasts).toEqual(["限流了"])
     expect(f.invalidated).toContain("router")
   })
@@ -399,13 +432,14 @@ describe("SSE 事件桥", () => {
     f.bridge.onEvent(ev("router", { busy: true }))
     f.bridge.onEvent(ev("router_delta", { delta: "流到一半的文本" }))
     f.bridge.onEvent(ev("router_thinking", { delta: "流到一半的思考" }))
-    f.bridge.onEvent(ev("router_tool", { name: "read" }))
+    f.bridge.onEvent(ev("router_tool", { id: "one", name: "read" }))
     f.bridge.onEvent(ev("task", { id: "T-1" }))
     f.bridge.onDisconnect()
     f.bridge.onDisconnect()
     expect(f.deps.disconnected.get()).toBe(true)
+    expect(f.deps.routerStream.get()).toEqual({ round: 1, busy: false })
     expect(f.liveText.get()).toBe("")
-    expect(f.deps.liveTool.get()).toBe(null)
+    expect(f.deps.liveTools.get()).toEqual([])
     f.s.advance(300)
     expect(f.invalidated).toEqual([])
     expect(f.tasks).toEqual([])
