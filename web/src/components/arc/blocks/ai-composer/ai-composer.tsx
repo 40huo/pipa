@@ -48,7 +48,7 @@ interface AiComposerProps {
   contextUsage?: ComposerContextUsage;
 }
 
-const MIN_FIELD = 40;
+const MIN_FIELD = 44;
 const MAX_FIELD = 208;
 const RING = 2 * Math.PI * 6;
 
@@ -220,15 +220,14 @@ export function AiComposer({
 
       <div className={styles.toolbar}>
         <div className={styles.toolGroup}>
-          {commands.length > 0 && <Tooltip content="命令">
-            <button type="button" className={styles.iconButton} aria-label="打开命令" aria-expanded={popOpen}
-              onClick={() => { setDismissed(false); setActive(0); onChange(value ? `${value}${value.endsWith("\n") ? "" : "\n"}/` : "/"); inputRef.current?.focus(); }}>
-              <Terminal aria-hidden="true" />
-            </button>
-          </Tooltip>}
-          <ContextRing usage={contextUsage} />
+          {commands.length > 0 && <button type="button" className={styles.commandChip} aria-label="打开命令" aria-expanded={popOpen}
+            onClick={() => { setDismissed(false); setActive(0); onChange(value ? `${value}${value.endsWith("\n") ? "" : "\n"}/` : "/"); inputRef.current?.focus(); }}>
+            <span className={styles.slashKey} aria-hidden="true">/</span>
+            <span>命令</span>
+          </button>}
         </div>
         <div className={styles.toolGroup}>
+          <ContextRing usage={contextUsage} />
           {models.length > 0 && <ModelMenu models={models} model={model} disabled={disabled} onModel={onModel} />}
           <SendButton
             state={busy ? "generating" : ready ? "ready" : "empty"}
@@ -245,7 +244,7 @@ export function AiComposer({
     </form>
     <div className={styles.composerHint}>
       <span>Enter 发送 · Shift+Enter 换行</span>
-      <span>{busy ? "工作中发送 = 插话 · Esc 停止" : "Router 空闲"}</span>
+      <span>{busy ? "工作中发送 = 插话" : ""}</span>
     </div>
   </div>;
 }

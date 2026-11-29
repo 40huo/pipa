@@ -31,7 +31,7 @@ const cx = (...names: (string | false | null | undefined)[]) => names.filter(Boo
 function formatThinkingTime(seconds: number) {
   const total = Math.max(0, Math.round(seconds));
   const minutes = Math.floor(total / 60);
-  return minutes ? `${minutes} 分 ${total % 60} 秒` : `${total} 秒`;
+  return minutes ? `${minutes} 分 ${total % 60} 秒` : `${total}s`;
 }
 
 const headingLine = /^(?:\*\*(.+?)\*\*:?|#{1,4}\s+(.+))\s*$/;
@@ -166,8 +166,8 @@ export function ReasoningBlock({ reasoning, status, seconds: secondsProp, model,
 
   const duration = seconds === undefined ? undefined : formatThinkingTime(Math.max(1, seconds));
   const settledLabel = status === "done"
-    ? duration ? `已思考 ${duration}` : "思考过程"
-    : status === "stopped" ? duration ? `思考 ${duration}后停止` : "已停止思考" : "思考中断";
+    ? duration ? `思考了 ${duration}` : "思考过程"
+    : status === "stopped" ? duration ? `思考了 ${duration} 后停止` : "已停止思考" : "思考中断";
   const label = thinking
     ? <><TextShimmer className={styles.shimmer}>思考中</TextShimmer>{seconds !== undefined && <Counter seconds={seconds} reduced={reduced} />}</>
     : <span className={styles.labelText}>{settledLabel}</span>;

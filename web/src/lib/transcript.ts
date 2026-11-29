@@ -57,6 +57,8 @@ export interface MergedCall {
   id: string
   name: string
   args: string
+  /** 这条 assistant 消息的本地时间；工具结果带时间时用来算单次调用耗时。 */
+  at?: string
   result?: TranscriptItem
 }
 
@@ -82,6 +84,8 @@ export interface ToolCallView {
   output?: string
   /** ask 工具的答复（已从结果 JSON 里取出）；只在 answered 时为字符串。 */
   askAnswer?: string
+  /** 单次工具耗时；转录里同时有调用与结果时间时才存在。 */
+  durationMs?: number
 }
 
 function parseJson(value: string | undefined): unknown {
@@ -129,11 +133,14 @@ export function formatToolCallData(call: MergedCall): ToolCallView {
   const args = asRecord(parseJson(call.args) ?? call.args)
   const result = call.result?.text
   const status: ToolViewStatus = call.result?.isError ? "error" : call.result ? "success" : "running"
+  const start = call.at ? Date.parse(call.at) : NaN
+  const end = call.result?.at ? Date.parse(call.result.at) : NaN
+  const durationMs = call.result?.durationMs ?? (Number.isFinite(start) && Number.isFinite(end) && end >= start ? end - start : undefined)
   const path = textField(args.path)
   const name = baseName(path)
   const input = inputOf(args)
   const output = result && result.trim() ? result : undefined
-  const common = { id: call.id, name: call.name, status, input, output }
+  const common = { id: call.id, name: call.name, status, input, output, ...(durationMs !== undefined ? { durationMs } : {}) }
 
   switch (call.name) {
     case "read":
@@ -285,7 +292,7 @@ export function mergeTranscript(items: TranscriptItem[]) {
     if (item.role !== "assistant") continue
     const calls = (item.calls ?? []).map((call) => {
       called.add(call.id)
-      return { ...call, result: results.get(call.id) }
+      return { ...call, ...(item.at ? { at: item.at } : {}), result: results.get(call.id) }
     })
     const step = { index, item, calls }
     const previous = groups.at(-1)
@@ -302,9 +309,11 @@ export function formatTokens(tokens: number) {
 
 export function formatDurationMs(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return ""
-  if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`
   const sec = ms / 1000
-  if (sec < 60) return `${sec.toFixed(sec < 10 ? 1 : 0)}s`
+  if (ms < 100) return `${Math.max(1, Math.round(ms))}ms`
+  if (sec < 1) return `${sec.toFixed(1)}s`
+  if (sec < 10) return Number.isInteger(sec) ? `${sec}s` : `${sec.toFixed(1)}s`
+  if (sec < 60) return `${Math.round(sec)}s`
   const m = Math.floor(sec / 60)
   const s = Math.round(sec % 60)
   return s > 0 ? `${m}m ${s}s` : `${m}m`

@@ -285,7 +285,7 @@
   min-width: 0;
   padding: 2px 0;
   color: var(--text-secondary);
-  font-size: var(--text-sm);
+  font-size: 13px;
   line-height: 1.65;
 }
 
@@ -446,9 +446,11 @@
 
 .turnMeta {
   display: flex;
+  flex-wrap: wrap;
   min-height: 26px;
   align-items: center;
   gap: 2px;
+  row-gap: 1px;
   margin-left: -6px;
   color: var(--text-muted);
   font-family: var(--font-mono);
@@ -670,8 +672,9 @@
 
 .jumpBtn {
   position: absolute;
-  right: 24px;
-  bottom: 14px;
+  left: 50%;
+  bottom: 8px;
+  transform: translateX(-50%);
   z-index: 4;
   display: inline-flex;
   align-items: center;
@@ -873,7 +876,8 @@
   }
 
   .jumpBtn {
-    right: 14px;
+    right: auto;
+    bottom: 6px;
   }
 }
 

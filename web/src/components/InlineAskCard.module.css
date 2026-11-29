@@ -193,3 +193,15 @@
   background: var(--surface-muted);
   color: var(--foreground);
 }
+
+.card {
+  --pad: 14px;
+  border-radius: 16px;
+}
+
+.card h3 {
+  margin-top: 8px;
+  font-size: var(--text-base);
+  line-height: 1.5;
+  letter-spacing: 0;
+}

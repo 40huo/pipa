@@ -67,13 +67,6 @@ function scheduleName(wake: string | undefined, id: string): string {
   return tag || id
 }
 
-function categoryLabel(category: string) {
-  if (category === "scheduled") return "定时"
-  if (category === "idle") return "闲时"
-  if (category === "event") return "事件"
-  return "对话"
-}
-
 function CurrentContextMark(props: SVGProps<SVGSVGElement> & { title?: string }) {
   return <Bot {...props} aria-hidden="true" />
 }
@@ -82,7 +75,7 @@ function CurrentContextMark(props: SVGProps<SVGSVGElement> & { title?: string })
 export function RouterChat() {
   const qc = useQueryClient()
   const setShellHeader = useSetShellHeader()
-  const { data: info, isLoading: routerLoading } = useRouterInfo()
+  const { data: info } = useRouterInfo()
   const { data: snap, dataUpdatedAt } = useSnapshot()
   const { data: modelsInfo } = useModels()
   const disconnected = useDisconnected()
@@ -193,9 +186,6 @@ export function RouterChat() {
   )
 
   const totalUsage = useMemo(() => sumTurnsUsage(turns), [turns])
-  const cacheBase = totalUsage.input + totalUsage.cacheRead
-  const cacheRate = cacheBase > 0 ? Math.round((totalUsage.cacheRead / cacheBase) * 100) : 0
-  const lastDuration = turns.at(-1)?.durationMs ?? 0
 
   const modelId = modelsInfo?.current ?? info?.model ?? snap?.system.model ?? ""
   const currentModel = useMemo(() => {
@@ -242,17 +232,9 @@ export function RouterChat() {
     if (typeof window !== "undefined") localStorage.setItem(INSPECTOR_TAB_KEY, value)
   }
 
-  const headerMeta = useMemo(() => {
-    if (routerLoading && turns.length === 0) return "加载中"
-    if (windowSlice.searching) return `匹配 ${windowSlice.visibleTurns.length} 轮`
-    if (windowSlice.hiddenCount > 0) return `已显 ${windowSlice.visibleTurns.length} 轮 · 更早 ${windowSlice.hiddenCount} 轮`
-    return turns.length > 0 ? `共 ${turns.length} 轮` : "就绪"
-  }, [routerLoading, turns.length, windowSlice.searching, windowSlice.visibleTurns.length, windowSlice.hiddenCount])
-
   useLayoutEffect(() => {
     const header: ScreenShellHeader = {
       title: "Router",
-      meta: headerMeta,
       actions: (
         <>
           <SegmentedControl
@@ -270,9 +252,9 @@ export function RouterChat() {
           <ScreenShellButton variant={searchOpen ? "secondary" : "ghost"} onClick={() => setSearchOpen((open) => !open)} aria-pressed={searchOpen} aria-label="搜索历史（⌘F）">
             <Search size={14} strokeWidth={1.75} aria-hidden="true" />
           </ScreenShellButton>
-          <ScreenShellButton variant={inspectorOpen ? "secondary" : "ghost"} onClick={toggleInspector} aria-pressed={inspectorOpen}>
+          <ScreenShellButton variant={inspectorOpen ? "secondary" : "ghost"} onClick={toggleInspector} aria-pressed={inspectorOpen} aria-label={globalAsks.length > 0 ? `活动台账（${globalAsks.length} 项待回答）` : "活动台账"}>
             <PanelRight size={14} strokeWidth={1.75} aria-hidden="true" />
-            台账{!inspectorOpen && globalAsks.length > 0 ? ` (${globalAsks.length})` : ""}
+            {globalAsks.length > 0 && <span className={styles.headerBadge}>{globalAsks.length}</span>}
           </ScreenShellButton>
         </>
       ),
@@ -289,7 +271,7 @@ export function RouterChat() {
       ) : undefined,
     }
     setShellHeader(header)
-  }, [setShellHeader, headerMeta, filter, counts, searchOpen, inspectorOpen, globalAsks.length, query])
+  }, [setShellHeader, filter, counts, searchOpen, inspectorOpen, globalAsks.length, query])
 
   useLayoutEffect(() => () => setShellHeader(null), [setShellHeader])
 
@@ -433,14 +415,8 @@ export function RouterChat() {
         id: entry.id,
         at,
         title,
-        meta: categoryLabel(category),
-        icon: <Icon size={12} strokeWidth={1.75} aria-hidden="true" />,
+        icon: <Icon size={10} strokeWidth={1.75} aria-hidden="true" />,
         tone: !isCluster(entry) && entry.outcome === "error" ? "danger" : category === "event" ? "success" : "neutral",
-        detail: (
-          <button type="button" className={styles.timelineJump} onClick={() => jumpToTurn(entry.id, entry.date)}>
-            跳到这一轮
-          </button>
-        ),
       })
     }
     return events
@@ -600,6 +576,7 @@ export function RouterChat() {
                       timeZone={timeZone}
                       locale="zh-CN"
                       headingLevel={4}
+                      compact
                       className={styles.timeline}
                       onSelect={(id) => {
                         const entry = directoryEntries.find((item) => item.id === id)
@@ -667,6 +644,7 @@ export function RouterChat() {
               <div className={styles.contextSection}>
                 <ContextWindow
                   key={`${contextUsage.tokens ?? "unknown"}-${contextUsage.contextWindow}`}
+                  dense
                   readOnly
                   models={contextModels}
                   defaultModelId="current"
@@ -678,12 +656,12 @@ export function RouterChat() {
               </div>
             )}
 
-            {(totalUsage.input > 0 || totalUsage.output > 0 || cacheBase > 0 || lastDuration > 0) && (
-              <div className={streamStyles.telemetryGrid} aria-label="会话用量统计">
-                {totalUsage.input > 0 && <><span>累计输入</span><span className={streamStyles.telemetryVal}>{formatTokens(totalUsage.input)} tok</span></>}
-                {totalUsage.output > 0 && <><span>累计输出</span><span className={streamStyles.telemetryVal}>{formatTokens(totalUsage.output)} tok</span></>}
-                {cacheBase > 0 && <><span>缓存命中</span><span className={streamStyles.telemetryVal}>{cacheRate}%</span></>}
-                {lastDuration > 0 && <><span>末轮耗时</span><span className={streamStyles.telemetryVal}>{formatDurationMs(lastDuration)}</span></>}
+            {(totalUsage.input > 0 || totalUsage.output > 0 || totalUsage.cacheRead > 0) && (
+              <div className={styles.telemetryRow} aria-label="会话用量统计">
+                <span>本会话</span>
+                {totalUsage.input > 0 && <span>输入 <b>{formatTokens(totalUsage.input)}</b></span>}
+                {totalUsage.output > 0 && <span>输出 <b>{formatTokens(totalUsage.output)}</b></span>}
+                {totalUsage.cacheRead > 0 && <span>缓存 <b>{formatTokens(totalUsage.cacheRead)}</b></span>}
               </div>
             )}
           </aside>

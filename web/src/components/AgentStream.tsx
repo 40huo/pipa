@@ -13,7 +13,7 @@ import {
   MessageCircleQuestion,
   PenLine,
   PencilLine,
-  Sparkles,
+  Lightbulb,
   Terminal,
   Wrench,
 } from "lucide-react"
@@ -140,13 +140,14 @@ function toToolCallData(view: ToolCallView): ToolCallData {
   const Icon = glyphIcon(view.glyph)
   return {
     id: view.id,
-    tool: { name: view.name, mark: <Icon size={16} strokeWidth={1.75} aria-hidden="true" /> },
+    tool: { name: view.name, mark: <Icon size={14} strokeWidth={1.75} aria-hidden="true" /> },
     title: view.title,
     ...(view.titles ? { titles: view.titles } : {}),
     status: view.status,
     ...(view.input ? { input: view.input } : {}),
     ...(view.output ? { output: { type: "text" as const, text: view.output } } : {}),
     ...(view.summary ? { summary: view.summary } : {}),
+    ...(view.durationMs !== undefined ? { durationMs: view.durationMs } : {}),
   }
 }
 
@@ -250,7 +251,8 @@ function WorkSteps({ steps, taskMap, running }: { steps: readonly AssistantStep[
                 variant="plain"
                 reasoning={thinking}
                 status={running && isLast && !step.item.text.trim() ? "thinking" : "done"}
-                model={{ name: "Router", mark: <Sparkles size={14} strokeWidth={1.75} aria-hidden="true" /> }}
+                seconds={step.item.durationMs ? Math.max(1, Math.round(step.item.durationMs / 1000)) : undefined}
+                model={{ name: "Router", mark: <Lightbulb size={14} strokeWidth={1.75} aria-hidden="true" /> }}
               />
             )}
             {step.calls.length > 0 && <ToolRun calls={step.calls} />}

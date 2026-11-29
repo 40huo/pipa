@@ -6,7 +6,8 @@
 
 /* 用下层的同一个按钮覆盖标题和预览，键盘和触屏可操作同一入口。 */
 .top { position: relative; padding-bottom: 12px; border-radius: calc(var(--radius-control) - 1px); }
-.root[data-variant="plain"] .top { padding-bottom: 8px; }
+.root[data-variant="plain"] .top { padding-bottom: 2px; }
+.root[data-variant="plain"] .toggle:hover ~ .head { background: color-mix(in oklab, var(--surface-muted) 70%, transparent); }
 .root[data-open] .top { border-radius: calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 8px 8px; }
 .toggle { position: absolute; inset: 0; z-index: 0; margin: 0; border: 0; padding: 0; border-radius: inherit; background: transparent; cursor: pointer; -webkit-tap-highlight-color: transparent; --focus-outline-offset: -2px; transition: background-color var(--duration-fast) var(--ease-standard); }
 .top > :not(.toggle) { position: relative; z-index: 1; pointer-events: none; }
@@ -17,7 +18,12 @@
 }
 
 .head { display: grid; grid-template-columns: var(--rb-col) minmax(0, 1fr) 16px; align-items: center; column-gap: var(--rb-gap); height: 32px; padding: 12px var(--rb-pad) 0; }
-.root[data-variant="plain"] .head { height: 36px; padding-top: 8px; }
+.root[data-variant="plain"] .head { display: inline-grid; height: 28px; grid-template-columns: 18px auto 14px; column-gap: 6px; padding: 0 6px 0 4px; margin-left: -4px; border-radius: 7px; }
+.root[data-variant="plain"] .mark { width: 18px; height: 18px; }
+.root[data-variant="plain"] .mark svg { width: 14px; height: 14px; }
+.root[data-variant="plain"] .label { height: 18px; font-size: 12px; }
+.root[data-variant="plain"] .chevron { width: 13px; height: 13px; }
+.root[data-variant="plain"] .counter::before { content: "·"; margin-right: 4px; color: var(--text-muted); }
 .mark { display: grid; width: var(--rb-col); height: 20px; place-items: center; }
 .mark svg { display: block; width: 18px; height: 18px; }
 

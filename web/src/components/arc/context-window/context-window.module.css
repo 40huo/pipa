@@ -136,3 +136,24 @@
   .root[data-phase="summarizing"] .cell[data-kind="messages"] { animation: none; opacity: .5; }
   .menu, .menu[data-state="closed"] { transform: none; transition: opacity var(--duration-instant) linear; }
 }
+
+
+/* pipa · 检查器紧凑形态：标题收小、隐藏模型菜单与格注释，图例并排。 */
+.root[data-dense] { gap: 8px; padding: 10px; border-radius: 12px; font-size: var(--text-xs); }
+.root[data-dense] .header { align-items: center; gap: 8px; }
+.root[data-dense] .readout { gap: 1px; }
+.root[data-dense] .readout::before { content: "上下文"; color: var(--text-muted); font-size: 10px; font-weight: 500; }
+.root[data-dense] .used { gap: 4px; }
+.root[data-dense] .usedValue { font-size: var(--text-sm); letter-spacing: -.01em; line-height: 1.25; }
+.root[data-dense] .usedOf { font-size: 10px; }
+.root[data-dense] .usedMeta { gap: 4px; font-size: 9.5px; }
+.root[data-dense] .modelTrigger { display: none; }
+.root[data-dense] .body { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.root[data-dense] .grid { gap: 2px; }
+.root[data-dense] .cell { border-radius: 1.5px; }
+.root[data-dense] .gridNote { display: none; }
+.root[data-dense] .legend { display: flex; flex-wrap: wrap; gap: 2px 10px; }
+.root[data-dense] .legendRow { display: inline-flex; min-height: 16px; align-items: center; gap: 4px; border-bottom: 0; font-size: 9.5px; }
+.root[data-dense] .legendRow .legendName { overflow: visible; }
+.root[data-dense] .legendRow .legendTokens, .root[data-dense] .legendRow .legendPercent { font-size: 9.5px; }
+.root[data-dense] .swatch { width: 7px; height: 7px; }

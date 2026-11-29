@@ -330,6 +330,7 @@ export function ToolCallGroup({ variant = "card", label: labelProp, calls = tool
   // Each tool appears once in the stack, in the order it was first used.
   const stack = calls.reduce<ToolCallData["tool"][]>((tools, call) => tools.some(tool => toolKey(tool) === toolKey(call.tool)) ? tools : [...tools, call.tool], []);
   const shown = stack.slice(0, 4);
+  const stackWidth = variant === "flush" ? 18 : 20;
 
   return <GroupContext.Provider value={{ touch: () => { touched.current = true; } }}>
     <div className={cx(styles.root, styles.group, variant === "flush" && styles.groupFlush, className)} data-open={open || undefined}>
@@ -339,7 +340,7 @@ export function ToolCallGroup({ variant = "card", label: labelProp, calls = tool
             <AnimatePresence initial={false}>
               {shown.map((tool, index) => <motion.span key={toolKey(tool)} className={styles.stackItem} style={{ zIndex: index + 1 }}
                 initial={reduced ? { opacity: 0 } : { opacity: 0, scale: .6, width: 0, marginLeft: 0 }}
-                animate={{ opacity: 1, scale: 1, width: 20, marginLeft: index ? -4 : 0 }}
+                animate={{ opacity: 1, scale: 1, width: stackWidth, marginLeft: index ? -4 : 0 }}
                 exit={{ opacity: 0, scale: .6, width: 0, marginLeft: 0 }}
                 transition={reduced ? { duration: 0 } : { ...motionTokens.spring.morph, opacity: { duration: motionTokens.duration.fast } }}>
                 <ToolMark tool={tool} size={12} className={styles.stackMark} />

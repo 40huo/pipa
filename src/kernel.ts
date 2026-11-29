@@ -89,6 +89,8 @@ function textOf(content: unknown): string {
 
 export function toTranscript(messages: unknown[], clock?: Clock): TranscriptItem[] {
   const items: TranscriptItem[] = [];
+  // 工具执行耗时用原始毫秒时间戳算；at 只到秒，不能拿来量 0.4s 这种小步。
+  const toolStarted = new Map<string, number>();
   for (const raw of messages) {
     const m = raw as { role?: string; content?: unknown; timestamp?: number; durationMs?: number; stopReason?: string; toolCallId?: string; toolName?: string; isError?: boolean };
     if (m.role === "user") {
@@ -99,6 +101,7 @@ export function toTranscript(messages: unknown[], clock?: Clock): TranscriptItem
         .filter((c) => !!c && typeof c === "object" && (c as { type: unknown }).type === "toolCall")
         .map((c) => {
           const call = c as { id: string; name: string; arguments?: unknown };
+          if (typeof m.timestamp === "number") toolStarted.set(call.id, m.timestamp + Math.max(0, Number(m.durationMs) || 0));
           return { id: call.id, name: call.name, args: JSON.stringify(call.arguments ?? {}) };
         });
       const thinking = blocks
@@ -120,7 +123,9 @@ export function toTranscript(messages: unknown[], clock?: Clock): TranscriptItem
         });
       }
     } else if (m.role === "toolResult") {
-      items.push({ role: "toolResult", toolCallId: m.toolCallId, toolName: m.toolName, text: textOf(m.content).slice(0, 6000), isError: m.isError === true });
+      const started = m.toolCallId ? toolStarted.get(m.toolCallId) : undefined;
+      const durationMs = started !== undefined && typeof m.timestamp === "number" && m.timestamp >= started ? m.timestamp - started : undefined;
+      items.push({ role: "toolResult", toolCallId: m.toolCallId, toolName: m.toolName, text: textOf(m.content).slice(0, 6000), isError: m.isError === true, ...(durationMs !== undefined ? { durationMs } : {}), ...transcriptTime(clock, m.timestamp) });
     }
   }
   return items;

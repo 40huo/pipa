@@ -16,8 +16,8 @@ export { sampleFiles, sampleItems, sampleModels, sampleTurns } from "./context-w
 const { duration, ease } = motionTokens;
 const standard = [...ease.standard] as [number, number, number, number];
 
-const COLUMNS = 20;
-const CELLS = 200;
+const COLUMNS = 25;
+const CELLS = 100;
 /** Turns kept word for word when a compaction folds the rest into the summary. */
 const KEEP_TURNS = 2;
 const SUMMARIZE_MS = 720;
@@ -55,6 +55,8 @@ export interface ContextWindowProps {
   onItemsChange?: (items: ContextItem[]) => void;
   /** 只读展示：隐藏发送、附文件与压缩操作，避免在只读台账里出现假按钮。 */
   readOnly?: boolean;
+  /** 检查器里的紧凑形态：小标题、无模型菜单、图例并排。 */
+  dense?: boolean;
   className?: string;
 }
 
@@ -179,7 +181,7 @@ const TONE_ICON = { info: Info, warning: TriangleAlert, success: CircleCheck, wo
  */
 export function ContextWindow({
   models = sampleModels, defaultModelId, onModelChange, items: itemsProp, threshold = .8,
-  turns = sampleTurns, files = sampleFiles, summarize = defaultSummarize, onCompact, onItemsChange, readOnly = false, className,
+  turns = sampleTurns, files = sampleFiles, summarize = defaultSummarize, onCompact, onItemsChange, readOnly = false, dense = false, className,
 }: ContextWindowProps) {
   const reduced = !!useReducedMotion();
   const [modelId, setModelId] = useState(defaultModelId ?? models[0]?.id ?? "");
@@ -294,7 +296,7 @@ export function ContextWindow({
   const description = `${model.name} 的上下文窗口：${formatTokens(model.window)} tokens 中已用 ${formatTokens(used)}。` +
     legend.map(kind => `${CATEGORY_NAME[kind]} ${formatTokens(tokensOf(kind))}`).join("，") + `。压缩阈值 ${Math.round(threshold * 100)}%。`;
 
-  return <section className={[styles.root, className].filter(Boolean).join(" ")} data-phase={phase} data-hover={hover ?? undefined} aria-label="上下文占用">
+  return <section className={[styles.root, className].filter(Boolean).join(" ")} data-phase={phase} data-hover={hover ?? undefined} data-dense={dense || undefined} aria-label="上下文占用">
     <header className={styles.header}>
       <div className={styles.readout}>
         <p className={styles.used}><span className={styles.usedValue}>{formatTokens(usedShown)}</span><span className={styles.usedOf}> / {formatTokens(model.window)} tokens</span></p>

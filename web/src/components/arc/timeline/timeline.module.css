@@ -48,3 +48,21 @@ button.trigger:active { background: var(--surface-muted); }
 
 @media (max-width: 420px) { .trigger { column-gap: var(--space-2); padding-inline: var(--space-2); } .detailInner { padding-inline: var(--space-2); } }
 @media (prefers-reduced-motion: reduce) { .trigger { transition: none; } .scroller[data-scrolls] { transition: --timeline-feather var(--duration-instant) var(--ease-standard); } }
+
+
+/* pipa · 检查器紧凑目录：一行一条，点按即跳转，不再显示展开箭头。 */
+.root[data-compact] { --marker: 16px; --marker-top: 3px; }
+.root[data-compact] .day { padding: 4px 0 2px; font-size: var(--text-xs); }
+.root[data-compact] .count { font-size: 10px; }
+.root[data-compact] .list { margin-bottom: 4px; }
+.root[data-compact] .item { padding-left: calc(var(--marker) + 8px); }
+.root[data-compact] .marker { border-radius: 5px; }
+.root[data-compact] .marker::after { border-color: transparent; }
+.root[data-compact] .marker svg { width: 10px; height: 10px; }
+.root[data-compact] .segment { top: calc(var(--marker-top) + var(--marker) + 2px); bottom: 0; left: calc(var(--marker) / 2 - .5px); }
+.root[data-compact] .trigger { grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px; padding: 4px 6px; border-radius: 6px; }
+.root[data-compact] button.trigger { grid-template-columns: minmax(0, 1fr) auto; }
+.root[data-compact] .text { gap: 0; }
+.root[data-compact] .title { overflow: hidden; color: var(--foreground); font-size: var(--text-xs); line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
+.root[data-compact] .meta { display: none; }
+.root[data-compact] .time { min-width: 2.4rem; font-size: 10px; line-height: 18px; }

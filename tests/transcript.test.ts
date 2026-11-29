@@ -53,3 +53,13 @@ describe("转录转换", () => {
     expect(items).toEqual([{ role: "assistant", text: "", thinking: "只想想", calls: [] }]);
   });
 });
+
+
+test("工具结果按原始毫秒时间戳算出执行耗时，at 只用于显示", () => {
+  const started = Date.UTC(2026, 10, 28, 3, 18, 59)
+  const items = toTranscript([
+    { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "a.md" } }], timestamp: started, durationMs: 1000 },
+    { role: "toolResult", toolCallId: "c1", toolName: "read", content: "文件内容", timestamp: started + 1400 },
+  ], new Clock("Asia/Shanghai"))
+  expect(items[1]).toMatchObject({ role: "toolResult", at: "2026-11-28T11:19:00", durationMs: 400 })
+})

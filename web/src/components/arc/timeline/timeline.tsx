@@ -51,8 +51,10 @@ export interface TimelineProps {
   defaultExpanded?: string[];
   /** Heading level for the day labels. */
   headingLevel?: 2 | 3 | 4 | 5 | 6;
-  /** Called when a row is activated, before it expands; lets a host jump to the full record. */
+  /** Called when a row is activated; rows without detail become plain jump targets. */
   onSelect?: (id: string) => void;
+  /** Compact rows for a narrow inspector. */
+  compact?: boolean;
   className?: string;
 }
 
@@ -127,7 +129,7 @@ function DaySection({ id, fresh, reduced, children }: { id: string; fresh: boole
   </motion.section>;
 }
 
-function TimelineRow({ row, last, expanded, onToggle, timeLabel, timeFull }: { row: Row; last: boolean; expanded: boolean; onToggle: () => void; timeLabel: string; timeFull: string }) {
+function TimelineRow({ row, last, expanded, onToggle, onSelect, timeLabel, timeFull }: { row: Row; last: boolean; expanded: boolean; onToggle: () => void; onSelect?: () => void; timeLabel: string; timeFull: string }) {
   const clock = useContext(RevealClock)!;
   const { reduced } = clock;
   const detailId = useId();
@@ -140,7 +142,8 @@ function TimelineRow({ row, last, expanded, onToggle, timeLabel, timeFull }: { r
   const pop: Transition = reduced ? { duration: 0, opacity: { duration: motionTokens.duration.fast } } : { ...motionTokens.spring.snappy, delay, opacity: { duration: motionTokens.duration.fast, ease: enter, delay } };
   const draw: Transition = reduced ? { duration: 0 } : { ...motionTokens.spring.smooth, delay: delay + .1 };
   const tone = row.avatar ? undefined : row.tone ?? "neutral";
-  const Trigger = row.detail ? "button" : "div";
+  const interactive = Boolean(row.detail || onSelect);
+  const Trigger = interactive ? "button" : "div";
 
   return <motion.li className={styles.item} data-entering={entering || undefined}
     initial={fresh ? { height: 0 } : false} animate={{ height: "auto" }} exit={{ height: 0, opacity: 0, transition: reduced ? { duration: motionTokens.duration.instant } : { height: motionTokens.spring.smooth, opacity: { duration: motionTokens.duration.instant } } }}
@@ -153,7 +156,7 @@ function TimelineRow({ row, last, expanded, onToggle, timeLabel, timeFull }: { r
     {!last && <motion.span className={styles.segment} aria-hidden="true" initial={{ scaleY: 0 }} animate={shown ? { scaleY: 1 } : undefined} transition={draw} />}
     <motion.div className={styles.content} initial={fresh ? (reduced ? { opacity: 0 } : { opacity: 0, y: -10, filter: `blur(${motionTokens.blur.soft}px)` }) : false} animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
       transition={reduced ? { duration: motionTokens.duration.fast } : { y: motionTokens.spring.smooth, opacity: { duration: motionTokens.duration.standard, ease: enter, delay: .05 }, filter: { duration: motionTokens.duration.standard, ease: enter, delay: .05 } }}>
-      <Trigger className={styles.trigger} {...(row.detail ? { type: "button" as const, "data-timeline-trigger": "", "aria-expanded": expanded, "aria-controls": expanded ? detailId : undefined, onClick: onToggle } : {})}>
+      <Trigger className={styles.trigger} {...(interactive ? { type: "button" as const, "data-timeline-trigger": "", onClick: row.detail ? onToggle : onSelect, ...(row.detail ? { "aria-expanded": expanded, "aria-controls": expanded ? detailId : undefined } : {}) } : {})}>
         <span className={styles.text}>
           <span className={styles.title}>{row.actor && <span className={styles.actor}>{row.actor}</span>}{row.actor ? " " : ""}{row.title}</span>
           {row.meta && <span className={styles.meta}>{row.meta}</span>}
@@ -173,7 +176,7 @@ function TimelineRow({ row, last, expanded, onToggle, timeLabel, timeFull }: { r
   </motion.li>;
 }
 
-export function Timeline({ events, now, label, timeZone = "UTC", locale = "en-US", maxHeight, scrollToNew = true, defaultExpanded = [], headingLevel = 3, onSelect, className }: TimelineProps) {
+export function Timeline({ events, now, label, timeZone = "UTC", locale = "en-US", maxHeight, scrollToNew = true, defaultExpanded = [], headingLevel = 3, onSelect, compact = false, className }: TimelineProps) {
   const reduced = useReducedMotionSafe();
   const id = useId();
   const scrollerRef = useRef<HTMLDivElement>(null);
@@ -236,7 +239,6 @@ export function Timeline({ events, now, label, timeZone = "UTC", locale = "en-US
   const clock = useMemo<Clock>(() => ({ schedule, reduced, fresh: known.fresh }), [schedule, reduced, known.fresh]);
 
   function toggle(id: string) {
-    onSelect?.(id);
     setExpanded(current => { const next = new Set(current); if (next.has(id)) next.delete(id); else next.add(id); return next; });
   }
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
@@ -250,7 +252,7 @@ export function Timeline({ events, now, label, timeZone = "UTC", locale = "en-US
   }
 
   return <RevealClock.Provider value={clock}>
-    <div className={[styles.root, className].filter(Boolean).join(" ")} role="region" aria-label={label}>
+    <div className={[styles.root, className].filter(Boolean).join(" ")} role="region" aria-label={label} data-compact={compact || undefined}>
       <div ref={scrollerRef} className={styles.scroller} data-scrolls={scrolls || undefined} style={scrolls ? { "--timeline-height": typeof maxHeight === "number" ? `${maxHeight}px` : maxHeight } as CSSProperties : undefined} onKeyDown={onKeyDown}>
         {/* Presence starts enabled so markers keep their hidden first frame; rows and days present at mount opt out of entering themselves. */}
         <div ref={trackRef}><AnimatePresence>
@@ -266,6 +268,7 @@ export function Timeline({ events, now, label, timeZone = "UTC", locale = "en-US
                   const today = group.label === "Today" && now - row.time < 12 * HOUR;
                   const time = today ? relative(row.time, now) : { short: formats.clock.format(new Date(row.time)), long: "" };
                   return <TimelineRow key={row.id} row={row} last={index === group.rows.length - 1} expanded={expanded.has(row.id)} onToggle={() => toggle(row.id)}
+                    onSelect={onSelect ? () => onSelect(row.id) : undefined}
                     timeLabel={time.short} timeFull={today ? `${time.long}, ${formats.full.format(new Date(row.time))}` : formats.full.format(new Date(row.time))} />;
                 })}
               </AnimatePresence>

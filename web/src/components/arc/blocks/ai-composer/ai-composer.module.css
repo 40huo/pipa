@@ -263,3 +263,22 @@
 .popFooter { display: flex; gap: 12px; padding: 6px 10px 3px; border-top: 1px solid var(--border-subtle); margin-top: 4px; color: var(--text-muted); font-size: var(--text-xs); }
 .composerHint { display: flex; justify-content: space-between; gap: 12px; margin: 6px 4px 0; color: var(--text-muted); font-size: var(--text-xs); }
 @media (max-width: 520px) { .composerHint { display: none; } }
+
+/* pipa · 对话页输入底座：原型里的圆角 20 面板、带文字的 / 命令与黑色发送键。 */
+.composer .surface { padding: 10px 10px 8px 14px; border-radius: 20px; box-shadow: 0 1px 2px color-mix(in oklab, var(--foreground) 4%, transparent), 0 8px 24px color-mix(in oklab, var(--foreground) 4%, transparent); }
+.composer .surface:focus-within { border-color: color-mix(in oklab, var(--foreground) 30%, var(--border)); }
+.composer .send[data-state="ready"], .composer .send[data-state="generating"] { background: var(--foreground); color: var(--background); }
+.composer .send[data-state="ready"]:hover { background: color-mix(in oklab, var(--foreground) 86%, var(--background)); }
+.composer .send[data-state="generating"]:hover { background: color-mix(in oklab, var(--foreground) 86%, var(--background)); }
+.composer .sendArc { stroke: var(--foreground); }
+.commandChip { display: inline-flex; height: var(--control-height-sm); flex: none; align-items: center; gap: 6px; padding: 0 10px 0 8px; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--text-secondary); font: inherit; font-size: var(--text-sm); white-space: nowrap; cursor: pointer; transition: background-color var(--duration-instant) var(--ease-standard), color var(--duration-fast) var(--ease-standard); }
+@media (hover: hover) and (pointer: fine) { .commandChip:hover { background: var(--hover); color: var(--foreground); } }
+.commandChip:active, .commandChip[aria-expanded="true"] { background: var(--press); color: var(--foreground); }
+.slashKey { display: grid; width: 16px; height: 16px; flex: none; place-items: center; border: 1px solid currentColor; border-radius: 5px; font-family: var(--font-mono); font-size: 10px; line-height: 1; opacity: .8; }
+
+@media (max-width: 520px) {
+  .composer .modelChip .modelText { display: none; }
+  .composer .modelChip { padding: 0 8px; }
+  .composer .commandChip > span:last-child { display: none; }
+  .composer .commandChip { padding: 0 8px; }
+}

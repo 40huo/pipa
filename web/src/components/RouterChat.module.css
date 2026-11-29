@@ -5,6 +5,18 @@
   min-width: 0;
 }
 
+.headerBadge {
+  display: inline-grid;
+  min-width: 14px;
+  height: 14px;
+  place-items: center;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: var(--accent-foreground);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
+
 .headerCount {
   color: var(--text-muted);
   font-family: var(--font-mono);
@@ -179,7 +191,7 @@
 /* 检查器 */
 .inspector {
   display: flex;
-  width: 300px;
+  width: 276px;
   flex: none;
   min-height: 0;
   flex-direction: column;
@@ -197,7 +209,14 @@
 
 .tabList {
   flex: none;
-  padding: 8px 10px 6px;
+  padding: 6px 8px;
+}
+
+.tabList :global(button) {
+  min-width: 0;
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: var(--text-xs);
 }
 
 .tabPanel {
@@ -219,17 +238,6 @@
   min-width: 0;
 }
 
-.timelineJump {
-  min-height: 28px;
-  padding: 0 9px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-pill);
-  background: var(--surface);
-  color: var(--foreground);
-  font: inherit;
-  font-size: var(--text-xs);
-  cursor: pointer;
-}
 
 .quietNote {
   margin: 0;
@@ -435,6 +443,22 @@
 .contextSection .contextWindow :global(h1),
 .contextSection .contextWindow :global(h2) {
   display: none;
+}
+
+.telemetryRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  padding: 8px 14px 12px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.telemetryRow b {
+  color: var(--foreground);
+  font-weight: 500;
 }
 
 /* TaskWorkbench 仍复用的模型菜单 */

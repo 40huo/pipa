@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react"
 import { ArrowUp, Check } from "lucide-react"
 import type { Decision, TaskView } from "@server/web/contract.ts"
-import { CodeText, ModelMark, RiskTag, ToolMark } from "@/components/arc/blocks/agent-approvals/approval-parts"
+import { CodeText, ModelMark, ToolMark } from "@/components/arc/blocks/agent-approvals/approval-parts"
 import approvalStyles from "@/components/arc/blocks/agent-approvals/agent-approvals.module.css"
 import styles from "./InlineAskCard.module.css"
 
@@ -72,7 +72,6 @@ export function InlineAskCard({ decisions, taskMap, onAnswer, busy }: InlineAskC
             <span className={approvalStyles.agentName}>Router</span>
             <span className={approvalStyles.agentModel}>在等你回答{elapsed ? ` · 已等 ${elapsed}` : ""}</span>
           </span>
-          <RiskTag risk="low" long />
         </div>
         <h3 className={approvalStyles.focusTitle}>
           <span className={approvalStyles.titleMark}><ToolMark tool={{ id: "ask", name: "提问", action: "回答" }} /></span>

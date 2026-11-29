@@ -734,6 +734,9 @@ describe("工具结构化适配与轮次分层", () => {
     const running = formatToolCallData(call("dispatch", { id: "T-20261129-01" }))
     expect(running.status).toBe("running")
     expect(running.titles?.running).toBe("正在派发任务")
+
+    const timed = formatToolCallData({ id: "c-timed", name: "read", args: '{"path":"a.md"}', result: { role: "toolResult", text: "内容", durationMs: 400 } })
+    expect(timed.durationMs).toBe(400)
   })
 
   test("ask 的答复从结果 JSON 取出，等待中与已回答分得清", () => {
