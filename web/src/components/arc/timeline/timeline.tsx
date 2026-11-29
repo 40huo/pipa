@@ -51,6 +51,8 @@ export interface TimelineProps {
   defaultExpanded?: string[];
   /** Heading level for the day labels. */
   headingLevel?: 2 | 3 | 4 | 5 | 6;
+  /** Called when a row is activated, before it expands; lets a host jump to the full record. */
+  onSelect?: (id: string) => void;
   className?: string;
 }
 
@@ -171,7 +173,7 @@ function TimelineRow({ row, last, expanded, onToggle, timeLabel, timeFull }: { r
   </motion.li>;
 }
 
-export function Timeline({ events, now, label, timeZone = "UTC", locale = "en-US", maxHeight, scrollToNew = true, defaultExpanded = [], headingLevel = 3, className }: TimelineProps) {
+export function Timeline({ events, now, label, timeZone = "UTC", locale = "en-US", maxHeight, scrollToNew = true, defaultExpanded = [], headingLevel = 3, onSelect, className }: TimelineProps) {
   const reduced = useReducedMotionSafe();
   const id = useId();
   const scrollerRef = useRef<HTMLDivElement>(null);
@@ -234,6 +236,7 @@ export function Timeline({ events, now, label, timeZone = "UTC", locale = "en-US
   const clock = useMemo<Clock>(() => ({ schedule, reduced, fresh: known.fresh }), [schedule, reduced, known.fresh]);
 
   function toggle(id: string) {
+    onSelect?.(id);
     setExpanded(current => { const next = new Set(current); if (next.has(id)) next.delete(id); else next.add(id); return next; });
   }
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {

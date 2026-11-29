@@ -118,7 +118,7 @@ function SourceMark({ source }: { source: ChatSource }) {
 
 export function ModelMenu({ models, value, onChange, reduced }: { models: ChatModel[]; value: ChatModel; onChange: (id: string) => void; reduced: boolean }) {
   return <Menu.Root modal={false}>
-    <Menu.Trigger className={styles.modelChip} aria-label={`Model: ${value.name}`}>
+    <Menu.Trigger className={styles.modelChip} aria-label={`模型：${value.name}`}>
       <Swap swapKey={value.id} reduced={reduced}><ModelMark model={value} /><span className={styles.modelName}>{value.name}</span></Swap>
       <ChevronDown className={styles.chipChevron} size={14} strokeWidth={1.75} aria-hidden="true" />
     </Menu.Trigger>
@@ -211,12 +211,12 @@ function ToolDetail({ tool }: { tool: ChatTool }) {
   return <div className={styles.toolDetail}>
     {query ? <>
       {tool.input?.map(line => <pre key={line} className={styles.toolCode}>{line}</pre>)}
-      {tool.output && <p className={styles.toolOutput}><span>Result</span><span className={styles.toolOutputValue}>{tool.output}</span></p>}
+      {tool.output && <p className={styles.toolOutput}><span>结果</span><span className={styles.toolOutputValue}>{tool.output}</span></p>}
     </> : <>
-      {tool.input && tool.input.length > 0 && <ul className={styles.queries} aria-label="Searches">
+      {tool.input && tool.input.length > 0 && <ul className={styles.queries} aria-label="检索词">
         {tool.input.map(line => <li key={line}><Search size={13} strokeWidth={1.75} aria-hidden="true" />{line}</li>)}
       </ul>}
-      {tool.sources && tool.sources.length > 0 && <ol className={styles.sourceList} aria-label="Sources">
+      {tool.sources && tool.sources.length > 0 && <ol className={styles.sourceList} aria-label="来源">
         {tool.sources.map((source, index) => <li key={source.url + index}>
           <a href={source.url} target="_blank" rel="noreferrer" className={styles.sourceRow}>
             <SourceMark source={source} />

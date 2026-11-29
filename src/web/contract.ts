@@ -2,10 +2,11 @@
 import type { AuditEvent } from "../audit.ts";
 import type { Assignment, ConnectorHealth, Decision } from "../state.ts";
 import type { ScheduleInfo } from "../scheduler.ts";
+import type { ContextUsageView, SlashCommandView } from "../host.ts";
 import type { TranscriptItem } from "../kernel.ts";
 
 // 页面也要渲染这些类型，一并转出。
-export type { Assignment, AuditEvent, ConnectorHealth, Decision, TranscriptItem };
+export type { Assignment, AuditEvent, ConnectorHealth, ContextUsageView, Decision, ScheduleInfo, SlashCommandView, TranscriptItem };
 
 export interface TaskView {
   id: string;
@@ -77,6 +78,10 @@ export interface RouterInfo {
   busy: boolean;
   /** 当前生效的模型，形如 "provider/model"。 */
   model?: string;
+  /** 输入框 `/` 浮层的命令清单；由 pi SDK 会话自动发现，前端不硬编码。 */
+  commands?: SlashCommandView[];
+  /** Router 会话当前的上下文占用；没有可用读数时缺省。 */
+  contextUsage?: ContextUsageView;
   transcript: TranscriptItem[];
 }
 

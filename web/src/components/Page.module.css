@@ -3,11 +3,11 @@
   container-type: inline-size;
   display: grid;
   align-content: start;
-  gap: var(--space-8);
+  gap: var(--space-6);
   width: 100%;
   max-width: 72rem;
   margin-inline: auto;
-  padding: var(--space-10) clamp(var(--space-4), 4vw, var(--space-10));
+  padding: var(--space-6) clamp(var(--space-4), 4vw, var(--space-8));
 }
 
 /* 长内容不能把页面撑出横向滚动。 */
@@ -18,6 +18,10 @@
 /* 阅读列（收件箱的 CatchUp 自带 840px 内容列）：容器收窄到 840px 加两侧 32px 边距，标题与卡片左缘对齐。 */
 .page[data-width="narrow"] {
   max-width: 56.5rem;
+}
+
+.page[data-width="reading"] {
+  max-width: 52rem;
 }
 
 .header {
@@ -65,7 +69,7 @@
 /* 与真实页面的面板同一套边框和圆角，占位和内容之间没有视觉跳变。 */
 .panel {
   border: 1px solid var(--border);
-  border-radius: var(--radius-control);
+  border-radius: var(--radius-panel);
   padding: var(--space-4);
   background: var(--surface);
 }

@@ -23,6 +23,23 @@ export interface LiveToolCall {
   isError?: boolean
 }
 
+export interface WorkerLiveStream {
+  assignmentId?: string
+  text: string
+  thinking: string
+  tools: LiveToolCall[]
+  updatedAt: number
+}
+
+/** 按 taskId 记录运行中 Worker 的实时流缓冲；只写内存、不触发查询失效。 */
+export interface WorkerLiveSink {
+  pushText(taskId: string, assignmentId: string | undefined, delta: string): void
+  pushThinking(taskId: string, assignmentId: string | undefined, delta: string): void
+  upsertTool(taskId: string, assignmentId: string | undefined, call: { name: string; args?: unknown; end?: boolean; isError?: boolean }): void
+  clear(taskId: string): void
+  clearAll(): void
+}
+
 /** 通知栏里的一条。 */
 export interface NotifItem {
   level: "info" | "ask" | "urgent"
@@ -45,6 +62,8 @@ export interface BridgeDeps {
   routerError: SetStore<string | null>
   disconnected: SetStore<boolean>
   notifs: SetStore<NotifState>
+  /** 可选：接收 Worker 实时流增量，供任务执行页 60fps 渲染。 */
+  workerLive?: WorkerLiveSink
   /** 弹浏览器通知（含点击跳转）。 */
   browserNotify(n: NotifItem): void
   toastError(message: string): void
@@ -103,6 +122,7 @@ export function createEventBridge(deps: BridgeDeps) {
     deps.cancel(stateTimer)
     pendingTasks.clear()
     resetLive()
+    deps.workerLive?.clearAll()
     deps.disconnected.set(true)
   }
 
@@ -114,6 +134,7 @@ export function createEventBridge(deps: BridgeDeps) {
     generation++
     setRouterIdle()
     resetLive()
+    deps.workerLive?.clearAll()
     deps.invalidate("all")
   }
 
@@ -173,12 +194,30 @@ export function createEventBridge(deps: BridgeDeps) {
       deps.liveThinking.push(asData<{ delta: string }>(event).delta)
       return
     }
-    // Worker 的文本与思考增量任务页不消费（转录靠轮询），别让它们触发快照刷新。
-    if (event.type === "worker_delta" || event.type === "worker_tool" || event.type === "worker_thinking") return
+    // Worker 增量只更新内存实时缓冲，绝不触发快照或转录查询失效。
+    if (event.type === "worker_delta") {
+      const data = asData<{ taskId?: string; assignmentId?: string; delta?: string }>(event)
+      if (data?.taskId && data.delta) deps.workerLive?.pushText(data.taskId, data.assignmentId, data.delta)
+      return
+    }
+    if (event.type === "worker_thinking") {
+      const data = asData<{ taskId?: string; assignmentId?: string; delta?: string }>(event)
+      if (data?.taskId && data.delta) deps.workerLive?.pushThinking(data.taskId, data.assignmentId, data.delta)
+      return
+    }
+    if (event.type === "worker_tool") {
+      const data = asData<{ taskId?: string; assignmentId?: string; name?: string; args?: unknown; end?: boolean; isError?: boolean }>(event)
+      if (data?.taskId && data.name) deps.workerLive?.upsertTool(data.taskId, data.assignmentId, {
+        name: data.name, args: data.args, end: data.end, isError: data.isError,
+      })
+      return
+    }
     if (event.type === "task") {
       pendingTasks.add(asData<{ id: string }>(event).id)
     } else if (event.type === "assignment") {
-      pendingTasks.add(asData<{ taskId: string }>(event).taskId)
+      const data = asData<{ taskId: string; status?: string }>(event)
+      pendingTasks.add(data.taskId)
+      if (data.status && data.status !== "running") deps.workerLive?.clear(data.taskId)
     }
     invalidateState()
   }

@@ -406,7 +406,7 @@ export function AiChat(props: AiChatProps) {
   /* Render -------------------------------------------------------------------------------------------------------- */
 
 
-  return <section ref={rootRef} className={cx(styles.root, className)} aria-label="AI chat">
+  return <section ref={rootRef} className={cx(styles.root, className)} aria-label="AI 对话">
     {!props.renderComposer && <header className={styles.header}>
       <span className={styles.spacer} />
       {model && <ModelMenu models={models} value={model} onChange={changeModel} reduced={reduced} />}
@@ -422,7 +422,7 @@ export function AiChat(props: AiChatProps) {
                   last={index === path.length - 1} busy={busy} reduced={reduced} actions={actions} renderTools={props.renderTools} />)}
               </div> : <div className={styles.empty}>
                 <h2 className={styles.greeting}>{greeting}</h2>
-                <ul className={styles.suggestions}>
+                <ul className={styles.suggestions} data-layout={suggestions.some(s => s.description) ? "grid" : undefined}>
                   {suggestions.map(suggestion => {
                     const Icon = SUGGESTION_ICON[suggestion.icon ?? "search"];
                     return <li key={suggestion.label}><button type="button" className={styles.suggestion} onClick={() => {
@@ -430,7 +430,11 @@ export function AiChat(props: AiChatProps) {
                       if (props.onSuggestion) { props.onSuggestion(prompt); inputRef.current?.focus(); }
                       else send(prompt, []);
                     }}>
-                      <Icon size={16} strokeWidth={1.75} aria-hidden="true" />{suggestion.label}
+                      <Icon size={16} strokeWidth={1.75} aria-hidden="true" />
+                      <span className={styles.suggestionBody}>
+                        <span className={styles.suggestionTitle}>{suggestion.label}</span>
+                        {suggestion.description && <span className={styles.suggestionDesc}>{suggestion.description}</span>}
+                      </span>
                     </button></li>;
                   })}
                 </ul>
@@ -440,7 +444,7 @@ export function AiChat(props: AiChatProps) {
         </div>
       </div>
       <AnimatePresence>
-        {showJump && <motion.button key="jump" type="button" className={styles.jump} aria-label="Scroll to latest message"
+        {showJump && <motion.button key="jump" type="button" className={styles.jump} aria-label="跳到最新消息"
           initial={{ opacity: 0, y: reduced ? 0 : 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: reduced ? 0 : 4, transition: { duration: motionTokens.duration.instant } }}
           transition={{ duration: motionTokens.duration.fast, ease: motionTokens.ease.standard }}
           onClick={() => { stuck.current = true; setShowJump(false); scrollerRef.current?.scrollTo({ top: scrollerRef.current.scrollHeight, behavior: reduced ? "auto" : "smooth" }); }}>

@@ -94,6 +94,15 @@ describe("守卫矩阵 · 能力文件", () => {
   test("G-11 Router 只能提案，不直接改 runbook.md", () => {
     expect(blocked(router("write", { path: "90-Meta/runbook.md", content: "# runbook" }))).toBe(true);
   });
+
+  test("G-26 Router 与 Worker 都不能写命令模板目录（90-Meta/prompts 只读）", () => {
+    const r = router("write", { path: "90-Meta/prompts/today.md", content: "---\ndescription: x\n---\n" });
+    expect(blocked(r)).toBe(true);
+    expect(r?.rule).toBe("capability_file");
+    const w = worker("edit", { path: "../../../90-Meta/prompts/status.md", oldText: "a", newText: "b" });
+    expect(blocked(w)).toBe(true);
+    expect(w?.rule).toBe("capability_file");
+  });
 });
 
 describe("守卫矩阵 · 任务笔记", () => {

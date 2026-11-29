@@ -101,11 +101,15 @@ function StatusIcon({ kind, size = 14 }: { kind: KanbanStatusKind; size?: number
   return <svg className={styles.status} data-kind={kind} viewBox="0 0 16 16" width={size} height={size} aria-hidden="true">
     {kind === "done"
       ? <><circle cx="8" cy="8" r="6.75" fill="currentColor" /><path d="M5.2 8.2l1.9 1.9 3.7-4" fill="none" stroke="var(--background)" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></>
-      : <>
-        <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeWidth="1.5" strokeDasharray={kind === "backlog" ? "2.2 2.1" : undefined} />
-        {kind === "started" && <path d="M8 4.6a3.4 3.4 0 0 1 0 6.8z" fill="currentColor" />}
-        {kind === "review" && <path d="M8 4.6a3.4 3.4 0 1 1-3.4 3.4H8z" fill="currentColor" />}
-      </>}
+      : kind === "blocked"
+        ? <><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeWidth="1.5" /><path d="M6.4 5.4v5.2M9.6 5.4v5.2" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></>
+        : kind === "failed"
+          ? <><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeWidth="1.5" /><path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></>
+          : <>
+            <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeWidth="1.5" strokeDasharray={kind === "backlog" ? "2.2 2.1" : undefined} />
+            {kind === "started" && <path d="M8 4.6a3.4 3.4 0 0 1 0 6.8z" fill="currentColor" />}
+            {kind === "review" && <path d="M8 4.6a3.4 3.4 0 1 1-3.4 3.4H8z" fill="currentColor" />}
+          </>}
   </svg>;
 }
 
@@ -204,12 +208,15 @@ const CardView = memo(function CardView({ card, person, labels, selected }: Card
   return <div className={styles.cardInner} data-selected={selected || undefined}>
     <div className={styles.cardTop}>
       <span className={styles.cardId}>{card.id}</span>
-      {person && <span className={styles.cardFace} title={person.name}><Face person={person} size={20} /></span>}
+      {card.running && <span className={styles.runningPulse} title="Worker 执行中" aria-hidden="true" />}
+      {person && person.id !== "unassigned" && <span className={styles.roleChip} title={person.name}>{person.name}</span>}
     </div>
     <p className={styles.cardTitle}>{card.title}</p>
     <div className={styles.cardMeta}>
       <span className={styles.cardPriority} title={priority?.label}><PriorityIcon value={card.priority} /></span>
       {labels.map(label => <LabelBadge key={label.id} label={label} />)}
+      {card.blockedCount ? <span className={styles.blockedChip}>等待 {card.blockedCount}</span> : null}
+      {card.planned ? <span className={styles.stats}>{card.planned}</span> : null}
     </div>
   </div>;
 });
@@ -548,14 +555,16 @@ export function KanbanBoard({ columns, people, cards, labels: labelList, selecte
   };
   useEffect(() => () => window.clearTimeout(copyTimer.current), []);
 
-  // Shortcuts: / filters, c creates, ? lists shortcuts, Escape closes the details panel.
+  // Shortcuts: / filters, c creates, Escape closes the details panel.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const root = rootRef.current;
       if (!root || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
-      if (!(root.contains(event.target as Node) || event.target === document.body)) return;
-      if (event.key === "Escape" && openId && !dragRef.current && !(event.target as HTMLElement).closest?.("[role=dialog], [role=listbox]")) { closeCard(); return; }
-      if (typing(event.target) || (event.target as HTMLElement).closest?.("[role=dialog]")) return;
+      const target = event.target as HTMLElement | null;
+      const insideBoardOrFilter = root.contains(target) || Boolean(target?.closest?.("[data-kb-filter]")) || event.target === document.body;
+      if (!insideBoardOrFilter) return;
+      if (event.key === "Escape" && openId && !dragRef.current && !target?.closest?.("[role=dialog], [role=listbox], [role=menu]")) { closeCard(); return; }
+      if (typing(event.target) || target?.closest?.("[role=dialog], [role=menu]")) return;
       if (event.key === "/") { event.preventDefault(); searchRef.current?.focus(); }
       else if (event.key === "c") { event.preventDefault(); onNew(); }
     };
@@ -618,7 +627,7 @@ export function KanbanBoard({ columns, people, cards, labels: labelList, selecte
       </motion.div>;
     });
     if (slot >= 0) items.splice(slot, 0, <motion.div key="placeholder" layout="position" transition={layoutTransition} data-placeholder="" className={styles.placeholder} data-warn={warn || undefined} style={{ height: drag!.height }} initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
-      {warn ? <span className={styles.placeholderNote}><AlertTriangle size={16} strokeWidth={1.75} aria-hidden="true" /> Over the limit of {column.limit}</span> : null}
+      {warn ? <span className={styles.placeholderNote}><AlertTriangle size={16} strokeWidth={1.75} aria-hidden="true" /> 超出上限（{column.limit}）</span> : null}
     </motion.div>);
     return <motion.div key={key} layoutScroll={groupBy === "status"} className={styles.cell} data-cell={key} data-fade={groupBy === "status" ? "y" : undefined}
       data-over={over(column) || undefined} data-target={drag && drag.cell === key && !drag.dropping ? "" : undefined}>
@@ -627,7 +636,7 @@ export function KanbanBoard({ columns, people, cards, labels: labelList, selecte
   };
 
   // On a phone the bar wraps: search and the grouping switch share the first row, the filters scroll in the second.
-  const filterBar = <div className={styles.filterBar}>
+  const filterBar = <div className={styles.filterBar} data-kb-filter="">
     <div className={styles.searchWrap} data-filled={filters.query ? "" : undefined}>
       <SearchField ref={searchRef} label="按标题或编号搜索任务" value={filters.query} placeholder="搜索任务" autoComplete="off" spellCheck={false}
         onValueChange={query => { setInstant(true); setFilters(current => ({ ...current, query })); }}
@@ -677,8 +686,8 @@ export function KanbanBoard({ columns, people, cards, labels: labelList, selecte
                   return <div key={column.id} className={styles.columnHead} data-over={isOver || undefined}>
                     <StatusIcon kind={kind} />
                     <span className={styles.columnName}>{column.name}</span>
-                    <span className={styles.columnCount} aria-label={column.limit ? `${count} of ${column.limit}` : `${count} 项任务`}><Count value={count} />{column.limit ? <span className={styles.limit}>/{column.limit}</span> : null}</span>
-                    <AnimatePresence initial={false}>{isOver ? <motion.span key="over" className={styles.overTag} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: reduced ? 0 : motionTokens.duration.fast }}><Badge size="sm" tone="warning">Over limit</Badge></motion.span> : null}</AnimatePresence>
+                    <span className={styles.columnCount} aria-label={column.limit ? `${count} / ${column.limit}` : `${count} 项任务`}><Count value={count} />{column.limit ? <span className={styles.limit}>/{column.limit}</span> : null}</span>
+                    <AnimatePresence initial={false}>{isOver ? <motion.span key="over" className={styles.overTag} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: reduced ? 0 : motionTokens.duration.fast }}><Badge size="sm" tone="warning">超出上限</Badge></motion.span> : null}</AnimatePresence>
                   </div>;
                 })}
               </div>

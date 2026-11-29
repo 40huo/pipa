@@ -75,7 +75,7 @@ export interface ChatRespondOptions { signal: AbortSignal; model: ChatModel }
 /** Streams one assistant reply. The reply ends when the iterable finishes; throw or yield an error event to fail it. */
 export type ChatRespond = (messages: AiChatMessage[], options: ChatRespondOptions) => AsyncIterable<ChatStreamEvent>;
 
-export interface ChatSuggestion { label: string; prompt?: string; icon?: "database" | "timer" | "activity" | "search" }
+export interface ChatSuggestion { label: string; description?: string; prompt?: string; icon?: "database" | "timer" | "activity" | "search" }
 
 /* Sample models (October 2026) ------------------------------------------------------------------------------------ */
 

@@ -16,6 +16,7 @@ export interface ThemeSwitchProps {
   onThemeChange: (next: Theme, variant: ThemeSwitchVariant, trigger: HTMLElement) => void;
   label?: string;
   iconOnly?: boolean;
+  className?: string;
 }
 
 /** Rotation and scale ride the spring; opacity and blur tween so the blur never overshoots below zero. */
@@ -56,11 +57,11 @@ function ThemeIcon({ theme, reduced, settled }: { theme: Theme; reduced: boolean
   );
 }
 
-export function ThemeSwitch({ theme, variant = "reveal", onThemeChange, label, iconOnly = false }: ThemeSwitchProps) {
+export function ThemeSwitch({ theme, variant = "reveal", onThemeChange, label, iconOnly = false, className }: ThemeSwitchProps) {
   const reduced = useReducedMotion() ?? false;
   const settled = useSettled();
   const next = theme === "light" ? "dark" : "light";
-  const classes = [styles.themeSwitch, styles[variant], iconOnly ? styles.iconOnly : "", settled ? styles.settled : ""].join(" ");
+  const classes = [styles.themeSwitch, styles[variant], iconOnly ? styles.iconOnly : "", settled ? styles.settled : "", className ?? ""].filter(Boolean).join(" ");
 
   return (
     <Button
@@ -69,12 +70,12 @@ export function ThemeSwitch({ theme, variant = "reveal", onThemeChange, label, i
       variant="secondary"
       className={classes}
       data-theme={theme}
-      aria-label={label ?? `Switch to ${next} mode`}
+      aria-label={label ?? (next === "dark" ? "切换到深色模式" : "切换到浅色模式")}
       aria-pressed={theme === "dark"}
       onClick={event => onThemeChange(next, variant, event.currentTarget)}
     >
       <span className={styles.iconWrap}><ThemeIcon theme={theme} reduced={reduced} settled={settled} /></span>
-      {!iconOnly && <span className={styles.label}>Switch theme</span>}
+      {!iconOnly && <span className={styles.label}>切换主题</span>}
     </Button>
   );
 }

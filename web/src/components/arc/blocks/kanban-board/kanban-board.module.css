@@ -1,6 +1,6 @@
 /* The screen fills its container: the 1440 by 900 preview frame, the viewport in full screen, or any parent with a height.
    Size containment keeps the board's content from stretching a parent whose height is still auto. */
-.root { position: relative; width: 100%; height: 100%; min-height: 520px; contain: size; overflow: hidden; isolation: isolate; color: var(--foreground); font-family: var(--font-body); font-size: 13px; letter-spacing: -.01em; line-height: 1.4; }
+.root { position: relative; display: flex; flex: 1; flex-direction: column; width: 100%; height: 100%; min-height: 0; overflow: hidden; isolation: isolate; color: var(--foreground); font-family: var(--font-body); font-size: 13px; letter-spacing: -.01em; line-height: 1.4; }
 /* Resets carry no specificity, so Arc's components inside the board keep their own colours and type. */
 :where(.root) :where(h3, p, ul, ol, dl, dd) { margin: 0; }
 :where(.root) :where(ul, ol) { padding: 0; list-style: none; }
@@ -111,6 +111,8 @@
 .status[data-kind="started"] { color: var(--tone-amber); }
 .status[data-kind="review"] { color: var(--tone-sky); }
 .status[data-kind="done"] { color: var(--tone-green); }
+.status[data-kind="blocked"] { color: var(--warning); }
+.status[data-kind="failed"] { color: var(--danger); }
 .status { flex: none; }
 
 .laneHead { position: sticky; left: 20px; display: flex; width: max-content; align-items: center; gap: 8px; padding: 6px 10px 0; font-weight: 500; }
@@ -134,7 +136,10 @@
 .cardTop { display: flex; min-width: 0; min-height: 20px; align-items: center; gap: 8px; color: var(--text-muted); font-size: 12px; }
 .cardProject { display: inline-flex; }
 .toneIcon { flex: none; color: var(--kb-tone); }
-.cardId { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cardId { font-family: var(--font-mono); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.runningPulse { width: 6px; height: 6px; border-radius: var(--radius-pill); background: var(--tone-amber); flex: none; }
+.roleChip { display: inline-flex; max-width: 8.5rem; align-items: center; overflow: hidden; margin-left: auto; border-radius: 6px; padding: 1px 6px; background: var(--surface-muted); color: var(--text-secondary); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
+.blockedChip { display: inline-flex; align-items: center; gap: 4px; color: var(--warning); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .cardLink { display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .cardLink[data-state="open"] svg { color: var(--tone-green); }
 .cardLink[data-state="merged"] svg { color: var(--tone-violet); }
@@ -191,7 +196,7 @@
 .peekTrail { display: inline-flex; min-width: 0; flex: 1; align-items: center; gap: 7px; overflow: hidden; color: var(--text-muted); white-space: nowrap; }
 .peekProject { overflow: hidden; text-overflow: ellipsis; }
 .peekSep { opacity: .6; }
-.peekId { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.peekId { color: var(--text-secondary); font-family: var(--font-mono); font-size: 12px; font-variant-numeric: tabular-nums; }
 .peekCount { margin-right: 4px; color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .peekScroll { display: flex; min-height: 0; flex: 1; flex-direction: column; gap: 18px; overflow-y: auto; overscroll-behavior: contain; padding: 18px 20px 24px; }
 .peekScroll > * { flex: none; }

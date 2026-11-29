@@ -1,0 +1,885 @@
+/* 共享单轴编排流与双栏控制室样式：全部走 Arc 语义令牌，字重限 400/500。
+   视觉基调：工作日志折叠轨、无外框工具行、右对齐用户气泡、后台折叠行。 */
+
+.shell {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: transparent;
+}
+
+.mainCol {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* ---------- 滚动主区 ---------- */
+
+.streamBody {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+}
+
+.scroller {
+  flex: 1;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.streamInner {
+  display: flex;
+  width: 100%;
+  max-width: 740px;
+  flex-direction: column;
+  gap: 14px;
+  margin-inline: auto;
+  padding: 16px 28px 26px;
+}
+
+.olderBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px 12px;
+  padding: 4px 0;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.olderLink {
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard);
+}
+
+.olderLink:hover {
+  background: color-mix(in oklab, var(--foreground) 4%, transparent);
+  color: var(--foreground);
+}
+
+.dayRule {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 18px 0 2px;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.dayRule::before,
+.dayRule::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border-subtle);
+}
+
+.turn {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 10px;
+  scroll-margin-top: 16px;
+  border-radius: var(--radius-control);
+  transition: box-shadow 260ms var(--ease-standard);
+}
+
+.turn[data-highlighted="true"] {
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--accent) 42%, transparent);
+}
+
+/* ---------- 右对齐用户气泡 ---------- */
+
+.userRow {
+  display: flex;
+  min-width: 0;
+  justify-content: flex-end;
+  margin: 4px 0 2px;
+}
+
+.userCol {
+  display: flex;
+  max-width: 78%;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+}
+
+.userLabel {
+  padding-right: 4px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.userBubble {
+  max-width: 100%;
+  padding: 9px 14px;
+  border-radius: 18px 18px 6px 18px;
+  background: var(--surface-muted);
+  color: var(--foreground);
+  font-size: var(--text-base);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.userBubble[data-tone="dispatch"] {
+  background: color-mix(in oklab, var(--accent) 9%, var(--surface-muted));
+}
+
+.userMeta {
+  display: flex;
+  min-height: 26px;
+  align-items: center;
+  gap: 2px;
+  padding-right: 2px;
+  opacity: 0;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.userRow:hover .userMeta,
+.userRow:focus-within .userMeta {
+  opacity: 1;
+}
+
+.userTime {
+  margin-inline: 4px 2px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (hover: none) {
+  .userMeta { opacity: 1; }
+}
+
+/* ---------- 工作日志折叠轨 ---------- */
+
+.assistantCol {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.work {
+  min-width: 0;
+}
+
+.workHead {
+  display: inline-flex;
+  max-width: 100%;
+  min-height: 28px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  margin-left: -8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--text-xs);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard);
+}
+
+.workHead:hover {
+  background: color-mix(in oklab, var(--foreground) 4%, transparent);
+  color: var(--foreground);
+}
+
+.workTitle {
+  flex: none;
+  color: var(--foreground);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  opacity: .82;
+}
+
+.workDot {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.workSub {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workHead[aria-expanded="true"] .chevron,
+.clusterRun[data-open] .chevron {
+  transform: rotate(180deg);
+}
+
+.chevron {
+  flex: none;
+  color: var(--text-muted);
+  transition: transform var(--duration-standard) var(--ease-standard);
+}
+
+.workRail {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+  margin: 3px 0 6px 7px;
+  padding: 2px 0 2px 16px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.workStep {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.toolBlock {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.middleProse {
+  min-width: 0;
+  padding: 2px 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.65;
+}
+
+.middleProse :global(p) {
+  margin: 0 0 6px;
+}
+
+.answerCapsule {
+  display: inline-flex;
+  width: fit-content;
+  align-self: flex-start;
+  max-width: 100%;
+  align-items: baseline;
+  gap: 4px;
+  margin: 0 0 3px 28px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+  color: var(--foreground);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.answerWho {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.spin {
+  animation: stream-spin .9s linear infinite;
+}
+
+@keyframes stream-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* ---------- 正文 ---------- */
+
+.proseWrap {
+  min-width: 0;
+  color: var(--foreground);
+  font-size: var(--text-base);
+  line-height: 1.72;
+}
+
+.proseWrap :global(p),
+.proseWrap :global(li) {
+  font-size: var(--text-base);
+  line-height: 1.72;
+}
+
+.proseWrap :global(table) {
+  font-size: var(--text-sm);
+}
+
+/* ---------- 结果回执 ---------- */
+
+.receipts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 1px 0 2px;
+}
+
+.receipt {
+  display: inline-flex;
+  max-width: 100%;
+  min-height: 26px;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--foreground);
+  font-size: var(--text-xs);
+}
+
+.receipt svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.receiptDetail {
+  max-width: 190px;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- 任务芯片与悬停预览 ---------- */
+
+.taskChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-inline: 1px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-muted);
+  color: var(--foreground);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 20px;
+  text-decoration: none;
+  vertical-align: 1px;
+  transition: border-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard);
+}
+
+.taskChip:hover,
+.taskChip:focus-visible {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in oklab, var(--accent) 8%, var(--surface));
+}
+
+.taskDot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: var(--radius-pill);
+  background: var(--text-muted);
+}
+
+.taskDot[data-status="running"] { background: var(--accent); }
+.taskDot[data-status="review"],
+.taskDot[data-status="waiting"] { background: var(--warning); }
+.taskDot[data-status="done"] { background: var(--success); }
+.taskDot[data-status="failed"],
+.taskDot[data-status="blocked"] { background: var(--danger); }
+
+.taskPreview {
+  display: grid;
+  gap: 5px;
+  width: 250px;
+  color: var(--foreground);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.taskPreview b {
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.taskPreviewRow {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--text-muted);
+}
+
+/* ---------- 轮次尾注 ---------- */
+
+.turnMeta {
+  display: flex;
+  min-height: 26px;
+  align-items: center;
+  gap: 2px;
+  margin-left: -6px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.turn:hover .turnMeta,
+.turn:focus-within .turnMeta,
+.turn[aria-busy] .turnMeta {
+  opacity: 1;
+}
+
+.turnMetaPart {
+  white-space: nowrap;
+}
+
+.turnMetaCopy {
+  display: inline-flex;
+  margin-left: 4px;
+}
+
+@media (hover: none) {
+  .turnMeta { opacity: 1; }
+}
+
+.outcomeError {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  border: 1px solid color-mix(in oklab, var(--danger) 28%, var(--border));
+  border-radius: var(--radius-control);
+  background: color-mix(in oklab, var(--danger) 6%, var(--surface));
+  color: var(--danger);
+  font-size: var(--text-xs);
+}
+
+/* ---------- 实时提示 ---------- */
+
+.liveHint {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.livePulse {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  animation: stream-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes stream-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: .45; transform: scale(.82); }
+}
+
+/* ---------- 后台折叠行 ---------- */
+
+.bgGroup {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.bgLine {
+  display: flex;
+  width: calc(100% + 16px);
+  min-width: 0;
+  min-height: 30px;
+  align-items: center;
+  gap: 9px;
+  padding: 4px 8px;
+  margin-left: -8px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--text-xs);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard);
+}
+
+.bgLine:hover {
+  background: color-mix(in oklab, var(--foreground) 4%, transparent);
+  color: var(--text-secondary);
+}
+
+.bgIcon {
+  display: grid;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  place-items: center;
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.bgIcon[data-tone="success"] { color: var(--success); }
+.bgIcon[data-tone="danger"] { color: var(--danger); }
+.bgIcon[data-tone="warning"] { color: var(--warning); }
+
+.bgKind {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.bgKind[data-kind="scheduled"] {
+  background: color-mix(in oklab, var(--accent) 10%, transparent);
+  color: var(--accent);
+}
+
+.bgKind[data-kind="event"] {
+  background: color-mix(in oklab, var(--success) 11%, transparent);
+  color: var(--success);
+}
+
+.bgTitle {
+  flex: none;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.bgSummary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bgActionBadge {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: color-mix(in oklab, var(--warning) 12%, transparent);
+  color: var(--warning);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.bgMeta {
+  flex: none;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.bgChildren {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+  margin: 3px 0 6px 9px;
+  padding-left: 20px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.clusterRun {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.clusterRunRow {
+  display: flex;
+  width: calc(100% + 12px);
+  min-width: 0;
+  min-height: 26px;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 6px;
+  margin-left: -6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.clusterRunRow:hover {
+  background: color-mix(in oklab, var(--foreground) 4%, transparent);
+  color: var(--text-secondary);
+}
+
+.clusterRunTime {
+  flex: none;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 跳到最新 ---------- */
+
+.jumpBtn {
+  position: absolute;
+  right: 24px;
+  bottom: 14px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-raised);
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  box-shadow: var(--shadow-raised);
+  cursor: pointer;
+}
+
+.jumpBtn:hover {
+  border-color: var(--border-strong);
+  background: var(--surface);
+}
+
+/* ---------- 底部 Dock（TaskWorkbench 复用） ---------- */
+
+.dock {
+  flex: none;
+  padding: 8px 20px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface);
+}
+
+.dockInner {
+  position: relative;
+  width: 100%;
+  max-width: 720px;
+  margin-inline: auto;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: color-mix(in oklab, var(--surface-muted) 38%, var(--surface));
+  overflow: visible;
+  transition: border-color 140ms var(--ease-standard);
+}
+
+.dockInner:focus-within {
+  border-color: var(--border-strong);
+}
+
+.dockTop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 7px 12px 0;
+}
+
+.dockTextarea {
+  display: block;
+  width: 100%;
+  min-height: 42px;
+  max-height: 180px;
+  padding: 10px 12px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--text-sm);
+  line-height: 1.55;
+  resize: none;
+  outline: none;
+}
+
+.dockTextarea::placeholder {
+  color: var(--text-muted);
+}
+
+.dockFoot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 7px 10px;
+}
+
+.dockMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.dockActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ---------- 右侧检查器（TaskWorkbench 复用基础骨架） ---------- */
+
+.inspector {
+  display: flex;
+  width: 280px;
+  flex: none;
+  min-height: 0;
+  flex-direction: column;
+  overflow-y: auto;
+  border-left: 1px solid var(--border-subtle);
+  background: color-mix(in oklab, var(--surface-muted) 28%, var(--surface));
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.inspectorSection {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 11px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.inspectorHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.inspectorMono {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.telemetryGrid {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 5px 10px;
+  margin-top: auto;
+  padding: 12px 14px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.telemetryVal {
+  color: var(--foreground);
+  font-weight: 500;
+  text-align: right;
+}
+
+.inspectorScrim {
+  display: none;
+}
+
+@media (max-width: 1023px) {
+  .inspector {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 20;
+    width: min(310px, 88vw);
+    background: var(--surface);
+    box-shadow: var(--shadow-floating);
+  }
+
+  .inspectorScrim {
+    position: absolute;
+    inset: 0;
+    z-index: 19;
+    display: block;
+    border: 0;
+    padding: 0;
+    background: color-mix(in oklab, var(--foreground) 18%, transparent);
+    cursor: pointer;
+  }
+}
+
+@media (max-width: 640px) {
+  .streamInner {
+    padding: 12px 14px 24px;
+  }
+
+  .userCol {
+    max-width: 88%;
+  }
+
+  .dock {
+    padding: 8px 12px 10px;
+  }
+
+  .jumpBtn {
+    right: 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .livePulse,
+  .spin {
+    animation: none;
+  }
+}

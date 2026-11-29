@@ -6,8 +6,19 @@ const cx = (...names: (string | undefined)[]) => names.filter(Boolean).join(" ")
 
 /** 全站唯一的页面容器：统一最大宽度、边距和区块间距，页面自己不再写 max-width 与 padding。
  *  它同时是 inline-size 容器，页面里的 @container 规则都以它为基准。 */
-export function PageContainer({ children, className, narrow }: { children: ReactNode; className?: string; narrow?: boolean }) {
-  return <main className={cx(styles.page, className)} data-width={narrow ? "narrow" : undefined}>{children}</main>
+export function PageContainer({
+  children,
+  className,
+  narrow,
+  reading,
+}: {
+  children: ReactNode
+  className?: string
+  narrow?: boolean
+  reading?: boolean
+}) {
+  const width = reading ? "reading" : narrow ? "narrow" : undefined
+  return <main className={cx(styles.page, className)} data-width={width}>{children}</main>
 }
 
 /** 页面标题区：一个 h1、一句说明，右侧放这一页唯一的主操作。 */

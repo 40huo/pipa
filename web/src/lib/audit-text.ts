@@ -61,6 +61,8 @@ export function describeEvent(e: AuditEventLike): { what: string; target: string
       return { what: "叫 Router", target: id, detail: text(e.tag) }
     case "router.model":
       return { what: "换模型", target: "", detail: text(e.ref) }
+    case "router.abort":
+      return { what: "停止 Router", target: "", detail: "" }
     case "guard.block":
       return { what: `拦下 ${text(e.tool)}`, target: id, detail: `${text(e.rule)}${e.command || e.path ? `：${text(e.command) || text(e.path)}` : ""}` }
     case "bash":

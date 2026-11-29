@@ -8,7 +8,7 @@
   max-width: 720px;
   min-width: 0;
   margin-inline: auto;
-  overflow: clip;
+  overflow: visible;
   border: 1px solid var(--border);
   border-radius: var(--radius-panel);
   background: var(--surface);

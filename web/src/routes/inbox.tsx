@@ -9,7 +9,15 @@ import { PageContainer, PageHeader, PageSkeleton } from "@/components/Page.tsx"
 export const Route = createFileRoute("/inbox")({ component: InboxPage })
 
 function TaskLink({ id }: { id: string }) {
-  return <Link to="/tasks/$id" params={{ id }} className="whitespace-nowrap text-xs underline underline-offset-4">查看任务</Link>
+  return (
+    <Link
+      to="/tasks/$id"
+      params={{ id }}
+      className="inline-flex h-7 items-center whitespace-nowrap rounded-[7px] px-2 text-xs font-medium text-[color:var(--text-secondary)] transition-colors hover:bg-[color:var(--surface-muted)] hover:text-[color:var(--foreground)]"
+    >
+      查看任务
+    </Link>
+  )
 }
 
 const time = (stamp?: string) => stamp?.slice(11, 16) ?? ""

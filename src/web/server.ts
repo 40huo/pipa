@@ -258,8 +258,15 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
   app.get("/api/router", handler(async () => Response.json({
     busy: kernel()?.isRouterBusy() ?? false,
     model: await kernel()?.modelLabel(),
+    commands: kernel()?.routerCommands() ?? [],
+    contextUsage: kernel()?.routerContextUsage(),
     transcript: kernel()?.routerTranscript() ?? [],
   })));
+
+  app.post("/api/router/abort", handler(() => {
+    if (!kernel()?.abortRouter()) throw new Error("Router 当前没有在跑");
+    return Response.json({ ok: true });
+  }));
 
   app.get("/api/models", handler(async () => {
     const k = kernel();

@@ -5,7 +5,7 @@ export type KanbanIcon = ComponentType<{ size?: number | string; strokeWidth?: n
 
 export type KanbanTone = "teal" | "sky" | "orchid" | "violet" | "rose" | "amber" | "green";
 /** Drives the column's status mark. Leave it out and the board infers it from the column order. */
-export type KanbanStatusKind = "backlog" | "unstarted" | "started" | "review" | "done";
+export type KanbanStatusKind = "backlog" | "unstarted" | "started" | "review" | "done" | "blocked" | "failed";
 export type KanbanPriority = "urgent" | "high" | "medium" | "low" | "none";
 
 export interface KanbanColumn {
@@ -30,4 +30,7 @@ export interface KanbanCard {
   assignee: string;
   labels: string[];
   priority?: KanbanPriority;
+  running?: boolean;
+  blockedCount?: number;
+  planned?: string;
 }

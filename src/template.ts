@@ -17,6 +17,12 @@ export function ensureVault(vault: string): void {
   if (!existsSync(join(meta, "runbook.md"))) {
     cpSync(join(templateRoot, "meta"), meta, { recursive: true });
   }
+  // 老 vault 升级时补命令模板目录：只在缺失时落盘，之后人怎么改都不碰。
+  const prompts = join(meta, "prompts");
+  if (!existsSync(prompts)) {
+    mkdirSync(prompts, { recursive: true });
+    cpSync(join(templateRoot, "meta", "prompts"), prompts, { recursive: true });
+  }
 }
 
 /** 模板里定义了哪些文件，给 doctor 用。 */

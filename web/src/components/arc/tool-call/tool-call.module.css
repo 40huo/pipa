@@ -149,3 +149,9 @@
   .call, .toggle, .chevron, .more, .moreIcon, .groupToggle { transition: none; }
   .spinner { animation: none; }
 }
+
+/* Flush group: no card frame, so a run of read-only calls can sit directly in the work log rail. */
+.groupFlush { border: 0; border-radius: 12px; background: transparent; }
+.groupFlush .groupHead { padding: 0; }
+.groupFlush .groupToggle { padding: 0 8px; margin-inline: -8px; width: calc(100% + 16px); }
+.groupFlush .calls { border-top: 1px dashed var(--border-subtle); padding: 4px 0 4px 8px; margin-left: 8px; }

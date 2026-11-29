@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { describeEvent } from "../web/src/lib/audit-text.ts";
 import { createStreamText, nextCut, splitMarkdownBlocks, type Scheduler } from "../web/src/lib/stream.ts";
-import { createEventBridge, type BridgeDeps, type LiveToolCall, type NotifItem } from "../web/src/lib/events.ts";
+import { createEventBridge, type BridgeDeps, type LiveToolCall, type NotifItem, type WorkerLiveSink } from "../web/src/lib/events.ts";
+import { argsSummary, classifyTurn, coalesceTurns, extractTurnReceipts, formatToolCallData, groupTurns, isCluster, parseWakeup, sliceTurnsWindow, splitTurnPhases, sumTurnsUsage, type AssistantStep, type MergedCall } from "../web/src/lib/transcript.ts";
+import type { ScheduleInfo } from "../src/web/contract.ts";
 import { threadFrom, walk } from "../web/src/components/arc/blocks/ai-chat/chat-state.ts";
 
 test("合入正式转录保留已绘制的消息标识和思考耗时", () => {
@@ -467,5 +469,317 @@ describe("SSE 事件桥", () => {
     f.bridge.onOpen()
     expect(f.deps.disconnected.get()).toBe(false)
     expect(f.invalidated).toEqual(["all"])
+  })
+
+  test("Worker 实时增量写入 workerLive 缓冲而不触发查询失效，派工结束时清理缓冲", () => {
+    const f = fixture()
+    const log: string[] = []
+    const workerLive: WorkerLiveSink = {
+      pushText: (id, aid, delta) => log.push(`text:${id}:${aid}:${delta}`),
+      pushThinking: (id, aid, delta) => log.push(`think:${id}:${aid}:${delta}`),
+      upsertTool: (id, aid, call) => log.push(`tool:${id}:${aid}:${call.name}:${call.end ? "end" : "start"}`),
+      clear: (id) => log.push(`clear:${id}`),
+      clearAll: () => log.push("clearAll"),
+    }
+    const bridge = createEventBridge({ ...f.deps, workerLive })
+    bridge.onEvent(ev("worker_thinking", { taskId: "T-1", assignmentId: "A-1", delta: "分析" }))
+    bridge.onEvent(ev("worker_tool", { taskId: "T-1", assignmentId: "A-1", name: "bash", args: { command: "ls" } }))
+    bridge.onEvent(ev("worker_tool", { taskId: "T-1", assignmentId: "A-1", name: "bash", end: true, isError: false }))
+    bridge.onEvent(ev("worker_delta", { taskId: "T-1", assignmentId: "A-1", delta: "完成" }))
+    f.s.advance(1000)
+    expect(f.invalidated).toEqual([])
+    expect(f.tasks).toEqual([])
+    expect(log).toEqual([
+      "think:T-1:A-1:分析",
+      "tool:T-1:A-1:bash:start",
+      "tool:T-1:A-1:bash:end",
+      "text:T-1:A-1:完成",
+    ])
+    bridge.onEvent(ev("assignment", { taskId: "T-1", status: "done" }))
+    expect(log.at(-1)).toBe("clear:T-1")
+    bridge.onDisconnect()
+    expect(log.at(-1)).toBe("clearAll")
+  })
+})
+
+describe("转录唤醒解析、轮次归组与长历史窗口", () => {
+  test("parseWakeup 精准区分内核带时间戳的唤醒消息与普通人类消息", () => {
+    const wake = parseWakeup("2026-11-29T08:45:00（Sun）\n\n[晨报] 采集到 4 项新候选任务\n第二行详情")
+    expect(wake).toEqual({
+      date: "2026-11-29",
+      time: "08:45",
+      tag: "晨报",
+      body: "采集到 4 项新候选任务\n第二行详情",
+      summary: "采集到 4 项新候选任务",
+      tone: "info",
+    })
+    expect(parseWakeup("帮我看看今天有哪些任务卡住了")).toBeNull()
+    expect(parseWakeup("2026-11-29T10:12:00（Sun）\n\n[完成] T-20261129-05 已结束")?.tone).toBe("success")
+  })
+
+  test("parseWakeup 无正文时摘要留空，绝不再把标签塞回去（根治 `[闲时整理] [闲时整理]`）", () => {
+    const wake = parseWakeup("2026-11-29T12:30:00（Sun）\n\n[闲时整理]")
+    expect(wake?.tag).toBe("闲时整理")
+    expect(wake?.body).toBe("")
+    expect(wake?.summary).toBe("")
+  })
+
+  test("classifyTurn 动态识别 schedules 的 cron/every/idle 与其余内核回调，零硬编码", () => {
+    const schedules: ScheduleInfo[] = [
+      { def: { id: "digest", cron: "45 8 * * 1-5", wake: "[晨报]" }, disabled: false },
+      { def: { id: "sweep", every: "10m", wake: "[对账]" }, disabled: false },
+      { def: { id: "curate", idle: { windows: ["12:30-13:30"] }, wake: "[闲时整理]" }, disabled: false },
+    ]
+    const wake = (tag: string) => parseWakeup(`2026-11-29T08:00:00（Sun）\n\n[${tag}]`) ?? undefined
+    expect(classifyTurn(wake("晨报"), schedules)).toBe("scheduled")
+    expect(classifyTurn(wake("对账"), schedules)).toBe("scheduled")
+    expect(classifyTurn(wake("闲时整理"), schedules)).toBe("idle")
+    expect(classifyTurn(wake("完成"), schedules)).toBe("event")
+    expect(classifyTurn(wake("失败"), schedules)).toBe("event")
+    // schedules 未加载：只做闲时标签语义兜底，其余时间戳头一律当内核回调。
+    expect(classifyTurn(wake("闲时整理"), undefined)).toBe("idle")
+    expect(classifyTurn(wake("晨报"), [])).toBe("event")
+    // 人发的消息（无时间戳头）恒为 human。
+    expect(classifyTurn(undefined, schedules)).toBe("human")
+  })
+
+  test("groupTurns 后台轮次的摘要三级去重：正文优先，其次回复，最后纯客观工具计数", () => {
+    const schedules: ScheduleInfo[] = [
+      { def: { id: "digest", cron: "45 8 * * 1-5", wake: "[晨报]" }, disabled: false },
+      { def: { id: "curate", idle: { windows: ["12:30-13:30"] }, wake: "[闲时整理]" }, disabled: false },
+    ]
+    const at = "2026-11-29T12:30:00"
+    // 无正文无回复但有只读调用 → 客观文案。
+    const [quiet] = groupTurns([
+      { role: "user", text: `2026-11-29T12:30:00（Sun）\n\n[闲时整理]`, at },
+      { role: "assistant", text: "", at: "2026-11-29T12:30:02", calls: [{ id: "c1", name: "read", args: '{"path":"a.md"}' }] },
+      { role: "toolResult", toolCallId: "c1", toolName: "read", text: "内容" },
+    ], { schedules })
+    expect(quiet.category).toBe("idle")
+    expect(quiet.quiet).toBe(true)
+    expect(quiet.summary).toBe("调 1 次只读工具 · 无写入变更")
+    expect(quiet.outline).toBe("[闲时整理] 调 1 次只读工具 · 无写入变更")
+    expect(quiet.outline.indexOf("[闲时整理] [闲时整理]")).toBe(-1)
+
+    // 无正文但有回复 → 取回复首行。
+    const [withReply] = groupTurns([
+      { role: "user", text: `2026-11-29T13:00:00（Sun）\n\n[闲时整理]`, at: "2026-11-29T13:00:00" },
+      { role: "assistant", text: "知识库无新增变更，跳过写入。", at: "2026-11-29T13:00:04" },
+    ], { schedules })
+    expect(withReply.summary).toBe("知识库无新增变更，跳过写入。")
+
+    // 有实质动作（ask）→ quiet 为 false 且带动作徽标。
+    const [acted] = groupTurns([
+      { role: "user", text: `2026-11-29T08:45:00（Sun）\n\n[晨报] 已梳理 4 项候选`, at: "2026-11-29T08:45:00" },
+      { role: "assistant", text: "", at: "2026-11-29T08:45:06", calls: [{ id: "c2", name: "ask", args: '{"question":"选哪些？"}' }, { id: "c3", name: "status", args: "{}" }] },
+    ], { schedules })
+    expect(acted.category).toBe("scheduled")
+    expect(acted.quiet).toBe(false)
+    expect(acted.actions).toEqual([{ tool: "ask", count: 1 }])
+  })
+
+  test("coalesceTurns 合并相邻同标签静默后台轮次；有写动作的独立不并入", () => {
+    const mk = (time: string, tag: string, body: string, calls?: { id: string; name: string; args: string }[]) => [
+      { role: "user" as const, text: `2026-11-29T${time}:00（Sun）\n\n[${tag}]`, at: `2026-11-29T${time}:00` },
+      ...(calls?.length
+        ? [{ role: "assistant" as const, text: "", at: `2026-11-29T${time}:04`, calls }]
+        : [{ role: "assistant" as const, text: body, at: `2026-11-29T${time}:04` }]),
+    ]
+    const turns = groupTurns([
+      ...mk("12:30", "闲时整理", "仅检查知识库"),
+      ...mk("13:00", "闲时整理", "无新增变更跳过"),
+      // 带实质动作（dispatch）：绝不并入静默组。
+      ...mk("13:30", "闲时整理", "", [{ id: "c9", name: "dispatch", args: '{"id":"T-20261129-05"}' }]),
+      // 另一个标签的静默轮：不合并。
+      ...mk("14:00", "巡检", "巡检完成"),
+      // 人发的消息：不参与聚合。
+      { role: "user" as const, text: "今天天气如何", at: "2026-11-29T14:10:00" },
+    ])
+    const timeline = coalesceTurns(turns)
+    // 5 轮里前两条静默闲时合并成 1 条，其余各自独立。
+    expect(timeline).toHaveLength(4)
+    const [cluster, acted, otherTag, human] = [timeline[0], timeline[1], timeline[2], timeline[3]]
+    expect(isCluster(cluster)).toBe(true)
+    if (isCluster(cluster)) {
+      expect(cluster.category).toBe("idle")
+      expect(cluster.turns).toHaveLength(2)
+      expect(cluster.summary).toContain("共 2 次静默运行")
+      expect(cluster.startTime).toBe("12:30")
+      expect(cluster.time).toBe("13:00")
+    }
+    expect(isCluster(acted)).toBe(false)
+    expect(isCluster(otherTag)).toBe(false)
+    if (!isCluster(otherTag)) expect(otherTag.summary).toBe("巡检完成")
+    expect(isCluster(human)).toBe(false)
+  })
+
+  test("dayBuckets 日期严格降序，无时间的旧记录恒置末位", () => {
+    const items = [
+      { role: "user" as const, text: "没有时间戳的更早记录", at: undefined },
+      { role: "user" as const, text: "昨天记录", at: "2026-11-28T09:00:00" },
+      { role: "user" as const, text: "前天记录", at: "2026-11-27T09:00:00" },
+      { role: "user" as const, text: "今天记录", at: "2026-11-29T09:00:00" },
+    ]
+    const turns = groupTurns(items)
+    const slice = sliceTurnsWindow(turns, { today: "2026-11-29", filter: "all", query: "", extraLoaded: 0 })
+    expect(slice.dayBuckets.map((b) => b.date)).toEqual(["2026-11-29", "2026-11-28", "2026-11-27", "更早"])
+    expect(slice.dayBuckets.at(-1)?.shortLabel).toBe("更早")
+  })
+
+  test("argsSummary 针对 dispatch / set_task / status 输出高密度摘要", () => {
+    expect(argsSummary({ id: "T-20261129-05", role: "researcher", instructions: "分析工单" }, "dispatch")).toBe("T-20261129-05 → researcher · 分析工单")
+    expect(argsSummary({ id: "T-20261129-06", status: "review" }, "set_task")).toBe("T-20261129-06 · → 待验收")
+    expect(argsSummary({}, "status")).toBe("全局任务与 Worker 状态")
+  })
+
+  test("groupTurns 保留步骤穿插顺序并汇总耗时与 token", () => {
+    const turns = groupTurns([
+      { role: "user", text: "2026-11-29T08:45:00（Sun）\n\n[晨报] 开始", at: "2026-11-29T08:45:00" },
+      { role: "assistant", text: "第一步说明", at: "2026-11-29T08:45:03", durationMs: 1200, usage: { input: 1000, output: 100, cacheRead: 500, cacheWrite: 0 }, calls: [{ id: "c1", name: "status", args: "{}" }] },
+      { role: "toolResult", toolCallId: "c1", toolName: "status", text: "{}" },
+      { role: "assistant", text: "最终结论", at: "2026-11-29T08:45:06", durationMs: 1800, usage: { input: 1200, output: 200, cacheRead: 800, cacheWrite: 0 } },
+      { role: "user", text: "看看 T-20261129-05", at: "2026-11-29T10:28:00" },
+      { role: "assistant", text: "正在收尾", at: "2026-11-29T10:28:02", durationMs: 900, usage: { input: 500, output: 80, cacheRead: 0, cacheWrite: 0 } },
+    ])
+    expect(turns).toHaveLength(2)
+    expect(turns[0]).toMatchObject({ kind: "wakeup", date: "2026-11-29", time: "08:45", durationMs: 3000 })
+    expect(turns[0].steps).toHaveLength(2)
+    expect(turns[0].usage).toEqual({ input: 2200, output: 300, cacheRead: 1300, cacheWrite: 0 })
+    expect(turns[1]).toMatchObject({ kind: "human", date: "2026-11-29", time: "10:28", durationMs: 900 })
+    expect(sumTurnsUsage(turns)).toEqual({ input: 2700, output: 380, cacheRead: 1300, cacheWrite: 0 })
+  })
+
+  test("sliceTurnsWindow：今日满 6 轮默认只显今日，不足自动补近 8 轮，搜索跨全量历史命中", () => {
+    const mk = (day: string, idx: number, text: string) => ({
+      role: "user" as const,
+      text,
+      at: `${day}T09:${String(idx).padStart(2, "0")}:00`,
+    })
+    const items = [
+      mk("2026-11-27", 1, "旧任务 T-20261127-01 复盘"),
+      mk("2026-11-27", 2, "前天记录二"),
+      mk("2026-11-28", 1, "昨天记录一"),
+      mk("2026-11-28", 2, "昨天记录二"),
+      mk("2026-11-28", 3, "昨天记录三"),
+      mk("2026-11-28", 4, "昨天记录四"),
+      mk("2026-11-29", 1, "2026-11-29T08:45:00（Sun）\n\n[晨报] 今日一"),
+      mk("2026-11-29", 2, "今日二"),
+      mk("2026-11-29", 3, "今日三"),
+      mk("2026-11-29", 4, "今日四"),
+      mk("2026-11-29", 5, "今日五"),
+      mk("2026-11-29", 6, "今日六"),
+    ]
+    const turns = groupTurns(items)
+
+    // 今日刚好 6 轮 -> 默认只显示今日 6 轮，隐藏更早 2 天 6 轮。
+    const todayOnly = sliceTurnsWindow(turns, { today: "2026-11-29", filter: "all", query: "", extraLoaded: 0 })
+    expect(todayOnly.visibleTurns).toHaveLength(6)
+    expect(todayOnly.hiddenCount).toBe(6)
+    expect(todayOnly.hiddenDaysCount).toBe(2)
+    expect(todayOnly.dayBuckets.map((b) => b.date)).toEqual(["2026-11-29", "2026-11-28", "2026-11-27"])
+
+    // 向上加载前 3 轮 -> 展开到 9 轮。
+    const expanded = sliceTurnsWindow(turns, { today: "2026-11-29", filter: "all", query: "", extraLoaded: 3 })
+    expect(expanded.visibleTurns).toHaveLength(9)
+    expect(expanded.hiddenCount).toBe(3)
+
+    // 聚焦对话（默认视图）：全部轮次都进窗口，折叠形态由渲染层决定。
+    const focus = sliceTurnsWindow(turns, { today: "2026-11-29", filter: "focus", query: "", extraLoaded: 0 })
+    expect(focus.visibleTurns).toHaveLength(6)
+
+    // 定时视图：按分类动态过滤（晨报是 schedules 里的 cron 项）。
+    const schedules: ScheduleInfo[] = [{ def: { id: "digest", cron: "45 8 * * 1-5", wake: "[晨报]" }, disabled: false }]
+    const scheduledTurns = groupTurns(items, { schedules })
+    const schedOnly = sliceTurnsWindow(scheduledTurns, { today: "2026-11-29", filter: "scheduled", query: "", extraLoaded: 0 })
+    expect(schedOnly.visibleTurns.every((t) => t.category === "scheduled")).toBe(true)
+    expect(schedOnly.visibleTurns).toHaveLength(1)
+
+    // 闲时视图：这一组里没有闲时轮，结果为空。
+    const idleOnly = sliceTurnsWindow(scheduledTurns, { today: "2026-11-29", filter: "idle", query: "", extraLoaded: 0 })
+    expect(idleOnly.visibleTurns).toHaveLength(0)
+
+    // 搜索关键词 -> 绕过默认窗口跨全量历史命中前天的 T-20261127-01。
+    const searched = sliceTurnsWindow(turns, { today: "2026-11-29", filter: "all", query: "T-20261127-01", extraLoaded: 0 })
+    expect(searched.searching).toBe(true)
+    expect(searched.visibleTurns).toHaveLength(1)
+    expect(searched.visibleTurns[0].date).toBe("2026-11-27")
+  })
+})
+
+
+describe("工具结构化适配与轮次分层", () => {
+  const call = (name: string, args: Record<string, unknown>, result?: { text: string; isError?: boolean }): MergedCall => ({
+    id: `c-${name}`,
+    name,
+    args: JSON.stringify(args),
+    ...(result ? { result: { role: "toolResult" as const, text: result.text, isError: result.isError } } : {}),
+  })
+
+  test("工具标题只含结构化字段，绝不把原始 JSON 首行拼成 `→ {`", () => {
+    const notify = formatToolCallData(call("notify", { title: "pipa 测试通知", text: "测试通知 #4" }, { text: '{"ok":true,"delivered":true}' }))
+    expect(notify.title).toBe("发送通知 pipa 测试通知")
+    expect(notify.summary).toBe("已送达")
+    expect(notify.title).not.toContain("→ {")
+
+    const read = formatToolCallData(call("read", { path: "50-Tasks/T-20261129-01.md" }, { text: "a\nb\nc" }))
+    expect(read.title).toBe("读取 50-Tasks/T-20261129-01.md")
+    expect(read.titles?.running).toBe("正在读取 T-20261129-01.md")
+    expect(read.summary).toBe("3 行")
+
+    const dispatch = formatToolCallData(call("dispatch", { id: "T-20261129-01", role: "coder" }, { text: '{"status":"running"}' }))
+    expect(dispatch.title).toBe("派发 T-20261129-01 → coder")
+    expect(dispatch.summary).toBe("已派发")
+    expect(dispatch.title).not.toContain("→ {")
+
+    const running = formatToolCallData(call("dispatch", { id: "T-20261129-01" }))
+    expect(running.status).toBe("running")
+    expect(running.titles?.running).toBe("正在派发任务")
+  })
+
+  test("ask 的答复从结果 JSON 取出，等待中与已回答分得清", () => {
+    const answered = formatToolCallData(call("ask", { question: "「东东」是谁？" }, { text: '{"answered":true,"answer":"测试而已"}' }))
+    expect(answered.summary).toBe("已回答")
+    expect(answered.askAnswer).toBe("测试而已")
+    expect(answered.title).toContain("向你提问")
+
+    const waiting = formatToolCallData(call("ask", { question: "选哪个？" }))
+    expect(waiting.status).toBe("running")
+    expect(waiting.summary).toBe("等待中")
+    expect(waiting.askAnswer).toBeUndefined()
+  })
+
+  test("splitTurnPhases 把最后的正文留作结论，其余进工作日志", () => {
+    const steps: AssistantStep[] = [
+      { index: 0, item: { role: "assistant", text: "", thinking: "先查状态" }, calls: [call("status", {})] },
+      { index: 1, item: { role: "assistant", text: "中间说明" }, calls: [] },
+      { index: 2, item: { role: "assistant", text: "最终结论" }, calls: [] },
+    ]
+    const phases = splitTurnPhases(steps)
+    expect(phases.finalText).toBe("最终结论")
+    expect(phases.work).toHaveLength(2)
+    expect(phases.work[0]?.item.thinking).toBe("先查状态")
+    expect(phases.work[1]?.item.text).toBe("中间说明")
+  })
+
+  test("extractTurnReceipts 按工具计数并带客观对象；只读轮显示无写入", () => {
+    const steps: AssistantStep[] = [
+      { index: 0, item: { role: "assistant", text: "" }, calls: [
+        call("dispatch", { id: "T-20261129-01", role: "coder" }, { text: "{}" }),
+        call("dispatch", { id: "T-20261129-02", role: "writer" }, { text: "{}" }),
+        call("notify", { title: "周报逾期" }, { text: "{}" }),
+      ] },
+    ]
+    const receipts = extractTurnReceipts({ actions: [{ tool: "dispatch", count: 2 }, { tool: "notify", count: 1 }], steps, quiet: false })
+    expect(receipts).toEqual([
+      { kind: "dispatch", label: "已派发", count: 2, detail: "T-20261129-01 → coder" },
+      { kind: "notify", label: "已通知", count: 1, detail: "周报逾期" },
+    ])
+
+    const quiet = extractTurnReceipts({
+      actions: [],
+      steps: [{ index: 0, item: { role: "assistant", text: "" }, calls: [call("read", { path: "a.md" }, { text: "内容" })] }],
+      quiet: true,
+    })
+    expect(quiet).toEqual([{ kind: "none", label: "无写入", count: 1 }])
   })
 })

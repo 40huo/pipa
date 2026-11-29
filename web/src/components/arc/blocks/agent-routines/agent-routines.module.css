@@ -2,8 +2,7 @@
 .root {
   --row-hover: color-mix(in oklab, var(--foreground) 2.5%, var(--surface));
   --row-open: color-mix(in oklab, var(--foreground) 3%, var(--surface));
-  --pad: var(--space-3);
-  /* Open and close timing, matched to the smooth spring that opens a row. */
+  --pad: var(--space-4);
   --open-duration: var(--duration-considered);
   --open-ease: var(--ease-standard);
   position: relative;
@@ -11,7 +10,11 @@
   width: 100%;
   min-width: 0;
   margin-inline: auto;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
   background: var(--surface);
+  box-shadow: var(--shadow-resting);
   color: var(--foreground);
   font-family: var(--font-body);
   font-size: var(--text-sm);
@@ -25,22 +28,22 @@
 .item { position: relative; overflow: clip; list-style: none; }
 .item + .item::before { content: ""; position: absolute; top: 0; left: var(--pad); right: var(--pad); height: 1px; background: var(--border-subtle); transition: opacity var(--open-duration) var(--open-ease); }
 .item[data-open]::before, .item[data-open] + .item::before { opacity: 0; }
-.itemInner { position: relative; border-radius: var(--radius-panel); background: color-mix(in oklab, var(--row-open) 0%, transparent); transition: background-color var(--open-duration) var(--open-ease); }
+.itemInner { position: relative; background: color-mix(in oklab, var(--row-open) 0%, transparent); transition: background-color var(--open-duration) var(--open-ease); }
 .itemInner[data-open] { background: var(--row-open); }
+.itemInner[data-running] { background: color-mix(in oklab, var(--accent) 4.5%, var(--surface)); }
 
-.head { position: relative; display: grid; gap: var(--space-1); padding: 14px var(--pad); border-radius: var(--radius-panel); transition: background-color var(--duration-fast) var(--ease-standard); }
+.head { position: relative; display: grid; gap: var(--space-1); padding: 14px var(--pad); transition: background-color var(--duration-fast) var(--ease-standard); }
 @media (hover: hover) and (pointer: fine) { .itemInner:not([data-open]) .head:hover { background: var(--row-hover); } }
 .line { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: var(--space-4); }
 
-/* 日程展开与操作。 */
 .nameHeading { display: flex; flex: 1 1 auto; min-width: 0; margin: 0; font: inherit; }
-.name { display: inline-flex; min-width: 0; max-width: 100%; align-items: center; gap: 6px; margin: 0; padding: 0; border: 0; background: none; color: var(--foreground); font: inherit; font-size: var(--text-base); font-weight: 500; line-height: var(--leading-body); letter-spacing: var(--tracking-body); text-align: left; cursor: pointer; }
+.name { display: inline-flex; min-width: 0; max-width: 100%; align-items: center; gap: 8px; margin: 0; padding: 0; border: 0; background: none; color: var(--foreground); font: inherit; font-size: var(--text-base); font-weight: 500; line-height: var(--leading-body); letter-spacing: var(--tracking-body); text-align: left; cursor: pointer; }
 .nameText { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: color var(--duration-standard) var(--ease-standard); }
 .itemInner:not([data-enabled]) .nameText { color: var(--text-secondary); }
+.codeTag { flex: none; border-radius: 5px; padding: 1px 6px; background: var(--surface-muted); color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; font-weight: 400; }
 .chevron { flex: none; color: var(--text-muted); transition: transform var(--open-duration) var(--open-ease); }
 .itemInner[data-open] .chevron { transform: rotate(180deg); }
-.controls { display: flex; flex: none; align-items: center; gap: var(--space-2); cursor: default; }
-
+.controls { display: flex; flex: none; align-items: center; gap: var(--space-3); cursor: default; }
 
 .collapse { overflow: clip; }
 .playIcon { color: var(--accent); }
@@ -51,10 +54,10 @@ button:disabled .playIcon { color: currentColor; }
 .details dd { margin: 0; overflow-wrap: anywhere; }
 .wake { white-space: pre-wrap; }
 @container routines (max-width: 420px) {
-  .head { padding-inline: var(--space-2); }
+  .head { padding-inline: var(--space-3); }
   .line { gap: var(--space-2); }
   .runText { display: none; }
-  .details { padding-inline: var(--space-2); }
+  .details { padding-inline: var(--space-3); }
 }
 @media (prefers-reduced-motion: reduce) {
   .item::before, .itemInner, .head, .chevron, .nameText { transition: none; }

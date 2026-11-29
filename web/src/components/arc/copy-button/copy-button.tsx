@@ -61,11 +61,11 @@ export function CopyGlyph({ state, pulse = 0, size = 16, reduced = false }: { st
   </span>;
 }
 
-export function CopyButton({ value, label = "Copy", className, iconOnly = false, variant = "outline", disabled, onCopied }: CopyButtonProps) {
+export function CopyButton({ value, label = "复制", className, iconOnly = false, variant = "outline", disabled, onCopied }: CopyButtonProps) {
   const { state, copy } = useCopyFeedback(1800);
   const reduced = useReducedMotion() ?? false;
   const [pulse, setPulse] = useState(0);
-  const text = state === "copied" ? "Copied" : state === "error" ? "Failed" : label;
+  const text = state === "copied" ? "已复制" : state === "error" ? "复制失败" : label;
   async function handleCopy() {
     if (await copy(value)) {
       setPulse(count => count + 1);
@@ -95,10 +95,10 @@ export function CopyButton({ value, label = "Copy", className, iconOnly = false,
     <CopyGlyph state={state} pulse={pulse} reduced={reduced} />
     {/* The label keeps the width of its longest word, so the button never resizes and nothing around it moves. */}
     {!iconOnly && <span className={styles.label} aria-hidden="true">
-      {[label, "Copied", "Failed"].map(word => <span key={word} className={styles.sizer}>{word}</span>)}
+      {[label, "已复制", "复制失败"].map(word => <span key={word} className={styles.sizer}>{word}</span>)}
       <AnimatePresence initial={false}>
         <motion.span key={text} className={styles.word} {...words}>{text}</motion.span>
       </AnimatePresence>
     </span>}
-  </motion.button><span className={styles.srOnly} role="status" aria-live="polite">{state === "idle" ? "" : state === "error" ? `${label}: Could not copy` : `${label}: Copied`}</span></>;
+  </motion.button><span className={styles.srOnly} role="status" aria-live="polite">{state === "idle" ? "" : state === "error" ? `${label}：复制失败` : `${label}：已复制`}</span></>;
 }

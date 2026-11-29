@@ -20,7 +20,9 @@ type Run = { text: string; start: number; strong: boolean; code: boolean };
 type Cite = { cite: number; start: number };
 type Segment = Run | Cite;
 export type Block =
-  | { kind: "p" | "h"; start: number; segments: Segment[] }
+  | { kind: "p" | "h" | "quote"; start: number; segments: Segment[] }
+  | { kind: "hr"; start: number }
+  | { kind: "table"; start: number; headers: Segment[][]; rows: Segment[][][] }
   | { kind: "ol" | "ul"; start: number; first: number; items: { start: number; segments: Segment[] }[] }
   | { kind: "code"; start: number; lang: string; code: string; codeStart: number; closed: boolean };
 
@@ -47,13 +49,21 @@ function inline(line: string, offset: number, into: Segment[]) {
 
 const LIST = /^(\s*)(\d+\.|[-*])\s+/;
 const HEADING = /^#{1,4}\s+/;
+const QUOTE = /^>\s?/;
+const HR = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
+const TABLE_SEP = /^\|?\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)*\s*\|?\s*$/;
+
+function splitTableCells(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return trimmed.split("|").map(cell => cell.trim());
+}
 
 export function parseMarkdown(source: string): Block[] {
   const blocks: Block[] = [];
   const lines = source.split("\n");
   const offsets: number[] = [];
   lines.reduce((at, line) => { offsets.push(at); return at + line.length + 1; }, 0);
-  let paragraph: Extract<Block, { kind: "p" | "h" }> | null = null;
+  let paragraph: Extract<Block, { kind: "p" | "h" | "quote" }> | null = null;
   let list: Extract<Block, { kind: "ol" | "ul" }> | null = null;
   let i = 0;
   while (i < lines.length) {
@@ -69,6 +79,49 @@ export function parseMarkdown(source: string): Block[] {
       continue;
     }
     if (!line.trim()) { paragraph = null; list = null; i += 1; continue; }
+    if (HR.test(line)) {
+      paragraph = null; list = null;
+      blocks.push({ kind: "hr", start: at });
+      i += 1;
+      continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1])) {
+      paragraph = null; list = null;
+      const headCells = splitTableCells(line).map((cell, ci) => {
+        const segs: Segment[] = [];
+        inline(cell, at + ci, segs);
+        return segs;
+      });
+      const rows: Segment[][][] = [];
+      let j = i + 2;
+      while (j < lines.length && lines[j].trim() && lines[j].includes("|")) {
+        const rowAt = offsets[j];
+        rows.push(splitTableCells(lines[j]).map((cell, ci) => {
+          const segs: Segment[] = [];
+          inline(cell, rowAt + ci, segs);
+          return segs;
+        }));
+        j += 1;
+      }
+      blocks.push({ kind: "table", start: at, headers: headCells, rows });
+      i = j;
+      continue;
+    }
+    const quote = QUOTE.exec(line);
+    if (quote) {
+      list = null;
+      const content = line.slice(quote[0].length);
+      if (paragraph?.kind === "quote") {
+        paragraph.segments.push({ text: " ", start: at - 1, strong: false, code: false });
+        inline(content, at + quote[0].length, paragraph.segments);
+      } else {
+        paragraph = { kind: "quote", start: at, segments: [] };
+        inline(content, at + quote[0].length, paragraph.segments);
+        blocks.push(paragraph);
+      }
+      i += 1;
+      continue;
+    }
     const item = LIST.exec(line);
     if (item) {
       paragraph = null;
@@ -91,7 +144,7 @@ export function parseMarkdown(source: string): Block[] {
       continue;
     }
     // A plain line after a list item continues that item; otherwise it continues or opens a paragraph.
-    const target = list ? list.items[list.items.length - 1].segments : paragraph?.segments;
+    const target = list ? list.items[list.items.length - 1].segments : paragraph?.kind === "p" ? paragraph.segments : undefined;
     if (target) {
       target.push({ text: " ", start: at - 1, strong: false, code: false });
       inline(line.trim(), at + (line.length - line.trimStart().length), target);
@@ -168,10 +221,25 @@ function CiteChip({ n, source, fresh }: { n: number; source?: ChatSource; fresh:
   </HoverCard>;
 }
 
-function Segments({ segments, marks, sources }: { segments: Segment[]; marks?: number[]; sources: ChatSource[] }) {
+const TASK_TOKEN_SPLIT = /(\b[A-Z]-\d{8}-\d+\b)/g;
+const TASK_TOKEN_EXACT = /^[A-Z]-\d{8}-\d+$/;
+
+function withTaskRefs(value: string, renderTaskRef?: (taskId: string) => ReactNode): ReactNode {
+  if (!renderTaskRef || !value.includes("-")) return value;
+  const parts = value.split(TASK_TOKEN_SPLIT);
+  if (parts.length === 1) return value;
+  return parts.map((part, idx) => TASK_TOKEN_EXACT.test(part)
+    ? <span key={`${part}-${idx}`}>{renderTaskRef(part)}</span>
+    : part);
+}
+
+function Segments({ segments, marks, sources, renderTaskRef }: { segments: Segment[]; marks?: number[]; sources: ChatSource[]; renderTaskRef?: (taskId: string) => ReactNode }) {
   return segments.map(segment => {
     if ("cite" in segment) return <CiteChip key={`c${segment.start}`} n={segment.cite} source={sources[segment.cite - 1]} fresh={!!marks} />;
-    const body = pieces(segment.text, segment.start, marks);
+    if (segment.code && renderTaskRef && TASK_TOKEN_EXACT.test(segment.text.trim())) {
+      return <span key={segment.start}>{renderTaskRef(segment.text.trim())}</span>;
+    }
+    const body = pieces(segment.text, segment.start, marks, segment.code ? undefined : (value) => withTaskRefs(value, renderTaskRef));
     if (segment.code) return <code key={segment.start} className={styles.inlineCode}>{body}</code>;
     if (segment.strong) return <strong key={segment.start} className={styles.strong}>{body}</strong>;
     return <span key={segment.start}>{body}</span>;
@@ -182,7 +250,7 @@ function CodeBlock({ block, marks }: { block: Extract<Block, { kind: "code" }>; 
   return <div className={[styles.codeBlock, marks ? styles.chunk : ""].filter(Boolean).join(" ")}>
     <div className={styles.codeHead}>
       <span className={styles.codeLang}>{block.lang || "code"}</span>
-      <CopyButton value={block.code} label="Copy" variant="plain" className={styles.codeCopy} disabled={!block.closed} />
+      <CopyButton value={block.code} label="复制" variant="plain" className={styles.codeCopy} disabled={!block.closed} />
     </div>
     <pre className={styles.codePre}><code>{pieces(block.code, block.codeStart, marks, highlight)}</code></pre>
   </div>;
@@ -195,17 +263,27 @@ export interface MarkdownProps {
   /** Chunk start offsets while streaming; leave undefined for settled text. */
   marks?: number[];
   sources?: ChatSource[];
+  /** 可选：将正文与行内任务编号（如 T-20261129-05）渲染为可点击内联芯片。 */
+  renderTaskRef?: (taskId: string) => ReactNode;
 }
 
-export const Markdown = memo(function Markdown({ source, shown, marks, sources = [] }: MarkdownProps) {
+export const Markdown = memo(function Markdown({ source, shown, marks, sources = [], renderTaskRef }: MarkdownProps) {
   const blocks = parseMarkdown(shown === undefined ? source : source.slice(0, shown));
   return <div className={styles.markdown}>
     {blocks.map(block => {
       if (block.kind === "code") return <CodeBlock key={`code${block.start}`} block={block} marks={marks} />;
+      if (block.kind === "hr") return <hr key={`hr${block.start}`} className={styles.rule} />;
+      if (block.kind === "table") return <div key={`tbl${block.start}`} className={styles.tableWrap}>
+        <table className={styles.table}>
+          <thead><tr>{block.headers.map((cell, ci) => <th key={ci}><Segments segments={cell} marks={marks} sources={sources} renderTaskRef={renderTaskRef} /></th>)}</tr></thead>
+          <tbody>{block.rows.map((row, ri) => <tr key={ri}>{row.map((cell, ci) => <td key={ci}><Segments segments={cell} marks={marks} sources={sources} renderTaskRef={renderTaskRef} /></td>)}</tr>)}</tbody>
+        </table>
+      </div>;
+      if (block.kind === "quote") return <blockquote key={`q${block.start}`} className={styles.quote}><Segments segments={block.segments} marks={marks} sources={sources} renderTaskRef={renderTaskRef} /></blockquote>;
       if (!("items" in block)) return block.kind === "h"
-        ? <h3 key={`h${block.start}`} className={styles.heading}><Segments segments={block.segments} marks={marks} sources={sources} /></h3>
-        : <p key={`p${block.start}`} className={styles.paragraph}><Segments segments={block.segments} marks={marks} sources={sources} /></p>;
-      const items = block.items.map(item => <li key={item.start} className={marks ? styles.chunk : undefined}><Segments segments={item.segments} marks={marks} sources={sources} /></li>);
+        ? <h3 key={`h${block.start}`} className={styles.heading}><Segments segments={block.segments} marks={marks} sources={sources} renderTaskRef={renderTaskRef} /></h3>
+        : <p key={`p${block.start}`} className={styles.paragraph}><Segments segments={block.segments} marks={marks} sources={sources} renderTaskRef={renderTaskRef} /></p>;
+      const items = block.items.map(item => <li key={item.start} className={marks ? styles.chunk : undefined}><Segments segments={item.segments} marks={marks} sources={sources} renderTaskRef={renderTaskRef} /></li>);
       return block.kind === "ol"
         ? <ol key={`ol${block.start}`} className={styles.list} start={block.first !== 1 ? block.first : undefined}>{items}</ol>
         : <ul key={`ul${block.start}`} className={styles.list}>{items}</ul>;

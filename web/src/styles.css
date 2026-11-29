@@ -5,29 +5,29 @@
 @import "./components/arc/foundation.css";
 
 :root {
-  --background: oklch(98% .004 255);
-  --surface: oklch(99.5% .003 255);
-  --surface-raised: oklch(99.5% .003 255);
-  --surface-muted: oklch(95.5% .008 255);
-  --foreground: oklch(26% .024 255);
-  --text-secondary: oklch(42% .026 255);
-  --text-muted: oklch(48% .024 255);
-  --border: oklch(91% .009 255);
-  --border-subtle: oklch(93% .007 255);
-  --border-strong: oklch(76% .018 255);
+  --background: oklch(97.2% 0.004 255);
+  --surface: oklch(99.6% 0.002 255);
+  --surface-raised: oklch(100% 0 0);
+  --surface-muted: oklch(94.6% 0.005 255);
+  --foreground: oklch(21% 0.012 255);
+  --text-secondary: oklch(40% 0.012 255);
+  --text-muted: oklch(53% 0.01 255);
+  --border: oklch(89.5% 0.006 255);
+  --border-subtle: oklch(93% 0.004 255);
+  --border-strong: oklch(78% 0.008 255);
 }
 
 :root[data-theme="dark"] {
-  --background: oklch(21% .021 255);
-  --surface: oklch(24% .025 255);
-  --surface-raised: oklch(28% .027 255);
-  --surface-muted: oklch(30% .027 255);
-  --foreground: oklch(95% .01 255);
-  --text-secondary: oklch(80% .027 255);
-  --text-muted: oklch(69% .028 255);
-  --border: oklch(36% .027 255);
-  --border-subtle: oklch(32% .026 255);
-  --border-strong: oklch(48% .033 255);
+  --background: oklch(14% 0.005 255);
+  --surface: oklch(19.2% 0.005 255);
+  --surface-raised: oklch(23% 0.006 255);
+  --surface-muted: oklch(25.5% 0.006 255);
+  --foreground: oklch(94% 0.005 255);
+  --text-secondary: oklch(76% 0.006 255);
+  --text-muted: oklch(60% 0.006 255);
+  --border: oklch(28% 0.006 255);
+  --border-subtle: oklch(24% 0.005 255);
+  --border-strong: oklch(38% 0.008 255);
 }
 
 /* Arc 的字体栈和字距是按拉丁字母调的：Inter / Geist 没有中文字形，-0.03em 的标题字距会把汉字挤在一起。
@@ -36,8 +36,14 @@
 :root {
   --font-body: var(--font-inter, "Inter Variable"), "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   --font-display: var(--font-geist, "Geist Variable"), "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
-  --text-xs: .8125rem;
-  --text-sm: .875rem;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+  --text-xs: .75rem;
+  --text-sm: .84375rem;
+  --text-base: .9375rem;
+  --text-3xl: 1.625rem;
+  --radius-control: 0.625rem;
+  --radius-panel: 0.875rem;
+  --radius-surface: 1rem;
 }
 
 :root:lang(zh) {
@@ -60,5 +66,7 @@ body {
 
 /* 长中文词与任务编号的换行 */
 .wrap-anywhere { overflow-wrap: anywhere; }
-/* AI Chat 根元素默认 100dvh；嵌在页面里时改为填满父容器 */
-.arc-fill { --chat-height: 100%; }
+/* 等宽编号、命令与路径统一走 tabular-nums */
+.font-mono-code { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+/* AI Chat 根元素默认 100dvh；嵌在页面里时改为填满父容器，并透出主画布背景 */
+.arc-fill { --chat-height: 100%; background: transparent; }

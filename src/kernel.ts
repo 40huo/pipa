@@ -5,7 +5,7 @@ import { SessionManager, type AgentSession, type AgentSessionEvent } from "@eare
 import { Audit, snippet, type Actor } from "./audit.ts";
 import { Bus } from "./bus.ts";
 import type { Clock } from "./clock.ts";
-import { Host, type GuardEvent } from "./host.ts";
+import { Host, sessionCommands, sessionContextUsage, type ContextUsageView, type GuardEvent } from "./host.ts";
 import { containsPath, scopedPath, toolPath } from "./paths.ts";
 import { listOutboxEntries, removeOutboxEntry, writeOutboxEntry, type OutboxEntry } from "./outbox.ts";
 import { Roles, type CompiledRole } from "./roles.ts";
@@ -280,7 +280,7 @@ export function runGuard(
   }
   const lc = rel.toLowerCase();
   const metaDir = META_DIR.toLowerCase();
-  if (lc === metaDir || ["roles", "skills", "connectors.yaml", "schedules.yaml", "mcp.json", "runbook.md", "memory.md"].some((name) => lc === `${metaDir}/${name}` || lc.startsWith(`${metaDir}/${name}/`))) {
+  if (lc === metaDir || ["roles", "skills", "prompts", "connectors.yaml", "schedules.yaml", "mcp.json", "runbook.md", "memory.md"].some((name) => lc === `${metaDir}/${name}` || lc.startsWith(`${metaDir}/${name}/`))) {
     return block("capability_file", "配置、行为手册和长期记忆只能由人应用；请另写提案或 diff。");
   }
 
@@ -452,10 +452,13 @@ export class Kernel implements KernelApi {
       `## 知识库\n\n你的工作目录就是知识库（vault）的根：${vault}。\n\n## 可以派给哪些角色\n\n${this.roles.catalog() || "（还没有定义角色）"}`,
     ].filter((s): s is string => !!s);
 
+    // 命令模板是 vault 的一部分：人在 Obsidian 里增删改，pi 自动展开 `/name`。
+    const promptsDir = join(vault, META_DIR, "prompts");
     const session = await this.host.open({
       role,
       cwd: vault,
       extraSystem,
+      ...(existsSync(promptsDir) ? { promptTemplatePaths: [promptsDir] } : {}),
       tools: makeTools(this),
       guard: this.auditedGuard("router", undefined, vault),
       files: this.filePolicy("router", undefined, vault),
@@ -1180,6 +1183,20 @@ export class Kernel implements KernelApi {
     return this.router?.isStreaming ?? false;
   }
 
+  /** 当前 Router 会话的上下文占用；只读，给对话页的上下文视图用。 */
+  routerContextUsage(): ContextUsageView | undefined {
+    return this.router ? sessionContextUsage(this.router) : undefined;
+  }
+
+  /** 人按下停止：只中止当前这一轮，不动会话本身。返回是否真的有一轮在跑。 */
+  abortRouter(): boolean {
+    const router = this.router;
+    if (!router || !router.isStreaming) return false;
+    this.o.audit.add("human", "router.abort");
+    void router.abort().catch(() => {});
+    return true;
+  }
+
   /** 调度器用来判断闲时：Router 空闲，且没有 Worker 在跑。 */
   isIdle(): boolean {
     return !this.isRouterBusy() && this.workers.size === 0;
@@ -1193,6 +1210,11 @@ export class Kernel implements KernelApi {
 
   rolesList(): { name: string; description?: string }[] {
     return this.roles.list();
+  }
+
+  /** Router 会话可用的 `/` 命令（pi SDK 自动发现），给对话页的浮层用。 */
+  routerCommands(): { name: string; description?: string; argumentHint?: string; source: "prompt" | "skill" }[] {
+    return this.router ? sessionCommands(this.router) : [];
   }
 
   /** 可供切换的模型（含当前生效的那个），给对话页的选择器用。 */
@@ -1367,6 +1389,10 @@ export class Kernel implements KernelApi {
         join(vault, META_DIR),
         (name) => {
           if (name === "runbook.md" || name === "memory.md") {
+            this.routerStale = true;
+            void this.reopenRouterIfIdle();
+          } else if (name === "prompts" || name.startsWith("prompts/")) {
+            // 命令模板在会话打开时加载：改了就等空闲重开，让 `/` 菜单跟上 vault。
             this.routerStale = true;
             void this.reopenRouterIfIdle();
           } else if (name.startsWith("roles")) {

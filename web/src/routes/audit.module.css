@@ -3,7 +3,8 @@
 .filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(9rem, 12rem); align-items: end; gap: var(--space-3); }
 .status { margin: 0; color: var(--text-secondary); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .table { min-width: 0; }
-.time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.time { white-space: nowrap; font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.emptyVal { color: var(--text-muted); }
 
 .detailButton {
   display: flex;

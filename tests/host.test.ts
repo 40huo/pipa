@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import { getModel } from "@earendil-works/pi-ai/compat";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { Host } from "../src/host.ts";
+import { Host, sessionContextUsage } from "../src/host.ts";
 import { runGuard, sameTaskMeta } from "../src/kernel.ts";
 import { createNote } from "../src/vault.ts";
 
@@ -60,3 +60,11 @@ test("pi 1.6 的真实批量 edit 契约：只允许保留 frontmatter 的修改
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+
+test("上下文占用投影只读透传 pi 的 ContextUsage，并容忍旧会话缺少该方法", () => {
+  const session = { getContextUsage: () => ({ tokens: 48_200, contextWindow: 128_000, percent: 37.65625 }) }
+  expect(sessionContextUsage(session as never)).toEqual({ tokens: 48_200, contextWindow: 128_000, percent: 37.65625 })
+  expect(sessionContextUsage({} as never)).toBeUndefined()
+  expect(sessionContextUsage({ getContextUsage: () => undefined } as never)).toBeUndefined()
+})

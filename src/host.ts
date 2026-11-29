@@ -34,11 +34,29 @@ export interface SessionSpec {
   cwd: string;
   /** 接在角色指令之后的系统提示词，例如 runbook 与 memory。 */
   extraSystem?: string[];
+  /** 额外的文件型 Prompt Template 目录（如 vault 的 90-Meta/prompts）；绝不加载用户全局目录。 */
+  promptTemplatePaths?: string[];
   tools: ToolDefinition[];
   guard: Guard;
   files?: { vault: string; validateWrite: (path: string, content: string) => void };
   sessionManager: SessionManager;
   onEvent: (event: AgentSessionEvent) => void;
+}
+
+/** 上下文占用的只读投影：pi SDK 的 ContextUsage 原样转出，null 表示模型还没给出可用估算。 */
+export interface ContextUsageView {
+  tokens: number | null;
+  contextWindow: number;
+  percent: number | null;
+}
+
+/** 从已打开的会话读取上下文占用；不发请求、不改状态。测试用假会话时允许缺这个方法。 */
+export function sessionContextUsage(session: AgentSession): ContextUsageView | undefined {
+  const read = (session as { getContextUsage?: () => { tokens: number | null; contextWindow: number; percent: number | null } | undefined }).getContextUsage;
+  if (typeof read !== "function") return undefined;
+  const usage = read.call(session);
+  if (!usage) return undefined;
+  return { tokens: usage.tokens, contextWindow: usage.contextWindow, percent: usage.percent };
 }
 
 function toMcpConfig(def: McpDef): McpServerConfig {
@@ -125,6 +143,7 @@ export class Host {
       noPromptTemplates: true,
       noThemes: true,
       additionalSkillPaths: role.skills,
+      additionalPromptTemplatePaths: spec.promptTemplatePaths,
       systemPrompt: role.prompt === "replace" ? [role.instructions, ...(spec.extraSystem ?? [])].join("\n\n") : undefined,
       appendSystemPrompt: role.prompt === "replace" ? undefined : [role.instructions, ...(spec.extraSystem ?? [])],
       extensionFactories: factories as never,
@@ -190,4 +209,26 @@ export class Host {
     const providerId = typeof provider === "string" ? provider : (provider?.id ?? "unknown");
     return `${providerId}/${model.id}`;
   }
+}
+
+/** 会话页 `/` 浮层的命令视图：来自 pi SDK 自动发现的文件模板与 skill，前端零硬编码。 */
+export interface SlashCommandView {
+  name: string;
+  description?: string;
+  argumentHint?: string;
+  source: "prompt" | "skill";
+}
+
+/** 从一个已打开的会话纯读取可用命令；不发请求、不改状态。 */
+export function sessionCommands(session: AgentSession): SlashCommandView[] {
+  const commands: SlashCommandView[] = session.promptTemplates.map((t) => ({
+    name: t.name,
+    description: t.description || undefined,
+    argumentHint: t.argumentHint,
+    source: "prompt" as const,
+  }));
+  for (const skill of session.resourceLoader.getSkills().skills) {
+    commands.push({ name: `skill:${skill.name}`, description: skill.description || undefined, source: "skill" });
+  }
+  return commands.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }

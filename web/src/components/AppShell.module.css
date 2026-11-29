@@ -1,17 +1,60 @@
+/* 在全局 Shell 上统一定义 inset 画布层（sidebar canvas / main sheet / elevated cards），保证浅色与深色四层对比度清晰。 */
 .shell {
   --screen-shell-selected-fill: var(--accent-subtle);
+  --ss-canvas: color-mix(in oklab, var(--surface-muted) 65%, var(--background));
+  --ss-main: var(--background);
+  --ss-raised: var(--surface);
+  --ss-field: var(--surface);
 }
 
-.mark {
+:global(:root[data-theme="dark"]) .shell {
+  --ss-canvas: var(--background);
+  --ss-main: color-mix(in oklab, var(--surface) 45%, var(--background));
+  --ss-raised: var(--surface-raised);
+  --ss-field: color-mix(in oklab, var(--surface) 75%, var(--background));
+}
+
+.markTile {
   display: grid;
-  width: var(--space-6);
-  height: var(--space-6);
+  width: 24px;
+  height: 24px;
   place-items: center;
-  border-radius: var(--space-2);
-  background: var(--accent);
-  color: var(--accent-foreground);
-  font-family: var(--font-display);
-  font-size: var(--text-lg);
-  font-weight: 500;
-  line-height: 1;
+  border-radius: 7px;
+  background: var(--foreground);
+  color: var(--background);
+}
+
+.footerMeta {
+  display: grid;
+  gap: 2px;
+  border-top: 1px solid var(--border-subtle);
+  padding: 10px 6px 2px;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.footerRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.footerPath {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+}
+
+.footerSlots {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.alertWrap {
+  padding: var(--space-3) var(--space-4) 0;
 }

@@ -226,6 +226,8 @@ function CallRow({ call, flush = false, open: openProp, defaultOpen = false, onO
 }
 
 export interface ToolCallProps extends Partial<ToolCallData> {
+  /** `card`（默认）带外框；`flush` 平铺进工作日志轨，无外框。 */
+  variant?: "card" | "flush";
   /** Opens the Input and Output panel on first render. */
   defaultOpen?: boolean;
   /** Controls the panel. Pair with onOpenChange. */
@@ -248,15 +250,19 @@ const defined = <T extends object>(value: T) => Object.fromEntries(Object.entrie
  * An inline tool call for agent and chat transcripts: the tool's mark, what the model did, quiet meta, and a status.
  * Click the row to open the arguments and the result. With no props it shows a sample GitHub search.
  */
-export function ToolCall({ defaultOpen, open, onOpenChange, onApprove, onDeny, onRetry, renderOutput, className, ...data }: ToolCallProps) {
+export function ToolCall({ variant = "card", defaultOpen, open, onOpenChange, onApprove, onDeny, onRetry, renderOutput, className, ...data }: ToolCallProps) {
   const base: ToolCallData = data.title === undefined ? toolCallSamples.issues : { id: "tool-call", tool: "web", title: data.title, status: "success" };
   const call = { ...base, ...defined(data) } as ToolCallData;
   return <div className={styles.root}>
-    <CallRow call={call} defaultOpen={defaultOpen} open={open} onOpenChange={onOpenChange} onApprove={onApprove} onDeny={onDeny} onRetry={onRetry} renderOutput={renderOutput} className={className} />
+    <CallRow call={call} flush={variant === "flush"} defaultOpen={defaultOpen} open={open} onOpenChange={onOpenChange} onApprove={onApprove} onDeny={onDeny} onRetry={onRetry} renderOutput={renderOutput} className={className} />
   </div>;
 }
 
 export interface ToolCallGroupProps {
+  /** `card`（默认）带外框；`flush` 平铺进工作日志轨，无外框。 */
+  variant?: "card" | "flush";
+  /** 覆盖组标题，例如工具只读分组用「已查阅 N 项」。 */
+  label?: string;
   /** The calls in order. Defaults to four settled sample calls. */
   calls?: ToolCallData[];
   /** The agent is still working in this group, so the header keeps saying "Using" between calls. Defaults to any call running. */
@@ -277,7 +283,7 @@ export interface ToolCallGroupProps {
 const isWaiting = (status: ToolCallStatus) => status === "running" || status === "approval" || status === "error";
 
 /** "Used 4 tools" with a stack of the tools' marks. Opening it staggers the calls in; calls that need a decision open it on their own. */
-export function ToolCallGroup({ calls = toolCallSampleList, active: activeProp, defaultOpen, open: openProp, onOpenChange, autoCollapse = true, onApprove, onDeny, onRetry, renderOutput, className }: ToolCallGroupProps) {
+export function ToolCallGroup({ variant = "card", label: labelProp, calls = toolCallSampleList, active: activeProp, defaultOpen, open: openProp, onOpenChange, autoCollapse = true, onApprove, onDeny, onRetry, renderOutput, className }: ToolCallGroupProps) {
   const reduced = useReducedMotion() ?? false;
   const id = useId();
   const [openState, setOpenState] = useState(() => defaultOpen ?? calls.some(call => isWaiting(call.status)));
@@ -292,7 +298,7 @@ export function ToolCallGroup({ calls = toolCallSampleList, active: activeProp, 
   const active = activeProp ?? running;
   const busy = running || asking || failed > 0 || active;
   const total = calls.reduce((sum, call) => sum + (call.status === "success" || call.status === "error" ? call.durationMs ?? 0 : 0), 0);
-  const label = asking && !running ? "等待批准" : `工具调用 · ${calls.length} 项`;
+  const label = labelProp ?? (asking && !running ? "等待批准" : `工具调用 · ${calls.length} 项`);
   const meta = failed ? `${failed} 项失败` : running || active ? "运行中" : formatDuration(total || undefined);
 
   const setOpen = (next: boolean, byPerson: boolean) => {
@@ -326,7 +332,7 @@ export function ToolCallGroup({ calls = toolCallSampleList, active: activeProp, 
   const shown = stack.slice(0, 4);
 
   return <GroupContext.Provider value={{ touch: () => { touched.current = true; } }}>
-    <div className={cx(styles.root, styles.group, className)} data-open={open || undefined}>
+    <div className={cx(styles.root, styles.group, variant === "flush" && styles.groupFlush, className)} data-open={open || undefined}>
       <div className={styles.groupHead}>
         <button type="button" className={styles.groupToggle} aria-expanded={open} aria-controls={`${id}-list`} onClick={() => setOpen(!open, true)}>
           <span className={styles.stack} aria-hidden="true">

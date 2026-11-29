@@ -2,7 +2,11 @@
 
 > **基于 pi 的个人 Agent：定时采集 → 晨报筛选 → 看板派发 → 角色化执行 → 知识落库 → 日报反思**
 >
-> 版本 v0.4.17 · 状态：开发中
+> 版本 v0.4.21 · 状态：开发中
+> v0.4.21 变更：对话页升级为 Coding Agent 工作日志范式——每轮过程收进「已工作 Xs · 思考 M 次 · 工具 N 个」折叠轨（工作中自动展开、结束后 450ms 收起），思考用 Arc Pro `ReasoningBlock variant="plain"`、工具用 `ToolCall`/`ToolCallGroup` 的 flush 变体（连续只读合并为「已查阅 N 项」），结论正文直出，下方按工具计数生成客观回执（已派发/已通知/已更新/无写入）；用户消息改右对齐浅底气泡并在 hover 时显示复制/编辑重发；`formatToolCallData()` 纯结构化适配器根治 `→ {` 原始 JSON 碎片。输入底座恢复 `/` 命令浮层与发送→停止进度环，命令仍只读 `RouterInfo.commands`、模型仍只读 `/api/models`。`GET /api/router` 新增只读 `contextUsage`（pi SDK `session.getContextUsage()` 经 host.ts 投影），输入框显示上下文迷你环；检查器改 Arc `Tabs`（目录 `Timeline`/只读日程/Worker）并在底部用 Pro `ContextWindow` 显示格子视图，零值遥测不渲染。`POST /api/router/abort` 供人按 Esc/停止键中止当前轮。桌面检查器默认展开并记忆折叠偏好，窄屏为抽屉。
+> v0.4.20 变更：对话页重塑为 Coding Agent 风格并接入 AI-Native 命令层——命令模板目录 `90-Meta/prompts/*.md`（pi Prompt Template 格式，人在 Obsidian 增删改）经 `SessionSpec.promptTemplatePaths` 传入 pi `DefaultResourceLoader`（仍不加载用户全局模板），`sessionCommands()` 从会话自动发现 `/` 命令，`GET /api/router` 新增 `commands`，对话页输入底座提供 `/` 浮层（模糊过滤、↑↓/Enter/Esc），发送原文由 pi SDK 自动展开 `$ARGUMENTS`；`runGuard` 把 `prompts` 纳入 `capability_file` 只读保护，`90-Meta/prompts` 变更触发 Router 空闲重开（§12、§10.2）。前端：轮次按触发源四象限分类（human/scheduled/idle/event，动态匹配 `schedules.yaml`，零硬编码），聚焦视图把定时/闲时/事件收成单行折叠、连续静默空跑自动合并为 `×N`，思考与工具调用改无外框平铺步骤，用户消息改极简浅底提示块，过滤条改四格（聚焦/全部/定时/闲时），右栏改活动台账（严格日期降序目录、只读日程脉冲、仅非零的累计遥测），根治 `[标签] [标签]` 重复摘要与「更早」混排、去掉 `0 tok` 死遥测。
+> v0.4.19 变更：对话与任务执行页全面重构为双栏工作台（Orca / Multica 信息密集范式）——`/chat` 抛弃 C 端气泡流，改用共享单轴编排流 `AgentStream`（区分内核 `[晨报]`/`[完成]` 折叠唤醒轨与左对齐人类提示块、保留思考/工具/正文真实步骤穿插顺序、恢复每轮耗时与 token 遥测、正文 `T-编号` 自动渲染为可点击任务芯片），配合长会话默认窗口（今日 / 不足补近 8 轮 + 顶部锚定增量加载 + 全量历史搜索）与右侧可折叠上下文栏（待决提问、按天目录、活跃 Worker、累计遥测）；看板 `/board` 与任务页 `/tasks/:id` 路由解耦，点开卡片直达独立全页 `TaskWorkbench`（可折叠任务说明、实时消费 SSE `worker_delta`/`worker_thinking`/`worker_tool` 的执行对话流、状态感知底栏插话/派工/确认停止、右侧属性/待决/产物/历次派工栏）（§10.2）；纯前端改动，内核与 API 不变。
+> v0.4.18 变更：前端视觉与交互全面重塑——`styles.css` 收敛中性 oklch 表面层级与字体/圆角令牌，全站共用唯一持久化 `ScreenShell variant="inset"`，接入 `AgentStatus` 顶栏状态胶囊、`AiCommand` 全局 `⌘K` 命令与提问面板、`ConfirmPopover`、`Switch` 与 `RadioCards`；今日页采用紧凑状态条与聚焦待决队列（`j`/`k` 切换、防误触显式提交），看板自动折叠空闲异常列并去除了圆头像，任务详情用 `Tabs` 组织笔记、会话与派工记录，设置、收件箱、对话与审计页补齐中文化、色块选色、等宽排版与骨架屏（§10.2）；纯前端改动，内核与 API 不变。
 > v0.4.17 变更：设置页去掉侧栏面板改用 Arc `Tabs`，加回 `PageHeader`，消除双层导航；今日页任务分组同时检查活跃派工与任务状态，`running` 状态的任务不再落入「计划中」（§10.2）；纯视觉变更，内核与 API 不变。
 > v0.4.16 变更：今日页顶部加四格状态条（运行中、等你决定、今日任务、今日交付），今日任务按运行中、验收与等待、计划中分组；任务看板默认折叠完成与放弃两列，顶栏按钮可展开，打开的任务在折叠列里时自动展开；设置的外观模式改用分段控件；审计详情列文字与其他列左缘对齐，手机上排序条不再显示不可排序的列，时间列加宽（§10.2）；纯视觉变更，内核与 API 不变。
 > v0.4.15 变更：前端页面统一用 `PageContainer` / `PageHeader` / `PageSkeleton`（`web/src/components/Page.tsx`）：一个最大宽度与边距、一个 h1 加说明加主操作，数据未到时显示与最终布局一致的骨架屏而不是空白；收件箱补页内标题并按 Catch Up 的阅读列收窄。应用层补中文字体回退栈，中文下字距归零、行高放宽，`--text-xs` / `--text-sm` 各抬一级；浅色主题补齐 `--surface` 与 `--surface-raised`。清掉任意字号、600 字重、决策卡静止阴影与 em dash 空值占位（§10.2）；纯视觉变更，内核与 API 不变。
@@ -336,37 +340,39 @@ schedules:
 | `POST /api/tasks/:id/status`、`POST /api/tasks/:id/dispatch`、`POST /api/tasks/:id/abort` | 改状态、派工、中止 |
 | `POST /api/tasks/:id/message` | 给 Worker 插话或续话 |
 | `POST /api/decisions/:id/answer` | 回答 |
-| `GET /api/router`、`POST /api/router/message` | Router 快照（含转录），以及与 Router 对话 |
+| `GET /api/router`、`POST /api/router/message`、`POST /api/router/abort` | Router 快照（含转录与只读上下文占用）、与 Router 对话、人中止当前轮 |
 | `POST /api/schedules/:id/run`、`POST /api/schedules/:id/toggle` | 立即运行、启停 |
 | `POST /api/setup` | 首次启动：指定 vault 目录 |
 
 ### 10.2 页面
 
-共用布局采用 UIArc Pro Kanban Board 自带的 `ScreenShell`，窄屏由顶部按钮打开导航。主入口为**今日 `/`、看板 `/board`、对话 `/chat`、收件箱 `/inbox`、设置 `/settings`、审计 `/audit`**。打开 `/tasks/:id` 会在同一个看板上显示详情面板。顶栏显示 Router 状态并提供亮暗快捷切换。导航的选中态使用 Arc 强调色。未配置 vault 时整页只显示初始化向导。
+共用布局采用单一持久化的 UIArc Pro `ScreenShell`（`variant="inset"`），窄屏由顶部按钮打开导航，左侧栏支持 `[` 快捷键折叠并持久化到 `localStorage`，底部显示知识库名称与 Worker 槽位。主入口为**今日 `/`、看板 `/board`、对话 `/chat`、收件箱 `/inbox`**，管理分区含**审计 `/audit`、设置 `/settings`**，另在「正在执行」分节动态列出活跃 Worker 任务。看板与任务详情页路由独立，点开任务卡片或侧栏执行项直接进入独立全页任务与 Worker 工作台 `/tasks/:id`。顶栏显示基于真实快照与工具流的 `AgentStatus` 状态胶囊与 32px 亮暗快捷切换；全局 `⌘K` 打开 `AiCommand` 命令面板，支持搜索导航/任务/操作与按 `Tab` 切到 Router 快速提问（复用 `/api/router/message` 与 SSE）。未配置 vault 时整页只显示初始化向导。
 
 | 页面 | 内容 | 人的动作 |
 |---|---|---|
-| 今日 | 状态条、待决队列、按运行状态分组的今日任务 | 展开、回答、勾选、新建、打开任务 |
-| 看板 | 任务卡默认七列（完成与放弃折叠，可展开），可按角色查看泳道，可按优先级、来源和角色筛选 | 横滑查看状态、搜索、新建、打开任务、在状态看板拖动改状态 |
-| 任务面板 | Agent Run 执行状态、耗时、会话、汇报和产物，以及任务笔记与派工时间线 | 派工、插话、停止、下载、改状态 |
-| 对话 | Router 流式对话与运行轨迹 | 发消息、插话、查看思考与工具详情、换模型、新建任务、回答 |
-| 收件箱 | Catch Up 分组展示待决事项、今日已回答、今日 Worker 交付和通知 | 回答、查看任务、标记已读 |
-| 设置 | 外观、Agent Routines 日程、采集来源、通知和系统的分区导航 | 切换分区、调整外观、展开日程、启停、立即运行、立即采集 |
-| 审计 | Sortable Data Table 展示最近 100 条审计记录 | 刷新、搜索、按执行者筛选、按列排序、打开详情 |
+| 今日 | 四格紧凑状态条、聚焦待决队列（`j`/`k` 切换、多选/单选卡片显式提交）、按运行状态分组的今日任务 | 切换待决、回答、勾选、新建、打开任务 |
+| 看板 | 核心四列（候选/就绪/执行中/待审），等待/阻塞/失败非空时自动展开，已结束两列默认折叠可展开；卡片显示等宽 ID、角色标签与阻塞计数 | 横滑查看状态、筛选、搜索、新建、打开独立任务页、拖动改状态 |
+| 任务执行页 | 双栏工作台（`/tasks/:id`）：左栏为可折叠任务说明、共享单轴实时 Worker 执行对话流与状态感知操作底栏；右栏为属性、待决提问、交付产物与历次派工记录 | 派工、实时看日志、插话、确认停止、就地回答待决、下载产物、改状态 |
+| 对话 | Coding Agent 双栏控制室（`/chat`）：单行顶栏（`AgentStatus` + 四格 `SegmentedControl` + 图标搜索 + 检查器开关）；左栏每轮为「用户右对齐气泡 → 已工作折叠轨（思考/工具/中间正文）→ 结论正文 → 客观回执 → 非零耗时/用量尾注」，后台轮次收成单行、连续静默合并为 `×N`；`ask` 挂起时在当前轮末尾内联提问卡（选项胶囊 + 自由回复）；底部为完整 `AiComposer`（`/` 命令浮层、模型选择、上下文迷你环、发送→停止进度环、工作中 Enter 即插话、Esc 停止）；右栏默认展开的 `Tabs` 检查器（`Timeline` 目录/只读日程/Worker + `ContextWindow` 格子视图） | 发消息、`/` 命令、插话/停止、筛选/搜历史、按天定位、换模型、跳转任务与回答 |
+| 收件箱 | Catch Up 分组展示待决事项、今日已回答、今日 Worker 交付和通知 | 展开、回答、查看任务、标记已读 |
+| 设置 | 外观（含 8 色实时强调色块）、Agent Routines（`Switch` 启停与倒计时）、采集来源（等宽命令与状态标签）、通知和系统信息（含一键复制） | 切换分区、调整外观、展开日程、启停、立即运行、立即采集 |
+| 审计 | Sortable Data Table 展示最近 100 条审计记录，等宽时间/对象列，加载态使用骨架屏 | 刷新、搜索、按执行者筛选、按列排序、打开详情 |
 
-看板与任务深链共用路由布局。卡片从快照渲染，拖动只在放下时提交状态，成功或失败都重新读取服务端数据；活跃 Worker 的任务可在详情面板内插话或停止。
+看板负责全局态势总览与拖拽流转（拖动仅在放下时提交状态，成功或失败都重新读取服务端数据）；点击任务卡片进入独立全页 `/tasks/:id`，通过 `ScreenShell` 面包屑随时返回看板。`/chat` 与 `/tasks/:id` 共享同一套 `AgentStream` 单轴执行流与可折叠右侧上下文栏（桌面端持久化开关，窄屏自动切为抽屉浮层）。
 
-今日页默认展开一条待决事项，其余可逐条展开。桌面有足够宽度时待决和任务并排，窄屏改为单列。运行中的 Worker 角色与耗时显示在对应任务行。
+今日页顶部为紧凑四格状态条，待决卡片只展开当前焦点项并用底部队列条与 `j`/`k` 切换，单选改用 `RadioCards` 选中后显式提交以防误触。无待决项时页面收窄为阅读宽度，有待决项时桌面端双栏并排、窄屏单列。
 
-Agent Run 将当前或最近派工的状态、耗时与汇报放在任务详情顶部。会话记录沿用任务转录接口，运行时轮询，续话可能包含先前轮次。产物按任务归属，派工记录仍可查看。Agent Routines 显示内核返回的上次与下次触发时间，只有人点「立即运行」时浏览器才发起触发请求，日程规则在 vault 中编辑。
+`/tasks/:id` 任务页顶部在无会话时自动展开任务说明正文、有 Worker 会话时收折为两行摘要，将主画布留给 Worker 的完整执行轨迹；同时前端事件桥按 `taskId` 消费 SSE 的 `worker_delta`、`worker_thinking` 与 `worker_tool` 事件（不触发查询失效），实现运行中实时流式输出与结束平滑合入转录。底部操作栏按任务状态在「运行中插话 + `ConfirmPopover` 停止」与「选角色/新开会话派工」间自动切换。Agent Routines 使用中文标题与开关控件显示内核返回的上次与下次触发时间，只有人点「立即运行」或开关时浏览器才发起请求，日程规则在 vault 中编辑。
 
-所有页面共用 `PageContainer`（唯一的最大宽度与边距，同时是 `@container` 基准；收件箱用 `narrow` 收窄到 Catch Up 的阅读列）和 `PageHeader`（一个 h1、一句说明、右侧主操作）。首次加载用 `PageSkeleton` 按最终布局占位，不再返回空白。
+所有普通页面共用 `PageContainer`（含标准、`narrow` 与 `reading` 三档宽）和 `PageHeader`。首次加载用 `PageSkeleton` 按最终布局占位，不再返回空白。
 
-Arc 组件共用 foundation 的语义变量，应用层集中覆盖页面、文本和边框色，并在 `web/src/styles.css` 补中文字体回退栈、中文下字距归零与行高放宽、两档小字号各抬一级，覆盖写在 foundation 之后，不改安装进来的 Arc 文件。外观模式（跟随系统、浅色、深色）与八种 Arc 强调色分别存于浏览器，默认跟随系统并使用蓝色。首帧设置 `data-theme` 和 `data-accent`；跟随系统时监听系统配色变化，顶栏快捷切换可直接选中浅色或深色。
+`web/src/styles.css` 在 Arc `foundation.css` 之后定义浅色/深色四阶低饱和中性表面令牌（`--background` / `--surface` / `--surface-raised` / `--surface-muted`）、中文字体与等宽栈、排版刻度以及统一圆角令牌（`--radius-control` / `--radius-panel` / `--radius-surface`）。外观模式（跟随系统、浅色、深色）与八种 Arc 强调色（同步暴露 `[data-accent-swatch]` 供设置页色块复用）存于浏览器。
 
-SSE 事件经 TanStack Query 失效驱动页面刷新（300ms 防抖）。对话页的流式文本走单独的订阅通道：增量按 100ms 合并、空闲后的第一帧立即（`web/src/lib/stream.ts`，纯模块可单测）；正文按空行切块渲染，写完的块 memo 掉，每帧只有最后一块在重新解析，历史行也不跟着重渲（`TranscriptRow` / `Markdown` memo，合并结果按 items 缓存保证引用稳定）。断线由 EventSource 自动重连：断开时撤掉未完成的流式行，应用壳内显示提示，保留已加载的内容和对话草稿，暂时不能发送。正常首连不全量重拉；断线（含首连失败）后恢复连接时刷新所有活跃查询。每个任务带"在 Obsidian 中打开"的链接。配置文件与笔记正文在 Obsidian 里改。
+SSE 事件经 TanStack Query 失效驱动页面刷新（300ms 防抖）。Router 对话页直接订阅 `live.ts` 的 SSE 实时流与工具调用缓冲（增量按 100ms 合并、`web/src/lib/stream.ts`，纯模块可单测），全局 `⌘K` 命令面板经 `web/src/lib/router-stream.ts` 复用同一套实时流；断线保留历史与草稿并在外壳显示重连提示。每个任务带"在 Obsidian 中打开"的链接，配置文件与笔记正文在 Obsidian 里改。
 
-对话页采用 UIArc Pro 的 AI Chat Block，复用消息排版、Markdown 与流式滚动。Pro Reasoning Block 使用 `plain` 样式，思考时显示最新两行和耗时，正文首帧接续预览所占的位置。手动展开的内容可继续阅读。服务端转录在流式正文显示完毕后原位合入，沿用对应消息的界面标识及本次浏览器测得的思考耗时，历史思考耗时缺失时显示「思考过程」。`respond` 桥接按 SSE 的忙闲事件定位本轮增量，包括发送回执前到达的首帧。底部复用 UIArc Pro AI Composer 的输入区，右侧显示模型菜单和发送键。模型选中以服务端回执为准，忙时发送补充沿用当前会话。Router 与 Worker 的工具调用按回复分组，使用 Pro `ToolCallGroup` 查看参数、结果与失败详情。Router 的实时工具事件带调用 ID，同名调用独立更新状态，结束后保留到正式转录刷新。文本工具输出保留缩进与换行，使用等宽字体，长行可在结果框内横向滚动。待回答问题以决策卡形式挂在对话上方。
+Router 对话页按 `AGENTS.md` 规则区分内核唤醒（带时间戳头的 `[晨报]`/`[完成]`/`[回答]` 等）与人的直接发言。轮次由纯函数 `classifyTurn` 做四象限分类：`[标签]` 动态匹配 `schedules.yaml` 里有 `cron`/`every` 的项为定时、含 `idle` 的项（或标签含「闲时」）为闲时、其余时间戳回调为事件，人发的消息为对话——前端零业务硬编码。聚焦对话视图（默认）把后台轮次收成单行折叠（分类角标 + 标签 + 单行摘要 + 动作徽标 + 时间），点开在左细线下内联完整轨迹；统计每轮对有写动作工具的调用数（dispatch/set_task/ask/notify/write/edit），没有就是静默空跑，相邻同标签的静默闲时/定时自动合并为一条 `×N` 聚合并（带写动作的绝不并入）。单行摘要按「唤醒正文 → 助手末条回复 → 纯客观工具计数」三级去重，根治 `[标签] [标签]` 重复。人的发言采用右对齐浅底气泡（hover 显示时间、复制与编辑重发），过程收进「已工作 Xs · 思考 M 次 · 工具 N 个」折叠轨：思考用 `ReasoningBlock variant="plain"`，工具用 `ToolCall` 的 flush 单行与 `ToolCallGroup` 的「已查阅 N 项」只读分组，中间正文留在轨内；最后的结论正文直出，下方按工具计数生成客观回执，轮次尾注只渲染有值的字段且复制键内联最右。正文中的 `T-YYYYMMDD-NN` 自动渲染为可点击任务芯片并带 `HoverCard` 预览。面对常驻单会话长期增长的记录，默认渲染今日全部轮次（不足 6 轮自动向前补足至近 8 轮），支持顶部滚动位置锚定的分段加载、四格过滤（聚焦/全部/定时/闲时）、右侧按天目录快速定位与跨全量历史关键词检索；右栏目录严格日期降序且「更早」恒置末位。Router 与 Worker 的执行页共用同一套工作日志轨迹，用量遥测只在非零时显示。
+
+对话页的输入底座是 UIArc Pro `AiComposer` 的受控版：`/` 命令浮层只渲染 `GET /api/router` 返回的 `commands`——由 `sessionCommands()` 从 pi 会话自动发现 `90-Meta/prompts/*.md` 模板与角色 skill（支持 `$1`/`$ARGUMENTS` 参数占位），支持关键词过滤与 ↑/↓/Enter/Tab/Esc，选中即填充斜杠命令，发送原文由 pi SDK 在 `session.prompt()` 内自动展开；模型切换器同样来自 pi SDK 的可用模型清单，前端不硬编码任何业务快捷词、命令或模型。工作中输入框保持可发送（Enter 即插话），发送键变成带进度环的停止键，Esc 调 `POST /api/router/abort` 中止当前轮。输入框工具栏的上下文迷你环读 `RouterInfo.contextUsage`，检查器底部的 `ContextWindow` 用同一读数生成格子视图；两者都只在有非零读数时渲染。手动跑日程的入口只在设置页。
 
 转录可选字段 `at`、`durationMs`、`outcome` 和 `usage` 来自 pi 已记录的消息。`at` 走 Pipa 配置时区，耗时是已记录的模型响应时间，token 统计按显示组的模型步骤累加。缺少这些字段的旧记录照常显示正文和工具详情。
 
@@ -409,7 +415,7 @@ SSE 事件经 TanStack Query 失效驱动页面刷新（300ms 防抖）。对话
 | 默认 Worker | 无 bash、MCP 和 skills；读取自己的任务、产物及本机授权资料；只写自己的任务正文和产物 |
 | Worker 不能再派生 | `makeTools` 只给 set_task / ask / notify |
 | 任务 frontmatter 只能经 `set_task` 改 | 预检归一化后的 `edits[]`，写入前再检查实际目标与结果；拒绝符号链接和硬链接 |
-| 只有人应用配置与规则 | 拦角色、skills、schedules、connectors、mcp、runbook、memory；Router 只能写提案 |
+| 只有人应用配置与规则 | 拦角色、skills、prompts（`90-Meta/prompts/` 命令模板）、schedules、connectors、mcp、runbook、memory；Router 只能写提案 |
 | 显式授权 | `trustedRoles` 才能启用角色声明的额外能力；`trustedConnectors` 绑定来源 ID 与命令文本，默认均为空 |
 
 **不是 OS 沙箱。** 显式授权的角色和连接器仍以当前 OS 用户运行。`DENY` 只是纵深防御，不是动作级审批；生产化前仍需文件、进程与网络隔离。读到的数据可能发给配置的模型服务商；审计脱敏不等于转录脱敏。守卫回归由 `tests/guard.test.ts` 与 `tests/host.test.ts` 覆盖：
@@ -421,7 +427,7 @@ SSE 事件经 TanStack Query 失效驱动页面刷新（300ms 防抖）。对话
 | `read_scope` | 文件读取、列表超出授权范围或目标无效 |
 | `deny_bash` | 受信 Worker 的 bash 命中 DENY 清单 |
 | `router_outside_vault` | Router 写 / 改 vault 之外的文件 |
-| `capability_file` | 改角色、connectors.yaml、mcp.json |
+| `capability_file` | 改角色、prompts 命令模板、connectors.yaml、mcp.json |
 | `not_own_note` | Worker 改别的任务的笔记 |
 | `frontmatter` | 绕过 set_task 改任务 frontmatter |
 | `worker_scope` | Worker 写产物目录与自己笔记之外的地方 |
