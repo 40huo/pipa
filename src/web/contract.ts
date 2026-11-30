@@ -3,10 +3,11 @@ import type { AuditEvent } from "../audit.ts";
 import type { Assignment, ConnectorHealth, Decision } from "../state.ts";
 import type { ScheduleInfo } from "../scheduler.ts";
 import type { ContextUsageView, SlashCommandView } from "../host.ts";
+import type { AvailableSkill, McpDef, RoleDetail, RoleSaveInput } from "../roles.ts";
 import type { TranscriptItem } from "../kernel.ts";
 
 // 页面也要渲染这些类型，一并转出。
-export type { Assignment, AuditEvent, ConnectorHealth, ContextUsageView, Decision, ScheduleInfo, SlashCommandView, TranscriptItem };
+export type { Assignment, AuditEvent, AvailableSkill, ConnectorHealth, ContextUsageView, Decision, McpDef, RoleDetail, RoleSaveInput, ScheduleInfo, SlashCommandView, TranscriptItem };
 
 export interface TaskView {
   id: string;
@@ -91,6 +92,13 @@ export interface ModelsInfo {
   models: { ref: string; label: string; provider: string; reasoning: boolean }[];
 }
 
+/** GET /api/roles */
+export interface RolesInfo {
+  roles: RoleDetail[];
+  skills: AvailableSkill[];
+  tools: string[];
+}
+
 /** POST /api/tasks */
 export interface CreateTaskBody {
   title: string;
@@ -135,17 +143,21 @@ export interface ClientEvents {
   notification: Notification;
   /** Router 忙闲变化；queued 表示这条消息排进了队列。 */
   router: { busy: boolean; queued?: boolean };
+  /** Router 单个 assistant 步骤起止边界，供前端按真实步骤分层渲染。 */
+  router_step: { phase: "start" | "end"; durationMs?: number };
   /** Router 回复的文本增量。 */
   router_delta: { delta: string };
   /** Router 思考文本的增量。 */
   router_thinking: { delta: string };
-  router_tool: { id: string; name: string; args?: unknown; end?: boolean; isError?: boolean };
+  router_tool: { id: string; name: string; args?: unknown; end?: boolean; isError?: boolean; durationMs?: number; output?: string };
   router_error: { message: string };
+  /** Worker 单个 assistant 步骤起止边界。 */
+  worker_step: { taskId: string; assignmentId: string; phase: "start" | "end"; durationMs?: number };
   /** 某个任务的 Worker 回复的文本增量。 */
   worker_delta: { taskId: string; assignmentId: string; delta: string };
   /** Worker 思考文本的增量。 */
   worker_thinking: { taskId: string; assignmentId: string; delta: string };
-  worker_tool: { taskId: string; name: string; args?: unknown; end?: boolean; isError?: boolean };
+  worker_tool: { taskId: string; assignmentId?: string; id?: string; name: string; args?: unknown; end?: boolean; isError?: boolean; durationMs?: number; output?: string };
   schedules: undefined;
   schedule_run: ScheduleRun;
   schedule_missed: { id: string; at: string };

@@ -1,7 +1,7 @@
 import { createContext, memo, useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore } from "react"
 import { Outlet, useNavigate, useRouterState } from "@tanstack/react-router"
 import { useQueryClient } from "@tanstack/react-query"
-import { Activity, CalendarCheck, Columns3, Inbox, ListChecks, MessageSquare, RotateCw, Settings } from "lucide-react"
+import { Activity, Bot, CalendarCheck, Columns3, Inbox, ListChecks, MessageSquare, RotateCw, Settings } from "lucide-react"
 import { ScreenShell, ScreenShellMark } from "@/components/arc/screen-shell/screen-shell"
 import type { ScreenShellHeader, ScreenShellSection } from "@/components/arc/screen-shell/screen-shell"
 import { Alert } from "@/components/arc/alert/alert"
@@ -71,6 +71,7 @@ const MemoOutlet = memo(function MemoOutlet() {
 const ROUTE_TITLES: Record<string, string> = {
   "/board": "任务看板",
   "/chat": "Router 对话",
+  "/roles": "角色定制",
 }
 
 /** 整个应用的唯一持久化壳：跨路由维持左侧栏滚动与折叠态、SSE 断线告警、⌘K 与顶栏状态胶囊。 */
@@ -141,6 +142,7 @@ export function AppShell() {
       label: "管理",
       collapsible: false,
       items: [
+        { id: "/roles", label: "角色", icon: Bot },
         { id: "/audit", label: "审计", icon: ListChecks },
         { id: "/settings", label: "设置", icon: Settings },
       ],

@@ -1,6 +1,6 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { Roles } from "../src/roles.ts";
+import { Roles, formatRoleMarkdown } from "../src/roles.ts";
 
 let dir = "";
 
@@ -77,5 +77,79 @@ describe("角色继承编译", () => {
     const compiled = new Roles(dir).compile("base", defaults);
     expect(compiled.skills.length).toBe(1);
     expect(compiled.skills[0].endsWith("s1")).toBe(true);
+  });
+
+  test("角色定制：保存、回读、更新、删除与保护约束", () => {
+    role("base", { name: "base", description: "默认基础角色", tools: ["read", "grep", "find", "ls", "write", "edit"] }, "基础约束");
+    role("router", { name: "router", description: "调度" }, "调度说明");
+    const roles = new Roles(dir);
+
+    // 发现 vault 下的 skills，不碰真实家目录
+    const discovered = roles.availableSkills(false);
+    expect(discovered.map((s) => s.name)).toEqual(["s1", "s2", "s3", "s9"]);
+    expect(discovered[0].source).toBe("vault");
+
+    // 新建角色（含描述、模型、thinking、prompt、tools、skills、mcp）
+    const { detail: created } = roles.save({
+      name: "researcher",
+      description: "资料调研",
+      extends: "base",
+      model: "anthropic/claude-sonnet-4-5",
+      thinking: "medium",
+      maxMinutes: 25,
+      prompt: "append",
+      tools: ["read", "grep", "bash"], // bash 会被父角色 base 收窄掉
+      skills: ["s1", "s2"],
+      mcp: [{ name: "docs", command: "npx", args: ["-y", "docs-mcp"], exposure: "deferred", timeout: 15 }],
+      body: "只做调研并输出结构化结论。",
+    }, defaults, new Set(["researcher"]));
+
+    expect(created.name).toBe("researcher");
+    expect(created.trusted).toBe(true);
+    expect(created.effective.tools).toEqual(["read", "grep"]); // 工具只能收窄
+    expect(created.effective.skills).toEqual(["s1", "s2"]);
+    expect(created.effective.mcp).toEqual(["docs"]);
+    expect(created.effective.maxMinutes).toBe(25);
+    expect(created.body).toBe("只做调研并输出结构化结论。");
+
+    // listDetails 能读回全部信息
+    const list = roles.listDetails(defaults, new Set(["researcher"]));
+    expect(list.find((r) => r.name === "researcher")?.mcp[0]?.args).toEqual(["-y", "docs-mcp"]);
+
+    // 非法名称、继承自己、成环均被拒绝且不破坏磁盘
+    expect(() => roles.save({ name: "../escape" }, defaults)).toThrow(/角色名/);
+    expect(() => roles.save({ name: "researcher", extends: "researcher" }, defaults)).toThrow(/环/);
+    roles.save({ name: "sub", extends: "researcher", description: "子角色" }, defaults);
+    expect(() => roles.save({ name: "researcher", extends: "sub" }, defaults)).toThrow(/环/);
+    expect(roles.compile("researcher", defaults).description).toBe("资料调研");
+
+    // 内置角色与被继承的父角色不能删除
+    expect(() => roles.remove("base")).toThrow(/内置/);
+    expect(() => roles.remove("router")).toThrow(/内置/);
+    expect(() => roles.remove("researcher")).toThrow(/继承/);
+
+    // 先删子角色，再删父角色
+    roles.remove("sub");
+    roles.remove("researcher");
+    expect(existsSync(`${dir}/90-Meta/roles/researcher.md`)).toBe(false);
+    expect(roles.list().map((r) => r.name)).toEqual(["base", "router"]);
+  });
+
+  test("formatRoleMarkdown 输出合法 frontmatter 与正文", () => {
+    const md = formatRoleMarkdown({
+      name: "writer",
+      description: "写作",
+      extends: "base",
+      model: "openai/gpt-5",
+      maxMinutes: 40,
+      prompt: "replace",
+      skills: ["s1"],
+      mcp: [{ name: "web", url: "https://example.com/mcp" }],
+      body: "## 风格\n克制清晰。",
+    });
+    expect(md).toContain("name: writer");
+    expect(md).toContain("max_minutes: 40");
+    expect(md).toContain("prompt: replace");
+    expect(md).toContain("## 风格\n克制清晰。");
   });
 });

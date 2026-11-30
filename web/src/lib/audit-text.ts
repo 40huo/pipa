@@ -89,6 +89,10 @@ export function describeEvent(e: AuditEventLike): { what: string; target: string
       return { what: "日程错过", target: text(e.id), detail: text(e.at) }
     case "connector.run":
       return { what: "立即采集", target: text(e.id), detail: "" }
+    case "role.save":
+      return { what: "保存角色", target: text(e.role), detail: e.extends ? `继承 ${text(e.extends)}` : "" }
+    case "role.delete":
+      return { what: "删除角色", target: text(e.role), detail: "" }
     case "kernel.start":
       return { what: "内核启动", target: "", detail: "" }
     case "kernel.recover":

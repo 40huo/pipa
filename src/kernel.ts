@@ -8,7 +8,7 @@ import type { Clock } from "./clock.ts";
 import { Host, sessionCommands, sessionContextUsage, type ContextUsageView, type GuardEvent } from "./host.ts";
 import { containsPath, scopedPath, toolPath } from "./paths.ts";
 import { listOutboxEntries, removeOutboxEntry, writeOutboxEntry, type OutboxEntry } from "./outbox.ts";
-import { Roles, type CompiledRole } from "./roles.ts";
+import { Roles, type AvailableSkill, type CompiledRole, type RoleDetail, type RoleSaveInput } from "./roles.ts";
 import { Store, type Assignment, type Decision, type FailureReason, type TokenUsage } from "./state.ts";
 import { makeTools, type AskRequest, type AskResult, type DispatchResult, type KernelApi, type NotifyRequest, type TaskPatch } from "./tools.ts";
 import { META_DIR, STATUSES, TASKS_DIR, TASK_ID_RE, appendUnderHeading, artifactDir, createNote, findNote, listNotes, parseNote, readNote, readFileIfExists, taskPath, watchDir, writeMeta, type Note, type Status } from "./vault.ts";
@@ -1217,6 +1217,33 @@ export class Kernel implements KernelApi {
     return this.roles.list();
   }
 
+  roleDetails(): RoleDetail[] {
+    const trusted = new Set(this.o.trustedRoles ?? []);
+    return this.roles.listDetails(this.defaults(), trusted);
+  }
+
+  availableSkills(): AvailableSkill[] {
+    return this.roles.availableSkills();
+  }
+
+  saveRole(input: RoleSaveInput): RoleDetail {
+    const trusted = new Set(this.o.trustedRoles ?? []);
+    const { detail, path } = this.roles.save(input, this.defaults(), trusted);
+    this.o.audit.noteSelfWrite(path);
+    this.o.audit.add("human", "role.save", { role: detail.name });
+    this.o.bus.emit("roles", undefined);
+    this.o.bus.emit("state", undefined);
+    return detail;
+  }
+
+  deleteRole(name: string): void {
+    const path = this.roles.remove(name);
+    this.o.audit.noteSelfWrite(path);
+    this.o.audit.add("human", "role.delete", { role: name });
+    this.o.bus.emit("roles", undefined);
+    this.o.bus.emit("state", undefined);
+  }
+
   /** Router 会话可用的 `/` 命令（pi SDK 自动发现），给对话页的浮层用。 */
   routerCommands(): { name: string; description?: string; argumentHint?: string; source: "prompt" | "skill" }[] {
     return this.router ? sessionCommands(this.router) : [];
@@ -1314,7 +1341,17 @@ export class Kernel implements KernelApi {
   // ---------- 事件与恢复 ----------
 
   private onSessionEvent(who: "router" | "worker", assignmentId: string | undefined, event: AgentSessionEvent): void {
-    const e = event as { type: string; assistantMessageEvent?: { type?: string; delta?: string }; toolName?: string; toolCallId?: string; args?: unknown; result?: unknown; isError?: boolean };
+    const e = event as {
+      type: string;
+      message?: { role?: string; durationMs?: unknown };
+      assistantMessageEvent?: { type?: string; delta?: string };
+      toolName?: string;
+      toolCallId?: string;
+      args?: unknown;
+      result?: { content?: unknown };
+      isError?: boolean;
+      durationMs?: unknown;
+    };
     // 模型调用失败（如限流）被 SDK 静默重试；不让它无声无息地结束一轮。
     if (e.type === "auto_retry_start") {
       const r = event as unknown as { attempt: number; maxAttempts: number; errorMessage?: string };
@@ -1341,7 +1378,7 @@ export class Kernel implements KernelApi {
     }
     // 用量挂在模型的每一条回复上：逐条累加，Worker 收尾时记进派工账本与任务笔记。
     if (e.type === "message_end") {
-      const usage = usageOf((event as { message?: unknown }).message);
+      const usage = usageOf(e.message);
       if (usage) {
         if (who === "router") this.routerUsage = addUsage(this.routerUsage, usage);
         else if (assignmentId) {
@@ -1349,30 +1386,51 @@ export class Kernel implements KernelApi {
           if (run) run.usage = addUsage(run.usage, usage);
         }
       }
+      if (e.message?.role === "assistant") {
+        const duration = finite(e.message.durationMs);
+        if (who === "router") {
+          this.o.bus.emit("router_step", { phase: "end", ...(duration > 0 ? { durationMs: duration } : {}) });
+        } else {
+          const run = assignmentId ? this.workers.get(assignmentId) : undefined;
+          if (run) {
+            run.lastEvent = Date.now();
+            this.o.bus.emit("worker_step", { taskId: run.assignment.taskId, assignmentId: run.assignment.id, phase: "end", ...(duration > 0 ? { durationMs: duration } : {}) });
+          }
+        }
+      }
       return;
     }
     // 一条能写文件的工具调用跑完了（bash、write、edit、MCP）：此后文件监听看到的任务笔记变化不算人改的。
     // 记在「跑完」而不是「开始」：长命令要到结束才落盘。
     if (e.type === "tool_execution_end" && !READ_ONLY_TOOLS.has(String(e.toolName))) this.o.audit.noteSelfWrite();
+    const toolEndExtra = e.type === "tool_execution_end"
+      ? (() => {
+        const duration = finite(e.durationMs);
+        const output = textOf(e.result?.content).slice(0, 6000);
+        return { ...(duration > 0 ? { durationMs: duration } : {}), ...(output ? { output } : {}) };
+      })()
+      : undefined;
     if (who === "router") {
       if (e.type === "agent_start") this.o.bus.emit("router", { busy: true });
       else if (e.type === "agent_settled") {
         this.o.bus.emit("router", { busy: false });
         void this.reopenRouterIfIdle();
-      } else if (e.type === "message_update" && e.assistantMessageEvent?.type === "thinking_delta") this.o.bus.emit("router_thinking", { delta: e.assistantMessageEvent.delta });
+      } else if (e.type === "message_start" && e.message?.role === "assistant") this.o.bus.emit("router_step", { phase: "start" });
+      else if (e.type === "message_update" && e.assistantMessageEvent?.type === "thinking_delta") this.o.bus.emit("router_thinking", { delta: e.assistantMessageEvent.delta });
       else if (e.type === "message_update" && e.assistantMessageEvent?.type === "text_delta") this.o.bus.emit("router_delta", { delta: e.assistantMessageEvent.delta });
       else if (e.type === "tool_execution_start") this.o.bus.emit("router_tool", { id: e.toolCallId, name: e.toolName, args: e.args });
-      else if (e.type === "tool_execution_end") this.o.bus.emit("router_tool", { id: e.toolCallId, name: e.toolName, end: true, isError: e.isError === true });
+      else if (e.type === "tool_execution_end") this.o.bus.emit("router_tool", { id: e.toolCallId, name: e.toolName, end: true, isError: e.isError === true, ...toolEndExtra });
       return;
     }
     const run = assignmentId ? this.workers.get(assignmentId) : undefined;
     if (!run) return;
     run.lastEvent = Date.now();
     const base = { taskId: run.assignment.taskId, assignmentId: run.assignment.id };
-    if (e.type === "message_update" && e.assistantMessageEvent?.type === "thinking_delta") this.o.bus.emit("worker_thinking", { ...base, delta: e.assistantMessageEvent.delta });
+    if (e.type === "message_start" && e.message?.role === "assistant") this.o.bus.emit("worker_step", { ...base, phase: "start" });
+    else if (e.type === "message_update" && e.assistantMessageEvent?.type === "thinking_delta") this.o.bus.emit("worker_thinking", { ...base, delta: e.assistantMessageEvent.delta });
     else if (e.type === "message_update" && e.assistantMessageEvent?.type === "text_delta") this.o.bus.emit("worker_delta", { ...base, delta: e.assistantMessageEvent.delta });
-    else if (e.type === "tool_execution_start") this.o.bus.emit("worker_tool", { ...base, name: e.toolName, args: e.args });
-    else if (e.type === "tool_execution_end") this.o.bus.emit("worker_tool", { ...base, name: e.toolName, end: true, isError: e.isError === true });
+    else if (e.type === "tool_execution_start") this.o.bus.emit("worker_tool", { ...base, id: e.toolCallId, name: e.toolName, args: e.args });
+    else if (e.type === "tool_execution_end") this.o.bus.emit("worker_tool", { ...base, id: e.toolCallId, name: e.toolName, end: true, isError: e.isError === true, ...toolEndExtra });
   }
 
   private watchVault(): void {

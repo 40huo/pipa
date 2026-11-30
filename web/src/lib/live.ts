@@ -3,6 +3,7 @@ import type { QueryClient } from "@tanstack/react-query"
 import { connect } from "./api.ts"
 import { qk } from "./queries.ts"
 import { createStreamText } from "./stream.ts"
+import { createLiveTurnStore, flattenLiveText, flattenLiveThinking, flattenLiveTools, type LiveStep, type LiveTurnStore } from "./live-turn.ts"
 import { createEventBridge, type LiveToolCall, type NotifItem, type SetStore, type WorkerLiveSink, type WorkerLiveStream } from "./events.ts"
 import { toast } from "@/lib/toast.ts"
 import type { Notification as NotifData } from "@server/web/contract.ts"
@@ -24,15 +25,13 @@ function createStore<T>(initial: T): SetStore<T> & { subscribe(l: () => void): (
   }
 }
 
-/** 按 taskId 管理的 Worker 实时流缓冲（文本按 100ms 合并刷出，工具调用立即通知）。 */
+/** 按 taskId 管理的 Worker 结构化实时流缓冲：与 Router 共用同一套分步状态机。 */
 function createWorkerLiveManager(): WorkerLiveSink & {
   get(taskId: string): WorkerLiveStream | undefined
   subscribe(taskId: string, listener: () => void): () => void
 } {
-  const streams = new Map<string, WorkerLiveStream>()
+  const entries = new Map<string, { assignmentId?: string; store: LiveTurnStore; snapshot: WorkerLiveStream; unsubscribe: () => void }>()
   const listeners = new Map<string, Set<() => void>>()
-  const timers = new Map<string, ReturnType<typeof setTimeout>>()
-  let toolSeq = 0
 
   const emit = (taskId: string) => {
     const subs = listeners.get(taskId)
@@ -40,69 +39,78 @@ function createWorkerLiveManager(): WorkerLiveSink & {
     for (const fn of subs) fn()
   }
 
-  const scheduleEmit = (taskId: string) => {
-    if (!listeners.get(taskId)?.size) return
-    if (timers.has(taskId)) return
-    emit(taskId)
-    timers.set(taskId, setTimeout(() => {
-      timers.delete(taskId)
-      emit(taskId)
-    }, 100))
-  }
+  const project = (assignmentId: string | undefined, steps: LiveStep[]): WorkerLiveStream => ({
+    assignmentId,
+    steps,
+    text: flattenLiveText(steps),
+    thinking: flattenLiveThinking(steps),
+    tools: flattenLiveTools(steps),
+    updatedAt: Date.now(),
+  })
 
-  const ensure = (taskId: string, assignmentId?: string): WorkerLiveStream => {
-    const existing = streams.get(taskId)
+  const ensure = (taskId: string, assignmentId?: string) => {
+    const existing = entries.get(taskId)
     if (existing && (!assignmentId || !existing.assignmentId || existing.assignmentId === assignmentId)) {
-      if (assignmentId && !existing.assignmentId) existing.assignmentId = assignmentId
+      if (assignmentId && !existing.assignmentId) {
+        existing.assignmentId = assignmentId
+        existing.snapshot = { ...existing.snapshot, assignmentId }
+      }
       return existing
     }
-    const fresh: WorkerLiveStream = { assignmentId, text: "", thinking: "", tools: [], updatedAt: Date.now() }
-    streams.set(taskId, fresh)
-    return fresh
+    if (existing) {
+      existing.unsubscribe()
+      existing.store.reset()
+    }
+    const store = createLiveTurnStore(60)
+    const entry = {
+      assignmentId,
+      store,
+      snapshot: project(assignmentId, []),
+      unsubscribe: () => {},
+    }
+    entry.unsubscribe = store.subscribe(() => {
+      entry.snapshot = project(entry.assignmentId, store.get())
+      emit(taskId)
+    })
+    entries.set(taskId, entry)
+    return entry
   }
 
   return {
+    startStep(taskId, assignmentId) {
+      ensure(taskId, assignmentId).store.startStep()
+    },
+    endStep(taskId, assignmentId, durationMs) {
+      ensure(taskId, assignmentId).store.endStep(durationMs)
+    },
     pushText(taskId, assignmentId, delta) {
-      const cur = ensure(taskId, assignmentId)
-      streams.set(taskId, { ...cur, text: cur.text + delta, updatedAt: Date.now() })
-      scheduleEmit(taskId)
+      ensure(taskId, assignmentId).store.pushText(delta)
     },
     pushThinking(taskId, assignmentId, delta) {
-      const cur = ensure(taskId, assignmentId)
-      streams.set(taskId, { ...cur, thinking: cur.thinking + delta, updatedAt: Date.now() })
-      scheduleEmit(taskId)
+      ensure(taskId, assignmentId).store.pushThinking(delta)
     },
     upsertTool(taskId, assignmentId, call) {
-      const cur = ensure(taskId, assignmentId)
-      let nextTools: LiveToolCall[]
-      if (call.end) {
-        let target = -1
-        for (let i = cur.tools.length - 1; i >= 0; i--) {
-          if (cur.tools[i].name === call.name && !cur.tools[i].end) { target = i; break }
-        }
-        nextTools = target >= 0
-          ? cur.tools.map((entry, idx) => idx === target ? { ...entry, end: true, isError: call.isError } : entry)
-          : [...cur.tools, { id: `wt-${++toolSeq}`, name: call.name, args: call.args, end: true, isError: call.isError }]
-      } else {
-        nextTools = [...cur.tools, { id: `wt-${++toolSeq}`, name: call.name, args: call.args, end: false }]
-      }
-      streams.set(taskId, { ...cur, tools: nextTools, updatedAt: Date.now() })
-      emit(taskId)
+      ensure(taskId, assignmentId).store.upsertTool(call)
     },
     clear(taskId) {
-      const timer = timers.get(taskId)
-      if (timer) { clearTimeout(timer); timers.delete(taskId) }
-      if (streams.delete(taskId)) emit(taskId)
+      const existing = entries.get(taskId)
+      if (!existing) return
+      existing.unsubscribe()
+      existing.store.reset()
+      entries.delete(taskId)
+      emit(taskId)
     },
     clearAll() {
-      for (const timer of timers.values()) clearTimeout(timer)
-      timers.clear()
-      const ids = [...streams.keys()]
-      streams.clear()
+      const ids = [...entries.keys()]
+      for (const existing of entries.values()) {
+        existing.unsubscribe()
+        existing.store.reset()
+      }
+      entries.clear()
       for (const id of ids) emit(id)
     },
     get(taskId) {
-      return streams.get(taskId)
+      return entries.get(taskId)?.snapshot
     },
     subscribe(taskId, listener) {
       let subs = listeners.get(taskId)
@@ -123,6 +131,8 @@ function createWorkerLiveManager(): WorkerLiveSink & {
 const liveText = createStreamText()
 /** Router 这轮的思考文本；与正文分开成行展示。 */
 const liveThinking = createStreamText()
+/** Router 这轮的结构化步骤流，直接对齐正式转录的 AssistantStep[]。 */
+const liveSteps = createLiveTurnStore(60)
 const notifs = createStore<{ list: (NotifData & { id: string; at: string })[]; unread: number }>({ list: [], unread: 0 })
 const inboxRead = createStore<ReadonlySet<string>>(new Set())
 /** 最近一次模型调用失败的错误；新的一轮开始时清空。 */
@@ -160,6 +170,9 @@ export function useRouterError() {
 export function useLiveTools() {
   return useSyncExternalStore(liveTools.subscribe, liveTools.get)
 }
+export function useLiveSteps() {
+  return useSyncExternalStore(liveSteps.subscribe, liveSteps.get)
+}
 export function useRouterStream() {
   return useSyncExternalStore(routerStream.subscribe, routerStream.get)
 }
@@ -190,6 +203,7 @@ export function startEvents(queryClient: QueryClient, navigate: (to: string) => 
     liveText,
     liveThinking,
     liveTools,
+    liveSteps,
     routerStream,
     routerError,
     disconnected,
@@ -215,6 +229,9 @@ export function startEvents(queryClient: QueryClient, navigate: (to: string) => 
     invalidateTask(id: string) {
       void queryClient.invalidateQueries({ queryKey: qk.task(id) })
       void queryClient.invalidateQueries({ queryKey: qk.transcript(id) })
+    },
+    invalidateRoles() {
+      void queryClient.invalidateQueries({ queryKey: qk.roles })
     },
     later: (fn, ms) => setTimeout(fn, ms),
     cancel: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),

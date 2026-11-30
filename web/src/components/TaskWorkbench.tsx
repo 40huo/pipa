@@ -3,7 +3,6 @@ import { useNavigate } from "@tanstack/react-router"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import * as Menu from "@radix-ui/react-dropdown-menu"
 import {
-  ArrowDown,
   ArrowUpRight,
   Bot,
   Check,
@@ -16,6 +15,8 @@ import {
   SendHorizontal,
 } from "lucide-react"
 import { STATUSES, STATUS_LABEL, type Assignment, type TaskView } from "@server/web/contract.ts"
+import { AiSpark } from "@/components/arc/ai-spark/ai-spark"
+import { Drawer, DrawerContent } from "@/components/arc/drawer/drawer"
 import { KanbanStatusPicker, type KanbanColumn, type KanbanStatusKind } from "@/components/arc/blocks/kanban-board/kanban-board"
 import { Markdown, plainText } from "@/components/arc/blocks/ai-chat/chat-markdown"
 import { ScreenShellButton, type ScreenShellHeader } from "@/components/arc/screen-shell/screen-shell"
@@ -24,7 +25,7 @@ import { Badge } from "@/components/arc/badge/badge"
 import { Button } from "@/components/arc/button/button"
 import { Checkbox } from "@/components/arc/checkbox/checkbox"
 import { ConfirmPopover } from "@/components/arc/confirm-popover/confirm-popover"
-import { DayDivider, LiveAssistantRow, PromptBubble, StreamTurnRow, TaskRefChip } from "@/components/AgentStream.tsx"
+import { DayDivider, JumpToLatestButton, LiveAssistantRow, PromptBubble, StreamTurnRow, TaskRefChip, useAutoFollowScroll } from "@/components/AgentStream.tsx"
 import { useSetShellHeader } from "@/components/AppShell.tsx"
 import { DecisionCard } from "@/components/DecisionCard.tsx"
 import { PageSkeleton } from "@/components/Page.tsx"
@@ -36,8 +37,6 @@ import { formatDurationMs, formatTokens, groupTurns, sumTurnsUsage } from "@/lib
 import streamStyles from "./AgentStream.module.css"
 import chatStyles from "./RouterChat.module.css"
 import styles from "./TaskWorkbench.module.css"
-
-const INSPECTOR_KEY = "pipa-task-inspector"
 
 const STATUS_KIND: Record<(typeof STATUSES)[number], KanbanStatusKind> = {
   candidate: "backlog",
@@ -73,14 +72,6 @@ const RUN_STATUS_LABEL: Record<string, string> = {
   aborted: "已中止",
 }
 
-function readInspectorPref() {
-  if (typeof window === "undefined") return true
-  const saved = localStorage.getItem(INSPECTOR_KEY)
-  if (saved === "0") return false
-  if (saved === "1") return true
-  return window.innerWidth >= 1120
-}
-
 function formatClockElapsed(ms: number) {
   if (!Number.isFinite(ms) || ms < 0) return ""
   const sec = Math.floor(ms / 1000)
@@ -109,7 +100,7 @@ export function TaskWorkbench({ id }: { id: string }) {
   const { data: transcript, isError: transcriptError, refetch: retryTranscript } = useTranscript(id, detail?.running ?? false)
   const workerLive = useWorkerLive(id)
 
-  const [inspectorOpen, setInspectorOpen] = useState(readInspectorPref)
+  const [inspectorOpen, setInspectorOpen] = useState(false)
   const [briefManual, setBriefManual] = useState<boolean | null>(null)
   const [message, setMessage] = useState("")
   const [instructions, setInstructions] = useState("")
@@ -117,14 +108,16 @@ export function TaskWorkbench({ id }: { id: string }) {
   const [fresh, setFresh] = useState(false)
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null)
   const [optimisticSteer, setOptimisticSteer] = useState<{ text: string; baseCount: number } | null>(null)
-  const [showJump, setShowJump] = useState(false)
   const [tickNow, setTickNow] = useState(Date.now)
 
   const scrollerRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
-  const stuckRef = useRef(true)
   const anchoredIdRef = useRef<string | null>(null)
+  const { stuckRef, showJump, setShowJump, stick, snapToBottom, scrollToLatest } = useAutoFollowScroll({
+    scrollerRef,
+    contentRef,
+  })
 
   const endpoint = "/api/tasks/" + encodeURIComponent(id)
   const taskMap = useMemo(() => new Map<string, TaskView>((snap?.tasks ?? []).map((t) => [t.id, t])), [snap?.tasks])
@@ -159,24 +152,22 @@ export function TaskWorkbench({ id }: { id: string }) {
     if (turns.length > optimisticSteer.baseCount) setOptimisticSteer(null)
   }, [optimisticSteer, turns.length])
 
-  // 仅当 SSE 实时增量尚未落入正式转录末条时显示流式尾块，避免与 2.5s 轮询重叠。
+  // 仅当 SSE 实时步骤尚未落入正式转录末条时显示流式尾块，避免与 2.5s 轮询重叠。
+  const liveTailSteps = useMemo(() => {
+    const rawSteps = workerLive?.steps ?? []
+    if (!rawSteps.length) return rawSteps
+    const lastStepText = turns.at(-1)?.steps.at(-1)?.item.text?.trim()
+    const tail = rawSteps.at(-1)
+    if (lastStepText && tail?.text.trim() && lastStepText.endsWith(tail.text.trim())) {
+      return rawSteps.slice(0, -1)
+    }
+    return rawSteps
+  }, [workerLive?.steps, turns])
+
   const showLiveTail = useMemo(() => {
     if (!detail?.running) return false
-    const liveText = workerLive?.text.trim() ?? ""
-    const liveThinking = workerLive?.thinking.trim() ?? ""
-    const liveTools = workerLive?.tools ?? []
-    const lastStep = turns.at(-1)?.steps.at(-1)?.item
-    const textAlreadySynced = Boolean(liveText && lastStep?.text && lastStep.text.trim().endsWith(liveText))
-    const hasFreshDelta = Boolean((liveText && !textAlreadySynced) || liveThinking || liveTools.some((t) => !t.end))
-    return hasFreshDelta || turns.length === 0
-  }, [detail?.running, workerLive, turns])
-
-  const liveTailText = useMemo(() => {
-    const raw = workerLive?.text ?? ""
-    const lastStepText = turns.at(-1)?.steps.at(-1)?.item.text?.trim()
-    if (raw.trim() && lastStepText && lastStepText.endsWith(raw.trim())) return ""
-    return raw
-  }, [workerLive?.text, turns])
+    return liveTailSteps.length > 0 || turns.length === 0
+  }, [detail?.running, liveTailSteps.length, turns.length])
 
   // 等详情与转录都到位后再做首次锚定：有会话则滚到最新末尾，无会话则停在顶部先看任务说明。
   useLayoutEffect(() => {
@@ -185,31 +176,14 @@ export function TaskWorkbench({ id }: { id: string }) {
     if (anchoredIdRef.current !== id && detail && transcript !== undefined) {
       anchoredIdRef.current = id
       if (turns.length > 0 || detail.running) {
-        scroller.scrollTop = scroller.scrollHeight
-        stuckRef.current = true
+        snapToBottom()
       } else {
         scroller.scrollTop = 0
         stuckRef.current = false
+        setShowJump(false)
       }
-      setShowJump(false)
-      return
     }
-    if (stuckRef.current && (detail?.running || optimisticSteer)) {
-      scroller.scrollTop = scroller.scrollHeight
-    }
-  }, [id, detail, transcript, turns.length, workerLive?.text, workerLive?.thinking, workerLive?.tools.length, optimisticSteer])
-
-  // 粘底期间内容高度变化（字体加载、实时输出）自动维持在底部。
-  useEffect(() => {
-    const scroller = scrollerRef.current
-    const content = contentRef.current
-    if (!scroller || !content || typeof ResizeObserver === "undefined") return
-    const observer = new ResizeObserver(() => {
-      if (stuckRef.current) scroller.scrollTop = scroller.scrollHeight
-    })
-    observer.observe(content)
-    return () => observer.disconnect()
-  }, [detail])
+  }, [id, detail, transcript, turns.length, snapToBottom, stuckRef, setShowJump])
 
   const act = useMutation({
     mutationFn: (fn: () => Promise<unknown>) => fn(),
@@ -226,13 +200,7 @@ export function TaskWorkbench({ id }: { id: string }) {
     onError: (err: Error) => toast.add({ type: "error", title: "下载失败", description: err.message }),
   })
 
-  const toggleInspector = () => {
-    setInspectorOpen((prev) => {
-      const next = !prev
-      if (typeof window !== "undefined") localStorage.setItem(INSPECTOR_KEY, next ? "1" : "0")
-      return next
-    })
-  }
+  const toggleInspector = () => setInspectorOpen((prev) => !prev)
 
   const status = String(detail?.meta.status ?? taskMap.get(id)?.status ?? "")
   const titleText = String(detail?.meta.title ?? taskMap.get(id)?.title ?? id)
@@ -348,7 +316,7 @@ export function TaskWorkbench({ id }: { id: string }) {
       await post(endpoint + "/message", { text })
       setMessage("")
       setOptimisticSteer({ text, baseCount: turns.length })
-      stuckRef.current = true
+      stick()
     })
   }
 
@@ -361,24 +329,8 @@ export function TaskWorkbench({ id }: { id: string }) {
         fresh,
       })
       setInstructions("")
-      stuckRef.current = true
+      stick()
     })
-  }
-
-  function handleScroll() {
-    const scroller = scrollerRef.current
-    if (!scroller) return
-    const atBottom = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 24
-    stuckRef.current = atBottom
-    setShowJump(!atBottom && hasConversation)
-  }
-
-  function scrollToLatest() {
-    const scroller = scrollerRef.current
-    if (!scroller) return
-    stuckRef.current = true
-    setShowJump(false)
-    scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" })
   }
 
   const runBannerLabel = activeRun
@@ -392,7 +344,7 @@ export function TaskWorkbench({ id }: { id: string }) {
       {/* 左栏：任务说明 + Worker 执行对话流 + 智能底栏 */}
       <div className={streamStyles.mainCol}>
         <div className={streamStyles.streamBody}>
-          <div ref={scrollerRef} className={streamStyles.scroller} onScroll={handleScroll}>
+          <div ref={scrollerRef} className={streamStyles.scroller}>
             <div ref={contentRef} className={streamStyles.streamInner}>
               {/* 顶部任务标题与核心徽标 */}
               <header className={styles.hero}>
@@ -480,9 +432,7 @@ export function TaskWorkbench({ id }: { id: string }) {
 
                   {showLiveTail && (
                     <LiveAssistantRow
-                      thinking={workerLive?.thinking ?? ""}
-                      text={liveTailText}
-                      tools={workerLive?.tools ?? []}
+                      steps={liveTailSteps}
                       busy={detail.running}
                       waitingLabel={`${activeRun?.role ?? "Worker"} 正在执行任务…`}
                       taskMap={taskMap}
@@ -507,12 +457,7 @@ export function TaskWorkbench({ id }: { id: string }) {
             </div>
           </div>
 
-          {showJump && (
-            <button type="button" className={streamStyles.jumpBtn} onClick={scrollToLatest}>
-              <ArrowDown size={13} strokeWidth={1.75} aria-hidden="true" />
-              最新日志
-            </button>
-          )}
+          <JumpToLatestButton visible={showJump && hasConversation} label="最新日志" onClick={scrollToLatest} />
         </div>
 
         {/* 底部状态感知 Dock */}
@@ -527,7 +472,7 @@ export function TaskWorkbench({ id }: { id: string }) {
             >
               <div className={streamStyles.dockTop}>
                 <span className={streamStyles.liveHint}>
-                  <span className={streamStyles.livePulse} aria-hidden="true" />
+                  <AiSpark size={14} status="thinking" tone="foreground" announce={false} />
                   <strong>{activeRun?.role ?? "Worker"} 运行中</strong>
                   {Number.isFinite(activeElapsed) && (
                     <span className={styles.monoValue}>{formatClockElapsed(activeElapsed)}</span>
@@ -681,16 +626,15 @@ export function TaskWorkbench({ id }: { id: string }) {
         </div>
       </div>
 
-      {/* 右栏：任务上下文栏（待决 / 属性 / 产物 / 历次派工 / 用量） */}
-      {inspectorOpen && (
-        <>
-          <button
-            type="button"
-            className={streamStyles.inspectorScrim}
-            aria-label="收起任务详情栏"
-            onClick={toggleInspector}
-          />
-          <aside className={streamStyles.inspector} aria-label="任务详情栏">
+      {/* 右侧抽屉：任务上下文（待决 / 属性 / 产物 / 历次派工 / 用量） */}
+      <Drawer open={inspectorOpen} onOpenChange={setInspectorOpen}>
+        <DrawerContent
+          side="right"
+          title="任务详情"
+          description={`${id} · ${titleText}`}
+          className={streamStyles.drawer}
+        >
+          <div className={streamStyles.drawerBody}>
             {taskAsks.length > 0 && snap && (
               <section className={streamStyles.inspectorSection}>
                 <div className={streamStyles.inspectorHead}>
@@ -883,9 +827,9 @@ export function TaskWorkbench({ id }: { id: string }) {
               <span>派工次数</span>
               <span className={streamStyles.telemetryVal}>{detail.assignments.length}</span>
             </div>
-          </aside>
-        </>
-      )}
+          </div>
+        </DrawerContent>
+      </Drawer>
     </div>
   )
 }

@@ -40,9 +40,9 @@ interface KanbanBoardProps {
 
 interface DragState { id: string; cell: string; index: number; width: number; height: number; origin: { cell: string; index: number }; dropping: boolean }
 interface Pending { id: string; x: number; y: number; pointerId: number; touch: boolean; element: HTMLElement; armed: boolean; timer?: number }
-interface Filters { query: string; priorities: string[]; labels: string[]; assignees: string[] }
+interface Filters { query: string; statuses: string[]; priorities: string[]; assignees: string[] }
 
-const EMPTY_FILTERS: Filters = { query: "", priorities: [], labels: [], assignees: [] };
+const EMPTY_FILTERS: Filters = { query: "", statuses: [], priorities: [], assignees: [] };
 const SEP = "|";
 const PRIORITIES: { id: KanbanPriority; label: string }[] = [
   { id: "urgent", label: "紧急" }, { id: "high", label: "高" }, { id: "medium", label: "中" }, { id: "low", label: "低" }, { id: "none", label: "未设优先级" },
@@ -277,19 +277,27 @@ export function KanbanBoard({ columns, people, cards, labels: labelList, selecte
   const personById = useMemo(() => new Map(people.map(person => [person.id, person])), [people]);
   const labelByKey = useMemo(() => { const map = new Map<string, KanbanLabel>(); labelList.forEach(label => { map.set(label.id, label); map.set(label.name.toLowerCase(), label); }); return map; }, [labelList]);
   const labelsOf = useCallback((card: KanbanCard) => card.labels.map(key => labelByKey.get(key) ?? labelByKey.get(key.toLowerCase()) ?? { id: key, name: key, tone: "sky" as const }), [labelByKey]);
-  const matches = useCallback((card: KanbanCard) => {
+  const matchesBase = useCallback((card: KanbanCard) => {
     const query = filters.query.trim().toLowerCase();
     if (query && !card.title.toLowerCase().includes(query) && !card.id.toLowerCase().includes(query)) return false;
     if (filters.priorities.length && !filters.priorities.includes(card.priority ?? "none")) return false;
-    if (filters.labels.length && !labelsOf(card).some(label => filters.labels.includes(label.id))) return false;
     if (filters.assignees.length && !filters.assignees.includes(card.assignee)) return false;
     return true;
-  }, [filters, labelsOf]);
+  }, [filters.query, filters.priorities, filters.assignees]);
+  const matches = useCallback((card: KanbanCard) => {
+    if (!matchesBase(card)) return false;
+    if (filters.statuses.length && !filters.statuses.includes(card.column)) return false;
+    return true;
+  }, [matchesBase, filters.statuses]);
   const isVisible = useCallback((card: KanbanCard) => matches(card), [matches]);
   const visibleRef = useRef(isVisible);
   useLayoutEffect(() => { visibleRef.current = isVisible; });
 
-  const filtersActive = filters.query.trim() !== "" || filters.priorities.length > 0 || filters.labels.length > 0 || filters.assignees.length > 0;
+  const filtersActive = filters.query.trim() !== "" || filters.statuses.length > 0 || filters.priorities.length > 0 || filters.assignees.length > 0;
+  const shownColumns = useMemo(
+    () => filters.statuses.length ? columns.filter(column => filters.statuses.includes(column.id)) : columns,
+    [columns, filters.statuses],
+  );
   const cellOf = useCallback((id: string, list = cardsRef.current) => {
     const card = list.find(item => item.id === id);
     if (!card) return null;
@@ -514,7 +522,8 @@ export function KanbanBoard({ columns, people, cards, labels: labelList, selecte
     });
   }, []);
 
-  const visibleCards = cards.filter(isVisible);
+  const baseCards = cards.filter(matchesBase);
+  const visibleCards = filters.statuses.length ? baseCards.filter(card => filters.statuses.includes(card.column)) : baseCards;
   const peopleWithCards = new Set(visibleCards.map(card => card.assignee));
   const lanes: (string | undefined)[] = groupBy === "assignee" ? people.filter(person => peopleWithCards.has(person.id) || (drag && parseCell(drag.cell).lane === person.id)).map(person => person.id) : [undefined];
   const cellCards = (key: string) => visibleCards.filter(card => inCell(card, key));
@@ -523,7 +532,7 @@ export function KanbanBoard({ columns, people, cards, labels: labelList, selecte
     const spot = cellOf(card.id);
     if (!spot) return;
     const { column, lane } = parseCell(spot.key);
-    const columnIndex = columns.findIndex(item => item.id === column);
+    const columnIndex = shownColumns.findIndex(item => item.id === column);
     const laneIndex = lanes.indexOf(lane);
     const list = cellCards(spot.key);
     let target: KanbanCard | undefined;
@@ -531,8 +540,8 @@ export function KanbanBoard({ columns, people, cards, labels: labelList, selecte
     else if (key === "ArrowDown") target = list[spot.index + 1] ?? (laneIndex >= 0 && laneIndex < lanes.length - 1 ? cellCards(cellKey(column, lanes[laneIndex + 1]))[0] : undefined);
     else {
       const direction = key === "ArrowLeft" ? -1 : 1;
-      for (let index = columnIndex + direction; index >= 0 && index < columns.length; index += direction) {
-        const next = cellCards(cellKey(columns[index].id, lane));
+      for (let index = columnIndex + direction; index >= 0 && index < shownColumns.length; index += direction) {
+        const next = cellCards(cellKey(shownColumns[index].id, lane));
         if (next.length) { target = next[Math.min(spot.index, next.length - 1)]; break; }
       }
     }
@@ -644,15 +653,15 @@ export function KanbanBoard({ columns, people, cards, labels: labelList, selecte
       <Kbd size="sm" className={styles.searchKey} aria-hidden="true">/</Kbd>
     </div>
     <div className={styles.filterRow} data-fade="x">
+      <Picker label="状态" multiple className={styles.filterButton} active={filters.statuses.length > 0}
+        options={columns.map((column, index) => ({ id: column.id, label: column.name, icon: <StatusIcon kind={kindOf(column, index, columns.length)} />, hint: String(baseCards.filter(card => card.column === column.id).length) }))}
+        value={filters.statuses} onChange={statuses => setFilters(current => ({ ...current, statuses }))}>
+        <FilterLead icon={<StatusIcon kind="started" />} count={filters.statuses.length} />状态
+      </Picker>
       <Picker label="优先级" multiple className={styles.filterButton} active={filters.priorities.length > 0}
         options={PRIORITIES.map(item => ({ id: item.id, label: item.label, icon: <PriorityIcon value={item.id} />, hint: String(visibleCards.filter(card => (card.priority ?? "none") === item.id).length) }))}
         value={filters.priorities} onChange={priorities => setFilters(current => ({ ...current, priorities }))}>
         <FilterLead icon={<PriorityIcon value="high" />} count={filters.priorities.length} />优先级
-      </Picker>
-      <Picker label="来源" multiple className={styles.filterButton} active={filters.labels.length > 0}
-        options={labelList.map(label => ({ id: label.id, label: label.name, icon: <LabelIcon label={label} size={16} /> }))}
-        value={filters.labels} onChange={labels => setFilters(current => ({ ...current, labels }))}>
-        <FilterLead icon={<Tag size={16} strokeWidth={1.75} aria-hidden="true" />} count={filters.labels.length} />来源
       </Picker>
       <Picker label="角色" multiple className={styles.filterButton} active={filters.assignees.length > 0}
         options={people.map(person => ({ id: person.id, label: person.name, icon: <Face person={person} size={20} />, hint: String(visibleCards.filter(card => card.assignee === person.id).length) }))}
@@ -677,12 +686,12 @@ export function KanbanBoard({ columns, people, cards, labels: labelList, selecte
         <LayoutGroup id={uid}>
           <motion.div ref={scrollerRef} layoutScroll className={styles.scroller} role="region" aria-label="任务状态列" tabIndex={0}
             data-fade={groupBy === "assignee" ? "xy" : "x"} data-mode={groupBy}>
-            <div className={styles.board} style={{ ["--cols" as string]: columns.length }} data-mode={groupBy}>
+            <div className={styles.board} style={{ ["--cols" as string]: shownColumns.length }} data-mode={groupBy}>
               <div className={styles.headRow}>
-                {columns.map((column, index) => {
+                {shownColumns.map((column, index) => {
                   const count = counts.get(column.id) ?? 0;
                   const isOver = over(column);
-                  const kind = kindOf(column, index, columns.length);
+                  const kind = kindOf(column, index, shownColumns.length);
                   return <div key={column.id} className={styles.columnHead} data-over={isOver || undefined}>
                     <StatusIcon kind={kind} />
                     <span className={styles.columnName}>{column.name}</span>
@@ -695,7 +704,7 @@ export function KanbanBoard({ columns, people, cards, labels: labelList, selecte
                 const person = lane ? personById.get(lane) : undefined;
                 return <section key={lane ?? "all"} className={styles.lane} aria-label={person ? `${person.name}` : undefined}>
                   {person ? <div className={styles.laneHead}><Face person={person} size={20} /><span>{person.name}</span><span className={styles.laneCount}><Count value={visibleCards.filter(card => card.assignee === lane && card.id !== drag?.id).length + (drag && parseCell(drag.cell).lane === lane ? 1 : 0)} /></span></div> : null}
-                  <div className={styles.row}>{columns.map(column => renderCell(column, lane))}</div>
+                  <div className={styles.row}>{shownColumns.map(column => renderCell(column, lane))}</div>
                 </section>;
               })}
             </div>

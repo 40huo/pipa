@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { describeEvent } from "../web/src/lib/audit-text.ts";
 import { createStreamText, nextCut, splitMarkdownBlocks, type Scheduler } from "../web/src/lib/stream.ts";
 import { createEventBridge, type BridgeDeps, type LiveToolCall, type NotifItem, type WorkerLiveSink } from "../web/src/lib/events.ts";
-import { argsSummary, classifyTurn, coalesceTurns, extractTurnReceipts, formatToolCallData, groupTurns, isCluster, parseWakeup, sliceTurnsWindow, splitTurnPhases, sumTurnsUsage, type AssistantStep, type MergedCall } from "../web/src/lib/transcript.ts";
+import { createLiveTurnStore } from "../web/src/lib/live-turn.ts";
+import { argsSummary, classifyTurn, coalesceTurns, extractTurnReceipts, formatToolCallData, groupTurns, isCluster, liveStepsToAssistantSteps, parseWakeup, sliceTurnsWindow, splitTurnPhases, sumTurnsUsage, type AssistantStep, type MergedCall } from "../web/src/lib/transcript.ts";
 import type { ScheduleInfo } from "../src/web/contract.ts";
 import { threadFrom, walk } from "../web/src/components/arc/blocks/ai-chat/chat-state.ts";
 
@@ -784,5 +785,121 @@ describe("工具结构化适配与轮次分层", () => {
       quiet: true,
     })
     expect(quiet).toEqual([{ kind: "none", label: "无写入", count: 1 }])
+  })
+})
+
+describe("结构化分步实时流（与正式转录 1:1 同构）", () => {
+  test("按 message_start / message_end 拆出多步思考、中间文字与工具，工具仍挂在对应步骤下", () => {
+    const s = manualScheduler()
+    let clock = 1000
+    const store = createLiveTurnStore(60, s, () => clock)
+    const unsub = store.subscribe(() => {})
+
+    // 第 1 步：思考 -> 中间说明 -> message_end -> 工具执行
+    store.startStep()
+    store.pushThinking("先读一下任务目录")
+    clock = 3200
+    store.pushText("我先查一下 50-Tasks")
+    clock = 3500
+    store.endStep(2500)
+    // pi-agent-core 在 message_end 之后才发 tool_execution_start
+    store.upsertTool({ id: "t1", name: "ls", args: { path: "50-Tasks" } })
+    clock = 3700
+    store.upsertTool({ id: "t1", name: "ls", end: true, isError: false, durationMs: 180, output: "T-01.md\nT-02.md" })
+
+    // 第 1 步进行中已有工具调用，其中间说明留在工作日志轨内，不抢占结论区。
+    const midAssistant = liveStepsToAssistantSteps(store.get(), true)
+    const midPhases = splitTurnPhases(midAssistant, { live: true })
+    expect(midPhases.finalText).toBe("")
+    expect(midPhases.work).toHaveLength(1)
+    expect(midPhases.work[0]?.thinkingLive).toBeUndefined()
+    expect(midPhases.work[0]?.thinkingSeconds).toBe(2)
+    expect(midPhases.work[0]?.calls[0]?.result?.durationMs).toBe(180)
+    expect(midPhases.work[0]?.calls[0]?.result?.text).toBe("T-01.md\nT-02.md")
+
+    // 第 2 步：独立思考 -> 最终结论
+    clock = 4000
+    store.startStep()
+    store.pushThinking("整理成清单")
+    s.advance(60)
+    const thinkingSecond = liveStepsToAssistantSteps(store.get(), true)
+    expect(thinkingSecond).toHaveLength(2)
+    expect(thinkingSecond[0]?.item.thinking).toBe("先读一下任务目录")
+    expect(thinkingSecond[0]?.thinkingLive).toBeUndefined()
+    expect(thinkingSecond[1]?.item.thinking).toBe("整理成清单")
+    expect(thinkingSecond[1]?.thinkingLive).toBe(true)
+
+    clock = 6100
+    store.pushText("以下是 5 个 dropped 任务：")
+    s.advance(60)
+    const liveFinal = splitTurnPhases(liveStepsToAssistantSteps(store.get(), true), { live: true })
+    const settledFinal = splitTurnPhases(liveStepsToAssistantSteps(store.get(), false))
+    expect(liveFinal.finalText).toBe("以下是 5 个 dropped 任务：")
+    expect(liveFinal.work.map((step) => step.item.thinking)).toEqual(["先读一下任务目录", "整理成清单"])
+    expect(liveFinal.work[0]?.item.text).toBe("我先查一下 50-Tasks")
+    expect(liveFinal.work[1]?.thinkingLive).toBeUndefined()
+    expect(liveFinal.work[1]?.thinkingSeconds).toBe(2)
+    // 进行中与结束后分层结构完全一致，切换正式转录不重排。
+    expect(settledFinal.finalText).toBe(liveFinal.finalText)
+    expect(settledFinal.work.length).toBe(liveFinal.work.length)
+
+    unsub()
+  })
+
+  test("事件桥把 router_step / worker_step 与工具耗时结果透传进 liveSteps 和 workerLive", () => {
+    const s = manualScheduler()
+    const liveSteps = createLiveTurnStore(60, s, () => 1000)
+    const workerLog: string[] = []
+    const mkStore = <T,>(initial: T) => {
+      let value = initial
+      return { get: () => value, set(next: T) { value = next } }
+    }
+    const bridge = createEventBridge({
+      liveText: createStreamText(100, s),
+      liveThinking: createStreamText(100, s),
+      liveTools: mkStore<LiveToolCall[]>([]),
+      liveSteps,
+      routerStream: mkStore({ round: 0, busy: false }),
+      routerError: mkStore<string | null>(null),
+      disconnected: mkStore(false),
+      notifs: mkStore<{ list: (NotifItem & { id: string; at: string })[]; unread: number }>({ list: [], unread: 0 }),
+      workerLive: {
+        startStep: (tid) => workerLog.push(`start:${tid}`),
+        endStep: (tid, _aid, dur) => workerLog.push(`end:${tid}:${dur ?? 0}`),
+        pushText: (tid, _aid, delta) => workerLog.push(`text:${tid}:${delta}`),
+        pushThinking: (tid, _aid, delta) => workerLog.push(`think:${tid}:${delta}`),
+        upsertTool: (tid, _aid, call) => workerLog.push(`tool:${tid}:${call.id ?? ""}:${call.name}:${call.durationMs ?? ""}`),
+        clear: () => {},
+        clearAll: () => {},
+      },
+      browserNotify: () => {},
+      toastError: () => {},
+      invalidate: () => {},
+      invalidateTask: () => {},
+      later: (fn, ms) => s.set(fn, ms),
+      cancel: (h) => s.clear(h),
+    })
+
+    bridge.onEvent({ type: "router", data: { busy: true } })
+    bridge.onEvent({ type: "router_step", data: { phase: "start" } })
+    bridge.onEvent({ type: "router_thinking", data: { delta: "第一步思考" } })
+    bridge.onEvent({ type: "router_step", data: { phase: "end", durationMs: 1200 } })
+    bridge.onEvent({ type: "router_tool", data: { id: "c1", name: "status", args: {} } })
+    bridge.onEvent({ type: "router_tool", data: { id: "c1", name: "status", end: true, durationMs: 42, output: '{"ok":true}' } })
+    bridge.onEvent({ type: "router_step", data: { phase: "start" } })
+    bridge.onEvent({ type: "router_thinking", data: { delta: "第二步思考" } })
+    bridge.onEvent({ type: "router_delta", data: { delta: "完成回复" } })
+
+    const steps = liveSteps.get()
+    expect(steps).toHaveLength(2)
+    expect(steps[0]?.thinking).toBe("第一步思考")
+    expect(steps[0]?.calls[0]).toMatchObject({ id: "c1", name: "status", end: true, durationMs: 42, output: '{"ok":true}' })
+    expect(steps[1]?.thinking).toBe("第二步思考")
+    expect(steps[1]?.text).toBe("完成回复")
+
+    bridge.onEvent({ type: "worker_step", data: { taskId: "T-1", assignmentId: "A-1", phase: "start" } })
+    bridge.onEvent({ type: "worker_tool", data: { taskId: "T-1", assignmentId: "A-1", id: "wt1", name: "read", end: true, durationMs: 35 } })
+    bridge.onEvent({ type: "worker_step", data: { taskId: "T-1", assignmentId: "A-1", phase: "end", durationMs: 900 } })
+    expect(workerLog).toEqual(["start:T-1", "tool:T-1:wt1:read:35", "end:T-1:900"])
   })
 })

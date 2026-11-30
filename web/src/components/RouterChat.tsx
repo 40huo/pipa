@@ -1,22 +1,24 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type SVGProps } from "react"
 import { Link } from "@tanstack/react-router"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { ArrowDown, Bot, CalendarClock, CheckCircle2, MessageSquare, Moon, PanelRight, Search, X } from "lucide-react"
+import { Bot, CalendarClock, CheckCircle2, MessageSquare, Moon, PanelRight, Search, X } from "lucide-react"
 import type { ModelsInfo, SlashCommandView, TaskView } from "@server/web/contract.ts"
+import { AiSpark } from "@/components/arc/ai-spark/ai-spark"
+import { Drawer, DrawerContent } from "@/components/arc/drawer/drawer"
 import { ScreenShellButton, type ScreenShellHeader } from "@/components/arc/screen-shell/screen-shell"
 import { Alert } from "@/components/arc/alert/alert"
 import { ContextWindow, type ContextModel } from "@/components/arc/context-window/context-window"
 import { SearchField } from "@/components/arc/search-field/search-field"
 import SegmentedControl from "@/components/arc/segmented-control/segmented-control"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/arc/tabs/tabs"
 import { Timeline, type TimelineEvent } from "@/components/arc/timeline/timeline"
 import { AiComposer, type ComposerCommand, type ComposerModel } from "@/components/arc/blocks/ai-composer/ai-composer"
-import { CoalescedIdleRow, DayDivider, LiveAssistantRow, PromptBubble, StreamTurnRow } from "@/components/AgentStream.tsx"
+import { CoalescedIdleRow, DayDivider, JumpToLatestButton, LiveAssistantRow, PromptBubble, StreamTurnRow, useAutoFollowScroll } from "@/components/AgentStream.tsx"
 import { useSetShellHeader } from "@/components/AppShell.tsx"
 import { InlineAskCard } from "@/components/InlineAskCard.tsx"
 import { providerMark } from "@/components/provider-mark.tsx"
 import { post } from "@/lib/api.ts"
-import { useDisconnected, useLiveText, useLiveThinking, useLiveTools, useRouterError, useRouterStream } from "@/lib/live.ts"
+import { useDisconnected, useLiveSteps, useRouterError, useRouterStream } from "@/lib/live.ts"
+import { flattenLiveTools } from "@/lib/live-turn.ts"
 import { qk, useModels, useRouterInfo, useSnapshot } from "@/lib/queries.ts"
 import { toast } from "@/lib/toast.ts"
 import {
@@ -35,17 +37,8 @@ import {
 import streamStyles from "./AgentStream.module.css"
 import styles from "./RouterChat.module.css"
 
-const INSPECTOR_KEY = "pipa-router-inspector"
 const INSPECTOR_TAB_KEY = "pipa-router-inspector-tab"
 const LOAD_BATCH = 15
-
-function readInspectorPref() {
-  if (typeof window === "undefined") return true
-  const saved = localStorage.getItem(INSPECTOR_KEY)
-  if (saved === "0") return false
-  if (saved === "1") return true
-  return window.innerWidth >= 1024
-}
 
 function readInspectorTab() {
   if (typeof window === "undefined") return "toc"
@@ -80,9 +73,8 @@ export function RouterChat() {
   const { data: modelsInfo } = useModels()
   const disconnected = useDisconnected()
 
-  const liveText = useLiveText()
-  const liveThinking = useLiveThinking()
-  const liveTools = useLiveTools()
+  const liveSteps = useLiveSteps()
+  const liveTools = useMemo(() => flattenLiveTools(liveSteps), [liveSteps])
   const liveStream = useRouterStream()
   const routerError = useRouterError()
 
@@ -92,11 +84,10 @@ export function RouterChat() {
   const [searchOpen, setSearchOpen] = useState(false)
   const [extraLoaded, setExtraLoaded] = useState(0)
   const [selectedDay, setSelectedDay] = useState<string | null>(null)
-  const [inspectorOpen, setInspectorOpen] = useState(readInspectorPref)
+  const [inspectorOpen, setInspectorOpen] = useState(false)
   const [inspectorTab, setInspectorTab] = useState(readInspectorTab)
   const [highlightedId, setHighlightedId] = useState<string | null>(null)
   const [optimisticPrompt, setOptimisticPrompt] = useState<{ text: string; baseCount: number } | null>(null)
-  const [showJump, setShowJump] = useState(false)
   const [tickNow, setTickNow] = useState(Date.now)
   const [liveSince, setLiveSince] = useState<number | undefined>(undefined)
 
@@ -104,10 +95,14 @@ export function RouterChat() {
   const contentRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
-  const stuckRef = useRef(true)
   const initialAnchoredRef = useRef(false)
   const prependAnchorRef = useRef<{ height: number; top: number } | null>(null)
   const highlightTimerRef = useRef<number>(0)
+  const { showJump, setShowJump, stick, snapToBottom, scrollToLatest, release } = useAutoFollowScroll({
+    scrollerRef,
+    contentRef,
+    prependAnchorRef,
+  })
 
   const busy = !disconnected && Boolean(snap?.system.routerBusy || liveStream.busy)
   const commands = useMemo(() => info?.commands ?? [], [info?.commands])
@@ -152,18 +147,6 @@ export function RouterChat() {
   }, [])
 
   useEffect(() => () => window.clearTimeout(highlightTimerRef.current), [])
-
-  // 粘底期间内容高度变化（字体加载、表格排版、实时输出）自动维持在最底。
-  useEffect(() => {
-    const scroller = scrollerRef.current
-    const content = contentRef.current
-    if (!scroller || !content || typeof ResizeObserver === "undefined") return
-    const observer = new ResizeObserver(() => {
-      if (stuckRef.current && !prependAnchorRef.current) scroller.scrollTop = scroller.scrollHeight
-    })
-    observer.observe(content)
-    return () => observer.disconnect()
-  }, [])
 
   useEffect(() => {
     if (!optimisticPrompt) return
@@ -219,13 +202,7 @@ export function RouterChat() {
     ? [{ id: "session", category: "messages" as const, label: "会话上下文", tokens: contextUsage.tokens }]
     : [], [contextUsage])
 
-  const toggleInspector = () => {
-    setInspectorOpen((prev) => {
-      const next = !prev
-      if (typeof window !== "undefined") localStorage.setItem(INSPECTOR_KEY, next ? "1" : "0")
-      return next
-    })
-  }
+  const toggleInspector = () => setInspectorOpen((prev) => !prev)
 
   const changeInspectorTab = (value: string) => {
     setInspectorTab(value)
@@ -275,7 +252,7 @@ export function RouterChat() {
 
   useLayoutEffect(() => () => setShellHeader(null), [setShellHeader])
 
-  // 向上加载更早历史时锚定当前阅读位置；首次载入与流式更新时粘底。
+  // 向上加载更早历史时锚定当前阅读位置；首次载入一次定位到最底，流式输出交给软插值跟底。
   useLayoutEffect(() => {
     const scroller = scrollerRef.current
     if (!scroller) return
@@ -287,13 +264,9 @@ export function RouterChat() {
     }
     if (!initialAnchoredRef.current && turns.length > 0) {
       initialAnchoredRef.current = true
-      scroller.scrollTop = scroller.scrollHeight
-      stuckRef.current = true
-      setShowJump(false)
-      return
+      snapToBottom()
     }
-    if (stuckRef.current) scroller.scrollTop = scroller.scrollHeight
-  }, [timeline.length, liveText, liveThinking, liveTools.length, optimisticPrompt, turns.length, globalAsks.length])
+  }, [timeline.length, turns.length, snapToBottom])
 
   const sendMessage = useMutation({
     mutationFn: ({ text, mode }: { text: string; mode: "auto" | "steer" }) => post("/api/router/message", { text, mode }),
@@ -301,8 +274,7 @@ export function RouterChat() {
       setDraft((current) => current.trim() === text ? "" : current)
       if (mode === "auto") setOptimisticPrompt({ text, baseCount: turns.length })
       else toast.add({ type: "info", title: "已作为插话送达 Router" })
-      stuckRef.current = true
-      setShowJump(false)
+      stick()
       void qc.invalidateQueries({ queryKey: qk.router })
     },
     onError: (error: Error) => toast.add({ type: "error", title: "发送失败", description: error.message }),
@@ -334,13 +306,14 @@ export function RouterChat() {
   function handleLoadOlder(count: number) {
     const scroller = scrollerRef.current
     if (scroller) prependAnchorRef.current = { height: scroller.scrollHeight, top: scroller.scrollTop }
-    stuckRef.current = false
+    release()
     setExtraLoaded((value) => value + count)
   }
 
   function jumpToTurn(turnId: string, dayKey?: string) {
     if (dayKey) setSelectedDay(dayKey)
-    stuckRef.current = false
+    setInspectorOpen(false)
+    release()
     window.requestAnimationFrame(() => {
       window.requestAnimationFrame(() => {
         const element = document.getElementById(turnId)
@@ -357,24 +330,8 @@ export function RouterChat() {
     setDraft(text)
     inputRef.current?.focus()
     setShowJump(false)
-    stuckRef.current = false
+    release()
     window.requestAnimationFrame(() => scrollerRef.current?.scrollTo({ top: scrollerRef.current.scrollHeight, behavior: "smooth" }))
-  }
-
-  function handleScroll() {
-    const scroller = scrollerRef.current
-    if (!scroller) return
-    const atBottom = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 24
-    stuckRef.current = atBottom
-    setShowJump(!atBottom)
-  }
-
-  function scrollToLatest() {
-    const scroller = scrollerRef.current
-    if (!scroller) return
-    stuckRef.current = true
-    setShowJump(false)
-    scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" })
   }
 
   // 忙碌时 Esc 停止当前轮；输入框自己先处理命令浮层与 Esc，不会重复触发。
@@ -391,11 +348,15 @@ export function RouterChat() {
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [busy, abortRouter.mutate])
 
-  const hasLiveTail = busy || Boolean(liveText.trim()) || Boolean(liveThinking.trim()) || liveTools.length > 0
-  const elapsed = liveSince ? Math.max(0, tickNow - liveSince) : 0
+  const hasLiveTail = busy || liveSteps.length > 0
+  const elapsed = liveSince ? Math.floor(Math.max(0, tickNow - liveSince) / 1000) * 1000 : 0
   const activeTool = [...liveTools].reverse().find((call) => !call.end)
   const activeDetail = activeTool ? argsSummary(activeTool.args, activeTool.name) : ""
-  const liveActivity = activeTool ? `${toolLabel(activeTool.name)}${activeDetail ? ` · ${activeDetail}` : ""}` : "思考中"
+  const lastLiveStep = liveSteps.at(-1)
+  const isGeneratingFinal = Boolean(!activeTool && lastLiveStep && lastLiveStep.calls.length === 0 && lastLiveStep.text.trim())
+  const liveActivity = activeTool
+    ? `${toolLabel(activeTool.name)}${activeDetail ? ` · ${activeDetail}` : ""}`
+    : isGeneratingFinal ? "输出回复" : "思考中"
   const waitingQuestion = globalAsks[0]?.question.split("\n")[0]?.trim().slice(0, 38) ?? ""
 
   /* ---------- 目录时间线：与对话流同一套聚合，聚簇的 id 才能被跳转到 ---------- */
@@ -433,7 +394,7 @@ export function RouterChat() {
     <div className={streamStyles.shell}>
       <div className={streamStyles.mainCol}>
         <div className={streamStyles.streamBody}>
-          <div ref={scrollerRef} className={streamStyles.scroller} onScroll={handleScroll}>
+          <div ref={scrollerRef} className={streamStyles.scroller}>
             <div ref={contentRef} className={streamStyles.streamInner}>
               {windowSlice.hiddenCount > 0 && !windowSlice.searching && (
                 <div className={streamStyles.olderBar}>
@@ -487,9 +448,7 @@ export function RouterChat() {
 
                   {hasLiveTail && (
                     <LiveAssistantRow
-                      thinking={liveThinking}
-                      text={liveText}
-                      tools={liveTools}
+                      steps={liveSteps}
                       busy={busy}
                       waitingLabel="Router 正在思考并调取状态…"
                       taskMap={taskMap}
@@ -510,18 +469,14 @@ export function RouterChat() {
             </div>
           </div>
 
-          {showJump && (
-            <button type="button" className={streamStyles.jumpBtn} onClick={scrollToLatest}>
-              <ArrowDown size={13} strokeWidth={1.75} aria-hidden="true" />最新消息
-            </button>
-          )}
+          <JumpToLatestButton visible={showJump} label="最新消息" onClick={scrollToLatest} />
         </div>
 
         <div className={styles.dock}>
           <div className={styles.dockInner}>
             {busy && (
               <div className={styles.liveBar} role="status" aria-live="polite">
-                <span className={styles.liveOrb} aria-hidden="true" />
+                <AiSpark size={14} status={isGeneratingFinal ? "generating" : "thinking"} tone="foreground" announce={false} />
                 <span className={styles.liveText}><b>Router</b> 正在{liveActivity} · {formatDurationMs(Math.max(1000, elapsed))} · 发送即插话</span>
                 <button type="button" className={styles.stopButton} onClick={() => abortRouter.mutate()} disabled={abortRouter.isPending}>
                   停止 <kbd>Esc</kbd>
@@ -548,97 +503,116 @@ export function RouterChat() {
               disabled={disconnected}
               busy={busy}
               run={liveStream.round}
-              contextUsage={contextUsage}
               placeholder={commands.length > 0 ? "给 Router 发消息，/ 调用命令" : "给 Router 发消息"}
             />
           </div>
         </div>
       </div>
 
-      {inspectorOpen && (
-        <>
-          <button type="button" className={streamStyles.inspectorScrim} aria-label="收起检查器" onClick={toggleInspector} />
-          <aside className={styles.inspector} aria-label="Router 检查器">
-            <Tabs value={inspectorTab} onValueChange={changeInspectorTab} className={styles.inspectorTabs}>
-              <TabsList className={styles.tabList} aria-label="检查器视图">
-                <TabsTrigger value="toc">目录</TabsTrigger>
-                <TabsTrigger value="schedules">日程</TabsTrigger>
-                <TabsTrigger value="workers">Worker</TabsTrigger>
-              </TabsList>
+      <Drawer open={inspectorOpen} onOpenChange={setInspectorOpen}>
+        <DrawerContent
+          side="right"
+          title="活动台账"
+          onOpenAutoFocus={(e) => e.preventDefault()}
+          className={styles.drawer}
+        >
+          <div className={styles.drawerInner}>
+            <div className={styles.inspectorTabs}>
+              <SegmentedControl
+                fullWidth
+                label="活动台账视图"
+                value={inspectorTab}
+                onValueChange={changeInspectorTab}
+                options={[
+                  { value: "toc", label: "目录" },
+                  { value: "schedules", label: "日程" },
+                  {
+                    value: "workers",
+                    label: "Worker",
+                    accessory: runningWorkers.length > 0 ? <span className={styles.workerCount}>{runningWorkers.length}</span> : undefined,
+                  },
+                ]}
+              />
 
-              <TabsContent value="toc" className={styles.tabPanel}>
-                <div className={styles.tabScroll}>
-                  {timelineEvents.length > 0 ? (
-                    <Timeline
-                      events={timelineEvents}
-                      now={tickNow}
-                      label="活动目录"
-                      timeZone={timeZone}
-                      locale="zh-CN"
-                      headingLevel={4}
-                      compact
-                      className={styles.timeline}
-                      onSelect={(id) => {
-                        const entry = directoryEntries.find((item) => item.id === id)
-                        jumpToTurn(id, entry?.date)
-                      }}
-                    />
-                  ) : <p className={styles.quietNote}>还没有可定位的对话节点。</p>}
-                  {olderEntries.length > 0 && (
-                    <div className={styles.olderGroup}>
-                      <div className={styles.olderHead}><span>更早</span><span>{olderEntries.length} 条</span></div>
-                      {olderEntries.map((entry) => (
-                        <button key={entry.id} type="button" className={styles.olderTurn} onClick={() => jumpToTurn(entry.id, "更早")}>
-                          <span>{entry.time || "···"}</span>
-                          <span>{isCluster(entry) ? `${entry.tag} × ${entry.turns.length}` : entry.summary || entry.outline}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </TabsContent>
-
-              <TabsContent value="schedules" className={styles.tabPanel}>
-                <div className={styles.tabScroll}>
-                  {schedules.length > 0 ? schedules.map(({ def, nextRun, disabled }) => (
-                    <div key={def.id} className={styles.schedRow} data-disabled={disabled || undefined}>
-                      <span className={styles.schedName}>
-                        <span className={styles.schedDot} data-kind={def.idle ? "idle" : def.wake ? "scheduled" : "event"} aria-hidden="true" />
-                        {scheduleName(def.wake, def.id)}
-                      </span>
-                      <span className={styles.schedNext}>{def.idle?.windows?.join(" / ") ?? nextRun ?? (def.window ? `窗口 ${def.window}` : "—")}</span>
-                    </div>
-                  )) : <p className={styles.quietNote}>还没有配置日程。</p>}
-                  <p className={styles.readonlyNote}>只读。手动运行与修改在「设置 · 日程」。</p>
-                  <Link to="/settings" className={styles.settingsLink}><CalendarClock size={13} strokeWidth={1.75} aria-hidden="true" />去设置管理</Link>
-                </div>
-              </TabsContent>
-
-              <TabsContent value="workers" className={styles.tabPanel}>
-                <div className={styles.tabScroll}>
-                  <div className={styles.workerHead}>
-                    <span>运行中</span>
-                    <span className={styles.mono}>{runningWorkers.length} / {snap?.system.maxWorkers ?? 0}</span>
+              {inspectorTab === "toc" && (
+                <div className={styles.tabPanel}>
+                  <div className={styles.tabScroll}>
+                    {timelineEvents.length > 0 ? (
+                      <Timeline
+                        events={timelineEvents}
+                        now={tickNow}
+                        label="活动目录"
+                        timeZone={timeZone}
+                        locale="zh-CN"
+                        headingLevel={4}
+                        compact
+                        className={styles.timeline}
+                        onSelect={(id) => {
+                          const entry = directoryEntries.find((item) => item.id === id)
+                          jumpToTurn(id, entry?.date)
+                        }}
+                      />
+                    ) : <p className={styles.quietNote}>还没有可定位的对话节点。</p>}
+                    {olderEntries.length > 0 && (
+                      <div className={styles.olderGroup}>
+                        <div className={styles.olderHead}><span>更早</span><span>{olderEntries.length} 条</span></div>
+                        {olderEntries.map((entry) => (
+                          <button key={entry.id} type="button" className={styles.olderTurn} onClick={() => jumpToTurn(entry.id, "更早")}>
+                            <span>{entry.time || "···"}</span>
+                            <span>{isCluster(entry) ? `${entry.tag} × ${entry.turns.length}` : entry.summary || entry.outline}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                  {runningWorkers.length > 0 ? runningWorkers.map((run) => {
-                    const task = taskMap.get(run.taskId)
-                    const age = Math.max(0, tickNow - dataUpdatedAt)
-                    const elapsedMs = snap?.now && run.startedAt ? Date.parse(`${snap.now}Z`) - Date.parse(`${run.startedAt}Z`) + age : NaN
-                    return (
-                      <Link key={run.id} to="/tasks/$id" params={{ id: run.taskId }} className={styles.workerLink}>
-                        <div className={styles.workerTop}><span>{run.taskId} · {run.role}</span><span className={styles.mono}>{Number.isFinite(elapsedMs) ? formatClockElapsed(elapsedMs) : "运行中"}</span></div>
-                        <span className={styles.workerTitle}>{task?.title ?? run.taskId}</span>
-                      </Link>
-                    )
-                  }) : (
-                    <div className={styles.emptyWorkers}>
-                      <Bot size={18} strokeWidth={1.75} aria-hidden="true" />
-                      <span>当前没有运行中的 Worker</span>
-                    </div>
-                  )}
                 </div>
-              </TabsContent>
-            </Tabs>
+              )}
+
+              {inspectorTab === "schedules" && (
+                <div className={styles.tabPanel}>
+                  <div className={styles.tabScroll}>
+                    {schedules.length > 0 ? schedules.map(({ def, nextRun, disabled }) => (
+                      <div key={def.id} className={styles.schedRow} data-disabled={disabled || undefined}>
+                        <span className={styles.schedName}>
+                          <span className={styles.schedDot} data-kind={def.idle ? "idle" : def.wake ? "scheduled" : "event"} aria-hidden="true" />
+                          {scheduleName(def.wake, def.id)}
+                        </span>
+                        <span className={styles.schedNext}>{def.idle?.windows?.join(" / ") ?? nextRun ?? (def.window ? `窗口 ${def.window}` : "—")}</span>
+                      </div>
+                    )) : <p className={styles.quietNote}>还没有配置日程。</p>}
+                    <p className={styles.readonlyNote}>只读。手动运行与修改在「设置 · 日程」。</p>
+                    <Link to="/settings" className={styles.settingsLink} onClick={() => setInspectorOpen(false)}><CalendarClock size={13} strokeWidth={1.75} aria-hidden="true" />去设置管理</Link>
+                  </div>
+                </div>
+              )}
+
+              {inspectorTab === "workers" && (
+                <div className={styles.tabPanel}>
+                  <div className={styles.tabScroll}>
+                    <div className={styles.workerHead}>
+                      <span>运行中</span>
+                      <span className={styles.mono}>{runningWorkers.length} / {snap?.system.maxWorkers ?? 0}</span>
+                    </div>
+                    {runningWorkers.length > 0 ? runningWorkers.map((run) => {
+                      const task = taskMap.get(run.taskId)
+                      const age = Math.max(0, tickNow - dataUpdatedAt)
+                      const elapsedMs = snap?.now && run.startedAt ? Date.parse(`${snap.now}Z`) - Date.parse(`${run.startedAt}Z`) + age : NaN
+                      return (
+                        <Link key={run.id} to="/tasks/$id" params={{ id: run.taskId }} className={styles.workerLink} onClick={() => setInspectorOpen(false)}>
+                          <div className={styles.workerTop}><span>{run.taskId} · {run.role}</span><span className={styles.mono}>{Number.isFinite(elapsedMs) ? formatClockElapsed(elapsedMs) : "运行中"}</span></div>
+                          <span className={styles.workerTitle}>{task?.title ?? run.taskId}</span>
+                        </Link>
+                      )
+                    }) : (
+                      <div className={styles.emptyWorkers}>
+                        <Bot size={18} strokeWidth={1.75} aria-hidden="true" />
+                        <span>当前没有运行中的 Worker</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
 
             {contextUsage && contextItems.length > 0 && contextModels.length > 0 && (
               <div className={styles.contextSection}>
@@ -664,9 +638,9 @@ export function RouterChat() {
                 {totalUsage.cacheRead > 0 && <span>缓存 <b>{formatTokens(totalUsage.cacheRead)}</b></span>}
               </div>
             )}
-          </aside>
-        </>
-      )}
+          </div>
+        </DrawerContent>
+      </Drawer>
     </div>
   )
 }

@@ -1,7 +1,9 @@
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react"
 import { Link } from "@tanstack/react-router"
+import { AnimatePresence, motion } from "motion/react"
 import {
   Activity,
+  ArrowDown,
   Bell,
   Bot,
   CheckCircle2,
@@ -9,7 +11,6 @@ import {
   FileSearch,
   FileText,
   FolderSearch,
-  LoaderCircle,
   MessageCircleQuestion,
   PenLine,
   PencilLine,
@@ -18,20 +19,24 @@ import {
   Wrench,
 } from "lucide-react"
 import { STATUS_LABEL, type TaskView } from "@server/web/contract.ts"
+import { AiSpark, type AiSparkStatus } from "@/components/arc/ai-spark/ai-spark"
 import { HoverCard } from "@/components/arc/hover-card/hover-card"
 import { ReasoningBlock } from "@/components/arc/reasoning-block/reasoning-block"
-import { Collapse } from "@/components/arc/blocks/agent-run/run-motion"
+import { Collapse, Swap } from "@/components/arc/blocks/agent-run/run-motion"
 import { TextShimmer } from "@/components/arc/text-shimmer/text-shimmer"
 import { ToolCall, ToolCallGroup, type ToolCallData } from "@/components/arc/tool-call/tool-call"
 import { Markdown, plainText } from "@/components/arc/blocks/ai-chat/chat-markdown"
-import { ActionButton, CopyAction, useReduced } from "@/components/arc/blocks/ai-chat/chat-parts"
-import type { LiveToolCall } from "@/lib/events.ts"
+import { ActionButton, CopyAction, IconSwap, useReduced } from "@/components/arc/blocks/ai-chat/chat-parts"
+import { motionTokens } from "@/components/arc/lib/motion-tokens"
+import type { LiveStep } from "@/lib/events.ts"
+import { nextCut } from "@/lib/stream.ts"
 import {
   clusterRunLabel,
   extractTurnReceipts,
   formatDurationMs,
   formatTokens,
   formatToolCallData,
+  liveStepsToAssistantSteps,
   splitTurnPhases,
   type AssistantStep,
   type MergedCall,
@@ -155,18 +160,204 @@ function AskAnswer({ answer }: { answer: string }) {
   return <span className={styles.answerCapsule}><span className={styles.answerWho}>你：</span>{answer}</span>
 }
 
+/* ---------- 流式 Markdown 揭字与平滑跟底（复用 UIArc ai-chat 机制） ---------- */
+
+const REVEAL_TICK_MS = 34
+
+/** 接通 UIArc Markdown 的 shown + marks + nextCut 逐块淡入，避免流式正文硬蹦。 */
+function StreamingMarkdown({ source, active, renderTaskRef }: {
+  source: string
+  active: boolean
+  renderTaskRef?: (taskId: string) => ReactNode
+}) {
+  const reduced = useReduced()
+  const [reveal, setReveal] = useState<{ text: string; shown: number; marks: number[] | undefined }>(() => ({
+    text: source,
+    shown: active && !reduced ? 0 : source.length,
+    marks: active && !reduced ? [] : undefined,
+  }))
+  const targetRef = useRef({ source, active })
+  targetRef.current = { source, active }
+
+  useEffect(() => {
+    setReveal((prev) => {
+      if (reduced) return { text: source, shown: source.length, marks: undefined }
+      if (source.startsWith(prev.text)) return prev.text === source ? prev : { ...prev, text: source }
+      return { text: source, shown: active ? 0 : source.length, marks: active ? [] : undefined }
+    })
+  }, [source, active, reduced])
+
+  const needsTick = !reduced && (active || reveal.shown < source.length)
+  useEffect(() => {
+    if (!needsTick) return
+    let frame = 0
+    let last = 0
+    const tick = (now: number) => {
+      frame = requestAnimationFrame(tick)
+      if (now - last < REVEAL_TICK_MS) return
+      last = now
+      const { source: full, active: live } = targetRef.current
+      setReveal((prev) => {
+        if (prev.shown >= full.length) return prev
+        const words = full.length - prev.shown > 600 ? 6 : 3
+        const cut = nextCut(full, prev.shown, words, !live)
+        if (cut <= prev.shown) return prev
+        return { text: full, shown: cut, marks: [...(prev.marks ?? []), prev.shown] }
+      })
+    }
+    frame = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(frame)
+  }, [needsTick])
+
+  useEffect(() => {
+    if (reduced || active || reveal.shown < source.length || reveal.marks === undefined) return
+    const timer = window.setTimeout(() => {
+      setReveal((prev) => prev.marks ? { ...prev, marks: undefined } : prev)
+    }, 240)
+    return () => window.clearTimeout(timer)
+  }, [reduced, active, reveal.shown, reveal.marks, source.length])
+
+  const shown = reduced ? source.length : Math.min(reveal.shown, source.length)
+  if (shown <= 0 && active) return null
+  return <Markdown source={source} shown={shown} marks={reduced ? undefined : reveal.marks} renderTaskRef={renderTaskRef} />
+}
+
+/** 借鉴 UIArc ai-chat 的软插值跟底滚动：流式长高时平滑跟随，向上滚动即放手。 */
+export function useAutoFollowScroll({
+  scrollerRef,
+  contentRef,
+  prependAnchorRef,
+}: {
+  scrollerRef: RefObject<HTMLDivElement | null>
+  contentRef: RefObject<HTMLDivElement | null>
+  prependAnchorRef?: RefObject<{ height: number; top: number } | null>
+}) {
+  const reduced = useReduced()
+  const reducedRef = useRef(reduced)
+  reducedRef.current = reduced
+  const stuckRef = useRef(true)
+  const followRef = useRef<() => void>(() => {})
+  const [showJump, setShowJump] = useState(false)
+
+  useEffect(() => {
+    const scroller = scrollerRef.current
+    const content = contentRef.current
+    if (!scroller || !content || typeof ResizeObserver === "undefined") return
+    let frame = 0
+    let touchY = 0
+    let last = 0
+    const atBottom = () => scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 16
+    const step = (now: number) => {
+      frame = 0
+      if (!stuckRef.current || prependAnchorRef?.current) { last = 0; return }
+      const gap = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop
+      if (gap <= 0.5) { last = 0; return }
+      const dt = last ? Math.min(64, now - last) : 1000 / 60
+      last = now
+      scroller.scrollTop += reducedRef.current ? gap : Math.max(1, gap * (1 - Math.pow(1 - 0.22, dt * 60 / 1000)))
+      frame = requestAnimationFrame(step)
+    }
+    followRef.current = () => { if (!frame) frame = requestAnimationFrame(step) }
+    const observer = new ResizeObserver(() => followRef.current())
+    observer.observe(content)
+    observer.observe(scroller)
+
+    const release = () => { stuckRef.current = false }
+    const onWheel = (event: WheelEvent) => { if (event.deltaY < 0) release() }
+    const onTouchStart = (event: TouchEvent) => { touchY = event.touches[0]?.clientY ?? 0 }
+    const onTouchMove = (event: TouchEvent) => { if ((event.touches[0]?.clientY ?? 0) > touchY + 4) release() }
+    const onKey = (event: KeyboardEvent) => { if (["ArrowUp", "PageUp", "Home"].includes(event.key)) release() }
+    const onPointer = (event: PointerEvent) => { if (event.target === scroller) release() }
+    const onScroll = () => {
+      const bottom = atBottom()
+      if (bottom) stuckRef.current = true
+      setShowJump(!bottom && !stuckRef.current)
+    }
+    scroller.addEventListener("wheel", onWheel, { passive: true })
+    scroller.addEventListener("touchstart", onTouchStart, { passive: true })
+    scroller.addEventListener("touchmove", onTouchMove, { passive: true })
+    scroller.addEventListener("keydown", onKey)
+    scroller.addEventListener("pointerdown", onPointer)
+    scroller.addEventListener("scroll", onScroll, { passive: true })
+    return () => {
+      cancelAnimationFrame(frame)
+      observer.disconnect()
+      scroller.removeEventListener("wheel", onWheel)
+      scroller.removeEventListener("touchstart", onTouchStart)
+      scroller.removeEventListener("touchmove", onTouchMove)
+      scroller.removeEventListener("keydown", onKey)
+      scroller.removeEventListener("pointerdown", onPointer)
+      scroller.removeEventListener("scroll", onScroll)
+    }
+  }, [scrollerRef, contentRef, prependAnchorRef])
+
+  const stick = useCallback(() => {
+    stuckRef.current = true
+    setShowJump(false)
+    followRef.current()
+  }, [])
+
+  const snapToBottom = useCallback(() => {
+    const scroller = scrollerRef.current
+    if (!scroller) return
+    stuckRef.current = true
+    setShowJump(false)
+    scroller.scrollTop = scroller.scrollHeight
+  }, [scrollerRef])
+
+  const scrollToLatest = useCallback(() => {
+    const scroller = scrollerRef.current
+    if (!scroller) return
+    stuckRef.current = true
+    setShowJump(false)
+    scroller.scrollTo({ top: scroller.scrollHeight, behavior: reducedRef.current ? "auto" : "smooth" })
+  }, [scrollerRef])
+
+  const release = useCallback(() => { stuckRef.current = false }, [])
+
+  return { stuckRef, showJump, setShowJump, stick, snapToBottom, scrollToLatest, release }
+}
+
+/** 带进出场动效的「跳到最新」浮钮（复用 UIArc ai-chat 动效令牌）。 */
+export function JumpToLatestButton({ visible, label = "最新消息", onClick }: { visible: boolean; label?: string; onClick: () => void }) {
+  const reduced = useReduced()
+  return (
+    <AnimatePresence>
+      {visible && (
+        <motion.button
+          key="jump-latest"
+          type="button"
+          className={styles.jumpBtn}
+          aria-label={`跳到${label}`}
+          initial={{ opacity: 0, y: reduced ? 0 : 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: reduced ? 0 : 6, transition: { duration: reduced ? 0 : motionTokens.duration.instant } }}
+          transition={{ duration: reduced ? 0 : motionTokens.duration.fast, ease: [...motionTokens.ease.standard] }}
+          onClick={onClick}
+        >
+          <ArrowDown size={13} strokeWidth={1.75} aria-hidden="true" />
+          {label}
+        </motion.button>
+      )}
+    </AnimatePresence>
+  )
+}
+
 /* ---------- 工作日志轨：思考、工具、中间正文全部收进来 ---------- */
 
 function useLiveElapsed(active: boolean) {
-  const start = useRef<number | null>(null)
-  const [, force] = useState(0)
+  const [seconds, setSeconds] = useState(0)
   useEffect(() => {
-    if (!active) { start.current = null; return }
-    start.current ??= Date.now()
-    const id = window.setInterval(() => force((n) => n + 1), 1000)
+    if (!active) { setSeconds(0); return }
+    const start = Date.now()
+    setSeconds(0)
+    const id = window.setInterval(() => {
+      const next = Math.floor((Date.now() - start) / 1000)
+      setSeconds((prev) => prev === next ? prev : next)
+    }, 250)
     return () => window.clearInterval(id)
   }, [active])
-  return active && start.current ? Date.now() - start.current : 0
+  return seconds * 1000
 }
 
 function useAutoFold(busy: boolean) {
@@ -235,6 +426,7 @@ function ToolRun({ calls }: { calls: MergedCall[] }) {
 }
 
 function WorkSteps({ steps, taskMap, running }: { steps: readonly AssistantStep[]; taskMap: ReadonlyMap<string, TaskView>; running?: boolean }) {
+  const reduced = useReduced()
   const renderTaskRef = useMemo(
     () => (id: string) => <TaskRefChip taskId={id} task={taskMap.get(id)} />,
     [taskMap],
@@ -244,23 +436,46 @@ function WorkSteps({ steps, taskMap, running }: { steps: readonly AssistantStep[
       {steps.map((step, idx) => {
         const thinking = step.item.thinking?.trim()
         const isLast = idx === steps.length - 1
-        return (
-          <div key={`step-${step.index}-${idx}`} className={styles.workStep}>
+        const thinkingActive = Boolean(step.thinkingLive)
+        const thinkingSeconds = thinkingActive
+          ? undefined
+          : step.thinkingSeconds ?? (step.item.durationMs ? Math.max(1, Math.round(step.item.durationMs / 1000)) : undefined)
+        const middleText = step.item.text.trim()
+        const stepKey = step.key ?? `step-${step.index}-${idx}`
+        const content = (
+          <>
             {thinking && (
               <ReasoningBlock
                 variant="plain"
                 reasoning={thinking}
-                status={running && isLast && !step.item.text.trim() ? "thinking" : "done"}
-                seconds={step.item.durationMs ? Math.max(1, Math.round(step.item.durationMs / 1000)) : undefined}
+                status={thinkingActive ? "thinking" : "done"}
+                seconds={thinkingSeconds}
                 model={{ name: "Router", mark: <Lightbulb size={14} strokeWidth={1.75} aria-hidden="true" /> }}
               />
             )}
             {step.calls.length > 0 && <ToolRun calls={step.calls} />}
-            {step.item.text.trim() && (
+            {middleText && (
               <div className={styles.middleProse}>
-                <Markdown source={step.item.text} renderTaskRef={renderTaskRef} />
+                {running && isLast
+                  ? <StreamingMarkdown source={step.item.text} active={step.calls.length === 0} renderTaskRef={renderTaskRef} />
+                  : <Markdown source={step.item.text} renderTaskRef={renderTaskRef} />}
               </div>
             )}
+          </>
+        )
+        return running ? (
+          <motion.div
+            key={stepKey}
+            className={styles.workStep}
+            initial={{ opacity: 0, y: reduced ? 0 : 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: reduced ? 0 : motionTokens.duration.fast, ease: [...motionTokens.ease.enter] }}
+          >
+            {content}
+          </motion.div>
+        ) : (
+          <div key={stepKey} className={styles.workStep}>
+            {content}
           </div>
         )
       })}
@@ -268,26 +483,39 @@ function WorkSteps({ steps, taskMap, running }: { steps: readonly AssistantStep[
   )
 }
 
-export function WorkLogSection({ steps, taskMap, busy = false, durationMs = 0, elapsedMs }: {
+export function WorkLogSection({ steps, taskMap, busy = false, durationMs = 0, elapsedMs, sparkStatus = "thinking" }: {
   steps: readonly AssistantStep[]
   taskMap: ReadonlyMap<string, TaskView>
   busy?: boolean
   durationMs?: number
   /** 实时轮的已工作时长；不传则用 durationMs。 */
   elapsedMs?: number
+  /** 工作中 AiSpark 的状态（思考/生成）。 */
+  sparkStatus?: AiSparkStatus
 }) {
+  const reduced = useReduced()
   const { open, toggle } = useAutoFold(busy)
   const counts = workCounts(steps)
   const elapsed = busy ? elapsedMs ?? 0 : durationMs
   const duration = formatDurationMs(elapsed)
-  const label = busy ? `正在工作 · ${duration || "0s"}` : duration ? `已工作 ${duration}` : "已工作"
+  // 计时跳动留在 TextShimmer 外，避免 children 频繁变化反复触发进出场模糊动画。
+  const title = busy ? "正在工作" : duration ? `已工作 ${duration}` : "已工作"
   if (!steps.length) return null
   return (
     <section className={styles.work} aria-label="工作日志" data-busy={busy || undefined}>
       <button type="button" className={styles.workHead} aria-expanded={open} onClick={toggle}>
-        {busy ? <LoaderCircle className={styles.spin} size={14} strokeWidth={1.75} aria-hidden="true" /> : <Terminal size={14} strokeWidth={1.75} aria-hidden="true" />}
-        <TextShimmer active={busy} className={styles.workTitle}>{label}</TextShimmer>
-        {!busy && <><span className={styles.workDot} aria-hidden="true">·</span><span className={styles.workSub}>思考 {counts.thinking} 次 · 工具 {counts.tools} 个</span></>}
+        <IconSwap swapKey={busy ? "busy" : "done"} reduced={reduced} className={styles.workIcon}>
+          {busy
+            ? <AiSpark size={14} status={sparkStatus} tone="foreground" announce={false} />
+            : <Terminal size={14} strokeWidth={1.75} aria-hidden="true" />}
+        </IconSwap>
+        <TextShimmer active={busy} className={styles.workTitle}>{title}</TextShimmer>
+        <span className={styles.workDot} aria-hidden="true">·</span>
+        <Swap swapKey={busy ? "busy" : "done"} className={styles.workAccessory}>
+          {busy
+            ? <span className={styles.workElapsed}>{duration || "0s"}</span>
+            : <span className={styles.workSub}>思考 {counts.thinking} 次 · 工具 {counts.tools} 个</span>}
+        </Swap>
         <ChevronDown className={styles.chevron} size={14} strokeWidth={1.75} aria-hidden="true" />
       </button>
       <Collapse open={open}>
@@ -500,33 +728,15 @@ export const StreamTurnRow = memo(function StreamTurnRow({
 })
 
 interface LiveAssistantRowProps {
-  thinking: string
-  text: string
-  tools: LiveToolCall[]
+  steps: readonly LiveStep[]
   busy: boolean
   waitingLabel?: string
   taskMap: ReadonlyMap<string, TaskView>
 }
 
-function liveStep(thinking: string, tools: LiveToolCall[]): AssistantStep[] {
-  if (!thinking.trim() && tools.length === 0) return []
-  return [{
-    index: -1,
-    item: { role: "assistant", text: "", thinking: thinking || undefined },
-    calls: tools.map((call) => ({
-      id: call.id,
-      name: call.name,
-      args: JSON.stringify(call.args ?? {}),
-      ...(call.end ? { result: { role: "toolResult" as const, text: call.isError ? "工具执行失败" : "", isError: call.isError === true } } : {}),
-    })),
-  }]
-}
-
-/** 实时回复：同一套工作日志轨 + 结论正文，工作中展开，结束后由历史轮次接管。 */
+/** 实时回复：与正式转录共用同一套分步结构与 splitTurnPhases，工作中展开，结束后无感衔接不重排。 */
 export function LiveAssistantRow({
-  thinking,
-  text,
-  tools,
+  steps,
   busy,
   waitingLabel = "正在思考并整理回复…",
   taskMap,
@@ -536,22 +746,32 @@ export function LiveAssistantRow({
     () => (id: string) => <TaskRefChip taskId={id} task={taskMap.get(id)} />,
     [taskMap],
   )
-  const steps = useMemo(() => liveStep(thinking, tools), [thinking, tools])
-  const hasText = Boolean(text.trim())
-  if (!busy && !steps.length && !hasText) return null
+  const assistantSteps = useMemo(() => liveStepsToAssistantSteps(steps, busy), [steps, busy])
+  const phases = useMemo(() => splitTurnPhases(assistantSteps, { live: busy }), [assistantSteps, busy])
+  const hasFinalText = Boolean(phases.finalText.trim())
+  const sparkStatus: AiSparkStatus = hasFinalText ? "generating" : "thinking"
+  if (!busy && phases.work.length === 0 && !hasFinalText) return null
 
   return (
     <article className={styles.turn} aria-busy={busy || undefined} aria-label="实时回复">
       <div className={styles.assistantCol}>
-        {steps.length > 0 && <WorkLogSection steps={steps} taskMap={taskMap} busy={busy} elapsedMs={elapsed} />}
-        {hasText && (
+        {phases.work.length > 0 && (
+          <WorkLogSection
+            steps={phases.work}
+            taskMap={taskMap}
+            busy={busy}
+            elapsedMs={elapsed}
+            sparkStatus={sparkStatus}
+          />
+        )}
+        {hasFinalText && (
           <div className={styles.proseWrap}>
-            <Markdown source={text} renderTaskRef={renderTaskRef} />
+            <StreamingMarkdown source={phases.finalText} active={busy} renderTaskRef={renderTaskRef} />
           </div>
         )}
-        {busy && !hasText && !steps.length && (
+        {busy && !hasFinalText && phases.work.length === 0 && (
           <div className={styles.liveHint}>
-            <span className={styles.livePulse} aria-hidden="true" />
+            <AiSpark size={15} status="thinking" tone="foreground" announce={false} />
             <TextShimmer active>{waitingLabel}</TextShimmer>
           </div>
         )}

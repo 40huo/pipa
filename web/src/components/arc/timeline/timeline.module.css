@@ -50,9 +50,10 @@ button.trigger:active { background: var(--surface-muted); }
 @media (prefers-reduced-motion: reduce) { .trigger { transition: none; } .scroller[data-scrolls] { transition: --timeline-feather var(--duration-instant) var(--ease-standard); } }
 
 
-/* pipa · 检查器紧凑目录：一行一条，点按即跳转，不再显示展开箭头。 */
+/* pipa · 检查器紧凑目录：一行一条，点按即跳转，不再显示展开箭头；日期分组不吸顶浮动。 */
 .root[data-compact] { --marker: 16px; --marker-top: 3px; }
-.root[data-compact] .day { padding: 4px 0 2px; font-size: var(--text-xs); }
+.root[data-compact] .group + .group { margin-top: 8px; }
+.root[data-compact] .day { position: static; padding: 4px 0 4px; background: transparent; font-size: var(--text-xs); }
 .root[data-compact] .count { font-size: 10px; }
 .root[data-compact] .list { margin-bottom: 4px; }
 .root[data-compact] .item { padding-left: calc(var(--marker) + 8px); }

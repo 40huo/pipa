@@ -2,6 +2,9 @@
  * SSE 事件 → 各个 store 的编排，全注入、不依赖 React 与 DOM。
  * live.ts 接真实的 store 与 React Query；测试接假实现（重连语义、防抖、通知折叠都在这里钉住）。
  */
+import type { LiveStep, LiveToolCall, LiveToolUpdate, LiveTurnSink } from "./live-turn.ts"
+
+export type { LiveStep, LiveToolCall, LiveToolUpdate, LiveTurnSink }
 
 /** 流式文本 store 的最小面（stream.ts 的 createStreamText 就是它）。 */
 export interface PushReset {
@@ -15,16 +18,9 @@ export interface SetStore<T> {
   set(next: T): void
 }
 
-export interface LiveToolCall {
-  id: string
-  name: string
-  args?: unknown
-  end?: boolean
-  isError?: boolean
-}
-
 export interface WorkerLiveStream {
   assignmentId?: string
+  steps: LiveStep[]
   text: string
   thinking: string
   tools: LiveToolCall[]
@@ -33,9 +29,11 @@ export interface WorkerLiveStream {
 
 /** 按 taskId 记录运行中 Worker 的实时流缓冲；只写内存、不触发查询失效。 */
 export interface WorkerLiveSink {
+  startStep?(taskId: string, assignmentId: string | undefined): void
+  endStep?(taskId: string, assignmentId: string | undefined, durationMs?: number): void
   pushText(taskId: string, assignmentId: string | undefined, delta: string): void
   pushThinking(taskId: string, assignmentId: string | undefined, delta: string): void
-  upsertTool(taskId: string, assignmentId: string | undefined, call: { name: string; args?: unknown; end?: boolean; isError?: boolean }): void
+  upsertTool(taskId: string, assignmentId: string | undefined, call: LiveToolUpdate): void
   clear(taskId: string): void
   clearAll(): void
 }
@@ -58,6 +56,8 @@ export interface BridgeDeps {
   liveText: PushReset
   liveThinking: PushReset
   liveTools: SetStore<LiveToolCall[]>
+  /** 结构化分步实时流：按真实 assistant 步骤拆分思考、工具与正文。 */
+  liveSteps?: LiveTurnSink
   routerStream: SetStore<{ round: number; busy: boolean }>
   routerError: SetStore<string | null>
   disconnected: SetStore<boolean>
@@ -70,6 +70,7 @@ export interface BridgeDeps {
   /** 失效查询。 */
   invalidate(target: "state" | "router" | "all"): void | Promise<unknown>
   invalidateTask(id: string): void
+  invalidateRoles?(): void
   /** 防抖定时器，注入以便测试。 */
   later(fn: () => void, ms: number): unknown
   cancel(handle: unknown): void
@@ -113,6 +114,7 @@ export function createEventBridge(deps: BridgeDeps) {
     deps.liveText.reset()
     deps.liveThinking.reset()
     deps.liveTools.set([])
+    deps.liveSteps?.reset()
   }
 
   const onDisconnect = () => {
@@ -169,13 +171,20 @@ export function createEventBridge(deps: BridgeDeps) {
       invalidateState()
       return
     }
+    if (event.type === "router_step") {
+      const data = asData<{ phase?: string; durationMs?: number }>(event)
+      if (data?.phase === "start") deps.liveSteps?.startStep()
+      else if (data?.phase === "end") deps.liveSteps?.endStep(data.durationMs)
+      return
+    }
     if (event.type === "router_tool") {
       const call = asData<LiveToolCall>(event)
       const calls = deps.liveTools.get()
       const index = calls.findIndex((entry) => entry.id === call.id)
       // 保留本轮已结束的记录。同名调用以 ID 配对，结束事件也保留启动时的参数。
       deps.liveTools.set(index < 0 ? [...calls, call]
-        : calls.map((entry, i) => i === index ? { ...entry, ...call } : entry))
+        : calls.map((entry, i) => i === index ? { ...entry, ...call, args: call.args !== undefined ? call.args : entry.args } : entry))
+      deps.liveSteps?.upsertTool(call)
       return
     }
     if (event.type === "router_error") {
@@ -187,14 +196,26 @@ export function createEventBridge(deps: BridgeDeps) {
       return
     }
     if (event.type === "router_delta") {
-      deps.liveText.push(asData<{ delta: string }>(event).delta)
+      const delta = asData<{ delta: string }>(event).delta
+      deps.liveText.push(delta)
+      deps.liveSteps?.pushText(delta)
       return
     }
     if (event.type === "router_thinking") {
-      deps.liveThinking.push(asData<{ delta: string }>(event).delta)
+      const delta = asData<{ delta: string }>(event).delta
+      deps.liveThinking.push(delta)
+      deps.liveSteps?.pushThinking(delta)
       return
     }
     // Worker 增量只更新内存实时缓冲，绝不触发快照或转录查询失效。
+    if (event.type === "worker_step") {
+      const data = asData<{ taskId?: string; assignmentId?: string; phase?: string; durationMs?: number }>(event)
+      if (data?.taskId) {
+        if (data.phase === "start") deps.workerLive?.startStep?.(data.taskId, data.assignmentId)
+        else if (data.phase === "end") deps.workerLive?.endStep?.(data.taskId, data.assignmentId, data.durationMs)
+      }
+      return
+    }
     if (event.type === "worker_delta") {
       const data = asData<{ taskId?: string; assignmentId?: string; delta?: string }>(event)
       if (data?.taskId && data.delta) deps.workerLive?.pushText(data.taskId, data.assignmentId, data.delta)
@@ -206,9 +227,9 @@ export function createEventBridge(deps: BridgeDeps) {
       return
     }
     if (event.type === "worker_tool") {
-      const data = asData<{ taskId?: string; assignmentId?: string; name?: string; args?: unknown; end?: boolean; isError?: boolean }>(event)
+      const data = asData<{ taskId?: string; assignmentId?: string; id?: string; name?: string; args?: unknown; end?: boolean; isError?: boolean; durationMs?: number; output?: string }>(event)
       if (data?.taskId && data.name) deps.workerLive?.upsertTool(data.taskId, data.assignmentId, {
-        name: data.name, args: data.args, end: data.end, isError: data.isError,
+        id: data.id, name: data.name, args: data.args, end: data.end, isError: data.isError, durationMs: data.durationMs, output: data.output,
       })
       return
     }
@@ -218,6 +239,8 @@ export function createEventBridge(deps: BridgeDeps) {
       const data = asData<{ taskId: string; status?: string }>(event)
       pendingTasks.add(data.taskId)
       if (data.status && data.status !== "running") deps.workerLive?.clear(data.taskId)
+    } else if (event.type === "roles") {
+      deps.invalidateRoles?.()
     }
     invalidateState()
   }

@@ -5,7 +5,6 @@ import { STATUSES, STATUS_LABEL } from "@server/web/contract.ts"
 import { KanbanBoard } from "@/components/arc/blocks/kanban-board/kanban-board"
 import type { KanbanCard, KanbanLabel, KanbanStatusKind } from "@/components/arc/blocks/kanban-board/kanban-board"
 import { Alert } from "@/components/arc/alert/alert"
-import { ScreenShellButton } from "@/components/arc/screen-shell/screen-shell"
 import type { ScreenShellHeader } from "@/components/arc/screen-shell/screen-shell"
 import { Dialog, DialogContent } from "@/components/arc/dialog/dialog"
 import { post } from "@/lib/api.ts"
@@ -25,9 +24,6 @@ const kinds: Record<(typeof STATUSES)[number], KanbanStatusKind> = {
   dropped: "backlog",
 }
 const allColumns = STATUSES.map((id) => ({ id, name: STATUS_LABEL[id], kind: kinds[id] }))
-const coreStatuses = new Set<string>(["candidate", "ready", "running", "review"])
-const dynamicStatuses = new Set<string>(["waiting", "blocked", "failed"])
-const closedStatuses = new Set<string>(["done", "dropped"])
 const roleId = (role?: string) => role ? "role:" + encodeURIComponent(role) : "unassigned"
 const priorityMap: Record<string, KanbanCard["priority"]> = { urgent: "urgent", high: "high", normal: "medium", medium: "medium", low: "low" }
 
@@ -40,13 +36,12 @@ function ShellHeaderSync({ header }: { header: ScreenShellHeader }) {
   return null
 }
 
-/** 任务看板：聚焦态势总览、筛选与拖拽改状态；点开卡片直接进入独立全页任务与 Worker 执行工作台。 */
+/** 任务看板：默认展示全部状态，通过筛选栏按状态/优先级/角色过滤与拖拽改状态；点开卡片进入独立任务工作台。 */
 export function TaskBoard() {
   const { data: snap } = useSnapshot()
   const navigate = useNavigate()
   const qc = useQueryClient()
   const [newOpen, setNewOpen] = useState(false)
-  const [showClosed, setShowClosed] = useState(false)
   const moving = useRef(false)
   const dialogOrigin = useRef<HTMLElement | null>(null)
 
@@ -55,15 +50,13 @@ export function TaskBoard() {
     [snap?.assignments],
   )
 
-  const board = useMemo(() => {
+  const boardData = useMemo(() => {
     const sources = new Set<string>()
     const roles = new Set<string>()
-    const nonEmptyStatuses = new Set<string>()
     const cards: KanbanCard[] = (snap?.tasks ?? []).map((task) => {
       if (task.source) sources.add(task.source)
       if (task.role) roles.add(task.role)
       const col = Object.hasOwn(kinds, task.status) ? task.status : "candidate"
-      nonEmptyStatuses.add(col)
       return {
         id: task.id,
         title: task.title,
@@ -80,22 +73,8 @@ export function TaskBoard() {
     const people = [...roles].map((name) => ({ id: roleId(name), name }))
     if (cards.some((card) => card.assignee === roleId())) people.push({ id: roleId(), name: "未分派" })
     const labels: KanbanLabel[] = [...sources].map((name) => ({ id: name, name, tone: "sky" }))
-    const closedCount = cards.filter((card) => closedStatuses.has(card.column)).length
-    return { cards, people, labels, closedCount, nonEmptyStatuses }
+    return { cards, people, labels }
   }, [snap?.tasks, runningSet])
-
-  const { closedCount, nonEmptyStatuses, ...boardData } = board
-  // 核心 4 列始终展示；等待/阻塞/失败仅在非空时自动现身；已结束默认收起。
-  const visibleColumnIds = useMemo(() => new Set<string>(allColumns.filter((column) => {
-    if (coreStatuses.has(column.id)) return true
-    if (showClosed) return true
-    if (dynamicStatuses.has(column.id) && nonEmptyStatuses.has(column.id)) return true
-    return false
-  }).map((column) => column.id)), [showClosed, nonEmptyStatuses])
-
-  const visibleColumns = allColumns.filter((column) => visibleColumnIds.has(column.id))
-  const visibleCards = showClosed ? boardData.cards : boardData.cards.filter((card) => visibleColumnIds.has(card.column))
-  const hiddenExtraCols = allColumns.length - visibleColumns.length
 
   const status = useMutation({
     mutationFn: ({ taskId, to }: { taskId: string; to: string }) => post(
@@ -129,48 +108,25 @@ export function TaskBoard() {
   return (
     <>
       <KanbanBoard
-        columns={visibleColumns}
+        columns={allColumns}
         {...boardData}
-        cards={visibleCards}
         selectedId={null}
         onSelect={openTask}
         canMove={canMove}
         onMove={move}
         onNew={() => { dialogOrigin.current = document.activeElement as HTMLElement | null; setNewOpen(true) }}
         renderDetails={() => null}
-        renderShell={(header, content) => {
-          const toggleLabel = showClosed
-            ? "收起已结束"
-            : closedCount > 0
-              ? `已结束 ${closedCount}`
-              : hiddenExtraCols > 0
-                ? "全部列"
-                : null
-          const merged: ScreenShellHeader = {
-            ...header,
-            actions: (
-              <>
-                {toggleLabel && (
-                  <ScreenShellButton variant="secondary" onClick={() => setShowClosed((value) => !value)}>
-                    {toggleLabel}
-                  </ScreenShellButton>
-                )}
-                {header.actions}
-              </>
-            ),
-          }
-          return (
-            <>
-              <ShellHeaderSync header={merged} />
-              {status.isError && (
-                <div className="px-4 pt-3">
-                  <Alert title="状态更新失败" tone="danger" onDismiss={status.reset}>{status.error.message}</Alert>
-                </div>
-              )}
-              {content}
-            </>
-          )
-        }}
+        renderShell={(header, content) => (
+          <>
+            <ShellHeaderSync header={header} />
+            {status.isError && (
+              <div className="px-4 pt-3">
+                <Alert title="状态更新失败" tone="danger" onDismiss={status.reset}>{status.error.message}</Alert>
+              </div>
+            )}
+            {content}
+          </>
+        )}
       />
       <Dialog open={newOpen} onOpenChange={setNewOpen}>
         <DialogContent

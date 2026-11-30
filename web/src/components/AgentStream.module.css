@@ -224,6 +224,12 @@
   color: var(--foreground);
 }
 
+.workIcon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
 .workTitle {
   flex: none;
   color: var(--foreground);
@@ -235,6 +241,17 @@
 .workDot {
   flex: none;
   color: var(--text-muted);
+}
+
+.workAccessory {
+  min-width: 0;
+}
+
+.workElapsed {
+  flex: none;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
 }
 
 .workSub {
@@ -312,14 +329,6 @@
 .answerWho {
   flex: none;
   color: var(--text-muted);
-}
-
-.spin {
-  animation: stream-spin .9s linear infinite;
-}
-
-@keyframes stream-spin {
-  to { transform: rotate(360deg); }
 }
 
 /* ---------- 正文 ---------- */
@@ -501,19 +510,6 @@
   font-size: var(--text-xs);
 }
 
-.livePulse {
-  width: 7px;
-  height: 7px;
-  border-radius: var(--radius-pill);
-  background: var(--accent);
-  animation: stream-pulse 1.6s ease-in-out infinite;
-}
-
-@keyframes stream-pulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: .45; transform: scale(.82); }
-}
-
 /* ---------- 后台折叠行 ---------- */
 
 .bgGroup {
@@ -672,9 +668,10 @@
 
 .jumpBtn {
   position: absolute;
-  left: 50%;
+  inset-inline: 0;
   bottom: 8px;
-  transform: translateX(-50%);
+  width: fit-content;
+  margin-inline: auto;
   z-index: 4;
   display: inline-flex;
   align-items: center;
@@ -702,8 +699,7 @@
 .dock {
   flex: none;
   padding: 8px 20px 12px;
-  border-top: 1px solid var(--border-subtle);
-  background: var(--surface);
+  background: transparent;
 }
 
 .dockInner {
@@ -713,7 +709,7 @@
   margin-inline: auto;
   border: 1px solid var(--border);
   border-radius: 14px;
-  background: color-mix(in oklab, var(--surface-muted) 38%, var(--surface));
+  background: var(--surface-raised);
   overflow: visible;
   transition: border-color 140ms var(--ease-standard);
 }
@@ -776,27 +772,30 @@
   gap: 6px;
 }
 
-/* ---------- 右侧检查器（TaskWorkbench 复用基础骨架） ---------- */
+/* ---------- 右侧抽屉（TaskWorkbench 复用基础骨架） ---------- */
 
-.inspector {
+.drawer {
+  --drawer-size: min(26rem, calc(100vw - var(--space-4)));
+}
+
+.drawerBody {
   display: flex;
-  width: 280px;
-  flex: none;
-  min-height: 0;
+  min-height: 100%;
   flex-direction: column;
-  overflow-y: auto;
-  border-left: 1px solid var(--border-subtle);
-  background: color-mix(in oklab, var(--surface-muted) 28%, var(--surface));
-  scrollbar-width: thin;
-  scrollbar-color: var(--border-strong) transparent;
+  gap: 16px;
 }
 
 .inspectorSection {
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding: 11px 12px;
+  gap: 10px;
+  padding-bottom: 16px;
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.inspectorSection:last-of-type {
+  border-bottom: 0;
+  padding-bottom: 0;
 }
 
 .inspectorHead {
@@ -804,8 +803,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  color: var(--text-secondary);
-  font-size: 11.5px;
+  color: var(--foreground);
+  font-size: var(--text-xs);
   font-weight: 500;
 }
 
@@ -819,9 +818,10 @@
 .telemetryGrid {
   display: grid;
   grid-template-columns: 1fr auto;
-  gap: 5px 10px;
+  gap: 6px 10px;
   margin-top: auto;
-  padding: 12px 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10.5px;
@@ -832,34 +832,6 @@
   color: var(--foreground);
   font-weight: 500;
   text-align: right;
-}
-
-.inspectorScrim {
-  display: none;
-}
-
-@media (max-width: 1023px) {
-  .inspector {
-    position: absolute;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    z-index: 20;
-    width: min(310px, 88vw);
-    background: var(--surface);
-    box-shadow: var(--shadow-floating);
-  }
-
-  .inspectorScrim {
-    position: absolute;
-    inset: 0;
-    z-index: 19;
-    display: block;
-    border: 0;
-    padding: 0;
-    background: color-mix(in oklab, var(--foreground) 18%, transparent);
-    cursor: pointer;
-  }
 }
 
 @media (max-width: 640px) {
@@ -876,14 +848,6 @@
   }
 
   .jumpBtn {
-    right: auto;
     bottom: 6px;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .livePulse,
-  .spin {
-    animation: none;
   }
 }

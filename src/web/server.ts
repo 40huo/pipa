@@ -11,6 +11,7 @@ import type { ConnectorDef } from "../connectors.ts";
 import { runConnector } from "../connectors.ts";
 import type { Kernel } from "../kernel.ts";
 import { containsPath, scopedPath } from "../paths.ts";
+import { ALL_TOOLS, type RoleSaveInput } from "../roles.ts";
 import type { Scheduler } from "../scheduler.ts";
 import type { Store } from "../state.ts";
 import { TASKS_DIR, artifactDir, findNote, listNotes } from "../vault.ts";
@@ -272,6 +273,27 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
     const k = kernel();
     if (!k) throw new Error("内核还没有就绪");
     return Response.json(await k.listModels());
+  }));
+
+  app.get("/api/roles", handler(() => {
+    const k = kernel();
+    if (!k) throw new Error("内核还没有就绪");
+    return Response.json({ roles: k.roleDetails(), skills: k.availableSkills(), tools: [...ALL_TOOLS] });
+  }));
+
+  app.put("/api/roles/:name", handler(async (c) => {
+    const k = kernel();
+    if (!k) throw new Error("内核还没有就绪");
+    const body = (await c.req.json()) as Partial<RoleSaveInput>;
+    const role = k.saveRole({ ...body, name: param(c, "name") });
+    return Response.json({ role });
+  }));
+
+  app.delete("/api/roles/:name", handler((c) => {
+    const k = kernel();
+    if (!k) throw new Error("内核还没有就绪");
+    k.deleteRole(param(c, "name"));
+    return Response.json({ ok: true });
   }));
 
   app.post("/api/router/model", handler(async (c) => {

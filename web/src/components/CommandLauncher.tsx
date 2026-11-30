@@ -3,7 +3,7 @@ import * as DialogPrimitive from "@radix-ui/react-dialog"
 import { useNavigate } from "@tanstack/react-router"
 import { useQueryClient } from "@tanstack/react-query"
 import { AnimatePresence, motion, useReducedMotion } from "motion/react"
-import { CalendarCheck, Columns3, Inbox, ListChecks, MessageSquare, Moon, Plus, Settings, Sparkles, Sun } from "lucide-react"
+import { Bot, CalendarCheck, Columns3, Inbox, ListChecks, MessageSquare, Moon, Plus, Settings, Sparkles, Sun } from "lucide-react"
 import { STATUS_LABEL } from "@server/web/contract.ts"
 import { AiCommand } from "@/components/arc/ai-command/ai-command"
 import type { AiCommandAsk, AiCommandItem } from "@/components/arc/ai-command/ai-command"
@@ -78,6 +78,15 @@ export function CommandLauncher({ open, onOpenChange, onNewTask }: CommandLaunch
         icon: <Inbox size={16} strokeWidth={1.75} aria-hidden="true" />,
         keywords: ["inbox", "notifications", "shoujianxiang", "动态"],
         onSelect: () => { close(); void navigate({ to: "/inbox" }) },
+      },
+      {
+        id: "nav:roles",
+        label: "角色定制",
+        group: "导航",
+        icon: <Bot size={16} strokeWidth={1.75} aria-hidden="true" />,
+        meta: snap ? `${snap.system.roles.length} 个角色` : undefined,
+        keywords: ["roles", "agent", "builder", "juese", "mcp", "skill", "角色"],
+        onSelect: () => { close(); void navigate({ to: "/roles" }) },
       },
       {
         id: "nav:audit",

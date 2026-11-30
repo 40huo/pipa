@@ -31,6 +31,14 @@ export function post<T>(path: string, body?: unknown): Promise<T> {
   return api<T>(path, { method: "POST", body: JSON.stringify(body ?? {}) })
 }
 
+export function put<T>(path: string, body?: unknown): Promise<T> {
+  return api<T>(path, { method: "PUT", body: JSON.stringify(body ?? {}) })
+}
+
+export function del<T>(path: string): Promise<T> {
+  return api<T>(path, { method: "DELETE" })
+}
+
 export async function downloadArtifact(taskId: string, path: string): Promise<void> {
   const encoded = path.split("/").map(encodeURIComponent).join("/")
   const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/artifacts/${encoded}`, {

@@ -23,7 +23,9 @@
 .root[data-variant="plain"] .mark svg { width: 14px; height: 14px; }
 .root[data-variant="plain"] .label { height: 18px; font-size: 12px; }
 .root[data-variant="plain"] .chevron { width: 13px; height: 13px; }
-.root[data-variant="plain"] .counter::before { content: "·"; margin-right: 4px; color: var(--text-muted); }
+.root[data-variant="plain"] .counter { grid-template-columns: auto minmax(3.4ch, auto); align-items: center; }
+.root[data-variant="plain"] .counter::before { content: "·"; grid-area: 1 / 1; margin-right: 4px; color: var(--text-muted); }
+.root[data-variant="plain"] .counterValue { grid-area: 1 / 2; }
 .mark { display: grid; width: var(--rb-col); height: 20px; place-items: center; }
 .mark svg { display: block; width: 18px; height: 18px; }
 

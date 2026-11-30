@@ -195,4 +195,18 @@ describe("Web 边界", () => {
       expect(JSON.parse(r.body).events.length).toBe(limit === "-5" ? 1 : 2);
     }
   });
+
+  test("W-12 /api/roles 需要令牌；未启动内核时返回 400 可读提示", async () => {
+    const port = serve();
+    expect((await get(port, "/api/roles")).status).toBe(401);
+    const unready = await get(port, "/api/roles", { authorization: `Bearer ${TOKEN}` });
+    expect(unready.status).toBe(400);
+    expect(unready.body).toContain("内核还没有就绪");
+    const putRes = await fetch(`http://127.0.0.1:${port}/api/roles/demo`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "demo" }),
+    });
+    expect(putRes.status).toBe(401);
+  });
 });

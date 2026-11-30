@@ -14,6 +14,7 @@ import { Route as AuditRouteImport } from './routes/audit'
 import { Route as BoardRouteImport } from './routes/board'
 import { Route as ChatRouteImport } from './routes/chat'
 import { Route as InboxRouteImport } from './routes/inbox'
+import { Route as RolesRouteImport } from './routes/roles'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as TasksIdRouteImport } from './routes/tasks.$id'
 
@@ -42,6 +43,11 @@ const InboxRoute = InboxRouteImport.update({
   path: '/inbox',
   getParentRoute: () => rootRouteImport,
 } as any)
+const RolesRoute = RolesRouteImport.update({
+  id: '/roles',
+  path: '/roles',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const SettingsRoute = SettingsRouteImport.update({
   id: '/settings',
   path: '/settings',
@@ -59,6 +65,7 @@ export interface FileRoutesByFullPath {
   '/board': typeof BoardRoute
   '/chat': typeof ChatRoute
   '/inbox': typeof InboxRoute
+  '/roles': typeof RolesRoute
   '/settings': typeof SettingsRoute
   '/tasks/$id': typeof TasksIdRoute
 }
@@ -68,6 +75,7 @@ export interface FileRoutesByTo {
   '/board': typeof BoardRoute
   '/chat': typeof ChatRoute
   '/inbox': typeof InboxRoute
+  '/roles': typeof RolesRoute
   '/settings': typeof SettingsRoute
   '/tasks/$id': typeof TasksIdRoute
 }
@@ -78,16 +86,31 @@ export interface FileRoutesById {
   '/board': typeof BoardRoute
   '/chat': typeof ChatRoute
   '/inbox': typeof InboxRoute
+  '/roles': typeof RolesRoute
   '/settings': typeof SettingsRoute
   '/tasks/$id': typeof TasksIdRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
-    '/' | '/audit' | '/board' | '/chat' | '/inbox' | '/settings' | '/tasks/$id'
+    | '/'
+    | '/audit'
+    | '/board'
+    | '/chat'
+    | '/inbox'
+    | '/roles'
+    | '/settings'
+    | '/tasks/$id'
   fileRoutesByTo: FileRoutesByTo
   to:
-    '/' | '/audit' | '/board' | '/chat' | '/inbox' | '/settings' | '/tasks/$id'
+    | '/'
+    | '/audit'
+    | '/board'
+    | '/chat'
+    | '/inbox'
+    | '/roles'
+    | '/settings'
+    | '/tasks/$id'
   id:
     | '__root__'
     | '/'
@@ -95,6 +118,7 @@ export interface FileRouteTypes {
     | '/board'
     | '/chat'
     | '/inbox'
+    | '/roles'
     | '/settings'
     | '/tasks/$id'
   fileRoutesById: FileRoutesById
@@ -105,6 +129,7 @@ export interface RootRouteChildren {
   BoardRoute: typeof BoardRoute
   ChatRoute: typeof ChatRoute
   InboxRoute: typeof InboxRoute
+  RolesRoute: typeof RolesRoute
   SettingsRoute: typeof SettingsRoute
   TasksIdRoute: typeof TasksIdRoute
 }
@@ -146,6 +171,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof InboxRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/roles': {
+      id: '/roles'
+      path: '/roles'
+      fullPath: '/roles'
+      preLoaderRoute: typeof RolesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/settings': {
       id: '/settings'
       path: '/settings'
@@ -169,6 +201,7 @@ const rootRouteChildren: RootRouteChildren = {
   BoardRoute: BoardRoute,
   ChatRoute: ChatRoute,
   InboxRoute: InboxRoute,
+  RolesRoute: RolesRoute,
   SettingsRoute: SettingsRoute,
   TasksIdRoute: TasksIdRoute,
 }

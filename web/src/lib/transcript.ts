@@ -1,5 +1,6 @@
 /** 转录的纯逻辑：唤醒解析、轮次与按天分组、历史窗口切片、工具摘要与用量汇总。不依赖 React 与 DOM。 */
 import { STATUS_LABEL, type ScheduleInfo, type TranscriptItem } from "../../../src/web/contract.ts"
+import type { LiveStep } from "./live-turn.ts"
 
 const TOOL_LABELS: Record<string, string> = {
   read: "读取文件", grep: "搜索内容", find: "查找文件", ls: "列出目录",
@@ -64,8 +65,65 @@ export interface MergedCall {
 
 export interface AssistantStep {
   index: number
+  /** 实时流中稳定的步骤标识（存在时作为 React key，避免后续步骤到来时重挂载）。 */
+  key?: string
   item: TranscriptItem
   calls: MergedCall[]
+  /** 实时流中该步的思考是否还在进行；正式转录里缺省（均已完成）。 */
+  thinkingLive?: boolean
+  /** 实时流中该步思考的独立耗时（秒）；已结束思考但尚未入转录时用来定格显示。 */
+  thinkingSeconds?: number
+}
+
+/** 把实时流中的结构化步骤投影为与正式转录同构的 `AssistantStep[]`，保证进行中与结束后渲染一致。 */
+export function liveStepsToAssistantSteps(steps: readonly LiveStep[], busy: boolean): AssistantStep[] {
+  const out: AssistantStep[] = []
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = steps[i]!
+    const hasThinking = Boolean(step.thinking.trim())
+    const hasText = Boolean(step.text.trim())
+    if (!hasThinking && !hasText && step.calls.length === 0) continue
+    const isLast = i === steps.length - 1
+    const thinkingActive = busy && isLast && hasThinking && !step.closed && step.thinkingEndedAt === undefined && !hasText && step.calls.length === 0
+    const thinkingMs = step.thinkingStartedAt !== undefined && step.thinkingEndedAt !== undefined
+      ? Math.max(0, step.thinkingEndedAt - step.thinkingStartedAt)
+      : undefined
+    const thinkingSeconds = thinkingActive
+      ? undefined
+      : thinkingMs !== undefined
+        ? Math.max(1, Math.round(thinkingMs / 1000))
+        : step.durationMs
+          ? Math.max(1, Math.round(step.durationMs / 1000))
+          : undefined
+    out.push({
+      index: -(i + 1),
+      key: step.id,
+      item: {
+        role: "assistant",
+        text: step.text,
+        ...(hasThinking ? { thinking: step.thinking } : {}),
+        ...(step.durationMs ? { durationMs: step.durationMs } : {}),
+      },
+      calls: step.calls.map((call) => ({
+        id: call.id,
+        name: call.name,
+        args: JSON.stringify(call.args ?? {}),
+        ...(call.end ? {
+          result: {
+            role: "toolResult" as const,
+            toolCallId: call.id,
+            toolName: call.name,
+            text: call.output ?? (call.isError ? "工具执行失败" : ""),
+            isError: call.isError === true,
+            ...(call.durationMs !== undefined ? { durationMs: call.durationMs } : {}),
+          },
+        } : {}),
+      })),
+      ...(thinkingActive ? { thinkingLive: true } : {}),
+      ...(thinkingSeconds !== undefined ? { thinkingSeconds } : {}),
+    })
+  }
+  return out
 }
 
 export type ToolGlyph = "read" | "grep" | "folder" | "dispatch" | "set_task" | "ask" | "notify" | "status" | "write" | "bash" | "tool"
@@ -259,10 +317,17 @@ export interface TurnPhases {
 }
 
 /** 最后一条带正文的 assistant 步骤是结论；它之前的思考、工具与中间说明都进工作日志。 */
-export function splitTurnPhases(steps: readonly AssistantStep[]): TurnPhases {
+export function splitTurnPhases(steps: readonly AssistantStep[], opts?: { live?: boolean }): TurnPhases {
   let finalIndex = -1
-  for (let i = steps.length - 1; i >= 0; i -= 1) {
-    if (steps[i]?.item.text.trim()) { finalIndex = i; break }
+  if (opts?.live) {
+    // 实时流里只有「最后一步且尚未触发工具调用」的正文才放在工作日志外流式展示；
+    // 已发起工具调用的步骤文字或前面步骤的说明直接留在工作日志轨内，与结束后完全同构。
+    const last = steps.at(-1)
+    if (last && last.calls.length === 0 && last.item.text.trim()) finalIndex = steps.length - 1
+  } else {
+    for (let i = steps.length - 1; i >= 0; i -= 1) {
+      if (steps[i]?.item.text.trim()) { finalIndex = i; break }
+    }
   }
   if (finalIndex < 0) return { work: [...steps], finalText: "" }
   const finalText = steps[finalIndex]!.item.text
