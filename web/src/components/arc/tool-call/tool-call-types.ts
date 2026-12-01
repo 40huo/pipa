@@ -53,3 +53,11 @@ export interface ToolCallData {
 }
 
 export type ToolCallRenderOutput = (call: ToolCallData) => ReactNode | undefined;
+
+export interface ToolCallInputView {
+  label?: string;
+  copy?: string;
+  bare?: boolean;
+  body: ReactNode;
+}
+export type ToolCallRenderInput = (call: ToolCallData) => ToolCallInputView | undefined;

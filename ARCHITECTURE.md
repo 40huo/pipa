@@ -2,7 +2,10 @@
 
 > **基于 pi 的个人 Agent：定时采集 → 晨报筛选 → 看板派发 → 角色化执行 → 知识落库 → 日报反思**
 >
-> 版本 v0.4.21 · 状态：开发中
+> 版本 v0.4.24 · 状态：开发中
+> v0.4.24 变更：内核拆债与「少开 Obsidian」闭环（Phase 3）——从 `src/kernel.ts` 拆出 `src/guard.ts`（纯守卫规则与工具收窄）、`src/transcript.ts`（转录与用量投影）、`src/decisions.ts`（非阻塞问人与筛选状态机），并将全部 `@earendil-works/pi-*` 引用彻底收口至 `src/host.ts` 单文件（兑现 AGENTS.md 硬约束 #2）。新增 `src/proposals.ts`、`src/notify.ts`、`saveConnectors()` 与 `archiveFinishedTasks()`，Web 设置页补齐「规则与提案」审阅/一键应用、`runbook.md`/`memory.md` 在线编辑、采集来源增删与本机一键授权、外部 Webhook 推送通道配置与测试、以及超期已完成任务归档至 `60-Archive/` 与手动轮换 Router 会话；同步修正 §2 与 §15 过时描述。
+> v0.4.23 变更：解耦长跑瓶颈（Phase 1）——Router 与 Worker 的 `ask()` 改为全面非阻塞：提问立即登记并释放会话与并发槽位，不再阻塞 Outbox 终态验收；Worker 提问结束后任务转入 `blocked`（受阻），人回答后经 `[回答]` 唤醒 Router 决定是否沿用上次 Worker 会话续跑（§11、§14）。Worker 的 `set_task` 默认禁止写入 `done` / `dropped`，并支持人工显式授权（角色 frontmatter `allow_done: true` 或任务 frontmatter `allow_worker_done: true`，均不暴露给模型工具；Web 新建任务/任务工作台/角色编辑页可直接勾选），授权 Worker 写 `done` 后收尾投影保留 `done` 不再覆写回 `review`（§12）。实现 Router 自动会话轮换：空闲时上下文占用 ≥ 65% 或存活 ≥ 14 天（`config.json` 的 `routerRotatePercent` / `routerRotateDays` 可配，带 10 分钟防抖冷却）自动发 `[轮换交接]` 后新建会话并重置 `createdAt`，同时暴露 `POST /api/router/rotate`（§11）。
+> v0.4.22 变更：长跑止血修复（Phase 0）——Router 恢复 `grep` / `find` 且由 `host.ts` 用 vault 边界安全实现包裹（严格跳过隐藏路径、符号链接与硬链接，不调用带 `--hidden` 的外部 `rg`/`fd`）；`recover()` 补齐重启后孤儿 `pending` 决策的超时清理与重挂定时器（决策记录增加 `timeoutAtMs` 消除时区偏移）；`deliverOutbox()` 消除单条毒消息队头阻塞（连续失败 3 次后退避并告警一次，放行后续终态）；Worker 的 `max_minutes` 与停滞改用墙钟轮询抵抗休眠漂移；`connectors.yaml` 增加热重载、stdout 5MB 上限与 `atomicWrite()` 落盘；修复停机异步清理竞态、畸形 `Origin` 返回 500 及 `/api/tasks/:id` 的 `running` 恒真缺陷（§11–12）。
 > v0.4.21 变更：对话页升级为 Coding Agent 工作日志范式——每轮过程收进「已工作 Xs · 思考 M 次 · 工具 N 个」折叠轨（工作中自动展开、结束后 450ms 收起），思考用 Arc Pro `ReasoningBlock variant="plain"`、工具用 `ToolCall`/`ToolCallGroup` 的 flush 变体（连续只读合并为「已查阅 N 项」，单次耗时按原始毫秒时间戳计算），结论正文直出，下方按工具计数生成客观回执（已派发/已通知/已更新/无写入）；用户消息改右对齐浅底气泡并在 hover 时显示复制/编辑重发；`formatToolCallData()` 纯结构化适配器根治 `→ {` 原始 JSON 碎片。输入底座恢复 `/` 命令浮层与发送→停止进度环，命令仍只读 `RouterInfo.commands`、模型仍只读 `/api/models`。`GET /api/router` 新增只读 `contextUsage`（pi SDK `session.getContextUsage()` 经 host.ts 投影），输入框显示上下文迷你环；检查器改 Arc `Tabs`（目录 `Timeline` 单行可跳转/只读日程/Worker）并在底部用 Pro `ContextWindow` 显示 100 格紧凑视图，累计用量并排展示，零值遥测不渲染。`POST /api/router/abort` 供人按 Esc/停止键中止当前轮。桌面检查器默认展开并记忆折叠偏好，窄屏为抽屉。
 > v0.4.20 变更：对话页重塑为 Coding Agent 风格并接入 AI-Native 命令层——命令模板目录 `90-Meta/prompts/*.md`（pi Prompt Template 格式，人在 Obsidian 增删改）经 `SessionSpec.promptTemplatePaths` 传入 pi `DefaultResourceLoader`（仍不加载用户全局模板），`sessionCommands()` 从会话自动发现 `/` 命令，`GET /api/router` 新增 `commands`，对话页输入底座提供 `/` 浮层（模糊过滤、↑↓/Enter/Esc），发送原文由 pi SDK 自动展开 `$ARGUMENTS`；`runGuard` 把 `prompts` 纳入 `capability_file` 只读保护，`90-Meta/prompts` 变更触发 Router 空闲重开（§12、§10.2）。前端：轮次按触发源四象限分类（human/scheduled/idle/event，动态匹配 `schedules.yaml`，零硬编码），聚焦视图把定时/闲时/事件收成单行折叠、连续静默空跑自动合并为 `×N`，思考与工具调用改无外框平铺步骤，用户消息改极简浅底提示块，过滤条改四格（聚焦/全部/定时/闲时），右栏改活动台账（严格日期降序目录、只读日程脉冲、仅非零的累计遥测），根治 `[标签] [标签]` 重复摘要与「更早」混排、去掉 `0 tok` 死遥测。
 > v0.4.19 变更：对话与任务执行页全面重构为双栏工作台（Orca / Multica 信息密集范式）——`/chat` 抛弃 C 端气泡流，改用共享单轴编排流 `AgentStream`（区分内核 `[晨报]`/`[完成]` 折叠唤醒轨与左对齐人类提示块、保留思考/工具/正文真实步骤穿插顺序、恢复每轮耗时与 token 遥测、正文 `T-编号` 自动渲染为可点击任务芯片），配合长会话默认窗口（今日 / 不足补近 8 轮 + 顶部锚定增量加载 + 全量历史搜索）与右侧可折叠上下文栏（待决提问、按天目录、活跃 Worker、累计遥测）；看板 `/board` 与任务页 `/tasks/:id` 路由解耦，点开卡片直达独立全页 `TaskWorkbench`（可折叠任务说明、实时消费 SSE `worker_delta`/`worker_thinking`/`worker_tool` 的执行对话流、状态感知底栏插话/派工/确认停止、右侧属性/待决/产物/历次派工栏）（§10.2）；纯前端改动，内核与 API 不变。
@@ -94,7 +97,7 @@ flowchart TB
 - **前端是 TanStack Start（SPA 模式）**：React + Tailwind v4（仅作布局工具类）+ UIArc 官方组件体系（`web/src/components/arc/`，foundation 令牌 + CSS Modules，Pro 的 Kanban Board 与 AI Chat 经源码接入）+ TanStack Router/Query，Lucide 图标，Motion 动效。开发用 `bun dev:web` 起 Vite dev server（HMR，`/api` 代理到 7420）；生产 `bun run build:web` 用 Vite 构建成静态产物（`web-dist/`），仍由 Hono 在同一进程托管——生产不需要第二个进程。改后端用 `bun dev`（--hot）；改前端用 `dev:web` 或重新构建。`bun start` 在静态产物缺失或比前端源码、构建配置、锁文件旧时自动重建。
 - **pi 精确锁定在 1.6.1**，只用它的 SDK（`createAgentSession()`）。会话用 pipa 自己的空 `agentDir`，你日常用的 pi 的扩展、设置、包不进来；凭证与模型由 `ModelRuntime.create({ authPath, modelsPath, modelsStorePath })` 指向你现有的 `~/.pi/agent/`，pipa 的缓存写在别处，不动你的目录 ✅。
 - **pi 官方支持 Bun** 📄：SDK 文档写明可以嵌在 "Node.js or Bun process" 里。pi 给 Bun 准备的两步（注册 Bun 的 OAuth 流、挂上 Bedrock 的懒加载模块）pipa 照做 ✅。
-- **服务端依赖只有三个**：`@earendil-works/pi-coding-agent`、`hono`、`croner`。YAML、测试、HTTP 服务都是 Bun 自带的。前端在 `web/` 独立包里，依赖是 React 生态那一套（@tanstack/react-start、@tanstack/react-query、@radix-ui 原语、@uiarc 组件源码、lucide-react、motion、tailwindcss）。
+- **服务端依赖只有四个**：`@earendil-works/pi-*`（`pi-coding-agent` + `pi-ai`，仅由 `src/host.ts` 引入）、`hono`、`croner`、`typebox`。YAML、测试、HTTP 服务都是 Bun 自带的。前端在 `web/` 独立包里，依赖是 React 生态那一套（@tanstack/react-start、@tanstack/react-query、@radix-ui 原语、@uiarc 组件源码、lucide-react、motion、tailwindcss）。
 
 ---
 
@@ -401,8 +404,11 @@ Router 对话页按 `AGENTS.md` 规则区分内核唤醒（带时间戳头的 `[
 - **Router 忙时排队，闲时才启动新一轮。** 内核用 `followUp` 与 `prompt` 区分。
 - **vault 是事实。** 内核与页面每次从文件读任务状态；Web 断线重连后重新拉快照。
 - **人的决定优先。** 排队与运行保存预期任务修订；比较任务 frontmatter 中的业务属性，不比较正文与记账字段。人工取消、改期等改动使旧派工或筛选失效；旧终态保留产物和用量，只报告事实。运行中重复派工返回现有 ID。重启时先对账，再标记被打断的派工；任务已改动则保留其现状。
-- **超时与停滞**：Worker 超过角色的 `max_minutes`，或 15 分钟没有任何活动，内核终止它，置 `failed` 并唤醒 Router。
-- **Router 轮换（计划中）**：会话超过 30 天写交接摘要后新开会话，尚未实现。
+- **超时与停滞**：Worker 超过角色的 `max_minutes`，或 15 分钟没有任何活动，内核按墙钟轮询判定（抵抗系统休眠时的单调时钟漂移），终止它、置 `failed` 并唤醒 Router。
+- **待决项恢复与过期**：提问记录写入 `timeoutAtMs`；重启时已过期的 `pending` 决策立即置 `expired`，未过期的重挂到期定时器并由墙钟定期清扫。
+- **Outbox 防队头阻塞**：单条终态汇报连续投递失败 3 次后转入指数退避并告警一次，不再阻塞后续任务的终态验收。
+- **Router 自动轮换**：空闲时若上下文占用达到阈值（默认 65%，且当前会话已有消息）或存活超过设定天数（默认 14 天），内核自动发一轮 `[轮换交接]` 请 Router 把未完脉络写入今日日记「交接摘要」，随后新建 `SessionManager` 并重置 `createdAt`（10 分钟冷却防抖；交接失败不阻塞切换）；亦支持 `POST /api/router/rotate` 手动触发。
+- **全面非阻塞 `ask()`**：Router 与 Worker 提问均立即落盘 `Decision` 并返回 `{ pending: true, decisionId }`，释放会话与并发槽位；Worker 提问结束后任务转入 `blocked`（受阻），不误发 `[完成]`；人提交回答后统一以 `[回答]` 唤醒 Router 续跑。
 - **诚实边界**：外部副作用不保证恰好发生一次，所以 runbook 要求重复外部写操作之前先核对。
 
 ---
@@ -411,9 +417,10 @@ Router 对话页按 `AGENTS.md` 规则区分内核唤醒（带时间戳头的 `[
 
 | 边界 | 实现 |
 |---|---|
-| Router | 无 bash、MCP 和 skills；可用文件工具在 vault 范围访问非隐藏资料 |
+| Router | 无 bash、MCP 和 skills；可用 `read`/`grep`/`find`/`ls`/`write`/`edit` 在 vault 范围访问非隐藏普通文件（`grep`/`find` 在 `host.ts` 按 vault 边界包裹，跳过隐藏路径、符号链接与硬链接） |
 | 默认 Worker | 无 bash、MCP 和 skills；读取自己的任务、产物及本机授权资料；只写自己的任务正文和产物 |
 | Worker 不能再派生 | `makeTools` 只给 set_task / ask / notify |
+| Worker 默认禁写终态 | `set_task` 对 Worker 禁止写 `dropped`，且默认禁止写 `done`；仅当角色 `allow_done: true` 或任务 `allow_worker_done: true`（均仅人可改，不进模型工具参数）时放行 `done` |
 | 任务 frontmatter 只能经 `set_task` 改 | 预检归一化后的 `edits[]`，写入前再检查实际目标与结果；拒绝符号链接和硬链接 |
 | 只有人应用配置与规则 | 拦角色、skills、prompts（`90-Meta/prompts/` 命令模板）、schedules、connectors、mcp、runbook、memory；Router 只能写提案 |
 | 显式授权 | `trustedRoles` 才能启用角色声明的额外能力；`trustedConnectors` 绑定来源 ID 与命令文本，默认均为空 |
@@ -462,7 +469,7 @@ Router 对话页按 `AGENTS.md` 规则区分内核唤醒（带时间戳头的 `[
 | 结构化汇报契约 `pipa_report`，没有终态汇报算失败 | Worker 的最后回复就是汇报；Router 读笔记验收 |
 | 待决项按种类配置的过期与升级策略表 | 只有超时时长；要不要再提醒由巡检里的模型判断 |
 | 九张表的 SQLite 账本 | 一个 JSON 文件 |
-| 提问后结束运行、回答后再续跑的编排 | `ask` 阻塞等待 |
+| 提问后结束运行、回答后再续跑的编排 | v0.4.23 回归全面非阻塞 `ask`：Router/Worker 问完即释放槽位，任务挂 `blocked`，人答完经 `[回答]` 唤醒续跑 |
 | 候选升格为任务的复制流程 | 同一份笔记，只改 `status` |
 | `journal_write`、`vault_read` 等十余个自定义工具 | 五个工具；读写文件用 pi 原生工具 |
 | 连接器 SPI 与逐来源的适配器类 | 一条命令就是一条连接器 |
@@ -478,40 +485,44 @@ pipa/
 ├── ARCHITECTURE.md
 ├── package.json  tsconfig.json
 ├── src/
-│   ├── main.ts          # 启动：读配置，起内核与 Web，打开浏览器
-│   ├── config.ts        # ~/.pipa/config.json
+│   ├── main.ts          # 启动：读配置，起内核、调度、推送通道与 Web
+│   ├── config.ts        # ~/.pipa/config.json（含轮换阈值与外部推送配置）
 │   ├── state.ts         # JSON 状态，原子写入
 │   ├── outbox.ts        # Worker 终态汇报的落盘与补送（崩溃安全的投递）
 │   ├── audit.ts         # 追加式审计日志：按月分文件、脱敏、人的改动的归因
-│   ├── bus.ts           # 内核事件总线，接到 SSE
+│   ├── bus.ts           # 内核事件总线，接到 SSE 与可选 Webhook 推送
 │   ├── clock.ts         # 本地日期与时间
-│   ├── vault.ts         # frontmatter 解析与局部原子写入，任务列表，文件监听
-│   ├── roles.ts         # 读取与继承
-│   ├── host.ts          # pi SDK：ModelRuntime、建会话、守卫
+│   ├── vault.ts         # frontmatter 解析与局部原子写入、任务列表、60-Archive 归档、目录监听
+│   ├── roles.ts         # 读取、继承与保存（含 allow_done）
+│   ├── host.ts          # 唯一引入 pi SDK 的文件：ModelRuntime、建会话、安全文件工具、版本与转录读取
+│   ├── guard.ts         # 纯守卫规则、DENY、frontmatter 校验与 Router/Worker 工具收窄
+│   ├── transcript.ts    # 会话消息与用量投影
+│   ├── decisions.ts     # 非阻塞问人、triage 冲突校验、墙钟到期与重启恢复
+│   ├── proposals.ts     # 90-Meta/proposals 审阅归档与 runbook/memory 原子写入
+│   ├── notify.ts        # 可选外部 Webhook 推送通道与测试发送
 │   ├── scheduler.ts     # 墙钟检查、补跑、闲时闸门
-│   ├── connectors.ts    # 执行命令、去重、熔断
+│   ├── connectors.ts    # 执行命令、去重、熔断、YAML 保存
 │   ├── tools.ts         # 五个工具
-│   ├── kernel.ts        # 编排：唤醒、派工、提问、通知
+│   ├── kernel.ts        # 编排：Router 生命周期/轮换、Worker 派工池、Outbox 投递、阻塞解除
 │   └── web/server.ts    # Hono：接口、SSE、静态资源（SPA 回退）、令牌
-├── web/                 # 前端：独立 workspace 包。TanStack Start SPA + shadcn/ui Nova
+├── web/                 # 前端：独立 workspace 包。TanStack Start SPA + UIArc 设计体系
 │   ├── vite.config.ts   # SPA 模式；/api 代理；产物输出到 web-dist
 │   └── src/
-│       ├── routes/      # 文件路由：__root（壳与初始化）、index、board、chat、settings、tasks.$id
-│       ├── components/  # AppShell（侧栏+顶栏）、AuditLog（审计面板）等业务组件；ui/ 为 shadcn CLI 生成
+│       ├── routes/      # 文件路由：__root（壳与初始化）、index、board、chat、roles、inbox、audit、settings、tasks.$id
+│       ├── components/  # AppShell、AgentStream、RouterChat、TaskWorkbench、RoleBuilder 等；arc/ 为 UIArc 组件源码
 │       └── lib/         # api（token/fetch/SSE）、queries（Query 钩子）、live（流式文本与通知）、
-│                         stream（增量合并与 Markdown 分块，纯模块）、audit-text（审计事件读成一句话）
+│                          stream / router-stream（增量合并与 Markdown 分块）、audit-text（审计事件读成一句话）
 ├── web-dist/            # Vite 构建产物（_shell.html + assets），Hono 托管
 ├── template/            # 首次启动落盘的 vault 骨架，runbook 在这里
-└── tests/               # 守卫矩阵、工具面、内核编排（含审计 A 组，注入假 Host）、Web 边界、
-                          连接器、vault、audit、web-lib（流式与文案的纯逻辑）
+└── tests/               # 守卫矩阵、工具面、内核编排、Web 边界、连接器、提案与归档、推送通道、vault、audit、web-lib
 ```
 
 | 部分 | 估计行数 |
 |---|---|
-| 内核（不含 pi 与 Hono 的胶水） | 800 至 1,200 |
-| host 与 tools | 300 至 450 |
-| web 服务端 | 250 至 400 |
-| 前端（不含 shadcn 生成的 ui/ 组件） | 800 至 1,200 |
+| 内核与纯模块（kernel/guard/transcript/decisions/proposals/notify） | 1,600 至 2,000 |
+| host 与 tools | 450 至 600 |
+| web 服务端 | 500 至 600 |
+| 前端（不含 arc/ 组件源码） | 2,500 至 3,500 |
 
 ---
 

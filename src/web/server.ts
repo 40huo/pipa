@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Hono, type Context } from "hono";
@@ -6,16 +6,18 @@ import { streamSSE } from "hono/streaming";
 import type { Audit } from "../audit.ts";
 import type { Bus } from "../bus.ts";
 import type { Clock } from "../clock.ts";
-import { connectorAuthorized, type Config } from "../config.ts";
-import type { ConnectorDef } from "../connectors.ts";
-import { runConnector } from "../connectors.ts";
+import { connectorAuthorized, type Config, type NotifyChannelConfig } from "../config.ts";
+import { type ConnectorDef, loadConnectors, normalizeConnectorDef, runConnector, saveConnectors } from "../connectors.ts";
+import { piVersion } from "../host.ts";
 import type { Kernel } from "../kernel.ts";
+import { notifyChannelView, parseWebhookUrl, sendTestNotification } from "../notify.ts";
 import { containsPath, scopedPath } from "../paths.ts";
+import { isMetaTarget, listProposals, readMetaDoc, resolveProposal, saveMetaDoc } from "../proposals.ts";
 import { ALL_TOOLS, type RoleSaveInput } from "../roles.ts";
 import type { Scheduler } from "../scheduler.ts";
 import type { Store } from "../state.ts";
 import { TASKS_DIR, artifactDir, findNote, listNotes } from "../vault.ts";
-import type { ConnectorView, StateSnapshot, SystemInfo, TaskDetail, TaskView } from "./contract.ts";
+import type { ConnectorView, ProposalsInfo, StateSnapshot, SystemInfo, TaskDetail, TaskView } from "./contract.ts";
 
 export interface ServerDeps {
   config: Config;
@@ -26,6 +28,10 @@ export interface ServerDeps {
   kernel: () => Kernel | undefined;
   scheduler: () => Scheduler | undefined;
   connectors: () => { list: ConnectorDef[]; error?: string };
+  reloadConnectors?: () => void;
+  saveConfig?: (patch: Partial<Config>) => Config;
+  /** 测试可注入自定义 fetch，避免碰真实网络。 */
+  fetchFn?: typeof fetch;
   /** 首次设置：接收 vault 路径后由 main 落骨架、存配置、启动内核。失败时抛错。 */
   onSetup: (vault: string) => Promise<void>;
   /** 审计日志：页面上直接发起的动作在这里记；经内核的（改状态、派工、回答）由内核记。 */
@@ -44,15 +50,6 @@ function listFiles(root: string, prefix = ""): string[] {
     else if (entry.isFile()) out.push(rel);
   }
   return out.sort();
-}
-
-function piVersion(): string {
-  try {
-    const pkg = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "package.json");
-    return String(JSON.parse(String(readFileSync(pkg))).version ?? "unknown");
-  } catch {
-    return "unknown";
-  }
 }
 
 export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
@@ -94,15 +91,23 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
       updated: n.meta.updated ? String(n.meta.updated) : undefined,
       created: n.meta.created ? String(n.meta.created) : undefined,
       ...(Array.isArray(n.meta.blocked_by) && n.meta.blocked_by.length ? { blockedBy: n.meta.blocked_by.filter((x): x is string => typeof x === "string") } : {}),
+      ...(n.meta.allow_worker_done === true ? { allowWorkerDone: true } : {}),
     }));
     const pendingFirst = (a: { status: string; createdAt: string }, b: { status: string; createdAt: string }) =>
       Number(b.status === "pending") - Number(a.status === "pending") || Date.parse(b.createdAt) - Date.parse(a.createdAt);
-    const connectorsView: ConnectorView[] = deps.connectors().list.map((def) => ({
-      id: def.id,
-      run: def.run,
-      if: def.if,
-      health: connectorAuthorized(config, def.id, def.run) ? s.connectors[def.id] : { fails: 0, skipped: "未在本机授权" },
-    }));
+    const connectorsView: ConnectorView[] = deps.connectors().list.map((def) => {
+      const authorized = connectorAuthorized(config, def.id, def.run);
+      return {
+        id: def.id,
+        run: def.run,
+        ...(def.items ? { items: def.items } : {}),
+        map: def.map,
+        ...(def.if ? { if: def.if } : {}),
+        ...(def.timeoutSeconds !== undefined ? { timeoutSeconds: def.timeoutSeconds } : {}),
+        authorized,
+        health: authorized ? s.connectors[def.id] : { fails: 0, skipped: "未在本机授权" },
+      };
+    });
     const active = s.assignments.filter((a) => a.status === "running" || a.status === "queued");
     const recent = s.assignments.filter((a) => a.status !== "running" && a.status !== "queued").slice(-20).reverse();
     const system: SystemInfo = {
@@ -136,7 +141,15 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
     const origin = c.req.header("origin");
     const expected = new Set([`127.0.0.1:${config.port}`, `localhost:${config.port}`, "[::1]:" + config.port]);
     if (!expected.has(host)) return c.text("forbidden host", 403);
-    if (origin && !expected.has(new URL(origin).host)) return c.text("forbidden origin", 403);
+    if (origin) {
+      let originHost: string;
+      try {
+        originHost = new URL(origin).host;
+      } catch {
+        return c.text("forbidden origin", 403);
+      }
+      if (!expected.has(originHost)) return c.text("forbidden origin", 403);
+    }
     const urlToken = c.req.method === "GET" && c.req.path === "/api/events" ? c.req.query("token") : undefined;
     const token = c.req.header("authorization")?.replace(/^Bearer /, "") ?? urlToken ?? "";
     if (token !== config.token) return c.json({ error: "invalid token" }, 401);
@@ -185,7 +198,7 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
       body: note.body,
       assignments: store.get().assignments.filter((a) => a.taskId === id).slice(-20).reverse(),
       artifacts: listFiles(root),
-      running: !!kernel && store.get().assignments.some((a) => a.taskId === id && a.status === "running"),
+      running: !!kernel() && store.get().assignments.some((a) => a.taskId === id && a.status === "running"),
     };
     return Response.json(detail);
   }));
@@ -211,15 +224,23 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
   }));
 
   app.post("/api/tasks", handler(async (c) => {
-    const body = (await c.req.json()) as { title?: string; instructions?: string; priority?: string; body?: string; dispatch?: boolean };
+    const body = (await c.req.json()) as { title?: string; instructions?: string; priority?: string; body?: string; dispatch?: boolean; allowWorkerDone?: boolean };
     if (!body.title?.trim()) throw new Error("请填写标题");
     const k = kernel();
     if (!k) throw new Error("内核还没有就绪");
-    const note = await k.createTask({ title: body.title.trim(), instructions: body.instructions, priority: body.priority, body: body.body });
+    const note = await k.createTask({ title: body.title.trim(), instructions: body.instructions, priority: body.priority, body: body.body, allowWorkerDone: body.allowWorkerDone === true });
     if (body.dispatch) {
       await k.dispatch(String(note.meta.id), { instructions: body.instructions?.trim() || "请先读任务笔记，完成它。", fresh: true }, "human");
     }
     return Response.json({ id: note.meta.id });
+  }));
+
+  app.post("/api/tasks/:id/options", handler(async (c) => {
+    const body = (await c.req.json()) as { allowWorkerDone?: boolean };
+    const k = kernel();
+    if (!k) throw new Error("内核还没有就绪");
+    if (typeof body.allowWorkerDone !== "boolean") throw new Error("请提供有效的任务选项");
+    return Response.json(await k.setTask(param(c, "id"), { allow_worker_done: body.allowWorkerDone ? true : null }, "human"));
   }));
 
   app.post("/api/tasks/:id/status", handler(async (c) => {
@@ -266,6 +287,14 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
 
   app.post("/api/router/abort", handler(() => {
     if (!kernel()?.abortRouter()) throw new Error("Router 当前没有在跑");
+    return Response.json({ ok: true });
+  }));
+
+  app.post("/api/router/rotate", handler(async () => {
+    const k = kernel();
+    if (!k) throw new Error("内核还没有就绪");
+    const rotated = await k.rotateRouter("人手动触发");
+    if (!rotated) throw new Error("Router 当前正忙，请空闲后再轮换");
     return Response.json({ ok: true });
   }));
 
@@ -335,6 +364,161 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
     deps.audit.add("human", "connector.run", { id: def.id });
     const result = await runConnector(def, { vault: vault(), clock, state: store, bus, audit: deps.audit });
     return Response.json(result);
+  }));
+
+  const persistConfig = (patch: Partial<Config>) => {
+    if (deps.saveConfig) return deps.saveConfig(patch);
+    Object.assign(config, patch);
+    return config;
+  };
+
+  app.put("/api/connectors/:id", handler(async (c) => {
+    if (!config.vault) throw new Error("尚未指定 vault");
+    const id = param(c, "id");
+    const body = (await c.req.json()) as Partial<ConnectorDef> & { authorize?: boolean };
+    const next = normalizeConnectorDef({
+      id,
+      run: String(body.run ?? ""),
+      items: body.items,
+      if: body.if,
+      timeoutSeconds: body.timeoutSeconds,
+      map: {
+        id: String(body.map?.id ?? ""),
+        title: String(body.map?.title ?? ""),
+        url: body.map?.url,
+        time: body.map?.time,
+      },
+    });
+    const current = loadConnectors(vault()).connectors;
+    const idx = current.findIndex((item) => item.id === id);
+    const updated = idx >= 0 ? current.map((item, i) => (i === idx ? next : item)) : [...current, next];
+    const file = saveConnectors(vault(), updated);
+    deps.audit.noteSelfWrite(file);
+    deps.audit.add("human", "connector.save", { id });
+    if (body.authorize === true) {
+      const grants = { ...(config.trustedConnectors ?? {}), [next.id]: next.run };
+      persistConfig({ trustedConnectors: grants });
+      deps.audit.add("human", "connector.authorize", { id: next.id, authorized: true });
+    }
+    deps.reloadConnectors?.();
+    bus.emit("state", undefined);
+    return Response.json({ ok: true, connector: next });
+  }));
+
+  app.delete("/api/connectors/:id", handler((c) => {
+    if (!config.vault) throw new Error("尚未指定 vault");
+    const id = param(c, "id");
+    const current = loadConnectors(vault()).connectors;
+    const updated = current.filter((item) => item.id !== id);
+    if (updated.length === current.length) throw new Error(`找不到来源 ${id}`);
+    const file = saveConnectors(vault(), updated);
+    deps.audit.noteSelfWrite(file);
+    deps.audit.add("human", "connector.delete", { id });
+    if (config.trustedConnectors && Object.hasOwn(config.trustedConnectors, id)) {
+      const grants = { ...config.trustedConnectors };
+      delete grants[id];
+      persistConfig({ trustedConnectors: grants });
+    }
+    deps.reloadConnectors?.();
+    bus.emit("state", undefined);
+    return Response.json({ ok: true });
+  }));
+
+  app.post("/api/connectors/:id/authorize", handler(async (c) => {
+    const id = param(c, "id");
+    const def = deps.connectors().list.find((x) => x.id === id);
+    if (!def) throw new Error("没有这个来源");
+    const body = (await c.req.json()) as { authorized?: boolean };
+    if (typeof body.authorized !== "boolean") throw new Error("请指定 authorized 布尔值");
+    const grants = { ...(config.trustedConnectors ?? {}) };
+    if (body.authorized) grants[def.id] = def.run;
+    else delete grants[def.id];
+    persistConfig({ trustedConnectors: grants });
+    deps.audit.add("human", "connector.authorize", { id: def.id, authorized: body.authorized });
+    bus.emit("state", undefined);
+    return Response.json({ ok: true, authorized: body.authorized });
+  }));
+
+  // ---------- 提案与规则/记忆（人经 Web 审阅并原子应用） ----------
+
+  app.get("/api/proposals", handler(() => {
+    if (!config.vault) throw new Error("尚未指定 vault");
+    const info: ProposalsInfo = {
+      proposals: listProposals(vault(), clock),
+      runbook: readMetaDoc(vault(), "runbook"),
+      memory: readMetaDoc(vault(), "memory"),
+    };
+    return Response.json(info);
+  }));
+
+  app.put("/api/meta/:target", handler(async (c) => {
+    if (!config.vault) throw new Error("尚未指定 vault");
+    const target = param(c, "target");
+    if (!isMetaTarget(target)) throw new Error("只允许编辑 runbook 或 memory");
+    const body = (await c.req.json()) as { content?: string };
+    if (typeof body.content !== "string") throw new Error("请提供文档内容");
+    const path = saveMetaDoc(vault(), target, body.content);
+    deps.audit.noteSelfWrite(path);
+    deps.audit.add("human", "meta.save", { target, chars: body.content.length });
+    return Response.json({ ok: true });
+  }));
+
+  app.post("/api/proposals/:name/resolve", handler(async (c) => {
+    if (!config.vault) throw new Error("尚未指定 vault");
+    const name = param(c, "name");
+    const body = (await c.req.json()) as { action?: "apply" | "dismiss"; target?: string; content?: string };
+    if (body.action !== "apply" && body.action !== "dismiss") throw new Error("action 只能是 apply 或 dismiss");
+    const target = body.target && isMetaTarget(body.target) ? body.target : undefined;
+    const result = resolveProposal(vault(), name, { action: body.action, target, content: body.content });
+    if (result.targetPath) deps.audit.noteSelfWrite(result.targetPath);
+    deps.audit.add("human", body.action === "apply" ? "proposal.apply" : "proposal.dismiss", { name, ...(target ? { target } : {}) });
+    return Response.json({ ok: true });
+  }));
+
+  // ---------- 任务归档 ----------
+
+  app.post("/api/tasks/archive", handler(async (c) => {
+    const k = kernel();
+    if (!k) throw new Error("内核还没有就绪");
+    const body = (await c.req.json().catch(() => ({}))) as { olderThanDays?: number };
+    const days = typeof body.olderThanDays === "number" && Number.isFinite(body.olderThanDays) ? Math.max(0, Math.round(body.olderThanDays)) : 30;
+    const archived = k.archiveTasks(days, "human");
+    return Response.json({ archived, count: archived.length });
+  }));
+
+  // ---------- 推送通道配置（仅落 ~/.pipa/config.json，不进 vault 与日志） ----------
+
+  app.get("/api/config/notify", handler(() => Response.json(notifyChannelView(config.notify))));
+
+  app.put("/api/config/notify", handler(async (c) => {
+    const body = (await c.req.json()) as { enabled?: boolean; webhookUrl?: string | null; levels?: string[] };
+    const prev = config.notify ?? { enabled: false };
+    let webhookUrl = prev.webhookUrl;
+    if (body.webhookUrl === null || body.webhookUrl === "") {
+      webhookUrl = undefined;
+    } else if (typeof body.webhookUrl === "string") {
+      parseWebhookUrl(body.webhookUrl);
+      webhookUrl = body.webhookUrl.trim();
+    }
+    const levels = Array.isArray(body.levels)
+      ? body.levels.filter((lv): lv is "info" | "ask" | "urgent" => lv === "info" || lv === "ask" || lv === "urgent")
+      : (prev.levels ?? ["ask", "urgent"]);
+    const enabled = typeof body.enabled === "boolean" ? body.enabled : prev.enabled;
+    if (enabled && !webhookUrl) throw new Error("启用推送前请先配置 Webhook 地址");
+    const notify: NotifyChannelConfig = {
+      enabled,
+      ...(webhookUrl ? { webhookUrl } : {}),
+      levels: levels.length ? levels : ["ask", "urgent"],
+    };
+    persistConfig({ notify });
+    deps.audit.add("human", "notify.config", { enabled: notify.enabled, levels: notify.levels });
+    return Response.json(notifyChannelView(notify));
+  }));
+
+  app.post("/api/config/notify/test", handler(async () => {
+    await sendTestNotification(config.notify, clock, deps.fetchFn);
+    deps.audit.add("human", "notify.test");
+    return Response.json({ ok: true });
   }));
 
   // 一条 SSE 承载全部事件；EventSource 不能带请求头，令牌走查询参数。

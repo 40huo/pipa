@@ -20,6 +20,8 @@ export interface Decision {
   level: "info" | "ask" | "urgent";
   createdAt: string;
   timeoutAt?: string;
+  /** 超时时刻（epoch 毫秒），避免按本地墙钟字符串跨时区反推；旧账本缺省时按 timeoutAt 回退。 */
+  timeoutAtMs?: number;
   /** expired：等到超时，不再可答。 */
   status: "pending" | "answered" | "cancelled" | "expired";
   answer?: unknown;

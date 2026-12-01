@@ -20,7 +20,7 @@
 不经人的明确同意不得违反。动手前先读这一节。
 
 1. **模型判断，代码胶水。** `src/` 里不允许出现需要理解内容的逻辑（排序、筛选、验收、值不值得做、问什么）；代码只做不看内容也能做的事：计时、读写文件、起会话、计数、校验取值合法、原子写入。判断规则写进 runbook，不写进代码。
-2. **pi 只从固定几个文件接触。** `@earendil-works/pi-*` 锁精确版本（当前 1.6.1），import 只许出现在 `src/host.ts`、`src/kernel.ts`、`src/tools.ts`；目标是收敛到 host.ts 一个文件（kernel.ts 的 `SessionManager`、tools.ts 的 `ToolDefinition` 类型是已知欠债，见 host.ts 顶部注释与现实的不一致）。升级 pi 时只允许 host.ts 坏。
+2. **pi 只从 `src/host.ts` 单文件接触。** `@earendil-works/pi-*` 锁精确版本（当前 1.6.1），import 与 `import.meta.resolve` 只许出现在 `src/host.ts`（`SessionManager`、`AgentSession`、`ToolDefinition`、`piVersion` 均经 `host.ts` 转出）。升级 pi 时只允许 `host.ts` 坏。
 3. **模型的全部自定义能力是五个工具，唯一出口是 `makeTools()`。** Router 恒带五个（`status` 仅 Router 有）；Worker 只有 set_task / ask / notify，且 set_task 钉死在自己的任务上（`opts.taskId`）。给模型加任何新能力，必须先改这份清单并补用例。
 4. **任务 frontmatter 只能经 `set_task` 改；守卫必须在真实工具路径生效。** Router 无命令、MCP、skills；默认 Worker 同样无命令，只读自己的任务、产物和本机授权目录。Worker 只能通过文件工具写自己的任务正文和产物。能力文件、runbook、memory 只有人能应用更改。显式授权的宿主命令仍受 `DENY` 约束，但这只是纵深防御，绝不是沙箱。
 5. **vault 是事实。** 任务状态每次从文件读，不另存任务账本；派工与筛选仅保存预期修订用于冲突判断。`state.json` 只放内核运行事实；`~/.pipa/outbox/` 保存未确认的 Worker 终态，Router 成功处理后才删。
@@ -43,7 +43,7 @@
 
 | 动了 | 必须同时 |
 |---|---|
-| `kernel.ts` 的 `guard` / `DENY` | 对照下方不变量逐条自查；任何一条拦截行为的变化都记进 ARCHITECTURE.md §12 |
+| `guard.ts` 的 `runGuard` / `DENY` | 对照下方不变量逐条自查；任何一条拦截行为的变化都记进 ARCHITECTURE.md §12 |
 | `tools.ts` | 工具参数 schema 是模型看到的契约，改了要同步 runbook；工具面用例保持通过 |
 | `roles.ts` | 跑 `tests/roles.test.ts`；「工具只能收窄」不变 |
 | `vault.ts` 的 `writeMeta` / `atomicWrite` | 跑 `tests/vault.test.ts`；「正文不动」必须保持 |
@@ -66,13 +66,18 @@
 | `src/roles.ts` | 角色读取与继承编译（工具只能收窄） |
 | `src/host.ts` | pi SDK 的全部用法：ModelRuntime、一份配置 → 一个会话、启动自检 |
 | `src/tools.ts` | 五个工具，模型看到的全部自定义能力 |
-| `src/kernel.ts` | 编排：唤醒、派工、守卫、问人、恢复 |
+| `src/guard.ts` | 纯守卫规则、`DENY`、frontmatter 校验与 Router/Worker 工具收窄 |
+| `src/transcript.ts` | 会话消息转录与用量投影 |
+| `src/decisions.ts` | 非阻塞问人、triage 冲突校验、墙钟到期与重启恢复 |
+| `src/proposals.ts` | `90-Meta/proposals/` 审阅归档与 `runbook.md`/`memory.md` 原子写入 |
+| `src/notify.ts` | 可选外部 Webhook 推送通道与测试发送 |
+| `src/kernel.ts` | 编排：Router 生命周期/轮换、派工池、Outbox 投递、恢复与阻塞解除 |
 | `src/scheduler.ts` | 墙钟调度、补跑、闲时闸门 |
-| `src/connectors.ts` | 执行连接器命令、去重、熔断退避 |
+| `src/connectors.ts` | 执行连接器命令、去重、熔断退避、YAML 保存 |
 | `src/web/server.ts` | Hono：接口、SSE、静态托管、令牌 |
 | `src/web/contract.ts` | 给前端的类型 |
 | `template/meta/` | 首次启动落盘的 vault 骨架：runbook、角色、日程、连接器 |
-| `web/` | 前端独立包（TanStack Start SPA + shadcn/ui） |
+| `web/` | 前端独立包（TanStack Start SPA + UIArc 组件体系） |
 | `tests/` | bun test；守卫矩阵与各不变量的落点 |
 
 ## 交付前自检

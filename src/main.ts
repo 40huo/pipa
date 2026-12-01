@@ -7,9 +7,11 @@ import { Clock } from "./clock.ts";
 import { PIPA_HOME, connectorAuthorized, loadConfig, saveConfig } from "./config.ts";
 import { type ConnectorDef, loadConnectors, runConnector } from "./connectors.ts";
 import { Kernel } from "./kernel.ts";
+import { attachNotifyChannel } from "./notify.ts";
 import { type ScheduleDef, Scheduler } from "./scheduler.ts";
 import { Store } from "./state.ts";
 import { ensureVault } from "./template.ts";
+import { META_DIR, watchDir } from "./vault.ts";
 import { ensureWeb } from "./web/build.ts";
 import { startServer } from "./web/server.ts";
 
@@ -28,11 +30,20 @@ bus.on((event) => {
   if (event.type === "schedule_run") audit.add("manual" in data ? "human" : "kernel", "schedule.run", data);
   else if (event.type === "schedule_missed") audit.add("kernel", "schedule.missed", data);
 });
+const detachNotify = attachNotifyChannel(bus, () => config.notify, clock);
 
 let kernel: Kernel | undefined;
 let scheduler: Scheduler | undefined;
 let connectorDefs: ConnectorDef[] = [];
 let connectorError: string | undefined;
+let unwatchConnectors: (() => void) | undefined;
+
+function reloadConnectors(vaultRoot: string): void {
+  const loaded = loadConnectors(vaultRoot);
+  connectorDefs = loaded.connectors;
+  connectorError = loaded.error;
+  bus.emit("state", undefined);
+}
 
 /** 展开 ~ 并确保目录可用。 */
 function expandHome(input: string): string {
@@ -75,14 +86,18 @@ async function boot(): Promise<void> {
     state: store,
     bus,
     maxWorkers: config.maxWorkers,
+    routerRotatePercent: config.routerRotatePercent,
+    routerRotateDays: config.routerRotateDays,
     scheduleInfo: () => scheduler?.info(),
     audit,
   });
   await kernel.start();
 
-  const loaded = loadConnectors(vault);
-  connectorDefs = loaded.connectors;
-  connectorError = loaded.error;
+  reloadConnectors(root);
+  unwatchConnectors?.();
+  unwatchConnectors = watchDir(join(root, META_DIR), (name) => {
+    if (name === "connectors.yaml") reloadConnectors(root);
+  });
 
   scheduler = new Scheduler({
     clock,
@@ -130,6 +145,14 @@ const server = startServer({
   kernel: () => kernel,
   scheduler: () => scheduler,
   connectors: () => ({ list: connectorDefs, error: connectorError }),
+  reloadConnectors: () => {
+    if (config.vault) reloadConnectors(config.vault);
+  },
+  saveConfig: (patch) => {
+    const next = saveConfig(patch);
+    Object.assign(config, next);
+    return next;
+  },
   onSetup: async (vaultInput: string) => {
     const vault = expandHome(vaultInput);
     if (!existsSync(vault)) throw new Error(`目录不存在：${vault}。请先建好目录。`);
@@ -140,12 +163,24 @@ const server = startServer({
 
 console.log(`pipa 已启动：http://127.0.0.1:${server.port}/#token=${config.token}（令牌不写入日志）`);
 
-const shutdown = () => {
+let shuttingDown = false;
+const shutdown = async () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log("\n[pipa] 正在退出…");
   scheduler?.stop();
-  void kernel?.stop();
+  unwatchConnectors?.();
+  detachNotify();
   server.stop(true);
+  try {
+    await Promise.race([
+      kernel?.stop() ?? Promise.resolve(),
+      new Promise<void>((resolve) => setTimeout(resolve, 3_000).unref()),
+    ]);
+  } catch (error) {
+    console.error("[pipa] 退出清理异常：", error);
+  }
   process.exit(0);
 };
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
+process.on("SIGINT", () => void shutdown());
+process.on("SIGTERM", () => void shutdown());

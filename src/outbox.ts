@@ -18,6 +18,10 @@ export interface OutboxEntry {
   usage?: TokenUsage;
   endedAt: string;
   taskRevision?: string;
+  /** Worker 提问后挂起等待人工回答：任务置 blocked、释放槽位，不作为待验收唤醒 Router。 */
+  waitingForDecision?: string;
+  /** 经人工显式授权的 Worker 已直接将任务置为 done，收尾投影保留 done 而非改回 review。 */
+  completedByWorker?: boolean;
   /** 新记录缺少修订意味着没启动，不允许据此改任务状态。 */
   version?: 1;
 }

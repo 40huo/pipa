@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
 import { api } from "./api.ts"
-import type { AuditEvent, ModelsInfo, RolesInfo, RouterInfo, StateSnapshot, TaskDetail, TranscriptItem } from "@server/web/contract.ts"
+import type { AuditEvent, ModelsInfo, NotifyChannelView, ProposalsInfo, RolesInfo, RouterInfo, StateSnapshot, TaskDetail, TranscriptItem } from "@server/web/contract.ts"
 
 /** queryKey 统一在这里定义，SSE 失效与页面查询用同一份键。 */
 export const qk = {
@@ -10,6 +10,8 @@ export const qk = {
   router: ["router"] as const,
   models: ["models"] as const,
   roles: ["roles"] as const,
+  proposals: ["proposals"] as const,
+  notifyConfig: ["notify-config"] as const,
   audit: ["audit"] as const,
 }
 
@@ -45,6 +47,14 @@ export function useModels() {
 
 export function useRoles() {
   return useQuery({ queryKey: qk.roles, queryFn: () => api<RolesInfo>("/api/roles") })
+}
+
+export function useProposals() {
+  return useQuery({ queryKey: qk.proposals, queryFn: () => api<ProposalsInfo>("/api/proposals") })
+}
+
+export function useNotifyConfig() {
+  return useQuery({ queryKey: qk.notifyConfig, queryFn: () => api<NotifyChannelView>("/api/config/notify") })
 }
 
 /** 审计日志的只读视图，最新的在后。只记事实，所以直接渲染。 */

@@ -129,6 +129,20 @@ export function liveStepsToAssistantSteps(steps: readonly LiveStep[], busy: bool
 export type ToolGlyph = "read" | "grep" | "folder" | "dispatch" | "set_task" | "ask" | "notify" | "status" | "write" | "bash" | "tool"
 export type ToolViewStatus = "running" | "success" | "error"
 
+export interface EditDiffLine {
+  type: "add" | "del" | "ctx" | "hunk"
+  text: string
+}
+
+export interface EditDiffView {
+  path: string
+  blocks: number
+  additions: number
+  deletions: number
+  lines: EditDiffLine[]
+  unifiedText: string
+}
+
 /** 工具行的纯视图模型：只按工具名与参数/结果结构格式化，不做内容语义判断。 */
 export interface ToolCallView {
   id: string
@@ -140,6 +154,8 @@ export interface ToolCallView {
   status: ToolViewStatus
   input?: Record<string, string | number | boolean | null>
   output?: string
+  /** edit 工具的结构化 diff，供 UIArc DiffView 渲染。 */
+  editDiff?: EditDiffView
   /** ask 工具的答复（已从结果 JSON 里取出）；只在 answered 时为字符串。 */
   askAnswer?: string
   /** 单次工具耗时；转录里同时有调用与结果时间时才存在。 */
@@ -184,6 +200,85 @@ function inputOf(args: Record<string, unknown>): Record<string, string | number 
     else input[key] = JSON.stringify(value)
   }
   return Object.keys(input).length ? input : undefined
+}
+
+function diffLinesPair(oldText: string, newText: string): EditDiffLine[] {
+  const a = oldText.replace(/\r\n?/g, "\n").split("\n")
+  const b = newText.replace(/\r\n?/g, "\n").split("\n")
+  const m = a.length
+  const n = b.length
+  // 块太大时直接按删旧增新展示，保证渲染耗时 O(1ms) 不卡顿。
+  if (m * n > 2500) {
+    return [
+      ...a.map((text): EditDiffLine => ({ type: "del", text })),
+      ...b.map((text): EditDiffLine => ({ type: "add", text })),
+    ]
+  }
+  // 标准 LCS 动态规划，让块内未改动行保留为 ctx 上下文。
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0))
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      dp[i]![j] = a[i] === b[j] ? dp[i + 1]![j + 1]! + 1 : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!)
+    }
+  }
+  const out: EditDiffLine[] = []
+  let i = 0
+  let j = 0
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      out.push({ type: "ctx", text: a[i]! })
+      i += 1
+      j += 1
+    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+      out.push({ type: "del", text: a[i]! })
+      i += 1
+    } else {
+      out.push({ type: "add", text: b[j]! })
+      j += 1
+    }
+  }
+  while (i < m) { out.push({ type: "del", text: a[i]! }); i += 1 }
+  while (j < n) { out.push({ type: "add", text: b[j]! }); j += 1 }
+  return out
+}
+
+function buildEditDiff(args: Record<string, unknown>, path: string): EditDiffView | undefined {
+  const rawEdits = Array.isArray(args.edits)
+    ? args.edits
+    : (typeof args.oldText === "string" || typeof args.newText === "string")
+      ? [{ oldText: args.oldText, newText: args.newText }]
+      : []
+  const pairs = rawEdits
+    .map((item) => asRecord(item))
+    .filter((item) => typeof item.oldText === "string" && typeof item.newText === "string")
+    .map((item) => ({ oldText: item.oldText as string, newText: item.newText as string }))
+  if (pairs.length === 0) return undefined
+
+  const lines: EditDiffLine[] = []
+  let additions = 0
+  let deletions = 0
+  for (let idx = 0; idx < pairs.length; idx += 1) {
+    if (pairs.length > 1) {
+      lines.push({ type: "hunk", text: `第 ${idx + 1} / ${pairs.length} 处修改` })
+    }
+    const blockLines = diffLinesPair(pairs[idx]!.oldText, pairs[idx]!.newText)
+    for (const line of blockLines) {
+      if (line.type === "add") additions += 1
+      else if (line.type === "del") deletions += 1
+      lines.push(line)
+    }
+  }
+  const unifiedText = lines
+    .map((line) => (line.type === "hunk" ? `@@ ${line.text} @@` : `${line.type === "add" ? "+" : line.type === "del" ? "-" : " "} ${line.text}`))
+    .join("\n")
+  return {
+    path: path || "file",
+    blocks: pairs.length,
+    additions,
+    deletions,
+    lines,
+    unifiedText,
+  }
 }
 
 /** 把一次工具调用格式化成「动词短语 + 客观摘要」，供 Arc ToolCall 渲染；绝不把原始 JSON 首行拼进标题。 */
@@ -285,14 +380,20 @@ export function formatToolCallData(call: MergedCall): ToolCallView {
         titles: { running: path ? `正在写入 ${name}` : "正在写入文件" },
         summary: status === "success" ? "已写入" : "",
       }
-    case "edit":
+    case "edit": {
+      const editDiff = buildEditDiff(args, path)
+      const stat = editDiff
+        ? `${editDiff.blocks > 1 ? `${editDiff.blocks} 处 · ` : ""}+${editDiff.additions} −${editDiff.deletions}`
+        : "已编辑"
       return {
         ...common,
         glyph: "write",
         title: path ? `编辑 ${path}` : "编辑文件",
         titles: { running: path ? `正在编辑 ${name}` : "正在编辑文件" },
-        summary: status === "success" ? "已编辑" : "",
+        summary: status === "success" ? stat : "",
+        ...(editDiff ? { editDiff } : {}),
       }
+    }
     case "bash": {
       const command = textField(args.command)
       return {

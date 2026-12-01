@@ -135,7 +135,7 @@ describe("角色继承编译", () => {
     expect(roles.list().map((r) => r.name)).toEqual(["base", "router"]);
   });
 
-  test("formatRoleMarkdown 输出合法 frontmatter 与正文", () => {
+  test("formatRoleMarkdown 输出合法 frontmatter 与正文（含 allow_done）", () => {
     const md = formatRoleMarkdown({
       name: "writer",
       description: "写作",
@@ -143,6 +143,7 @@ describe("角色继承编译", () => {
       model: "openai/gpt-5",
       maxMinutes: 40,
       prompt: "replace",
+      allowDone: true,
       skills: ["s1"],
       mcp: [{ name: "web", url: "https://example.com/mcp" }],
       body: "## 风格\n克制清晰。",
@@ -150,6 +151,17 @@ describe("角色继承编译", () => {
     expect(md).toContain("name: writer");
     expect(md).toContain("max_minutes: 40");
     expect(md).toContain("prompt: replace");
+    expect(md).toContain("allow_done: true");
     expect(md).toContain("## 风格\n克制清晰。");
+  });
+
+  test("allow_done 默认 false，开启后可沿 extends 继承", () => {
+    role("base", { name: "base", tools: ["read", "write"] });
+    role("auto", { name: "auto", extends: "base", allow_done: true });
+    role("child", { name: "child", extends: "auto" });
+    const roles = new Roles(dir);
+    expect(roles.compile("base", defaults).allowDone).toBe(false);
+    expect(roles.compile("auto", defaults).allowDone).toBe(true);
+    expect(roles.compile("child", defaults).allowDone).toBe(true);
   });
 });

@@ -82,3 +82,108 @@
   .chevron { transition: none; }
   .spin { animation: none; }
 }
+
+/* ---------- DiffView (UIArc Pro Agent Run) ---------- */
+.srOnly { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+.diff {
+  --mono: var(--font-mono, ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace);
+  --add-tint: color-mix(in oklab, var(--success) 11%, transparent);
+  --del-tint: color-mix(in oklab, var(--danger) 10%, transparent);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.fileTabs {
+  display: flex;
+  gap: 2px;
+  overflow-x: auto;
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-raised);
+  scrollbar-width: none;
+}
+.fileTabs::-webkit-scrollbar { display: none; }
+
+.fileTab {
+  --focus-outline-offset: -2px;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  letter-spacing: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) { .fileTab:hover { color: var(--foreground); } }
+.fileTab[aria-selected="true"] { background: var(--surface-muted); color: var(--foreground); }
+
+.fileName { font-family: var(--mono); font-size: var(--text-xs); letter-spacing: 0; }
+.diffCount { display: inline-flex; gap: 6px; font-family: var(--mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.add { color: var(--success); }
+.del { color: var(--danger); }
+
+.panels { display: grid; }
+.panel {
+  --focus-outline-offset: -2px;
+  grid-area: 1 / 1;
+  min-width: 0;
+  max-height: 26rem;
+  overflow: auto;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity var(--duration-instant) var(--ease-standard), visibility 0s linear var(--duration-instant);
+}
+.panel[data-active] { opacity: 1; visibility: visible; transition: opacity var(--duration-fast) var(--ease-enter), visibility 0s; }
+
+.code {
+  display: grid;
+  align-content: start;
+  width: 100%;
+  padding: 4px 0;
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+  letter-spacing: 0;
+}
+
+.line {
+  display: grid;
+  grid-template-columns: 3.2em 1.6em minmax(0, 1fr);
+  padding: 1px 12px 1px 0;
+}
+.line[data-no-num] {
+  grid-template-columns: 1.8em minmax(0, 1fr);
+  padding-left: 4px;
+}
+.line[data-type="add"] { background: var(--add-tint); }
+.line[data-type="del"] { background: var(--del-tint); }
+
+.num { padding-right: 8px; color: var(--text-muted); font-variant-numeric: tabular-nums; text-align: right; user-select: none; }
+.marker { color: var(--text-muted); text-align: center; user-select: none; }
+.line[data-type="add"] .marker { color: var(--success); }
+.line[data-type="del"] .marker { color: var(--danger); }
+.src { color: var(--foreground); white-space: pre-wrap; overflow-wrap: anywhere; }
+.line[data-type="ctx"] .src { color: var(--text-secondary); }
+
+.hunkLine {
+  padding: 3px 12px;
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  margin: 3px 0;
+  background: var(--surface-raised);
+  color: var(--text-muted);
+  font-size: 11px;
+  user-select: none;
+}
+.hunkLine:first-child { margin-top: 0; border-top: 0; }

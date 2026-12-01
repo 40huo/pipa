@@ -33,6 +33,8 @@ export interface RoleDetail {
   thinking?: string;
   maxMinutes?: number;
   prompt: "append" | "replace";
+  /** 是否允许该角色的 Worker 直接将任务置为 done（跳过 Router 验收）；默认 false。 */
+  allowDone?: boolean;
   tools?: string[];
   skills: string[];
   mcp: McpDef[];
@@ -45,6 +47,7 @@ export interface RoleDetail {
     mcp: string[];
     model?: string;
     maxMinutes: number;
+    allowDone: boolean;
   };
   error?: string;
 }
@@ -57,6 +60,7 @@ export interface RoleSaveInput {
   thinking?: string;
   maxMinutes?: number;
   prompt?: "append" | "replace";
+  allowDone?: boolean;
   tools?: string[];
   skills?: string[];
   mcp?: McpDef[];
@@ -79,6 +83,7 @@ interface RawRole {
   maxMinutes?: number;
   /** append：接在 pi 默认提示词之后；replace：整体替换。 */
   prompt?: "append" | "replace";
+  allowDone?: boolean;
 }
 
 export interface CompiledRole {
@@ -93,6 +98,7 @@ export interface CompiledRole {
   mcp: McpDef[];
   maxMinutes: number;
   prompt: "append" | "replace";
+  allowDone: boolean;
 }
 
 export interface RoleDefaults {
@@ -211,6 +217,7 @@ export function formatRoleMarkdown(input: RoleSaveInput): string {
     lines.push(`max_minutes: ${minutes}`);
   }
   if (input.prompt === "replace") lines.push("prompt: replace");
+  if (input.allowDone === true) lines.push("allow_done: true");
   const body = (input.body ?? "").trim();
   return `---\n${lines.join("\n")}\n---\n\n${body}${body ? "\n" : ""}`;
 }
@@ -242,6 +249,7 @@ export class Roles {
         // 角色文件里的键一律 snake_case（max_minutes），与模板和 §7 文档一致；此前误读驼峰，时限从未生效。
         maxMinutes: typeof m.max_minutes === "number" ? m.max_minutes : undefined,
         prompt: m.prompt === "replace" ? "replace" : undefined,
+        allowDone: typeof m.allow_done === "boolean" ? m.allow_done : undefined,
       };
       this.raw.set(spec.name, { spec, body: note.body.trim() });
     }
@@ -282,6 +290,7 @@ export class Roles {
           mcp: (spec.mcp?.add ?? []).map((m) => m.name),
           model: spec.model,
           maxMinutes: spec.maxMinutes ?? defaults.maxMinutes,
+          allowDone: spec.allowDone === true,
         };
         let error: string | undefined;
         try {
@@ -292,6 +301,7 @@ export class Roles {
             mcp: compiled.mcp.map((m) => m.name),
             model: compiled.model,
             maxMinutes: compiled.maxMinutes,
+            allowDone: compiled.allowDone,
           };
         } catch (err) {
           error = err instanceof Error ? err.message : String(err);
@@ -304,6 +314,7 @@ export class Roles {
           ...(spec.thinking ? { thinking: spec.thinking } : {}),
           ...(spec.maxMinutes !== undefined ? { maxMinutes: spec.maxMinutes } : {}),
           prompt: spec.prompt ?? "append",
+          ...(spec.allowDone !== undefined ? { allowDone: spec.allowDone } : {}),
           ...(rawTools !== undefined ? { tools: rawTools } : {}),
           skills: rawSkills,
           mcp: spec.mcp?.add ?? [],
@@ -401,6 +412,7 @@ export class Roles {
     let thinking: string | undefined;
     let maxMinutes = defaults.maxMinutes;
     let prompt: "append" | "replace" = "append";
+    let allowDone = false;
     let description = "";
 
     for (const { spec } of chain) {
@@ -423,6 +435,7 @@ export class Roles {
       thinking = spec.thinking ?? thinking;
       maxMinutes = spec.maxMinutes ?? maxMinutes;
       prompt = spec.prompt ?? prompt;
+      if (spec.allowDone !== undefined) allowDone = spec.allowDone;
       description = spec.description ?? description;
     }
 
@@ -438,6 +451,7 @@ export class Roles {
       mcp: [...mcp.values()],
       maxMinutes,
       prompt,
+      allowDone,
     };
   }
 

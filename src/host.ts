@@ -1,18 +1,25 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   createAgentSession,
   createEditToolDefinition,
+  createFindToolDefinition,
+  createGrepToolDefinition,
   createMcpExtension,
   createWriteToolDefinition,
+  DEFAULT_MAX_BYTES,
   DefaultResourceLoader,
   ModelRuntime,
   SessionManager,
   SettingsManager,
+  truncateHead,
+  truncateLine,
   type AgentSession,
   type AgentSessionEvent,
   type ExtensionAPI,
+  type GrepToolInput,
   type McpServerConfig,
   type ToolCallEventResult,
   type ToolDefinition,
@@ -24,6 +31,29 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import type { CompiledRole, McpDef } from "./roles.ts";
 import { containsPath, scopedPath } from "./paths.ts";
 import { atomicWrite } from "./vault.ts";
+
+/** 统一从 host.ts 导出 pi SDK 类型与会话管理器，保证其余业务文件不直接依赖 @earendil-works/pi-*。 */
+export { SessionManager, type AgentSession, type AgentSessionEvent, type ToolDefinition };
+
+/** 返回当前锁定的 pi SDK 版本号，供 Web 系统信息展示。 */
+export function piVersion(): string {
+  try {
+    const pkg = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "package.json");
+    return String(JSON.parse(String(readFileSync(pkg))).version ?? "unknown");
+  } catch {
+    return "unknown";
+  }
+}
+
+/** 从 pi 会话文件读取当前分支消息，文件损坏或不存在时返回空数组。 */
+export function readSessionMessages(file: string | undefined): unknown[] {
+  if (!file || !existsSync(file)) return [];
+  try {
+    return SessionManager.open(file).getBranch().flatMap((e) => (e.type === "message" ? [(e as { message: unknown }).message] : []));
+  } catch {
+    return [];
+  }
+}
 
 /** 一次工具调用的守卫入参。 */
 export type GuardEvent = { toolName: string; input: Record<string, unknown> };
@@ -62,6 +92,173 @@ export function sessionContextUsage(session: AgentSession): ContextUsageView | u
 function toMcpConfig(def: McpDef): McpServerConfig {
   const { name: _name, ...rest } = def;
   return rest as McpServerConfig;
+}
+
+const MAX_GREP_FILE_BYTES = 2 * 1024 * 1024;
+const DEFAULT_GREP_LIMIT = 100;
+
+function hasHiddenSegment(rel: string): boolean {
+  return rel !== "" && rel.split("/").some((part) => part.startsWith("."));
+}
+
+/** 将 pi 的 glob 契约转为路径匹配器：不含 `/` 时按文件名任意深度匹配，支持 `!` 取反。 */
+function compileGlob(pattern: string): (relPosix: string) => boolean {
+  const trimmed = pattern.trim().replaceAll("\\", "/");
+  const negated = trimmed.startsWith("!");
+  const core = (negated ? trimmed.slice(1) : trimmed).replace(/^(?:\.\/)+/, "");
+  const matcher = new Bun.Glob(core);
+  const matchBase = !core.includes("/");
+  return (relPosix: string) => {
+    const matched = matcher.match(matchBase ? basename(relPosix) : relPosix);
+    return negated ? !matched : matched;
+  };
+}
+
+/** 在 vault 边界内枚举普通文件：严格跳过隐藏路径、符号链接与硬链接。 */
+function walkVaultFiles(
+  root: string,
+  checked: (path: string) => string,
+  searchPath: string,
+  filter?: (relPosix: string) => boolean,
+  limit?: number,
+): { safeRoot: string; isDir: boolean; files: { abs: string; rel: string }[] } {
+  const safeRoot = checked(searchPath);
+  const relToVault = relative(root, safeRoot).split(sep).join("/");
+  if (hasHiddenSegment(relToVault)) throw new Error("不访问隐藏路径");
+  if (!existsSync(safeRoot)) throw new Error(`找不到路径：${searchPath}`);
+  const st = lstatSync(safeRoot);
+  if (st.isFile()) {
+    if (st.nlink !== 1) throw new Error("目标不是独立的普通文件");
+    const rel = basename(safeRoot);
+    return { safeRoot, isDir: false, files: !filter || filter(rel) ? [{ abs: safeRoot, rel }] : [] };
+  }
+  if (!st.isDirectory()) return { safeRoot, isDir: false, files: [] };
+
+  const files: { abs: string; rel: string }[] = [];
+  const visit = (dir: string) => {
+    if (limit !== undefined && files.length >= limit) return;
+    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      if (limit !== undefined && files.length >= limit) return;
+      if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue;
+      const abs = join(dir, entry.name);
+      let stat;
+      try {
+        stat = lstatSync(abs);
+      } catch {
+        continue;
+      }
+      if (stat.isDirectory()) {
+        visit(abs);
+      } else if (stat.isFile() && stat.nlink === 1) {
+        const rel = relative(safeRoot, abs).split(sep).join("/");
+        if (!filter || filter(rel)) files.push({ abs, rel });
+      }
+    }
+  };
+  visit(safeRoot);
+  return { safeRoot, isDir: true, files };
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** 用 vault 边界内的安全遍历替代原生 rg --hidden，避免泄露 .obsidian/.git 或跟随外部链接。 */
+function createVaultGrepTool(cwd: string, root: string, checked: (path: string) => string): ToolDefinition {
+  const base = createGrepToolDefinition(cwd);
+  return {
+    ...base,
+    execute: async (
+      _toolCallId: string,
+      rawInput: GrepToolInput,
+      signal: AbortSignal | undefined,
+      _onUpdate: unknown,
+      ctx: { cwd?: string } | undefined,
+    ) => {
+      if (signal?.aborted) throw new Error("操作已中止");
+      const input = rawInput;
+      const baseDir = ctx?.cwd || cwd;
+      const searchPath = resolve(baseDir, input.path || ".");
+      const effectiveLimit = Math.max(1, Math.floor(input.limit ?? DEFAULT_GREP_LIMIT));
+      const contextLines = input.context && input.context > 0 ? Math.min(Math.floor(input.context), 20) : 0;
+      const flags = input.ignoreCase ? "i" : "";
+      let regex: RegExp;
+      try {
+        regex = new RegExp(input.literal ? escapeRegExp(input.pattern) : input.pattern, flags);
+      } catch (error) {
+        throw new Error(`正则表达式不合法：${(error as Error).message}`);
+      }
+      const globFilter = input.glob ? compileGlob(input.glob) : undefined;
+      const { files } = walkVaultFiles(root, checked, searchPath, globFilter);
+
+      const outputLines: string[] = [];
+      let outputBytes = 0;
+      let outputLineCount = 0;
+      let matchCount = 0;
+      let matchLimitReached = false;
+      let linesTruncated = false;
+
+      for (const file of files) {
+        if (signal?.aborted) throw new Error("操作已中止");
+        if (matchLimitReached) break;
+        let buf: Buffer;
+        try {
+          const st = lstatSync(file.abs);
+          if (st.size > MAX_GREP_FILE_BYTES) continue;
+          buf = readFileSync(file.abs);
+        } catch {
+          continue;
+        }
+        // 跳过二进制文件（前 4KB 含 NUL 字节）。
+        if (buf.subarray(0, 4096).includes(0)) continue;
+        const lines = buf.toString("utf8").split(/\r?\n/);
+        const matchedIdx: number[] = [];
+        for (let i = 0; i < lines.length; i++) {
+          if (regex.test(lines[i])) {
+            if (matchCount >= effectiveLimit) {
+              matchLimitReached = true;
+              break;
+            }
+            matchedIdx.push(i);
+            matchCount++;
+          }
+        }
+        if (!matchedIdx.length) continue;
+        const matchSet = new Set(matchedIdx);
+        const includeSet = new Set<number>();
+        for (const idx of matchedIdx) {
+          const from = Math.max(0, idx - contextLines);
+          const to = Math.min(lines.length - 1, idx + contextLines);
+          for (let j = from; j <= to; j++) includeSet.add(j);
+        }
+        const sorted = [...includeSet].sort((a, b) => a - b);
+        for (const idx of sorted) {
+          const { text: truncated, wasTruncated } = truncateLine(lines[idx]);
+          if (wasTruncated) linesTruncated = true;
+          const sepChar = matchSet.has(idx) ? ":" : "-";
+          const formatted = `${file.rel}${sepChar}${idx + 1}${sepChar} ${truncated}`;
+          if (outputBytes - 1 <= DEFAULT_MAX_BYTES) outputLines.push(formatted);
+          outputBytes += Buffer.byteLength(formatted, "utf8") + 1;
+          outputLineCount++;
+        }
+      }
+
+      if (matchCount === 0) {
+        return { content: [{ type: "text" as const, text: "No matches found" }], details: undefined };
+      }
+      const truncation = truncateHead(outputLines.join("\n"), { maxLines: Number.MAX_SAFE_INTEGER });
+      truncation.totalLines = outputLineCount;
+      truncation.totalBytes = Math.max(0, outputBytes - 1);
+      let output = truncation.content;
+      const notices: string[] = [];
+      if (matchLimitReached) notices.push(`${effectiveLimit} matches limit reached`);
+      if (truncation.truncated) notices.push(`${Math.round(DEFAULT_MAX_BYTES / 1024)}KB limit reached`);
+      if (linesTruncated) notices.push("Some lines truncated");
+      if (notices.length) output += `\n\n[${notices.join(". ")}]`;
+      return { content: [{ type: "text" as const, text: output }], details: undefined };
+    },
+  } as unknown as ToolDefinition;
 }
 
 /**
@@ -174,6 +371,18 @@ export class Host {
         readFile: async (path) => { const safe = checked(path); regular(safe); return readFileSync(safe); },
         writeFile,
       } }) as unknown as ToolDefinition);
+      if (expected.includes("find")) fsTools.push(createFindToolDefinition(cwd, { operations: {
+        exists: async (path) => {
+          try {
+            const safe = checked(path);
+            return !hasHiddenSegment(relative(root, safe).split(sep).join("/")) && existsSync(safe);
+          } catch {
+            return false;
+          }
+        },
+        glob: async (pattern, searchPath, opts) => walkVaultFiles(root, checked, searchPath, compileGlob(pattern), opts?.limit).files.map((f) => f.rel),
+      } }) as unknown as ToolDefinition);
+      if (expected.includes("grep")) fsTools.push(createVaultGrepTool(cwd, root, checked));
     }
     const model = await this.resolveModel(role.model);
     const { session } = await createAgentSession({

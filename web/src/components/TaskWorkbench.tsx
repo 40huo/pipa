@@ -721,6 +721,22 @@ export function TaskWorkbench({ id }: { id: string }) {
                   </>
                 )}
 
+                <dt>自动完结</dt>
+                <dd>
+                  <Checkbox
+                    label="允许 Worker 直接标为已完成"
+                    checked={detail.meta.allow_worker_done === true}
+                    disabled={busy}
+                    onCheckedChange={(checked) => {
+                      const allow = checked === true
+                      act.mutate(async () => {
+                        await post(endpoint + "/options", { allowWorkerDone: allow })
+                        toast.add({ title: allow ? "已授权 Worker 直接完成" : "已恢复默认验收" })
+                      })
+                    }}
+                  />
+                </dd>
+
                 <dt>笔记</dt>
                 <dd>
                   <a href={"obsidian://open?path=" + encodeURIComponent(detail.path)} className={styles.extLink}>

@@ -95,6 +95,10 @@ describe("Web 边界", () => {
     const port = serve();
     const r = await get(port, "/api/state", { origin: "http://evil.example", authorization: `Bearer ${TOKEN}` });
     expect(r.status).toBe(403);
+    for (const malformed of ["null", "not-a-url", "://bad"]) {
+      const bad = await get(port, "/api/state", { origin: malformed, authorization: `Bearer ${TOKEN}` });
+      expect(bad.status).toBe(403);
+    }
   });
 
   test("W-4 artifacts 路径 %2F 编码逃逸是 400，文案直接可读", async () => {
@@ -208,5 +212,146 @@ describe("Web 边界", () => {
       body: JSON.stringify({ name: "demo" }),
     });
     expect(putRes.status).toBe(401);
+  });
+
+  test("W-13 内核未启动时 /api/tasks/:id 的 running 为 false（即使账本残留 running）", async () => {
+    const id = "T-20261125-01";
+    const port = serve({
+      seed(vault) {
+        createNote(taskPath(vault, id), { type: "task", id, title: "旧任务", status: "running" }, "## 摘要\n");
+        writeFileSync(join(vault, "state.json"), JSON.stringify({
+          router: {},
+          decisions: [],
+          assignments: [{ id: "A-stale", taskId: id, role: "generalist", status: "running", createdAt: "2026-11-25T09:00:00" }],
+          runs: {},
+          missed: {},
+          disabled: [],
+          connectors: {},
+          poisonedSessions: [],
+        }));
+      },
+    });
+    // serve() 里未调用 store.load()，这里用单独起服确保 store 读入残留 running 派工。
+    const dir = `/tmp/pipa-web-test-${crypto.randomUUID().slice(0, 8)}`;
+    mkdirSync(join(dir, "50-Tasks"), { recursive: true });
+    roots.push(dir);
+    createNote(taskPath(dir, id), { type: "task", id, title: "旧任务", status: "running" }, "## 摘要\n");
+    const bus = new Bus();
+    const clock = new Clock("UTC");
+    const store = new Store(join(dir, "state.json"), bus);
+    store.update((s) => {
+      s.assignments.push({ id: "A-stale", taskId: id, role: "generalist", status: "running", createdAt: clock.stamp() });
+    });
+    const p2 = freePort();
+    servers.push(startServer({
+      config: { vault: dir, timezone: "UTC", host: "127.0.0.1", port: p2, maxWorkers: 1, token: TOKEN },
+      clock,
+      bus,
+      store,
+      audit: new Audit(dir, clock),
+      kernel: () => undefined,
+      scheduler: () => undefined,
+      connectors: () => ({ list: [] }),
+      onSetup: async () => {},
+    }));
+    const r = await get(p2, `/api/tasks/${id}`, { authorization: `Bearer ${TOKEN}` });
+    expect(r.status).toBe(200);
+    expect(JSON.parse(r.body).running).toBe(false);
+    // 确保首个实例也正常响应。
+    expect((await get(port, `/api/tasks/${id}`, { authorization: `Bearer ${TOKEN}` })).status).toBe(200);
+  });
+
+  test("W-14 /api/tasks/:id/options 与 /api/router/rotate 均需令牌，内核未就绪返回 400", async () => {
+    const port = serve();
+    const base = `http://127.0.0.1:${port}/api`;
+    expect((await fetch(`${base}/tasks/T-20261125-01/options`, { method: "POST", body: JSON.stringify({ allowWorkerDone: true }) })).status).toBe(401);
+    expect((await fetch(`${base}/router/rotate`, { method: "POST" })).status).toBe(401);
+    const headers = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
+    const optRes = await fetch(`${base}/tasks/T-20261125-01/options`, { method: "POST", headers, body: JSON.stringify({ allowWorkerDone: true }) });
+    expect(optRes.status).toBe(400);
+    expect(await optRes.text()).toContain("内核还没有就绪");
+    const rotRes = await fetch(`${base}/router/rotate`, { method: "POST", headers });
+    expect(rotRes.status).toBe(400);
+    expect(await rotRes.text()).toContain("内核还没有就绪");
+  });
+
+  test("W-15 提案审阅、规则保存、连接器授权与推送通道配置接口均受令牌保护并正常落盘", async () => {
+    const dir = `/tmp/pipa-web-p3-${crypto.randomUUID().slice(0, 8)}`;
+    mkdirSync(join(dir, "50-Tasks"), { recursive: true });
+    mkdirSync(join(dir, "90-Meta", "proposals"), { recursive: true });
+    writeFileSync(join(dir, "90-Meta", "runbook.md"), "# 旧 runbook\n");
+    writeFileSync(join(dir, "90-Meta", "proposals", "p1.md"), "# 提案一\n\n改 runbook\n");
+    roots.push(dir);
+
+    const bus = new Bus();
+    const clock = new Clock("UTC");
+    const config: Config = { vault: dir, timezone: "UTC", host: "127.0.0.1", port: freePort(), maxWorkers: 1, token: TOKEN, trustedConnectors: {} };
+    let connectors: ConnectorDef[] = [];
+    const sent: string[] = [];
+    const fakeFetch = (async (url: string | URL | Request) => {
+      sent.push(String(url));
+      return new Response("ok", { status: 200 });
+    }) as unknown as typeof fetch;
+
+    servers.push(startServer({
+      config,
+      clock,
+      bus,
+      store: new Store(join(dir, "state.json"), bus),
+      audit: new Audit(dir, clock),
+      kernel: () => undefined,
+      scheduler: () => undefined,
+      connectors: () => ({ list: connectors }),
+      reloadConnectors: () => {
+        const { loadConnectors } = require("../src/connectors.ts");
+        connectors = loadConnectors(dir).connectors;
+      },
+      saveConfig: (patch) => Object.assign(config, patch),
+      fetchFn: fakeFetch,
+      onSetup: async () => {},
+    }));
+
+    const base = `http://127.0.0.1:${config.port}/api`;
+    const headers = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
+
+    // 提案与应用
+    expect((await fetch(`${base}/proposals`)).status).toBe(401);
+    const propData = await (await fetch(`${base}/proposals`, { headers })).json() as { proposals: { name: string }[]; runbook: string };
+    expect(propData.proposals.map((p) => p.name)).toEqual(["p1.md"]);
+    const applyRes = await fetch(`${base}/proposals/p1.md/resolve`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action: "apply", target: "runbook", content: "# 新 runbook\n" }),
+    });
+    expect(applyRes.status).toBe(200);
+    const afterProp = await (await fetch(`${base}/proposals`, { headers })).json() as { proposals: unknown[]; runbook: string };
+    expect(afterProp.proposals).toEqual([]);
+    expect(afterProp.runbook).toBe("# 新 runbook\n");
+
+    // 连接器保存、授权与删除
+    const saveConn = await fetch(`${base}/connectors/demo`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ run: "echo '[]'", map: { id: "id", title: "title" }, authorize: true }),
+    });
+    expect(saveConn.status).toBe(200);
+    expect(config.trustedConnectors?.demo).toBe("echo '[]'");
+    const revoke = await fetch(`${base}/connectors/demo/authorize`, { method: "POST", headers, body: JSON.stringify({ authorized: false }) });
+    expect(revoke.status).toBe(200);
+    expect(config.trustedConnectors?.demo).toBeUndefined();
+    expect((await fetch(`${base}/connectors/demo`, { method: "DELETE", headers })).status).toBe(200);
+
+    // 推送通道配置与测试（只读视图不回吐密钥路径）
+    const saveNotify = await fetch(`${base}/config/notify`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ enabled: true, webhookUrl: "https://hooks.example.com/tok-secret", levels: ["ask", "urgent"] }),
+    });
+    expect(saveNotify.status).toBe(200);
+    const notifyView = await saveNotify.json() as { enabled: boolean; webhookConfigured: boolean; webhookHost?: string };
+    expect(notifyView).toMatchObject({ enabled: true, webhookConfigured: true, webhookHost: "hooks.example.com" });
+    expect(JSON.stringify(notifyView)).not.toContain("tok-secret");
+    expect((await fetch(`${base}/config/notify/test`, { method: "POST", headers })).status).toBe(200);
+    expect(sent).toEqual(["https://hooks.example.com/tok-secret"]);
   });
 });

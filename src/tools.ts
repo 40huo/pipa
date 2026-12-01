@@ -1,6 +1,6 @@
-import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import type { Actor } from "./audit.ts";
+import type { ToolDefinition } from "./host.ts";
 import type { Decision } from "./state.ts";
 
 export interface TaskPatch {
@@ -16,6 +16,8 @@ export interface TaskPatch {
   blocked_by?: string[] | null;
   /** 这个任务累计的用量（各次 Worker 尝试相加）。内核在 Worker 结束时写；模型不设它。 */
   tokens?: Record<string, number>;
+  /** 仅由人显式授权（Web / Vault），允许 Worker 直接将此任务置为 done；不暴露给模型工具。 */
+  allow_worker_done?: boolean | null;
 }
 
 export interface AskRequest {
@@ -28,7 +30,9 @@ export interface AskRequest {
   timeoutMinutes?: number;
 }
 
-export type AskResult = { answered: true; answer: unknown } | { answered: false; reason: "timeout" | "cancelled" };
+export type AskResult =
+  | { pending: true; decisionId: string; timeoutAt?: string }
+  | { answered: false; reason: "cancelled" };
 
 export interface NotifyRequest {
   text: string;
@@ -149,26 +153,26 @@ export function makeTools(api: KernelApi, opts: { taskId?: string; setTask?: (id
       name: "ask",
       label: "问人",
       description:
-        "向人提问并等待回答，得到回答后才继续。一条只问一件事。晨报筛选时：kind 设为 triage、multi 为 true、options 放候选任务 ID，回答形如 { selected: [任务 ID], dropRest: 是否把其余的置为 dropped }。超时则返回 answered: false。",
+        "向人提问并登记到待决队列，立即返回（不阻塞等待回答）。一条只问一件事；提问后请直接结束本轮。晨报筛选时：kind 设为 triage、multi 为 true、options 放候选任务 ID，人提交后系统会自动将选中项置为 ready 并以 [回答] 再次唤醒你。Worker 提问后任务会进入受阻（blocked）状态并释放槽位，等回答后再续跑。",
       parameters: AskParams,
       execute: async (_callId, p: AskInput, signal) => {
-        const cancelled = new Promise<AskResult>((resolve) => {
-          signal?.addEventListener("abort", () => resolve({ answered: false, reason: "cancelled" }), { once: true });
-        });
-        const request = api.ask(
-          {
-            question: p.question,
-            options: p.options,
-            multi: p.multi,
-            kind: p.kind as AskRequest["kind"] | undefined,
-            taskId: p.task_id ?? opts.taskId,
-            level: p.level as AskRequest["level"] | undefined,
-            timeoutMinutes: p.timeout_minutes,
-          },
-          opts.taskId,
+        if (signal?.aborted) {
+          return run(async () => ({ answered: false, reason: "cancelled" as const }));
+        }
+        return run(() =>
+          api.ask(
+            {
+              question: p.question,
+              options: p.options,
+              multi: p.multi,
+              kind: p.kind as AskRequest["kind"] | undefined,
+              taskId: p.task_id ?? opts.taskId,
+              level: p.level as AskRequest["level"] | undefined,
+              timeoutMinutes: p.timeout_minutes,
+            },
+            opts.taskId,
+          ),
         );
-        // 本次运行被中止时，工具调用必须返回，否则会话停不下来。
-        return run(() => Promise.race([request, cancelled]));
       },
     },
     {

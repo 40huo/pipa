@@ -903,3 +903,48 @@ describe("结构化分步实时流（与正式转录 1:1 同构）", () => {
     expect(workerLog).toEqual(["start:T-1", "tool:T-1:wt1:read:35", "end:T-1:900"])
   })
 })
+
+describe("edit 工具调用 Diff 格式化", () => {
+  test("多块 edits[] 转为带 hunk 分隔与增删统计的 editDiff，且保留相同行为 ctx", () => {
+    const view = formatToolCallData({
+      id: "call-edit-1",
+      name: "edit",
+      args: JSON.stringify({
+        path: "index.md",
+        edits: [
+          { oldText: "最后更新: 2026-11-27", newText: "最后更新: 2026-12-01" },
+          { oldText: "## 运行节奏\n旧行\n末尾不变", newText: "## 运行节奏\n新行 A\n新行 B\n末尾不变" },
+        ],
+      }),
+      result: { role: "toolResult", toolCallId: "call-edit-1", toolName: "edit", text: "Successfully replaced 2 block(s)", isError: false },
+    })
+
+    expect(view.title).toBe("编辑 index.md")
+    expect(view.summary).toBe("2 处 · +3 −2")
+    expect(view.editDiff).toBeDefined()
+    expect(view.editDiff?.blocks).toBe(2)
+    expect(view.editDiff?.additions).toBe(3)
+    expect(view.editDiff?.deletions).toBe(2)
+    expect(view.editDiff?.lines.filter((l) => l.type === "hunk")).toHaveLength(2)
+    expect(view.editDiff?.lines.some((l) => l.type === "ctx" && l.text === "## 运行节奏")).toBe(true)
+    expect(view.editDiff?.lines.some((l) => l.type === "ctx" && l.text === "末尾不变")).toBe(true)
+    expect(view.editDiff?.unifiedText).toContain("- 最后更新: 2026-11-27")
+    expect(view.editDiff?.unifiedText).toContain("+ 最后更新: 2026-12-01")
+  })
+
+  test("单块 oldText/newText 同样产出 editDiff 且不加多余 hunk 头", () => {
+    const view = formatToolCallData({
+      id: "call-edit-2",
+      name: "edit",
+      args: JSON.stringify({ path: "40-Journal/2026-12-01.md", oldText: "旧内容", newText: "新内容" }),
+      result: { role: "toolResult", toolCallId: "call-edit-2", toolName: "edit", text: "ok", isError: false },
+    })
+
+    expect(view.summary).toBe("+1 −1")
+    expect(view.editDiff?.blocks).toBe(1)
+    expect(view.editDiff?.lines).toEqual([
+      { type: "del", text: "旧内容" },
+      { type: "add", text: "新内容" },
+    ])
+  })
+})

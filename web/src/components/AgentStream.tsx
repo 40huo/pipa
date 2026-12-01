@@ -23,8 +23,9 @@ import { AiSpark, type AiSparkStatus } from "@/components/arc/ai-spark/ai-spark"
 import { HoverCard } from "@/components/arc/hover-card/hover-card"
 import { ReasoningBlock } from "@/components/arc/reasoning-block/reasoning-block"
 import { Collapse, Swap } from "@/components/arc/blocks/agent-run/run-motion"
+import { DiffView } from "@/components/arc/blocks/agent-run/diff-card"
 import { TextShimmer } from "@/components/arc/text-shimmer/text-shimmer"
-import { ToolCall, ToolCallGroup, type ToolCallData } from "@/components/arc/tool-call/tool-call"
+import { ToolCall, ToolCallGroup, type ToolCallData, type ToolCallRenderInput } from "@/components/arc/tool-call/tool-call"
 import { Markdown, plainText } from "@/components/arc/blocks/ai-chat/chat-markdown"
 import { ActionButton, CopyAction, IconSwap, useReduced } from "@/components/arc/blocks/ai-chat/chat-parts"
 import { motionTokens } from "@/components/arc/lib/motion-tokens"
@@ -389,6 +390,25 @@ function workCounts(steps: readonly AssistantStep[]) {
   return { thinking, tools }
 }
 
+function toToolCallInputRenderer(view: ToolCallView): ToolCallRenderInput | undefined {
+  const diff = view.editDiff
+  if (!diff) return undefined
+  return () => ({
+    label: "变更",
+    copy: diff.unifiedText,
+    bare: true,
+    body: (
+      <DiffView
+        showLineNumbers={false}
+        change={{
+          id: view.id,
+          files: [{ path: diff.path, status: "modified", lines: diff.lines }],
+        }}
+      />
+    ),
+  })
+}
+
 function ToolRun({ calls }: { calls: MergedCall[] }) {
   const nodes: ReactNode[] = []
   let buffer: ToolCallView[] = []
@@ -403,7 +423,7 @@ function ToolRun({ calls }: { calls: MergedCall[] }) {
         />,
       )
     } else {
-      for (const view of buffer) nodes.push(<ToolCall key={view.id} variant="flush" {...toToolCallData(view)} />)
+      for (const view of buffer) nodes.push(<ToolCall key={view.id} variant="flush" {...toToolCallData(view)} renderInput={toToolCallInputRenderer(view)} />)
     }
     buffer = []
   }
@@ -416,7 +436,7 @@ function ToolRun({ calls }: { calls: MergedCall[] }) {
     flush()
     nodes.push(
       <div key={view.id} className={styles.toolBlock}>
-        <ToolCall variant="flush" {...toToolCallData(view)} />
+        <ToolCall variant="flush" {...toToolCallData(view)} renderInput={toToolCallInputRenderer(view)} />
         {view.askAnswer && <AskAnswer answer={view.askAnswer} />}
       </div>,
     )

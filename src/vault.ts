@@ -8,6 +8,7 @@ export const STATUSES = ["candidate", "ready", "running", "review", "waiting", "
 export type Status = (typeof STATUSES)[number];
 
 export const TASKS_DIR = "50-Tasks";
+export const ARCHIVE_DIR = "60-Archive";
 export const META_DIR = "90-Meta";
 export const JOURNAL_DIR = "40-Journal";
 
@@ -180,6 +181,41 @@ export function taskPath(vault: string, id: string): string {
 
 export function findNote(vault: string, id: string): Note | undefined {
   return readNote(scopedPath(vault, taskPath(vault, id)));
+}
+
+/**
+ * 将已结束（done / dropped）且超过 olderThanDays 天未更新的任务笔记移入 60-Archive/。
+ * 保持 50-Tasks/ 轻量，无需引入破坏「vault 是事实」的内存缓存。
+ */
+export function archiveFinishedTasks(
+  vault: string,
+  clock: Clock,
+  olderThanDays = 30,
+  skipIds: ReadonlySet<string> = new Set(),
+  now = Date.now(),
+): string[] {
+  const days = Math.max(0, Number.isFinite(olderThanDays) ? olderThanDays : 30);
+  const cutoffWall = Date.parse(`${clock.stamp(new Date(now - days * 86_400_000))}Z`);
+  const root = scopedPath(vault, vault);
+  const archiveRoot = scopedPath(vault, join(vault, ARCHIVE_DIR));
+  const archived: string[] = [];
+  for (const note of listNotes(join(vault, TASKS_DIR))) {
+    const id = note.name.replace(/\.md$/, "");
+    if (!TASK_ID_RE.test(id) || skipIds.has(id)) continue;
+    const status = String(note.meta.status ?? "");
+    if (status !== "done" && status !== "dropped") continue;
+    if (days > 0) {
+      const stamp = String(note.meta.updated ?? note.meta.created ?? "");
+      const stampWall = stamp ? Date.parse(`${stamp}Z`) : NaN;
+      if (!Number.isFinite(stampWall) || stampWall > cutoffWall) continue;
+    }
+    mkdirSync(archiveRoot, { recursive: true });
+    const src = scopedPath(vault, note.path);
+    const dest = scopedPath(root, join(archiveRoot, note.name));
+    renameSync(src, dest);
+    archived.push(id);
+  }
+  return archived;
 }
 
 /** Worker 的工作目录，也就是产物目录。 */

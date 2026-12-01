@@ -5,9 +5,11 @@ import type { ScheduleInfo } from "../scheduler.ts";
 import type { ContextUsageView, SlashCommandView } from "../host.ts";
 import type { AvailableSkill, McpDef, RoleDetail, RoleSaveInput } from "../roles.ts";
 import type { TranscriptItem } from "../kernel.ts";
+import type { NotifyChannelView } from "../notify.ts";
+import type { MetaTarget, ProposalView } from "../proposals.ts";
 
 // 页面也要渲染这些类型，一并转出。
-export type { Assignment, AuditEvent, AvailableSkill, ConnectorHealth, ContextUsageView, Decision, McpDef, RoleDetail, RoleSaveInput, ScheduleInfo, SlashCommandView, TranscriptItem };
+export type { Assignment, AuditEvent, AvailableSkill, ConnectorHealth, ContextUsageView, Decision, McpDef, MetaTarget, NotifyChannelView, ProposalView, RoleDetail, RoleSaveInput, ScheduleInfo, SlashCommandView, TranscriptItem };
 
 export interface TaskView {
   id: string;
@@ -23,14 +25,27 @@ export interface TaskView {
   created?: string;
   /** 在等哪些任务先完成（frontmatter 的 blocked_by）；都在 done / dropped 时内核会清掉。 */
   blockedBy?: string[];
+  /** 是否经人显式授权允许 Worker 直接将此任务置为 done。 */
+  allowWorkerDone?: boolean;
 }
 
 export interface ConnectorView {
   id: string;
   run: string;
+  items?: string;
+  map: { id: string; title: string; url?: string; time?: string };
   /** 前置条件（如 "dws"）。 */
   if?: string;
+  timeoutSeconds?: number;
+  /** 本机 config.json 是否已授权当前命令原文。 */
+  authorized: boolean;
   health?: ConnectorHealth;
+}
+
+export interface ProposalsInfo {
+  proposals: ProposalView[];
+  runbook: string;
+  memory: string;
 }
 
 export interface SystemInfo {
@@ -107,6 +122,8 @@ export interface CreateTaskBody {
   body?: string;
   /** 为 true 时建完立刻派给 Worker（用 generalist 角色）。 */
   dispatch?: boolean;
+  /** 为 true 时显式授权 Worker 直接将此任务标记为 done（跳过验收）。 */
+  allowWorkerDone?: boolean;
 }
 
 /** SSE 上的事件：{ seq, type, data, t }。 */

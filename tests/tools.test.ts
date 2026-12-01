@@ -23,7 +23,7 @@ function fakeApi(over: Partial<KernelApi> = {}): { api: KernelApi; calls: Record
     },
     ask(req, owner) {
       record("ask").push([req, owner]);
-      return new Promise<AskResult>(() => {});
+      return Promise.resolve({ pending: true, decisionId: "D-test" });
     },
     notify(req) {
       record("notify").push([req]);
@@ -91,16 +91,25 @@ describe("工具面 · Worker", () => {
     expect(calls.setTask).toBeUndefined();
   });
 
-  test("T-5 ask 在运行被中止时返回 cancelled，工具不悬挂", async () => {
+  test("T-5 ask 非阻塞立即登记并返回 pending；运行已中止时返回 cancelled 不调用内核", async () => {
     const { api, calls } = fakeApi();
     const ask = makeTools(api, { taskId: "T-20261125-01" }).find((t) => t.name === "ask")!;
-    const ac = new AbortController();
-    const pending = exec(ask, { question: "在吗？" }, ac.signal);
-    ac.abort();
-    const r = await pending;
-    expect(JSON.parse(r.content[0].text)).toEqual({ answered: false, reason: "cancelled" });
+    const ok = await exec(ask, { question: "在吗？" });
+    expect(JSON.parse(ok.content[0].text)).toEqual({ pending: true, decisionId: "D-test" });
     // Worker 的 ask 默认挂在自己的任务上。
     expect(calls.ask[0]).toEqual([{ question: "在吗？", multi: undefined, kind: undefined, taskId: "T-20261125-01", level: undefined, timeoutMinutes: undefined }, "T-20261125-01"]);
+
+    const ac = new AbortController();
+    ac.abort();
+    const cancelled = await exec(ask, { question: "已中止" }, ac.signal);
+    expect(JSON.parse(cancelled.content[0].text)).toEqual({ answered: false, reason: "cancelled" });
+    expect(calls.ask.length).toBe(1);
+  });
+
+  test("T-7 set_task 参数不暴露 allow_worker_done，模型无法自授完成权限", () => {
+    const { api } = fakeApi();
+    const setTask = makeTools(api).find((t) => t.name === "set_task")!;
+    expect(JSON.stringify(setTask.parameters)).not.toContain("allow_worker_done");
   });
 
   test("T-6 工具内部抛错如实变成 isError，模型能看到中文错误", async () => {

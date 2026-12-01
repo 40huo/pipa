@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { Bus } from "../src/bus.ts";
 import { Clock } from "../src/clock.ts";
-import { type ConnectorDef, getPath, runConnector } from "../src/connectors.ts";
+import { type ConnectorDef, getPath, loadConnectors, runConnector, saveConnectors } from "../src/connectors.ts";
 import { Store } from "../src/state.ts";
 import { listNotes } from "../src/vault.ts";
 
@@ -79,6 +79,32 @@ describe("采集连接器", () => {
     const r = await runConnector(def, c.run);
     expect(r.created.length).toBe(1);
     expect(listNotes(join(c.vault, "50-Tasks")).length).toBe(1);
+  });
+
+  test("C-4 输出超过字节上限时中止并记失败，不撑爆内存", async () => {
+    const c = makeVault();
+    const def: ConnectorDef = {
+      id: "huge",
+      run: `head -c 4096 /dev/zero | tr '\\0' 'a'`,
+      map: { id: "id", title: "title" },
+    };
+    const r = await runConnector(def, { ...c.run, maxOutputBytes: 512 });
+    expect(r.created).toEqual([]);
+    expect(r.error).toContain("超过上限");
+    expect(c.run.state.get().connectors.huge.fails).toBe(1);
+  });
+
+  test("C-5 saveConnectors 原子写回 YAML 并可无损读回，非法 ID 被拒绝", () => {
+    const c = makeVault();
+    saveConnectors(c.vault, [
+      { id: "gh-issues", if: "gh", run: "gh issue list --json number,title,url", map: { id: "number", title: "title", url: "url" }, timeoutSeconds: 30 },
+    ]);
+    const loaded = loadConnectors(c.vault);
+    expect(loaded.error).toBeUndefined();
+    expect(loaded.connectors).toEqual([
+      { id: "gh-issues", if: "gh", run: "gh issue list --json number,title,url", map: { id: "number", title: "title", url: "url" }, timeoutSeconds: 30 },
+    ]);
+    expect(() => saveConnectors(c.vault, [{ id: "../bad", run: "echo []", map: { id: "id", title: "title" } }])).toThrow("来源 ID");
   });
 });
 

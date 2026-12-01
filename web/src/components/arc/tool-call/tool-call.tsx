@@ -12,10 +12,10 @@ import { motionTokens } from "../lib/motion-tokens";
 import { toolCallSampleList, toolCallSamples } from "./tool-call-data";
 import { ToolMark, toolKey, toolName } from "./tool-call-marks";
 import { InputList, OutputView, inputText, outputText, summarize } from "./tool-call-output";
-import type { ToolCallData, ToolCallRenderOutput, ToolCallStatus } from "./tool-call-types";
+import type { ToolCallData, ToolCallRenderInput, ToolCallRenderOutput, ToolCallStatus } from "./tool-call-types";
 import styles from "./tool-call.module.css";
 
-export type { ToolCallCustomTool, ToolCallData, ToolCallInput, ToolCallListItem, ToolCallOutput, ToolCallRenderOutput, ToolCallStatus, ToolCallTool, ToolCallToolId, ToolCallValue } from "./tool-call-types";
+export type { ToolCallCustomTool, ToolCallData, ToolCallInput, ToolCallInputView, ToolCallListItem, ToolCallOutput, ToolCallRenderInput, ToolCallRenderOutput, ToolCallStatus, ToolCallTool, ToolCallToolId, ToolCallValue } from "./tool-call-types";
 export { toolCallSampleList, toolCallSamples } from "./tool-call-data";
 
 const cx = (...names: (string | false | null | undefined)[]) => names.filter(Boolean).join(" ");
@@ -106,13 +106,13 @@ function StatusIcon({ status, reduced }: { status: ToolCallStatus; reduced: bool
   </span>;
 }
 
-function Section({ label, copy, children }: { label: string; copy?: string; children: ReactNode }) {
+function Section({ label, copy, bare, children }: { label: string; copy?: string; bare?: boolean; children: ReactNode }) {
   return <div className={styles.section} role="group" aria-label={label}>
     <div className={styles.sectionHead}>
       <span className={styles.sectionLabel} aria-hidden="true">{label}</span>
       {copy ? <CopyButton value={copy} label={`复制${label}`} iconOnly variant="plain" className={styles.copy} /> : null}
     </div>
-    <div className={styles.well}>{children}</div>
+    {bare ? children : <div className={styles.well}>{children}</div>}
   </div>;
 }
 
@@ -128,12 +128,13 @@ interface CallRowProps {
   onApprove?: () => void;
   onDeny?: () => void;
   onRetry?: () => void;
+  renderInput?: ToolCallRenderInput;
   renderOutput?: ToolCallRenderOutput;
   className?: string;
 }
 
 /** 只展示有实际回调的操作，转录里没有派发重试或批准的入口。 */
-function CallRow({ call, flush = false, open: openProp, defaultOpen = false, onOpenChange, onApprove, onDeny, onRetry, renderOutput, className }: CallRowProps) {
+function CallRow({ call, flush = false, open: openProp, defaultOpen = false, onOpenChange, onApprove, onDeny, onRetry, renderInput, renderOutput, className }: CallRowProps) {
   const reduced = useReducedMotion() ?? false;
   const group = useContext(GroupContext);
   const id = useId();
@@ -184,6 +185,7 @@ function CallRow({ call, flush = false, open: openProp, defaultOpen = false, onO
         </span>
         : asideKind === "status" ? <span className={styles.meta} aria-hidden="true">{statusLabel[status]}</span> : null;
 
+  const customInput = renderInput?.(call);
   const custom = status === "success" ? renderOutput?.(call) : undefined;
   const result = status === "running" ? { label: "结果", body: <TextShimmer className={styles.pending}>等待工具返回</TextShimmer> }
     : status === "approval" ? { label: "结果", body: <p className={styles.pending}>等待批准后运行。</p> }
@@ -216,7 +218,11 @@ function CallRow({ call, flush = false, open: openProp, defaultOpen = false, onO
     <AnimatePresence initial={false}>
       {open ? <motion.div key="body" id={ids.body} className={styles.bodyClip} initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={heightTransition(reduced)}>
         <div className={styles.body}>
-          {call.input && Object.keys(call.input).length ? <Section label="参数" copy={inputText(call.input)}><InputList input={call.input} /></Section> : null}
+          {customInput
+            ? <Section label={customInput.label ?? "参数"} copy={customInput.copy} bare={customInput.bare}>{customInput.body}</Section>
+            : call.input && Object.keys(call.input).length
+              ? <Section label="参数" copy={inputText(call.input)}><InputList input={call.input} /></Section>
+              : null}
           <Section label={result.label} copy={result.copy}>{result.body}</Section>
         </div>
       </motion.div> : null}
@@ -239,6 +245,8 @@ export interface ToolCallProps extends Partial<ToolCallData> {
   onDeny?: () => void;
   /** 重试失败的工具调用。 */
   onRetry?: () => void;
+  /** Draws a custom input view (such as an inline diff for file edits). */
+  renderInput?: ToolCallRenderInput;
   /** Draws a custom result for a successful call. Return undefined to use the built in view. */
   renderOutput?: ToolCallRenderOutput;
   className?: string;
@@ -250,11 +258,11 @@ const defined = <T extends object>(value: T) => Object.fromEntries(Object.entrie
  * An inline tool call for agent and chat transcripts: the tool's mark, what the model did, quiet meta, and a status.
  * Click the row to open the arguments and the result. With no props it shows a sample GitHub search.
  */
-export function ToolCall({ variant = "card", defaultOpen, open, onOpenChange, onApprove, onDeny, onRetry, renderOutput, className, ...data }: ToolCallProps) {
+export function ToolCall({ variant = "card", defaultOpen, open, onOpenChange, onApprove, onDeny, onRetry, renderInput, renderOutput, className, ...data }: ToolCallProps) {
   const base: ToolCallData = data.title === undefined ? toolCallSamples.issues : { id: "tool-call", tool: "web", title: data.title, status: "success" };
   const call = { ...base, ...defined(data) } as ToolCallData;
   return <div className={styles.root}>
-    <CallRow call={call} flush={variant === "flush"} defaultOpen={defaultOpen} open={open} onOpenChange={onOpenChange} onApprove={onApprove} onDeny={onDeny} onRetry={onRetry} renderOutput={renderOutput} className={className} />
+    <CallRow call={call} flush={variant === "flush"} defaultOpen={defaultOpen} open={open} onOpenChange={onOpenChange} onApprove={onApprove} onDeny={onDeny} onRetry={onRetry} renderInput={renderInput} renderOutput={renderOutput} className={className} />
   </div>;
 }
 

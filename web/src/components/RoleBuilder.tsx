@@ -106,6 +106,7 @@ interface RoleDraft {
   thinking: string
   maxMinutesText: string
   prompt: "append" | "replace"
+  allowDone: boolean
   /** undefined 表示继承父角色或默认工具集；数组表示显式声明。 */
   tools: string[] | undefined
   skills: string[]
@@ -189,6 +190,7 @@ function toDraft(role: RoleDetail): RoleDraft {
     thinking: role.thinking ?? "",
     maxMinutesText: role.maxMinutes !== undefined ? String(role.maxMinutes) : "",
     prompt: role.prompt,
+    allowDone: role.allowDone === true,
     tools: role.tools ? [...role.tools] : undefined,
     skills: [...role.skills],
     mcp: role.mcp.map(toMcpDraft),
@@ -205,6 +207,7 @@ function emptyDraft(hasBase: boolean): RoleDraft {
     thinking: "",
     maxMinutesText: "",
     prompt: "append",
+    allowDone: false,
     tools: undefined,
     skills: [],
     mcp: [],
@@ -249,6 +252,7 @@ function normalizePayload(draft: RoleDraft): RoleSaveInput {
     thinking: draft.thinking || undefined,
     maxMinutes: maxMinutes !== undefined && Number.isFinite(maxMinutes) && maxMinutes > 0 ? maxMinutes : undefined,
     prompt: draft.prompt,
+    allowDone: draft.allowDone ? true : undefined,
     tools: draft.tools,
     skills: draft.skills,
     mcp,
@@ -773,6 +777,18 @@ export function RoleBuilder() {
               description="留空则沿用父角色或全局 workerTimeoutMinutes。"
             />
           </div>
+          {!isRouter && (
+            <div style={{ marginTop: "var(--space-3)", display: "grid", gap: "var(--space-1)" }}>
+              <Switch
+                label="允许该角色的 Worker 直接标为已完成（done）"
+                checked={draft.allowDone}
+                onCheckedChange={(checked) => updateDraft({ allowDone: checked })}
+              />
+              <span className={styles.sectionMeta}>
+                默认关闭，Worker 结束后进入待验收由 Router 核查；仅建议对高度确定的任务角色开启。
+              </span>
+            </div>
+          )}
         </div>
 
         {/* 分区 2：角色提示词 (Prompt) */}
