@@ -1,5 +1,5 @@
 {
-  "name": "@40huo/pipa",
+  "name": "@pipaio/pipa",
   "version": "0.1.0",
   "type": "module",
   "description": "pipa：基于 pi 的个人 agent。内核、pi SDK 会话、TUI 控制室与 Web 界面跑在同一个 Bun 进程里。",

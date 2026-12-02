@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   publish:
-    name: Verify & Publish (@40huo/pipa)
+    name: Verify & Publish (@pipaio/pipa)
     runs-on: ubuntu-latest
 
     steps:
