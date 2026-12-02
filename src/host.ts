@@ -27,18 +27,120 @@ import {
 import { bedrockProviderModule } from "@earendil-works/pi-ai/bedrock-provider";
 import { registerBunOAuthFlows } from "@earendil-works/pi-ai/bun-oauth";
 import { setBedrockProviderModule } from "@earendil-works/pi-ai/compat";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, AuthOperationOptions, Credential, CredentialInfo, CredentialStore, Model } from "@earendil-works/pi-ai";
+import {
+  Box,
+  CombinedAutocompleteProvider,
+  Container,
+  CURSOR_MARKER,
+  Editor,
+  fuzzyFilter,
+  HStack,
+  Input,
+  isKeyRelease,
+  Key,
+  Loader,
+  Markdown,
+  matchesKey,
+  parseKey,
+  ProcessTerminal,
+  ScrollView,
+  SelectList,
+  Spacer,
+  stripTerminalSequences,
+  Text,
+  TruncatedText,
+  truncateToWidth,
+  TuiAltScreen,
+  TuiMainScreen,
+  visibleWidth,
+  VStack,
+  wrapTextWithAnsi,
+  type AutocompleteItem,
+  type AutocompleteProvider,
+  type AutocompleteSuggestions,
+  type Component,
+  type EditorOptions,
+  type EditorTheme,
+  type Focusable,
+  type KeyId,
+  type MarkdownTheme,
+  type OverlayHandle,
+  type OverlayOptions,
+  type SelectItem,
+  type SelectListTheme,
+  type SlashCommand,
+  type StackChild,
+  type Terminal,
+  type TUI,
+  type TuiAltScreenOptions,
+  type TuiInputListener,
+  type TuiInputListenerResult,
+} from "@earendil-works/pi-tui";
 import type { CompiledRole, McpDef } from "./roles.ts";
-import { containsPath, scopedPath } from "./paths.ts";
+import { containsPath, findPackageRoot, scopedPath } from "./paths.ts";
 import { atomicWrite } from "./vault.ts";
 
-/** 统一从 host.ts 导出 pi SDK 类型与会话管理器，保证其余业务文件不直接依赖 @earendil-works/pi-*。 */
-export { SessionManager, type AgentSession, type AgentSessionEvent, type ToolDefinition };
+/** 统一从 host.ts 导出 pi SDK 与 pi-tui 类型及原语，保证其余业务文件不直接依赖 @earendil-works/pi-*。 */
+export {
+  Box,
+  CombinedAutocompleteProvider,
+  Container,
+  CURSOR_MARKER,
+  Editor,
+  fuzzyFilter,
+  HStack,
+  Input,
+  isKeyRelease,
+  Key,
+  Loader,
+  Markdown,
+  matchesKey,
+  parseKey,
+  ProcessTerminal,
+  ScrollView,
+  SelectList,
+  SessionManager,
+  Spacer,
+  stripTerminalSequences,
+  Text,
+  TruncatedText,
+  truncateToWidth,
+  TuiAltScreen,
+  TuiMainScreen,
+  visibleWidth,
+  VStack,
+  wrapTextWithAnsi,
+  type AgentSession,
+  type AgentSessionEvent,
+  type AutocompleteItem,
+  type AutocompleteProvider,
+  type AutocompleteSuggestions,
+  type Component,
+  type EditorOptions,
+  type EditorTheme,
+  type Focusable,
+  type KeyId,
+  type MarkdownTheme,
+  type OverlayHandle,
+  type OverlayOptions,
+  type SelectItem,
+  type SelectListTheme,
+  type SlashCommand,
+  type StackChild,
+  type Terminal,
+  type ToolDefinition,
+  type TUI,
+  type TuiAltScreenOptions,
+  type TuiInputListener,
+  type TuiInputListenerResult,
+};
 
 /** 返回当前锁定的 pi SDK 版本号，供 Web 系统信息展示。 */
 export function piVersion(): string {
   try {
-    const pkg = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "package.json");
+    const resolved = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
+    const pkg = join(findPackageRoot(resolved), "package.json");
     return String(JSON.parse(String(readFileSync(pkg))).version ?? "unknown");
   } catch {
     return "unknown";
@@ -262,6 +364,115 @@ function createVaultGrepTool(cwd: string, root: string, checked: (path: string) 
 }
 
 /**
+ * 零污染凭证存储：优先读写 pipa 专属目录（<runtimeDir>/pi-agent/auth.json），
+ * 未命中时严格只读回退用户的 ~/.pi/agent/auth.json，绝不创建或修改用户原有 Pi 目录。
+ */
+class LayeredCredentialStore implements CredentialStore {
+  private readonly primaryPath: string;
+  private readonly fallbackPath: string;
+  private readonly queues = new Map<string, Promise<unknown>>();
+
+  constructor(primaryPath: string, fallbackPath: string) {
+    this.primaryPath = primaryPath;
+    this.fallbackPath = fallbackPath;
+  }
+
+  private readMap(filePath: string): Record<string, Credential> {
+    if (!existsSync(filePath)) return {};
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      return parsed as Record<string, Credential>;
+    } catch {
+      // 凭证文件损坏或不可读时按空处理，避免阻断其余来源与启动。
+      return {};
+    }
+  }
+
+  private writePrimary(data: Record<string, Credential>): void {
+    mkdirSync(dirname(this.primaryPath), { recursive: true, mode: 0o700 });
+    atomicWrite(this.primaryPath, `${JSON.stringify(data, null, 2)}\n`);
+  }
+
+  private serialize<T>(providerId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.queues.get(providerId) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    const settled = next.then(
+      () => {
+        if (this.queues.get(providerId) === settled) this.queues.delete(providerId);
+      },
+      () => {
+        if (this.queues.get(providerId) === settled) this.queues.delete(providerId);
+      },
+    );
+    this.queues.set(providerId, settled);
+    return next;
+  }
+
+  async read(providerId: string, _options?: AuthOperationOptions): Promise<Credential | undefined> {
+    const primary = this.readMap(this.primaryPath);
+    if (Object.hasOwn(primary, providerId)) return primary[providerId];
+    const fallback = this.readMap(this.fallbackPath);
+    return Object.hasOwn(fallback, providerId) ? fallback[providerId] : undefined;
+  }
+
+  async list(_options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
+    const merged = new Map<string, Credential>();
+    for (const [id, cred] of Object.entries(this.readMap(this.fallbackPath))) merged.set(id, cred);
+    for (const [id, cred] of Object.entries(this.readMap(this.primaryPath))) merged.set(id, cred);
+    return [...merged.entries()].map(([providerId, cred]) => ({ providerId, type: cred.type }));
+  }
+
+  async modify(
+    providerId: string,
+    fn: (current: Credential | undefined) => Promise<Credential | undefined>,
+    _options?: AuthOperationOptions,
+  ): Promise<Credential | undefined> {
+    return this.serialize(providerId, async () => {
+      const primary = this.readMap(this.primaryPath);
+      const fallback = this.readMap(this.fallbackPath);
+      const current = Object.hasOwn(primary, providerId) ? primary[providerId] : fallback[providerId];
+      const next = await fn(current);
+      if (next === undefined) return current;
+      primary[providerId] = next;
+      this.writePrimary(primary);
+      return next;
+    });
+  }
+
+  async delete(providerId: string, _options?: AuthOperationOptions): Promise<void> {
+    await this.serialize(providerId, async () => {
+      const primary = this.readMap(this.primaryPath);
+      if (!Object.hasOwn(primary, providerId)) return;
+      delete primary[providerId];
+      this.writePrimary(primary);
+    });
+  }
+}
+
+/** 将单个提供商的 API Key 写入 pipa 专属 pi-agent/auth.json（0600），绝不写用户 ~/.pi/agent/。 */
+export function saveProviderApiKey(runtimeDir: string, providerId: string, apiKey: string): string {
+  const id = providerId.trim();
+  const key = apiKey.trim();
+  if (!id) throw new Error("请填写提供商名称（如 anthropic / openai）");
+  if (!key) throw new Error("请填写 API Key");
+  const authPath = join(runtimeDir, "pi-agent", "auth.json");
+  let data: Record<string, Credential> = {};
+  if (existsSync(authPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(authPath, "utf8")) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) data = parsed as Record<string, Credential>;
+    } catch {
+      // 原文件坏了时以空对象覆盖修复，避免首启配置卡死。
+    }
+  }
+  data[id] = { type: "api_key", key };
+  mkdirSync(dirname(authPath), { recursive: true, mode: 0o700 });
+  atomicWrite(authPath, `${JSON.stringify(data, null, 2)}\n`);
+  return authPath;
+}
+
+/**
  * pi SDK 的全部用法都在这个文件里：共享的 ModelRuntime，以及"一份配置 → 一个会话"。
  * 这是唯一 import pi 的地方；升级 pi 时只有这里会坏。
  */
@@ -281,12 +492,15 @@ export class Host {
     registerBunOAuthFlows();
     setBedrockProviderModule(bedrockProviderModule);
     const agentDir = join(home, "pi-agent");
-    mkdirSync(agentDir, { recursive: true });
+    mkdirSync(agentDir, { recursive: true, mode: 0o700 });
     const piDir = modelDir;
-    const modelsJson = join(piDir, "models.json");
+    const localModels = join(agentDir, "models.json");
+    const fallbackModels = join(piDir, "models.json");
+    const modelsPath = existsSync(localModels) ? localModels : existsSync(fallbackModels) ? fallbackModels : null;
+    const credentials = new LayeredCredentialStore(join(agentDir, "auth.json"), join(piDir, "auth.json"));
     const modelRuntime = await ModelRuntime.create({
-      authPath: join(piDir, "auth.json"),
-      modelsPath: existsSync(modelsJson) ? modelsJson : null,
+      credentials,
+      modelsPath,
       // 缓存写在 pipa 自己的目录里，不动用户的 ~/.pi/agent。
       modelsStorePath: join(agentDir, "models-store.json"),
       allowModelNetwork: false,
@@ -294,7 +508,12 @@ export class Host {
     return new Host(modelRuntime, agentDir, piDir);
   }
 
-  /** "provider/model" → Model。省略时取用户 pi 设置里的默认模型，再不行取第一个可用的。 */
+  /** 当前已配置凭证且可用的模型清单。 */
+  async availableModels(): Promise<readonly Model<Api>[]> {
+    return this.modelRuntime.getAvailable();
+  }
+
+  /** "provider/model" → Model。省略时优先取 pipa 专属设置，再只读回退用户 pi 设置，再不行取第一个可用的。 */
   async resolveModel(ref?: string): Promise<Model<Api>> {
     if (ref) {
       const [providerId, ...rest] = ref.split("/");
@@ -302,17 +521,19 @@ export class Host {
       if (!model) throw new Error(`找不到模型 ${ref}`);
       return model;
     }
-    try {
-      const settings = JSON.parse(readFileSync(join(this.piDir, "settings.json"), "utf8"));
-      if (settings.defaultProvider && settings.defaultModel) {
-        const model = this.modelRuntime.getModel(settings.defaultProvider, settings.defaultModel);
-        if (model) return model;
+    for (const dir of [this.agentDir, this.piDir]) {
+      try {
+        const settings = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
+        if (settings.defaultProvider && settings.defaultModel) {
+          const model = this.modelRuntime.getModel(settings.defaultProvider, settings.defaultModel);
+          if (model) return model;
+        }
+      } catch {
+        // 没有设置文件或解析失败时继续回退。
       }
-    } catch {
-      // 没有用户设置就用第一个可用的模型。
     }
     const first = (await this.modelRuntime.getAvailable())[0];
-    if (!first) throw new Error("没有可用的模型：先用 `pi auth login <provider>` 登录，或在 models.json 里配置一个兼容端点");
+    if (!first) throw new Error("没有可用的模型：先在引导里填入 API Key，或用 `pi auth login <provider>` 登录");
     return first;
   }
 

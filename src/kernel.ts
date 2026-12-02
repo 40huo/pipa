@@ -1125,11 +1125,22 @@ export class Kernel implements KernelApi {
     return { current: await this.modelLabel(), models };
   }
 
+  /** 同步返回当前在跑的 Worker 摘要，供 TUI 顶栏与任务面板快速读取。 */
+  activeWorkers(): { assignmentId: string; taskId: string; role: string; startedAt?: string }[] {
+    return [...this.workers.values()].map((w) => ({
+      assignmentId: w.assignment.id,
+      taskId: w.assignment.taskId,
+      role: w.assignment.role,
+      startedAt: w.assignment.startedAt,
+    }));
+  }
+
   /** 给 Router 会话换模型；只影响这个会话，不改角色文件。忙时换模型交给下一轮生效。 */
   async setRouterModel(ref: string): Promise<void> {
     if (!this.router) throw new Error("Router 还没有起来");
     const model = await this.host.resolveModel(ref);
     await this.router.setModel(model);
+    this.o.bus.emit("router", { busy: this.isRouterBusy() });
   }
 
   async modelLabel(): Promise<string | undefined> {
@@ -1346,6 +1357,7 @@ export class Kernel implements KernelApi {
     const terminalIds = new Set(outbox.map((entry) => entry.assignmentId));
     const interrupted = this.o.state.get().assignments.filter((a) => !terminalIds.has(a.id) && (a.status === "running" || a.status === "queued"));
     if (!interrupted.length) return;
+    const interruptedTaskIds = new Set(interrupted.map((a) => a.taskId));
     const resumable = new Set<string>();
     const reason = "内核重启时被打断";
     for (const a of interrupted) {
@@ -1360,8 +1372,16 @@ export class Kernel implements KernelApi {
         this.setTask(a.taskId, { status: "failed", failure_reason: "interrupted" }).catch((error: unknown) => console.error("[kernel] 重启对账失败", error));
       }
     }
+    // 清理重启前未走到 blocked 收尾的已死 Worker 遗留 pending 提问；已正常进入 blocked 的保留。
+    for (const d of [...this.o.state.get().decisions]) {
+      if (d.status !== "pending" || !d.taskId || !interruptedTaskIds.has(d.taskId)) continue;
+      const note = safeFindNote(this.o.vault, d.taskId);
+      if (String(note?.meta.status ?? "") !== "blocked") {
+        this.decisions.cancel(d.id);
+      }
+    }
     this.o.state.update(() => {});
-    this.o.audit.add("kernel", "kernel.recover", { tasks: [...new Set(interrupted.map((a) => a.taskId))] });
+    this.o.audit.add("kernel", "kernel.recover", { tasks: [...interruptedTaskIds] });
     if (resumable.size) this.wake(`[恢复] 内核重启过，这些任务的 Worker 被打断了：${[...resumable].join("、")}。请按 runbook 决定是否重派。`);
   }
 }

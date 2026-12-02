@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import { getModel } from "@earendil-works/pi-ai/compat";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { Host, sessionContextUsage } from "../src/host.ts";
+import { Host, saveProviderApiKey, sessionContextUsage } from "../src/host.ts";
 import { runGuard, sameTaskMeta } from "../src/kernel.ts";
 import { createNote } from "../src/vault.ts";
 
@@ -133,4 +133,56 @@ test("Router 的安全 grep / find 只查 vault 内普通文件，跳过隐藏�
     session?.dispose();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("零污染隔离：Host.create 与写入凭证绝不创建或修改用户的 ~/.pi/agent 目录", async () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-zero-pollute-"));
+  const runtimeDir = join(root, "vault", ".pipa");
+  const fakePiDir = join(root, "user-pi-agent");
+  try {
+    mkdirSync(fakePiDir, { recursive: true });
+    // 1. 用户目录为空时：创建 Host 并写入凭证（运行期 key + 本地 auth.json），用户目录仍为空。
+    const host1 = await Host.create(runtimeDir, fakePiDir);
+    await host1.modelRuntime.setRuntimeApiKey("openai", "pipa-only-key");
+    saveProviderApiKey(runtimeDir, "anthropic", "sk-ant-pipa-only");
+    expect(readdirSync(fakePiDir)).toEqual([]);
+    const localAuth = join(runtimeDir, "pi-agent", "auth.json");
+    expect(statSync(localAuth).mode & 0o777).toBe(0o600);
+    expect(readFileSync(localAuth, "utf8")).toContain("sk-ant-pipa-only");
+    expect((await host1.modelRuntime.getAuth("openai"))?.auth.apiKey).toBe("pipa-only-key");
+    // 通过 CredentialStore.modify（如 OAuth refresh）只会写 runtimeDir 的 auth.json，不碰 fakePiDir。
+    const host1Refresh = await Host.create(runtimeDir, fakePiDir);
+    expect((await host1Refresh.modelRuntime.getAuth("anthropic"))?.auth.apiKey).toBe("sk-ant-pipa-only");
+    expect(readdirSync(fakePiDir)).toEqual([]);
+
+    // 2. 用户目录已有 auth.json 时：可只读回退，而本地修改仍只写 runtimeDir。
+    const userAuthPath = join(fakePiDir, "auth.json");
+    const originalUserAuth = JSON.stringify({ google: { type: "api_key", key: "user-google-key" } });
+    writeFileSync(userAuthPath, originalUserAuth);
+    const host2 = await Host.create(join(root, "vault2", ".pipa"), fakePiDir);
+    const resolved = await host2.modelRuntime.getAuth("google");
+    expect(resolved?.auth.apiKey).toBe("user-google-key");
+    await host2.modelRuntime.setRuntimeApiKey("openai", "isolated-key-2");
+    expect(readFileSync(userAuthPath, "utf8")).toBe(originalUserAuth);
+    expect(readdirSync(fakePiDir)).toEqual(["auth.json"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("AGENTS.md 硬约束 #2：src/ 下除 host.ts 外没有任何文件直接导入 @earendil-works/pi-*", () => {
+  const srcRoot = join(import.meta.dir, "..", "src");
+  const violations: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith(".ts") && full !== join(srcRoot, "host.ts")) {
+        const text = readFileSync(full, "utf8");
+        if (/@earendil-works\/pi-/.test(text)) violations.push(full);
+      }
+    }
+  };
+  walk(srcRoot);
+  expect(violations).toEqual([]);
 });

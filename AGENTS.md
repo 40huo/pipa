@@ -11,9 +11,12 @@
 |---|---|
 | `bun dev` | 开发运行（`--hot`）；前端另开 `bun run dev:web`（HMR，`/api` 代理到 7420） |
 | `bun start` | 生产方式启动（Hono 托管 `web-dist/` 静态产物，单进程） |
+| `bun tui` | 启动终端 TUI 控制室（同进程直连 Kernel + Bus，不占端口） |
 | `bun check` | `tsc --noEmit` + 前端 typecheck |
 | `bun test` | 跑 `tests/`；不碰真实网络、key 与用户目录 |
 | `bun run build:web` | Vite 构建前端到 `web-dist/` |
+| `bun run build:cli` | 打包 CLI 产物到 `dist/cli.js`（外部依赖保留在 `node_modules`） |
+| `bun run build` | 一并构建 `web-dist/` 与 `dist/cli.js` 供 npm 发布 |
 
 ## 硬约束
 
@@ -23,13 +26,13 @@
 2. **pi 只从 `src/host.ts` 单文件接触。** `@earendil-works/pi-*` 锁精确版本（当前 1.6.1），import 与 `import.meta.resolve` 只许出现在 `src/host.ts`（`SessionManager`、`AgentSession`、`ToolDefinition`、`piVersion` 均经 `host.ts` 转出）。升级 pi 时只允许 `host.ts` 坏。
 3. **模型的全部自定义能力是五个工具，唯一出口是 `makeTools()`。** Router 恒带五个（`status` 仅 Router 有）；Worker 只有 set_task / ask / notify，且 set_task 钉死在自己的任务上（`opts.taskId`）。给模型加任何新能力，必须先改这份清单并补用例。
 4. **任务 frontmatter 只能经 `set_task` 改；守卫必须在真实工具路径生效。** Router 无命令、MCP、skills；默认 Worker 同样无命令，只读自己的任务、产物和本机授权目录。Worker 只能通过文件工具写自己的任务正文和产物。能力文件、runbook、memory 只有人能应用更改。显式授权的宿主命令仍受 `DENY` 约束，但这只是纵深防御，绝不是沙箱。
-5. **vault 是事实。** 任务状态每次从文件读，不另存任务账本；派工与筛选仅保存预期修订用于冲突判断。`state.json` 只放内核运行事实；`~/.pipa/outbox/` 保存未确认的 Worker 终态，Router 成功处理后才删。
+5. **vault 是事实。** 任务状态每次从文件读，不另存任务账本；派工与筛选仅保存预期修订用于冲突判断。`state.json` 只放内核运行事实；`<VAULT>/.pipa/outbox/` 保存未确认的 Worker 终态，Router 成功处理后才删。
 6. **写入原子、局部。** frontmatter 局部更新走 `writeMeta`，落盘走 `atomicWrite`（临时文件 + rename）；不许整文件重写任务正文。正文追加走 `appendUnderHeading`。
 7. **本地边界。** 服务只绑回环；每个 `/api` 请求过 token + Host/Origin 校验；产物与静态文件校验真实目标、禁止符号链接，产物仅以附件下载。
 8. **密钥与机器本地信息不进 vault、不进 state.json、不进日志**；日志不含笔记正文与完整 prompt。
 9. **时间一律走 `src/clock.ts` 的本地墙钟**，无时区后缀；内核发出的唤醒消息默认带时间戳头，人发的消息不带。
 10. **测试三不：** 不碰真实网络、真实 key、真实的 `~/.pi` 与用户 vault。用临时目录与注入的假实现。
-11. **新依赖要有理由。** 服务端运行时依赖保持四个：pi、hono、croner、typebox；Bun 自带能力（YAML / test / serve / which / 写文件）优先。新增依赖在 commit 信息里说明为什么非加不可。
+11. **新依赖要有理由。** 服务端运行时依赖保持同源精简：pi 族（`pi-ai` / `pi-coding-agent` / `pi-tui` 均锁定同版本且仅由 `host.ts` 引入）、hono、croner、typebox；Bun 自带能力（YAML / test / serve / which / 写文件）优先。新增依赖在 commit 信息里说明为什么非加不可。
 
 ## 代码惯例
 
@@ -55,16 +58,20 @@
 
 | 文件 | 职责 |
 |---|---|
-| `src/main.ts` | 启动：读配置、落 vault 骨架、起内核与 Web、开浏览器 |
-| `src/config.ts` | `~/.pipa/config.json` |
-| `src/state.ts` | `~/.pipa/state.json` 原子读写 |
+| `src/cli.ts` | CLI 入口：解析参数，分发 TUI / Web / init |
+| `src/boot.ts` | 无头启动：加载 Vault 双层配置、Store、Audit、Kernel、Scheduler 与 Connectors |
+| `src/main.ts` | `bun start`/`bun dev` Web 兼容入口 |
+| `src/logger.ts` | TUI 模式下接管 `console.*` 脱敏并重定向到 `.pipa/pipa.log` |
+| `src/config.ts` | Vault 双层配置（`90-Meta/pipa.yaml` + `.pipa/local.json`）、寻址与迁移 |
+| `src/state.ts` | `<VAULT>/.pipa/state.json` 原子读写 |
 | `src/outbox.ts` | Worker 终态汇报的落盘与补送（崩溃安全的投递） |
 | `src/audit.ts` | 追加式审计日志：按月分文件、脱敏、人的改动的归因 |
-| `src/bus.ts` | 内核事件 → SSE |
+| `src/bus.ts` | 内核事件 → SSE / TUI |
 | `src/clock.ts` | 本地墙钟与时间戳 |
 | `src/vault.ts` | frontmatter 解析、局部原子写入、目录监听 |
 | `src/roles.ts` | 角色读取与继承编译（工具只能收窄） |
-| `src/host.ts` | pi SDK 的全部用法：ModelRuntime、一份配置 → 一个会话、启动自检 |
+| `src/host.ts` | pi SDK 与 pi-tui 的唯一引入点：LayeredCredentialStore、ModelRuntime、建会话、原语转出 |
+| `src/tui/` | 基于 `@earendil-works/pi-tui` 的终端控制室（Header / Stream / AskBar / Composer / Onboarding） |
 | `src/tools.ts` | 五个工具，模型看到的全部自定义能力 |
 | `src/guard.ts` | 纯守卫规则、`DENY`、frontmatter 校验与 Router/Worker 工具收窄 |
 | `src/transcript.ts` | 会话消息转录与用量投影 |

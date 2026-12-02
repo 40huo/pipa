@@ -1,8 +1,8 @@
-import { readdirSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { findPackageRoot } from "../paths.ts";
 
-const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const root = findPackageRoot(import.meta.url);
 
 /** 前端是一个 TanStack Start（SPA 模式）应用，由 Vite 构建到 web-dist。 */
 export async function buildWeb(): Promise<void> {
@@ -27,11 +27,13 @@ export function needsWebBuild(projectRoot: string): boolean {
   return !shell?.isFile() || buildInputs.some((path) => changedSince(join(projectRoot, path), shell.mtimeMs));
 }
 
-/** 启动时只重建缺失或过期的产物，不要求更新代码后另跑构建。 */
+/** 启动时只重建缺失或过期的产物；无 web/ 源码（如未来分发包）时直接校验预构建产物存在。 */
 export async function ensureWeb(): Promise<void> {
+  if (!existsSync(join(root, "web"))) {
+    if (!existsSync(join(root, "web-dist", "_shell.html"))) {
+      throw new Error("缺少预构建的前端产物（web-dist/_shell.html）");
+    }
+    return;
+  }
   if (needsWebBuild(root)) await buildWeb();
-}
-
-if (import.meta.main) {
-  await buildWeb();
 }

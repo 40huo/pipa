@@ -657,7 +657,7 @@ export function RoleBuilder() {
           )}
           {needsTrustNotice && (
             <Alert tone="warning" title="需要本机授权后生效">
-              该角色配置了命令 / Skill / MCP，但尚未加入 ~/.pipa/config.json 的 trustedRoles；派发 Worker 时这些能力会被内核静默屏蔽。
+              该角色配置了命令 / Skill / MCP，但尚未加入本机 .pipa/local.json 的 trustedRoles；派发 Worker 时这些能力会被内核静默屏蔽。
             </Alert>
           )}
         </header>

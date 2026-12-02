@@ -103,6 +103,24 @@ describe("守卫矩阵 · 能力文件", () => {
     expect(blocked(w)).toBe(true);
     expect(w?.rule).toBe("capability_file");
   });
+
+  test("G-27 Router 与 Worker 都不能改 90-Meta/pipa.yaml", () => {
+    const r = router("write", { path: "90-Meta/pipa.yaml", content: "maxWorkers: 99\n" });
+    expect(blocked(r)).toBe(true);
+    expect(r?.rule).toBe("capability_file");
+    const w = worker("edit", { path: "../../../90-Meta/pipa.yaml", oldText: "maxWorkers: 3", newText: "maxWorkers: 99" });
+    expect(blocked(w)).toBe(true);
+    expect(w?.rule).toBe("capability_file");
+  });
+
+  test("G-28 隐藏目录 .pipa/ 下的本机配置、账本与凭证对 Router 和 Worker 均不可访问", () => {
+    for (const target of [".pipa/local.json", ".pipa/state.json", ".pipa/pi-agent/auth.json"]) {
+      expect(blocked(router("read", { path: target }))).toBe(true);
+      expect(blocked(router("write", { path: target, content: "{}" }))).toBe(true);
+      expect(blocked(worker("read", { path: `../../../${target}` }))).toBe(true);
+      expect(blocked(worker("write", { path: `../../../${target}`, content: "{}" }))).toBe(true);
+    }
+  });
 });
 
 describe("守卫矩阵 · 任务笔记", () => {

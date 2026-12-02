@@ -228,7 +228,7 @@ function SettingsPage() {
     <PageContainer narrow>
       <PageHeader
         title="设置"
-        description="常用规则、提案审阅、采集授权与推送通道均可直接在此配置，底层仍以 Vault 文件和本机 config.json 为事实来源。"
+        description="常用规则、提案审阅、采集授权与推送通道均可直接在此配置，底层仍以 Vault 文件和本机 .pipa/local.json 为事实来源。"
       />
       <Tabs defaultValue="proposals">
         <TabsList>
@@ -454,7 +454,7 @@ function SettingsPage() {
 
         <TabsContent value="notifications">
           <div className={styles.section}>
-            <p className={styles.sectionDesc}>浏览器通知只发送到打开的页面；如需关闭浏览器也能收到提醒，可在下方配置外部 Webhook 推送通道（仅存本机 config.json，不进 Vault）。</p>
+            <p className={styles.sectionDesc}>浏览器通知只发送到打开的页面；如需关闭浏览器也能收到提醒，可在下方配置外部 Webhook 推送通道（仅存本机 .pipa/local.json，不进可同步目录）。</p>
             <div className={styles.settingRow}>
               <div>
                 <h2>浏览器通知</h2>

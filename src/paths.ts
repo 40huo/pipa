@@ -1,5 +1,24 @@
-import { lstatSync, realpathSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+
+/** 从模块路径或 file:// URL 向上查找最近的包根目录（同时兼容 src/ 与打包后的 dist/）。 */
+export function findPackageRoot(fromFileOrUrl: string): string {
+  const raw = fromFileOrUrl.startsWith("file://") ? fileURLToPath(fromFileOrUrl) : fromFileOrUrl;
+  let start = raw;
+  try {
+    start = realpathSync(raw);
+  } catch {
+    start = resolve(raw);
+  }
+  let dir = dirname(start);
+  while (true) {
+    if (existsSync(join(dir, "package.json"))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) return dirname(start);
+    dir = parent;
+  }
+}
 
 export function containsPath(root: string, path: string): boolean {
   const rel = relative(root, path);

@@ -37,7 +37,7 @@ export interface ConnectorView {
   /** 前置条件（如 "dws"）。 */
   if?: string;
   timeoutSeconds?: number;
-  /** 本机 config.json 是否已授权当前命令原文。 */
+  /** 本机 .pipa/local.json 是否已授权当前命令原文。 */
   authorized: boolean;
   health?: ConnectorHealth;
 }

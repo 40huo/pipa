@@ -82,7 +82,7 @@ export function snippet(value: unknown, max: number): string {
 const SELF_WRITE_WINDOW_MS = 2_000;
 
 /**
- * 追加式的审计日志：`~/.pipa/audit/YYYY-MM.jsonl`，一月一个文件，旧文件想删就删。
+ * 追加式的审计日志：`<VAULT>/.pipa/audit/YYYY-MM.jsonl`，一月一个文件，旧文件想删就删。
  * 只记事实——谁、何时、哪个任务、哪条规则；命令、提问、回答只留脱敏后的短片段。
  * 不记笔记正文、完整 prompt、密钥与绝对路径。写不进去也不挡正事，但会出声。
  */

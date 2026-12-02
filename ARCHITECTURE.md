@@ -2,7 +2,8 @@
 
 > **基于 pi 的个人 Agent：定时采集 → 晨报筛选 → 看板派发 → 角色化执行 → 知识落库 → 日报反思**
 >
-> 版本 v0.4.24 · 状态：开发中
+> 版本 v0.5.0 · 状态：开发中
+> v0.5.0 变更：TUI 控制室、Vault 双层配置与 npm 分发包（阶段 1 + 2 + 4）——拆分无头 `src/boot.ts` 与 CLI 入口 `src/cli.ts`（默认进 `pi-tui`，保留 `pipa web` 与 `pipa init`）；配置与运行态迁入 `<VAULT>/90-Meta/pipa.yaml`（可同步）与 `<VAULT>/.pipa/`（本机隔离并自动写 `.gitignore`，全局指针落于 `~/.config/pipa/last-vault`，并兼容旧版 `~/.pipa/` 无损复制迁移）；`host.ts` 实现 `LayeredCredentialStore` 严格零写入 `~/.pi/agent/`、统一转出 `@earendil-works/pi-tui@1.6.1` 并修复 `piVersion()` 查找包根；新增 `src/logger.ts` 日志接管、`src/tui/` 终端控制室（Header / Stream / AskBar / Composer / 首启引导）与 `paths.ts` `findPackageRoot()` 统一解析 `dist/`/`src/` 资源路径；`package.json` 面向 `@40huo/pipa` 公开包配置 `bin`/`files`/`build`/`prepublishOnly`；`guard.ts` 将 `pipa.yaml` 纳入 `capability_file` 只读保护，`.pipa/` 受隐藏路径守卫保护；`kernel.recover()` 清理重启打断 Worker 遗留的孤儿待决提问（§2、§4、§11–13、§15）。
 > v0.4.24 变更：内核拆债与「少开 Obsidian」闭环（Phase 3）——从 `src/kernel.ts` 拆出 `src/guard.ts`（纯守卫规则与工具收窄）、`src/transcript.ts`（转录与用量投影）、`src/decisions.ts`（非阻塞问人与筛选状态机），并将全部 `@earendil-works/pi-*` 引用彻底收口至 `src/host.ts` 单文件（兑现 AGENTS.md 硬约束 #2）。新增 `src/proposals.ts`、`src/notify.ts`、`saveConnectors()` 与 `archiveFinishedTasks()`，Web 设置页补齐「规则与提案」审阅/一键应用、`runbook.md`/`memory.md` 在线编辑、采集来源增删与本机一键授权、外部 Webhook 推送通道配置与测试、以及超期已完成任务归档至 `60-Archive/` 与手动轮换 Router 会话；同步修正 §2 与 §15 过时描述。
 > v0.4.23 变更：解耦长跑瓶颈（Phase 1）——Router 与 Worker 的 `ask()` 改为全面非阻塞：提问立即登记并释放会话与并发槽位，不再阻塞 Outbox 终态验收；Worker 提问结束后任务转入 `blocked`（受阻），人回答后经 `[回答]` 唤醒 Router 决定是否沿用上次 Worker 会话续跑（§11、§14）。Worker 的 `set_task` 默认禁止写入 `done` / `dropped`，并支持人工显式授权（角色 frontmatter `allow_done: true` 或任务 frontmatter `allow_worker_done: true`，均不暴露给模型工具；Web 新建任务/任务工作台/角色编辑页可直接勾选），授权 Worker 写 `done` 后收尾投影保留 `done` 不再覆写回 `review`（§12）。实现 Router 自动会话轮换：空闲时上下文占用 ≥ 65% 或存活 ≥ 14 天（`config.json` 的 `routerRotatePercent` / `routerRotateDays` 可配，带 10 分钟防抖冷却）自动发 `[轮换交接]` 后新建会话并重置 `createdAt`，同时暴露 `POST /api/router/rotate`（§11）。
 > v0.4.22 变更：长跑止血修复（Phase 0）——Router 恢复 `grep` / `find` 且由 `host.ts` 用 vault 边界安全实现包裹（严格跳过隐藏路径、符号链接与硬链接，不调用带 `--hidden` 的外部 `rg`/`fd`）；`recover()` 补齐重启后孤儿 `pending` 决策的超时清理与重挂定时器（决策记录增加 `timeoutAtMs` 消除时区偏移）；`deliverOutbox()` 消除单条毒消息队头阻塞（连续失败 3 次后退避并告警一次，放行后续终态）；Worker 的 `max_minutes` 与停滞改用墙钟轮询抵抗休眠漂移；`connectors.yaml` 增加热重载、stdout 5MB 上限与 `atomicWrite()` 落盘；修复停机异步清理竞态、畸形 `Origin` 返回 500 及 `/api/tasks/:id` 的 `running` 恒真缺陷（§11–12）。
@@ -93,11 +94,11 @@ flowchart TB
 
 ## 2. 运行时与进程
 
-- **一个 Bun 进程。** 内核、pi SDK 会话、Hono 服务、前端都在里面，通过 `Bun.serve` 对外提供 HTTP 与 SSE。没有 CLI，没有终端界面。
-- **前端是 TanStack Start（SPA 模式）**：React + Tailwind v4（仅作布局工具类）+ UIArc 官方组件体系（`web/src/components/arc/`，foundation 令牌 + CSS Modules，Pro 的 Kanban Board 与 AI Chat 经源码接入）+ TanStack Router/Query，Lucide 图标，Motion 动效。开发用 `bun dev:web` 起 Vite dev server（HMR，`/api` 代理到 7420）；生产 `bun run build:web` 用 Vite 构建成静态产物（`web-dist/`），仍由 Hono 在同一进程托管——生产不需要第二个进程。改后端用 `bun dev`（--hot）；改前端用 `dev:web` 或重新构建。`bun start` 在静态产物缺失或比前端源码、构建配置、锁文件旧时自动重建。
-- **pi 精确锁定在 1.6.1**，只用它的 SDK（`createAgentSession()`）。会话用 pipa 自己的空 `agentDir`，你日常用的 pi 的扩展、设置、包不进来；凭证与模型由 `ModelRuntime.create({ authPath, modelsPath, modelsStorePath })` 指向你现有的 `~/.pi/agent/`，pipa 的缓存写在别处，不动你的目录 ✅。
+- **一个 Bun 进程，双前端形态。** 默认 `pipa [vault]` 启动 `@earendil-works/pi-tui` 终端控制室，同进程直连 `bootRuntime()` 编排的 Kernel、Scheduler 与 Connectors，不启 HTTP 服务、不占端口；`pipa web [--port 7420]` 保留现有 Hono 服务通过 `Bun.serve` 托管 `web-dist/` 与 SSE。
+- **前端是 TanStack Start（SPA 模式）**：React + Tailwind v4（仅作布局工具类）+ UIArc 官方组件体系（`web/src/components/arc/`，foundation 令牌 + CSS Modules，Pro 的 Kanban Board 与 AI Chat 经源码接入）+ TanStack Router/Query，Lucide 图标，Motion 动效。开发用 `bun dev:web` 起 Vite dev server（HMR，`/api` 代理到 7420）；生产 `bun run build:web` 用 Vite 构建成静态产物（`web-dist/`），仍由 Hono 在同一进程托管——生产不需要第二个进程。改后端用 `bun dev`（--hot）；改前端用 `dev:web` 或重新构建。`bun start` 在源码目录存在且产物缺失或过期时自动重建。
+- **pi 精确锁定在 1.6.1**，全部 `@earendil-works/pi-*`（含 `pi-tui`）仅从 `src/host.ts` 引入与转出。会话与模型缓存写在 `<VAULT>/.pipa/pi-agent/`，凭证经 `LayeredCredentialStore` 优先读写 `<VAULT>/.pipa/pi-agent/auth.json`，未命中时严格只读回退 `~/.pi/agent/auth.json` 与 `models.json`，对用户 `~/.pi/agent/` 零写入 ✅。
 - **pi 官方支持 Bun** 📄：SDK 文档写明可以嵌在 "Node.js or Bun process" 里。pi 给 Bun 准备的两步（注册 Bun 的 OAuth 流、挂上 Bedrock 的懒加载模块）pipa 照做 ✅。
-- **服务端依赖只有四个**：`@earendil-works/pi-*`（`pi-coding-agent` + `pi-ai`，仅由 `src/host.ts` 引入）、`hono`、`croner`、`typebox`。YAML、测试、HTTP 服务都是 Bun 自带的。前端在 `web/` 独立包里，依赖是 React 生态那一套（@tanstack/react-start、@tanstack/react-query、@radix-ui 原语、@uiarc 组件源码、lucide-react、motion、tailwindcss）。
+- **服务端依赖保持同源精简**：`@earendil-works/pi-*`（`pi-coding-agent` + `pi-ai` + `pi-tui`，仅由 `src/host.ts` 引入）、`hono`、`croner`、`typebox`。YAML、测试、HTTP 服务都是 Bun 自带的。前端在 `web/` 独立包里，依赖是 React 生态那一套。
 
 ---
 
@@ -124,6 +125,7 @@ flowchart TB
 │   └── artifacts/T-20261125-01/   # Worker 的工作目录，产物直接落在这里
 ├── 60-Archive/
 └── 90-Meta/
+    ├── pipa.yaml             # 【可同步】非敏感配置：timezone、maxWorkers、workerReadRoots、轮换阈值、TUI 主题
     ├── runbook.md            # 行为规则：晨报 / 分派 / 验收 / 巡检 / 日报 / 反思 / 边界
     ├── memory.md             # 关于人的长期事实，Router 只读
     ├── roles/                # router.md  base.md  与自定义角色
@@ -131,6 +133,10 @@ flowchart TB
     ├── connectors.yaml       # 采集来源：一条输出 JSON 的命令
     ├── reflections/  proposals/  handoff/
     └── bases/                # Obsidian 视图
+└── .pipa/                    # 【本机隐藏目录】自动写入 .gitignore（若使用 iCloud/Dropbox 请注意排除本目录）
+    ├── local.json            # (0600) 本机安全边界：trustedRoles、trustedConnectors、web token、notify
+    ├── state.json            # 内核运行账本、日程锚点、待决项
+    ├── outbox/  sessions/  audit/  pi-agent/  pipa.log
 ```
 
 **任务笔记的 frontmatter**
@@ -400,7 +406,7 @@ Router 对话页按 `AGENTS.md` 规则区分内核唤醒（带时间戳头的 `[
 - **失败结构化。** 置 `failed` 一律写 `failure_reason`（事实代码，不判断内容）；含义与处置写在 runbook。
 - **任务之间的阻塞。** `blocked_by` 记录一个任务在等哪些任务。内核只认事实：等的任务都到了 done / dropped，就唤醒 Router 一声 `[解除]`，然后把字段清掉——所以只会叫一次。failed 不算结束，找不到笔记的更不算（一个手写错的 ID 不会让任务悄悄放开）。`set_task`、文件监听（人在 Obsidian 里改）、启动扫描三条路都通向同一个判断。接不接着做由 Router 决定，内核不拦派工。
 - **用量记账。** 模型每回复一条，内核就把 pi 上报的用量累加进这次 Worker 尝试（派工账本里的 `usage`），结束时与任务笔记里已有的 `tokens` 相加；崩溃后补送的终态也带着用量。Router 自己的用量不属于任何任务，只在 `status()` 里汇报（本次内核启动以来）。内核被打断的尝试没有用量记录。
-- **审计日志。** 谁在何时做了什么，追加进 `~/.pipa/audit/YYYY-MM.jsonl`（一月一文件，权限 0600，坏行跳过、断电留下的半截行下次写入时自愈）：改任务记前后状态（其余字段只记名字）、派工记派给谁、守卫每次裁决记规则码、Worker 的 bash 记脱敏后的命令、问人与回答只留脱敏短片段。正文、完整 prompt、密钥与绝对路径从不进日志；写不进去不挡正事但会报错。人在 Obsidian 里的改动按「不是内核/连接器/agent 刚写过的」归因——自己人的写入窗口内不记，宁可漏一条，不把 agent 的写入记到人头上。`status()` 汇总今天撞了几次守卫（`guardBlocks`），设置页有只读面板（`GET /api/audit`）。
+- **审计日志。** 谁在何时做了什么，追加进 `<VAULT>/.pipa/audit/YYYY-MM.jsonl`（一月一文件，权限 0600，坏行跳过、断电留下的半截行下次写入时自愈）：改任务记前后状态（其余字段只记名字）、派工记派给谁、守卫每次裁决记规则码、Worker 的 bash 记脱敏后的命令、问人与回答只留脱敏短片段。正文、完整 prompt、密钥与绝对路径从不进日志；写不进去不挡正事但会报错。人在 Obsidian 里的改动按「不是内核/连接器/agent 刚写过的」归因——自己人的写入窗口内不记，宁可漏一条，不把 agent 的写入记到人头上。`status()` 汇总今天撞了几次守卫（`guardBlocks`），设置页有只读面板（`GET /api/audit`）。
 - **Router 忙时排队，闲时才启动新一轮。** 内核用 `followUp` 与 `prompt` 区分。
 - **vault 是事实。** 内核与页面每次从文件读任务状态；Web 断线重连后重新拉快照。
 - **人的决定优先。** 排队与运行保存预期任务修订；比较任务 frontmatter 中的业务属性，不比较正文与记账字段。人工取消、改期等改动使旧派工或筛选失效；旧终态保留产物和用量，只报告事实。运行中重复派工返回现有 ID。重启时先对账，再标记被打断的派工；任务已改动则保留其现状。
@@ -422,7 +428,7 @@ Router 对话页按 `AGENTS.md` 规则区分内核唤醒（带时间戳头的 `[
 | Worker 不能再派生 | `makeTools` 只给 set_task / ask / notify |
 | Worker 默认禁写终态 | `set_task` 对 Worker 禁止写 `dropped`，且默认禁止写 `done`；仅当角色 `allow_done: true` 或任务 `allow_worker_done: true`（均仅人可改，不进模型工具参数）时放行 `done` |
 | 任务 frontmatter 只能经 `set_task` 改 | 预检归一化后的 `edits[]`，写入前再检查实际目标与结果；拒绝符号链接和硬链接 |
-| 只有人应用配置与规则 | 拦角色、skills、prompts（`90-Meta/prompts/` 命令模板）、schedules、connectors、mcp、runbook、memory；Router 只能写提案 |
+| 只有人应用配置与规则 | 拦角色、skills、prompts（`90-Meta/prompts/` 命令模板）、`pipa.yaml`、schedules、connectors、mcp、runbook、memory；`.pipa/` 隐藏目录对 Router 和 Worker 均不可读写 |
 | 显式授权 | `trustedRoles` 才能启用角色声明的额外能力；`trustedConnectors` 绑定来源 ID 与命令文本，默认均为空 |
 
 **不是 OS 沙箱。** 显式授权的角色和连接器仍以当前 OS 用户运行。`DENY` 只是纵深防御，不是动作级审批；生产化前仍需文件、进程与网络隔离。读到的数据可能发给配置的模型服务商；审计脱敏不等于转录脱敏。守卫回归由 `tests/guard.test.ts` 与 `tests/host.test.ts` 覆盖：
@@ -434,7 +440,7 @@ Router 对话页按 `AGENTS.md` 规则区分内核唤醒（带时间戳头的 `[
 | `read_scope` | 文件读取、列表超出授权范围或目标无效 |
 | `deny_bash` | 受信 Worker 的 bash 命中 DENY 清单 |
 | `router_outside_vault` | Router 写 / 改 vault 之外的文件 |
-| `capability_file` | 改角色、prompts 命令模板、connectors.yaml、mcp.json |
+| `capability_file` | 改角色、prompts 命令模板、`pipa.yaml`、connectors.yaml、mcp.json |
 | `not_own_note` | Worker 改别的任务的笔记 |
 | `frontmatter` | 绕过 set_task 改任务 frontmatter |
 | `worker_scope` | Worker 写产物目录与自己笔记之外的地方 |
@@ -443,7 +449,7 @@ Router 对话页按 `AGENTS.md` 规则区分内核唤醒（带时间戳头的 `[
 
 ## 13. 状态文件
 
-机器本地一个 JSON：`~/.pipa/state.json`，原子写入。里面只有内核离开它就无法工作的事实：
+运行态放在 `<VAULT>/.pipa/state.json`，原子写入。里面只有内核离开它就无法工作的事实：
 
 ```json
 {
@@ -456,7 +462,7 @@ Router 对话页按 `AGENTS.md` 规则区分内核唤醒（带时间戳头的 `[
 }
 ```
 
-没有数据库。任务状态在 vault 里，会话转录在 pi 的会话文件里；没送到的终态汇报在 `~/.pipa/outbox/` 里，送掉即删；审计日志在 `~/.pipa/audit/YYYY-MM.jsonl` 里，只追加、只读。
+没有数据库。任务状态在 vault 里，会话转录在 `<VAULT>/.pipa/sessions/` 里；没送到的终态汇报在 `<VAULT>/.pipa/outbox/` 里，送掉即删；审计日志在 `<VAULT>/.pipa/audit/YYYY-MM.jsonl` 里，只追加、只读；用户全局 `~/.config/pipa/last-vault`（支持 `$XDG_CONFIG_HOME/pipa`）仅保存上次打开的 Vault 路径指针（仍使用旧 `~/.pipa/config.json` 的 Vault 会在首次打开时无损复制迁移至新双层结构）。
 
 ---
 
@@ -485,16 +491,19 @@ pipa/
 ├── ARCHITECTURE.md
 ├── package.json  tsconfig.json
 ├── src/
-│   ├── main.ts          # 启动：读配置，起内核、调度、推送通道与 Web
-│   ├── config.ts        # ~/.pipa/config.json（含轮换阈值与外部推送配置）
-│   ├── state.ts         # JSON 状态，原子写入
+│   ├── cli.ts           # CLI 入口：默认进 TUI，支持 web / init
+│   ├── boot.ts          # 无头启动：加载 Vault 双层配置、Store、Audit、Kernel、Scheduler 与 Connectors
+│   ├── main.ts          # Web 兼容入口（bun start / bun dev）
+│   ├── logger.ts        # TUI 模式下接管 console.* 脱敏并写入 .pipa/pipa.log
+│   ├── config.ts        # Vault 双层配置（90-Meta/pipa.yaml + .pipa/local.json）、寻址与迁移
+│   ├── state.ts         # <VAULT>/.pipa/state.json 原子写入
 │   ├── outbox.ts        # Worker 终态汇报的落盘与补送（崩溃安全的投递）
 │   ├── audit.ts         # 追加式审计日志：按月分文件、脱敏、人的改动的归因
-│   ├── bus.ts           # 内核事件总线，接到 SSE 与可选 Webhook 推送
+│   ├── bus.ts           # 内核事件总线，接到 SSE、TUI 与可选 Webhook 推送
 │   ├── clock.ts         # 本地日期与时间
 │   ├── vault.ts         # frontmatter 解析与局部原子写入、任务列表、60-Archive 归档、目录监听
 │   ├── roles.ts         # 读取、继承与保存（含 allow_done）
-│   ├── host.ts          # 唯一引入 pi SDK 的文件：ModelRuntime、建会话、安全文件工具、版本与转录读取
+│   ├── host.ts          # 唯一引入 pi SDK 与 pi-tui 的文件：LayeredCredentialStore、ModelRuntime、建会话、原语转出
 │   ├── guard.ts         # 纯守卫规则、DENY、frontmatter 校验与 Router/Worker 工具收窄
 │   ├── transcript.ts    # 会话消息与用量投影
 │   ├── decisions.ts     # 非阻塞问人、triage 冲突校验、墙钟到期与重启恢复
@@ -504,6 +513,7 @@ pipa/
 │   ├── connectors.ts    # 执行命令、去重、熔断、YAML 保存
 │   ├── tools.ts         # 五个工具
 │   ├── kernel.ts        # 编排：Router 生命周期/轮换、Worker 派工池、Outbox 投递、阻塞解除
+│   ├── tui/             # @earendil-works/pi-tui 控制室（Header / Stream / AskBar / Composer / Onboarding）
 │   └── web/server.ts    # Hono：接口、SSE、静态资源（SPA 回退）、令牌
 ├── web/                 # 前端：独立 workspace 包。TanStack Start SPA + UIArc 设计体系
 │   ├── vite.config.ts   # SPA 模式；/api 代理；产物输出到 web-dist
@@ -544,15 +554,25 @@ pipa/
 
 ---
 
-## 附录 A：机器本地配置
+## 附录 A：Vault 双层配置
 
-`~/.pipa/config.json`，由首次启动页写入：
+可同步配置 `<VAULT>/90-Meta/pipa.yaml`（团队/多设备同步安全）：
 
-```json
-{ "vault": "~/Workspace/pipa-vault", "timezone": "Asia/Shanghai", "port": 7420, "maxWorkers": 3, "trustedRoles": [], "trustedConnectors": {}, "workerReadRoots": [] }
+```yaml
+maxWorkers: 3
+routerRotatePercent: 65
+routerRotateDays: 14
+tui:
+  theme: dark
 ```
 
-升级不覆写已有 Vault。若要恢复一个经过审查的连接器，在 `trustedConnectors` 配置该条目的 ID 与 `run` 原文并重启。`workerReadRoots` 接收 Vault 下的相对目录，只授权确实需要的资料；`trustedRoles` 只用于用户完全信任、愿意承担宿主权限风险的自定义角色。旧高权限 Worker 的转录不会续接到降权会话。
+机器本地隔离配置 `<VAULT>/.pipa/local.json`（权限 `0600`，`.pipa/.gitignore` 忽略全部内容）：
+
+```json
+{ "port": 7420, "token": "…", "trustedRoles": [], "trustedConnectors": {} }
+```
+
+用户全局 `~/.config/pipa/last-vault`（支持 `$XDG_CONFIG_HOME/pipa`）仅存上次打开的 Vault 路径指针；首次打开仍在使用旧 `~/.config/pipa/config.json` 或 `~/.pipa/config.json` 的 Vault 时会自动无损复制迁移。升级不覆写已有 Vault。若要恢复一个经过审查的连接器，在 `trustedConnectors` 配置该条目的 ID 与 `run` 原文并重启。`workerReadRoots` 接收 Vault 下的相对目录，只授权确实需要的资料；`trustedRoles` 只用于用户完全信任、愿意承担宿主权限风险的自定义角色。旧高权限 Worker 的转录不会续接到降权会话。
 
 ## 附录 B：runbook 的章节
 

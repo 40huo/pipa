@@ -136,7 +136,7 @@ export function runGuard(
   }
   const lc = rel.toLowerCase();
   const metaDir = META_DIR.toLowerCase();
-  if (lc === metaDir || ["roles", "skills", "prompts", "connectors.yaml", "schedules.yaml", "mcp.json", "runbook.md", "memory.md"].some((name) => lc === `${metaDir}/${name}` || lc.startsWith(`${metaDir}/${name}/`))) {
+  if (lc === metaDir || ["roles", "skills", "prompts", "pipa.yaml", "connectors.yaml", "schedules.yaml", "mcp.json", "runbook.md", "memory.md"].some((name) => lc === `${metaDir}/${name}` || lc.startsWith(`${metaDir}/${name}/`))) {
     return block("capability_file", "配置、行为手册和长期记忆只能由人应用；请另写提案或 diff。");
   }
 

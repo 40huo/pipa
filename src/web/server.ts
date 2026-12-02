@@ -1,6 +1,5 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { basename, join, resolve } from "node:path";
 import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { Audit } from "../audit.ts";
@@ -11,7 +10,7 @@ import { type ConnectorDef, loadConnectors, normalizeConnectorDef, runConnector,
 import { piVersion } from "../host.ts";
 import type { Kernel } from "../kernel.ts";
 import { notifyChannelView, parseWebhookUrl, sendTestNotification } from "../notify.ts";
-import { containsPath, scopedPath } from "../paths.ts";
+import { containsPath, findPackageRoot, scopedPath } from "../paths.ts";
 import { isMetaTarget, listProposals, readMetaDoc, resolveProposal, saveMetaDoc } from "../proposals.ts";
 import { ALL_TOOLS, type RoleSaveInput } from "../roles.ts";
 import type { Scheduler } from "../scheduler.ts";
@@ -21,9 +20,9 @@ import type { ConnectorView, ProposalsInfo, StateSnapshot, SystemInfo, TaskDetai
 
 export interface ServerDeps {
   config: Config;
-  clock: Clock;
+  clock: Clock | (() => Clock);
   bus: Bus;
-  store: Store;
+  store: Store | (() => Store);
   /** boot 之前内核还不存在，所以用 getter——闭包捕获的旧 undefined 不会自己更新。 */
   kernel: () => Kernel | undefined;
   scheduler: () => Scheduler | undefined;
@@ -35,7 +34,7 @@ export interface ServerDeps {
   /** 首次设置：接收 vault 路径后由 main 落骨架、存配置、启动内核。失败时抛错。 */
   onSetup: (vault: string) => Promise<void>;
   /** 审计日志：页面上直接发起的动作在这里记；经内核的（改状态、派工、回答）由内核记。 */
-  audit: Audit;
+  audit: Audit | (() => Audit);
   /** 测试注入前端产物目录；省略时用仓库里的 web-dist。 */
   webDist?: string;
 }
@@ -53,8 +52,11 @@ function listFiles(root: string, prefix = ""): string[] {
 }
 
 export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
-  const { config, clock, bus, store } = deps;
-  // 每次请求都取当前值：内核是首次设置之后才创建的。
+  const { config, bus } = deps;
+  // 每次请求都取当前值：首次 setup 后实例会切换到新 Vault 的 .pipa/ 目录。
+  const getClock = () => (typeof deps.clock === "function" ? deps.clock() : deps.clock);
+  const getStore = () => (typeof deps.store === "function" ? deps.store() : deps.store);
+  const getAudit = () => (typeof deps.audit === "function" ? deps.audit() : deps.audit);
   const kernel = () => deps.kernel();
   const scheduler = () => deps.scheduler();
   const app = new Hono();
@@ -62,7 +64,8 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
   const vault = () => config.vault!;
 
   const snapshot = async (): Promise<StateSnapshot> => {
-    const s = store.get();
+    const s = getStore().get();
+    const clock = getClock();
     if (!config.vault) {
       return {
         setup: true,
@@ -172,7 +175,7 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
   // 审计日志的只读视图，给设置页看。一次最多 500 条。
   app.get("/api/audit", handler((c) => {
     const limit = Math.min(500, Math.max(1, Number(c.req.query("limit")) || 100));
-    return Response.json({ events: deps.audit.tail(limit) });
+    return Response.json({ events: getAudit().tail(limit) });
   }));
 
   app.post(
@@ -181,7 +184,7 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
       const body = (await c.req.json()) as { vault?: string };
       if (!body.vault?.trim()) throw new Error("请填写 vault 目录");
       await deps.onSetup(body.vault.trim());
-      deps.audit.add("human", "setup");
+      getAudit().add("human", "setup");
       return Response.json({ ok: true });
     }),
   );
@@ -192,13 +195,14 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
     if (!note) throw new Error(`找不到任务 ${id}`);
     let root: string;
     try { root = scopedPath(vault(), artifactDir(vault(), id)); } catch { throw new Error("产物目录不可用"); }
+    const assignments = getStore().get().assignments;
     const detail: TaskDetail = {
       path: note.path,
       meta: note.meta,
       body: note.body,
-      assignments: store.get().assignments.filter((a) => a.taskId === id).slice(-20).reverse(),
+      assignments: assignments.filter((a) => a.taskId === id).slice(-20).reverse(),
       artifacts: listFiles(root),
-      running: !!kernel() && store.get().assignments.some((a) => a.taskId === id && a.status === "running"),
+      running: !!kernel() && assignments.some((a) => a.taskId === id && a.status === "running"),
     };
     return Response.json(detail);
   }));
@@ -330,7 +334,7 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
     if (!body.ref?.trim()) throw new Error("请给模型 ref（provider/model）");
     const krm = kernel();
     if (!krm) throw new Error("内核还没有就绪");
-    deps.audit.add("human", "router.model", { ref: body.ref.trim() });
+    getAudit().add("human", "router.model", { ref: body.ref.trim() });
     await krm.setRouterModel(body.ref.trim());
     return Response.json({ ok: true });
   }));
@@ -353,7 +357,7 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
   app.post("/api/schedules/:id/toggle", handler(async (c) => {
     const body = (await c.req.json()) as { disabled?: boolean };
     scheduler()?.setDisabled(param(c, "id"), body.disabled === true);
-    deps.audit.add("human", "schedule.toggle", { id: param(c, "id"), disabled: body.disabled === true });
+    getAudit().add("human", "schedule.toggle", { id: param(c, "id"), disabled: body.disabled === true });
     return Response.json({ ok: true });
   }));
 
@@ -361,8 +365,9 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
     const def = deps.connectors().list.find((x) => x.id === param(c, "id"));
     if (!def) throw new Error("没有这个来源");
     if (!connectorAuthorized(config, def.id, def.run)) throw new Error("这个来源未在本机授权");
-    deps.audit.add("human", "connector.run", { id: def.id });
-    const result = await runConnector(def, { vault: vault(), clock, state: store, bus, audit: deps.audit });
+    const audit = getAudit();
+    audit.add("human", "connector.run", { id: def.id });
+    const result = await runConnector(def, { vault: vault(), clock: getClock(), state: getStore(), bus, audit });
     return Response.json(result);
   }));
 
@@ -393,12 +398,13 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
     const idx = current.findIndex((item) => item.id === id);
     const updated = idx >= 0 ? current.map((item, i) => (i === idx ? next : item)) : [...current, next];
     const file = saveConnectors(vault(), updated);
-    deps.audit.noteSelfWrite(file);
-    deps.audit.add("human", "connector.save", { id });
+    const audit = getAudit();
+    audit.noteSelfWrite(file);
+    audit.add("human", "connector.save", { id });
     if (body.authorize === true) {
       const grants = { ...(config.trustedConnectors ?? {}), [next.id]: next.run };
       persistConfig({ trustedConnectors: grants });
-      deps.audit.add("human", "connector.authorize", { id: next.id, authorized: true });
+      audit.add("human", "connector.authorize", { id: next.id, authorized: true });
     }
     deps.reloadConnectors?.();
     bus.emit("state", undefined);
@@ -412,8 +418,9 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
     const updated = current.filter((item) => item.id !== id);
     if (updated.length === current.length) throw new Error(`找不到来源 ${id}`);
     const file = saveConnectors(vault(), updated);
-    deps.audit.noteSelfWrite(file);
-    deps.audit.add("human", "connector.delete", { id });
+    const audit = getAudit();
+    audit.noteSelfWrite(file);
+    audit.add("human", "connector.delete", { id });
     if (config.trustedConnectors && Object.hasOwn(config.trustedConnectors, id)) {
       const grants = { ...config.trustedConnectors };
       delete grants[id];
@@ -434,7 +441,7 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
     if (body.authorized) grants[def.id] = def.run;
     else delete grants[def.id];
     persistConfig({ trustedConnectors: grants });
-    deps.audit.add("human", "connector.authorize", { id: def.id, authorized: body.authorized });
+    getAudit().add("human", "connector.authorize", { id: def.id, authorized: body.authorized });
     bus.emit("state", undefined);
     return Response.json({ ok: true, authorized: body.authorized });
   }));
@@ -444,7 +451,7 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
   app.get("/api/proposals", handler(() => {
     if (!config.vault) throw new Error("尚未指定 vault");
     const info: ProposalsInfo = {
-      proposals: listProposals(vault(), clock),
+      proposals: listProposals(vault(), getClock()),
       runbook: readMetaDoc(vault(), "runbook"),
       memory: readMetaDoc(vault(), "memory"),
     };
@@ -458,8 +465,9 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
     const body = (await c.req.json()) as { content?: string };
     if (typeof body.content !== "string") throw new Error("请提供文档内容");
     const path = saveMetaDoc(vault(), target, body.content);
-    deps.audit.noteSelfWrite(path);
-    deps.audit.add("human", "meta.save", { target, chars: body.content.length });
+    const audit = getAudit();
+    audit.noteSelfWrite(path);
+    audit.add("human", "meta.save", { target, chars: body.content.length });
     return Response.json({ ok: true });
   }));
 
@@ -470,8 +478,9 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
     if (body.action !== "apply" && body.action !== "dismiss") throw new Error("action 只能是 apply 或 dismiss");
     const target = body.target && isMetaTarget(body.target) ? body.target : undefined;
     const result = resolveProposal(vault(), name, { action: body.action, target, content: body.content });
-    if (result.targetPath) deps.audit.noteSelfWrite(result.targetPath);
-    deps.audit.add("human", body.action === "apply" ? "proposal.apply" : "proposal.dismiss", { name, ...(target ? { target } : {}) });
+    const audit = getAudit();
+    if (result.targetPath) audit.noteSelfWrite(result.targetPath);
+    audit.add("human", body.action === "apply" ? "proposal.apply" : "proposal.dismiss", { name, ...(target ? { target } : {}) });
     return Response.json({ ok: true });
   }));
 
@@ -486,7 +495,7 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
     return Response.json({ archived, count: archived.length });
   }));
 
-  // ---------- 推送通道配置（仅落 ~/.pipa/config.json，不进 vault 与日志） ----------
+  // ---------- 推送通道配置（仅落 .pipa/local.json，不进 vault 同步目录与日志） ----------
 
   app.get("/api/config/notify", handler(() => Response.json(notifyChannelView(config.notify))));
 
@@ -511,13 +520,13 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
       levels: levels.length ? levels : ["ask", "urgent"],
     };
     persistConfig({ notify });
-    deps.audit.add("human", "notify.config", { enabled: notify.enabled, levels: notify.levels });
+    getAudit().add("human", "notify.config", { enabled: notify.enabled, levels: notify.levels });
     return Response.json(notifyChannelView(notify));
   }));
 
   app.post("/api/config/notify/test", handler(async () => {
-    await sendTestNotification(config.notify, clock, deps.fetchFn);
-    deps.audit.add("human", "notify.test");
+    await sendTestNotification(config.notify, getClock(), deps.fetchFn);
+    getAudit().add("human", "notify.test");
     return Response.json({ ok: true });
   }));
 
@@ -539,7 +548,7 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
 
   // 静态资源：SPA 的产物在 web-dist（index 壳 + assets），全部由 Bun.file 按 MIME 提供。
   // 非 /api 的 GET 一律落到静态文件或 _shell.html（深链刷新不 404）；/api 路由在上面已注册。
-  const webDist = deps.webDist ?? join(dirname(fileURLToPath(import.meta.url)), "..", "..", "web-dist");
+  const webDist = deps.webDist ?? join(findPackageRoot(import.meta.url), "web-dist");
   const serveFile = (pathname: string): Response => {
     const clean = decodeURIComponent(pathname).replace(/\0/g, "")
     const file = resolve(webDist, `.${clean}`)

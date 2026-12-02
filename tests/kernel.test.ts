@@ -1153,4 +1153,20 @@ describe("非阻塞 ask、Worker done 授权与 Router 自动轮换", () => {
     expect(store.get().router.createdAt).not.toBe(oldStamp);
     expect(audit.tail(20).some((e) => e.action === "router.rotate" && Number(e.ageDays) >= 19)).toBe(true);
   });
+
+  test("重启恢复时取消被打断 Worker 的孤儿 pending 提问，保留已正常进入 blocked 的提问", async () => {
+    task(A, "running");
+    task(B, "blocked");
+    const future = Date.now() + 60_000;
+    store.update((s) => {
+      s.assignments.push({ id: "A-dead", taskId: A, role: "generalist", status: "running", createdAt: clock.stamp() });
+      s.decisions.push(
+        { id: "D-orphan", kind: "question", question: "生前提问", level: "ask", taskId: A, createdAt: clock.stamp(), timeoutAtMs: future, status: "pending" },
+        { id: "D-blocked", kind: "question", question: "已受阻提问", level: "ask", taskId: B, createdAt: clock.stamp(), timeoutAtMs: future, status: "pending" },
+      );
+    });
+    await start();
+    expect(store.get().decisions.find((d) => d.id === "D-orphan")?.status).toBe("cancelled");
+    expect(store.get().decisions.find((d) => d.id === "D-blocked")?.status).toBe("pending");
+  });
 });

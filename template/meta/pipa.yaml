@@ -1,0 +1,6 @@
+# pipa 知识库配置（可安全同步；密钥、Webhook 与本机授权存放在 .pipa/local.json）
+maxWorkers: 3
+routerRotatePercent: 65
+routerRotateDays: 14
+tui:
+  theme: dark

@@ -107,7 +107,7 @@ function AuditPage() {
     <PageContainer>
       <PageHeader
         title="审计记录"
-        description={`最近最多 ${limit} 条记录，完整日志存于 ~/.pipa/audit/。`}
+        description={`最近最多 ${limit} 条记录，完整日志存于 Vault 的 .pipa/audit/。`}
         actions={
           <Button size="sm" variant="secondary" loading={audit.isFetching} disabled={audit.isFetching} onClick={() => void audit.refetch()}>
             <RefreshCw size={14} aria-hidden="true" />刷新
