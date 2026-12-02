@@ -1,0 +1,42 @@
+name: Publish to npm
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Verify & Publish (@40huo/pipa)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          # OIDC 可信发布不使用静态 token，不配置 registry-url，
+          # 避免 actions/setup-node 写入 NODE_AUTH_TOKEN 占位影响 npm OIDC 认证。
+
+      - name: Ensure npm CLI supports OIDC Trusted Publishing
+        run: npm install -g "npm@^11.5.1" && npm --version
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Publish with npm Trusted Publishing (OIDC)
+        run: npm publish --provenance --access public
+        # npm publish 会自动执行 package.json 的 prepublishOnly：
+        # bun run build && bun check && bun test

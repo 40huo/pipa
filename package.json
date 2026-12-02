@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "type": "module",
   "description": "pipa：基于 pi 的个人 agent。内核、pi SDK 会话、TUI 控制室与 Web 界面跑在同一个 Bun 进程里。",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/40huo/pipa.git"
+  },
+  "homepage": "https://github.com/40huo/pipa#readme",
+  "bugs": {
+    "url": "https://github.com/40huo/pipa/issues"
+  },
   "bin": {
     "pipa": "./dist/cli.js"
   },
