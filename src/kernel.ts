@@ -23,8 +23,11 @@ import {
   sessionContextUsage,
   type AgentSession,
   type AgentSessionEvent,
+  type AgentSessionRuntime,
   type ContextUsageView,
   type GuardEvent,
+  type InlineExtension,
+  type SessionSpec,
 } from "./host.ts";
 import { containsPath, scopedPath } from "./paths.ts";
 import { listOutboxEntries, removeOutboxEntry, writeOutboxEntry, type OutboxEntry } from "./outbox.ts";
@@ -82,7 +85,7 @@ interface WorkerRun {
 }
 
 /** Kernel 对宿主的依赖面。生产实现是 host.ts 的 Host；测试注入假实现，不碰真实的 pi 目录与网络。 */
-export type HostApi = Pick<Host, "open" | "resolveModel" | "modelLabel" | "modelRuntime">;
+export type HostApi = Pick<Host, "open" | "resolveModel" | "modelLabel" | "modelRuntime"> & Partial<Pick<Host, "openRuntime">>;
 
 export interface KernelOptions {
   vault: string;
@@ -104,6 +107,12 @@ export interface KernelOptions {
   routerRotatePercent?: number;
   /** Router 会话自动轮换阈值（会话天数，默认 14；0 禁用）。 */
   routerRotateDays?: number;
+  /** 以原生 pi InteractiveMode 宿主方式启动 Router（通过 AgentSessionRuntime 共享会话所有权）。 */
+  interactive?: boolean;
+  /** 显式注入给 Router 会话的内联 pi 扩展（例如 TUI 扩展）。 */
+  routerExtensions?: InlineExtension[];
+  /** 延迟启动恢复扫描、Outbox 补送与轮询定时器，待 InteractiveMode 完成订阅后再由 activateBackground() 启动。 */
+  deferBackground?: boolean;
 }
 
 const taskIdOf = (note: Note) => note.name.replace(/\.md$/, "");
@@ -145,6 +154,9 @@ export class Kernel implements KernelApi {
   private host!: HostApi;
   private roles!: Roles;
   private router?: AgentSession;
+  private routerRuntime?: AgentSessionRuntime;
+  private pendingRotationReason?: string;
+  private backgroundActive = false;
   private routerStale = false;
   private reopening = false;
   private rotating = false;
@@ -195,6 +207,15 @@ export class Kernel implements KernelApi {
     this.host = this.o.host ?? (await Host.create(this.o.home));
     await this.openRouter();
     this.watchVault();
+    if (!this.o.deferBackground) {
+      this.activateBackground();
+    }
+  }
+
+  /** 启动恢复扫描、阻塞解除检查、Outbox 补送与后台巡检定时器（幂等）。 */
+  activateBackground(): void {
+    if (this.backgroundActive || this.stopped) return;
+    this.backgroundActive = true;
     this.recover();
     this.scanBlocked();
     void this.deliverOutbox();
@@ -207,7 +228,12 @@ export class Kernel implements KernelApi {
     this.decisionSweepTimer.unref();
   }
 
-  async stop(): Promise<void> {
+  /** 返回供原生 pi InteractiveMode 挂载的 Router 会话运行时（仅 interactive 模式存在）。 */
+  routerRuntimeHost(): AgentSessionRuntime | undefined {
+    return this.routerRuntime;
+  }
+
+  async stop(opts: { skipRouterDispose?: boolean } = {}): Promise<void> {
     this.stopped = true;
     clearInterval(this.outboxTimer);
     clearInterval(this.decisionSweepTimer);
@@ -220,7 +246,9 @@ export class Kernel implements KernelApi {
       w.session?.dispose();
     }
     this.decisions.stop();
-    this.router?.dispose();
+    if (!opts.skipRouterDispose) {
+      this.router?.dispose();
+    }
   }
 
   // ---------- Router ----------
@@ -229,9 +257,59 @@ export class Kernel implements KernelApi {
     return { maxMinutes: 45 };
   }
 
+  private buildRouterSpec(
+    sessionManager: SessionManager,
+    opts: { lostContext?: boolean; rotatedFrom?: string; interactive?: boolean } = {},
+  ): SessionSpec {
+    const { vault } = this.o;
+    const role = routerRole(this.roles.compile("router", this.defaults()));
+    const doc = (file: string, title: string) => {
+      const text = readFileIfExists(scopedPath(vault, join(vault, META_DIR, file)));
+      return text?.trim() ? `## ${title}\n\n以下内容来自知识库的 90-Meta/${file}，是你必须遵守的规则与事实：\n\n${text.trim()}` : undefined;
+    };
+    const continuity = opts.lostContext
+      ? "## 连续性\n\n你上一次的会话文件损坏无法恢复，这是全新会话：你没有之前的对话记忆。现状以 vault 为准（runbook、memory、任务笔记），先读它们再做事。"
+      : opts.rotatedFrom
+        ? `## 会话轮换\n\n这是轮换后的全新会话（原因：${opts.rotatedFrom}）。如今日日记（40-Journal/${this.o.clock.date()}.md）里有「交接摘要」小节，请先留意；任务与规则现状一律以 vault 为准。`
+        : undefined;
+    const extraSystem = [
+      continuity,
+      doc("runbook.md", "行为手册（runbook）"),
+      doc("memory.md", "关于人的长期记忆"),
+      `## 知识库\n\n你的工作目录就是知识库（vault）的根：${vault}。\n\n## 可以派给哪些角色\n\n${this.roles.catalog() || "（还没有定义角色）"}`,
+    ].filter((s): s is string => !!s);
+
+    // 命令模板是 vault 的一部分：人在 Obsidian 里增删改，pi 自动展开 `/name`。
+    const promptsDir = join(vault, META_DIR, "prompts");
+    return {
+      role,
+      cwd: vault,
+      extraSystem,
+      ...(existsSync(promptsDir) ? { promptTemplatePaths: [promptsDir] } : {}),
+      ...(this.o.routerExtensions?.length ? { extensions: this.o.routerExtensions } : {}),
+      ...(opts.interactive ? { allowMissingModel: true, persistSettings: true } : {}),
+      tools: makeTools(this),
+      guard: this.auditedGuard("router", undefined, vault),
+      files: this.filePolicy("router", undefined, vault),
+      sessionManager,
+      onEvent: (event) => this.onSessionEvent("router", undefined, event),
+    };
+  }
+
+  private recordRouterSession(session: AgentSession, resetCreated: boolean): void {
+    this.router = session;
+    this.routerStale = false;
+    this.o.state.update((s) => {
+      s.router = {
+        sessionFile: session.sessionFile,
+        createdAt: resetCreated || !s.router.createdAt ? this.o.clock.stamp() : s.router.createdAt,
+      };
+    });
+    this.o.bus.emit("router", { busy: false });
+  }
+
   private async openRouter(opts: { forceNew?: boolean; rotatedFrom?: string } = {}): Promise<void> {
     const { vault, state, bus } = this.o;
-    const role = routerRole(this.roles.compile("router", this.defaults()));
     const dir = join(this.o.home, "sessions");
     const previous = opts.forceNew ? undefined : state.get().router.sessionFile;
     let sessionManager: SessionManager;
@@ -257,42 +335,28 @@ export class Kernel implements KernelApi {
       sessionManager = SessionManager.create(vault, dir, { id: opts.forceNew ? freshId() : "router" });
     }
 
-    const doc = (file: string, title: string) => {
-      const text = readFileIfExists(scopedPath(vault, join(vault, META_DIR, file)));
-      return text?.trim() ? `## ${title}\n\n以下内容来自知识库的 90-Meta/${file}，是你必须遵守的规则与事实：\n\n${text.trim()}` : undefined;
-    };
-    const continuity = lostContext
-      ? "## 连续性\n\n你上一次的会话文件损坏无法恢复，这是全新会话：你没有之前的对话记忆。现状以 vault 为准（runbook、memory、任务笔记），先读它们再做事。"
-      : opts.rotatedFrom
-        ? `## 会话轮换\n\n这是轮换后的全新会话（原因：${opts.rotatedFrom}）。如今日日记（40-Journal/${this.o.clock.date()}.md）里有「交接摘要」小节，请先留意；任务与规则现状一律以 vault 为准。`
-        : undefined;
-    const extraSystem = [
-      continuity,
-      doc("runbook.md", "行为手册（runbook）"),
-      doc("memory.md", "关于人的长期记忆"),
-      `## 知识库\n\n你的工作目录就是知识库（vault）的根：${vault}。\n\n## 可以派给哪些角色\n\n${this.roles.catalog() || "（还没有定义角色）"}`,
-    ].filter((s): s is string => !!s);
+    if (this.o.interactive && this.host.openRuntime) {
+      let initialLost = lostContext;
+      this.routerRuntime = await this.host.openRuntime(
+        vault,
+        sessionManager,
+        ({ sessionManager: nextSm }) => {
+          const rotatedFrom = this.pendingRotationReason ?? opts.rotatedFrom;
+          this.pendingRotationReason = undefined;
+          const spec = this.buildRouterSpec(nextSm, { lostContext: initialLost, rotatedFrom, interactive: true });
+          initialLost = false;
+          return spec;
+        },
+        (session, reason) => {
+          const resetCreated = reason === "new" || opts.forceNew === true || lostContext;
+          this.recordRouterSession(session, resetCreated);
+        },
+      );
+      return;
+    }
 
-    // 命令模板是 vault 的一部分：人在 Obsidian 里增删改，pi 自动展开 `/name`。
-    const promptsDir = join(vault, META_DIR, "prompts");
-    const session = await this.host.open({
-      role,
-      cwd: vault,
-      extraSystem,
-      ...(existsSync(promptsDir) ? { promptTemplatePaths: [promptsDir] } : {}),
-      tools: makeTools(this),
-      guard: this.auditedGuard("router", undefined, vault),
-      files: this.filePolicy("router", undefined, vault),
-      sessionManager,
-      onEvent: (event) => this.onSessionEvent("router", undefined, event),
-    });
-    this.router = session;
-    this.routerStale = false;
-    state.update((s) => {
-      const resetCreated = opts.forceNew === true || lostContext || !s.router.createdAt;
-      s.router = { sessionFile: session.sessionFile, createdAt: resetCreated ? this.o.clock.stamp() : s.router.createdAt };
-    });
-    this.o.bus.emit("router", { busy: false });
+    const session = await this.host.open(this.buildRouterSpec(sessionManager, { lostContext, rotatedFrom: opts.rotatedFrom }));
+    this.recordRouterSession(session, opts.forceNew === true || lostContext);
   }
 
   /** runbook 或 memory 改了：等 Router 空下来就带着新内容重开，旧会话的上下文保留。 */
@@ -300,9 +364,13 @@ export class Kernel implements KernelApi {
     if (!this.routerStale || this.stopped || this.reopening || this.rotating || this.delivering || !this.router || this.router.isStreaming) return;
     this.reopening = true;
     try {
-      this.router?.dispose();
-      this.router = undefined;
-      await this.openRouter();
+      if (this.routerRuntime && this.router.sessionFile && existsSync(this.router.sessionFile)) {
+        await this.routerRuntime.switchSession(this.router.sessionFile);
+      } else {
+        this.router?.dispose();
+        this.router = undefined;
+        await this.openRouter();
+      }
     } catch (error) {
       console.error("[kernel] 重开 Router 失败", error);
     } finally {
@@ -361,9 +429,14 @@ export class Kernel implements KernelApi {
         console.warn("[kernel] Router 轮换交接摘要未完成，继续切换新会话：", snippet(error instanceof Error ? error.message : error, 200));
       }
       if (this.stopped) return false;
-      router.dispose();
-      this.router = undefined;
-      await this.openRouter({ forceNew: true, rotatedFrom: reason });
+      if (this.routerRuntime) {
+        this.pendingRotationReason = reason;
+        await this.routerRuntime.newSession();
+      } else {
+        router.dispose();
+        this.router = undefined;
+        await this.openRouter({ forceNew: true, rotatedFrom: reason });
+      }
       this.lastRotatedAt = Date.now();
       this.o.audit.add("kernel", "router.rotate", { reason, ...(meta.percent !== undefined ? { percent: meta.percent } : {}), ...(meta.ageDays !== undefined ? { ageDays: meta.ageDays } : {}) });
       this.o.bus.emit("notification", {

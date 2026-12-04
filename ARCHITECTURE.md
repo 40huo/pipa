@@ -2,7 +2,9 @@
 
 > **基于 pi 的个人 Agent：定时采集 → 晨报筛选 → 看板派发 → 角色化执行 → 知识落库 → 日报反思**
 >
-> 版本 v0.5.0 · 状态：开发中
+> 版本 v0.5.2 · 状态：开发中
+> v0.5.2 变更：引入轻客户端薄接口 `src/client-api.ts`（`PipaClientApi` / `createLocalClientApi`）并落地首批两个原生 pi TUI 扩展——`runTuiMode()` 在 `bootRuntime()` 前预创建 `Bus` 并注入 `createLocalClientApi({ bus, getRuntime })`，消除扩展首启订阅竞态，同时设置 `PI_SKIP_VERSION_CHECK=1` 关闭 pi 自带版本升级提示；`PipaClientApi` 复用 `src/web/contract.ts` 公开契约且统一为异步 Promise，功能扩展仅依赖该接口不接触 Kernel/Vault 内部实现；首批扩展含 `pipa-status`（原生 footer 状态条展示 Worker 槽位/待审或活跃任务/待决提醒 + 通知分流转发至 `ctx.ui.notify`）与 `pipa-ask`（有待决时在编辑器上方展示可点击 `aboveEditor` 提示条、无待决时收起为 0 行，提供 `/ask` 命令与 `Alt+A` 快捷键弹出居中 `blocked` 作答浮层，支持单选快答、鼠标点击、自由文本与晨报 triage 滚动多选）；扩展单测全部基于内存假 `PipaClientApi` 运行（§15）。
+> v0.5.1 变更：TUI 底座切换为 100% 原生 pi `InteractiveMode` + 扩展演进架构——`host.ts` 新增 `Host.openRuntime()`（封装 `createAgentSessionRuntime`）并统一转出 `InteractiveMode` / `AgentSessionRuntime` / `InlineExtension`，支持交互式模式无凭证直入原生 pi `/login`（`allowMissingModel`）并将 pi 设置持久化至 `<VAULT>/.pipa/pi-agent/settings.json`（严格零污染 `~/.pi/agent/`）；`kernel.ts` 与 `boot.ts` 支持 `interactive`、`routerExtensions` 与 `deferBackground` / `startBackground()`，由 `AgentSessionRuntime` 统一承载 Router 会话所有权（`/new`、`/resume`、`rotateRouter()` 与 `runbook.md` 热重开自动同步双向重绑）；`src/tui/` 精简为原生 `InteractiveMode` 入口（`index.ts`）、最小 Vault 首启引导（`onboarding.ts`）与扩展装配点（`extensions/index.ts`，当前仅挂隐藏的 `pipa-core` 生命周期停机钩子），为后续通过 pi 扩展渐进叠加 pipa TUI 能力打好底座（§2、§15）。
 > v0.5.0 变更：TUI 控制室、Vault 双层配置与 npm 分发包（阶段 1 + 2 + 4）——拆分无头 `src/boot.ts` 与 CLI 入口 `src/cli.ts`（默认进 `pi-tui`，保留 `pipa web` 与 `pipa init`）；配置与运行态迁入 `<VAULT>/90-Meta/pipa.yaml`（可同步）与 `<VAULT>/.pipa/`（本机隔离并自动写 `.gitignore`，全局指针落于 `~/.config/pipa/last-vault`，并兼容旧版 `~/.pipa/` 无损复制迁移）；`host.ts` 实现 `LayeredCredentialStore` 严格零写入 `~/.pi/agent/`、统一转出 `@earendil-works/pi-tui@1.6.1` 并修复 `piVersion()` 查找包根；新增 `src/logger.ts` 日志接管、`src/tui/` 终端控制室（Header / Stream / AskBar / Composer / 首启引导）与 `paths.ts` `findPackageRoot()` 统一解析 `dist/`/`src/` 资源路径；`package.json` 面向 `@pipaio/pipa` 公开包配置 `bin`/`files`/`build`/`prepublishOnly`；`guard.ts` 将 `pipa.yaml` 纳入 `capability_file` 只读保护，`.pipa/` 受隐藏路径守卫保护；`kernel.recover()` 清理重启打断 Worker 遗留的孤儿待决提问（§2、§4、§11–13、§15）。
 > v0.4.24 变更：内核拆债与「少开 Obsidian」闭环（Phase 3）——从 `src/kernel.ts` 拆出 `src/guard.ts`（纯守卫规则与工具收窄）、`src/transcript.ts`（转录与用量投影）、`src/decisions.ts`（非阻塞问人与筛选状态机），并将全部 `@earendil-works/pi-*` 引用彻底收口至 `src/host.ts` 单文件（兑现 AGENTS.md 硬约束 #2）。新增 `src/proposals.ts`、`src/notify.ts`、`saveConnectors()` 与 `archiveFinishedTasks()`，Web 设置页补齐「规则与提案」审阅/一键应用、`runbook.md`/`memory.md` 在线编辑、采集来源增删与本机一键授权、外部 Webhook 推送通道配置与测试、以及超期已完成任务归档至 `60-Archive/` 与手动轮换 Router 会话；同步修正 §2 与 §15 过时描述。
 > v0.4.23 变更：解耦长跑瓶颈（Phase 1）——Router 与 Worker 的 `ask()` 改为全面非阻塞：提问立即登记并释放会话与并发槽位，不再阻塞 Outbox 终态验收；Worker 提问结束后任务转入 `blocked`（受阻），人回答后经 `[回答]` 唤醒 Router 决定是否沿用上次 Worker 会话续跑（§11、§14）。Worker 的 `set_task` 默认禁止写入 `done` / `dropped`，并支持人工显式授权（角色 frontmatter `allow_done: true` 或任务 frontmatter `allow_worker_done: true`，均不暴露给模型工具；Web 新建任务/任务工作台/角色编辑页可直接勾选），授权 Worker 写 `done` 后收尾投影保留 `done` 不再覆写回 `review`（§12）。实现 Router 自动会话轮换：空闲时上下文占用 ≥ 65% 或存活 ≥ 14 天（`config.json` 的 `routerRotatePercent` / `routerRotateDays` 可配，带 10 分钟防抖冷却）自动发 `[轮换交接]` 后新建会话并重置 `createdAt`，同时暴露 `POST /api/router/rotate`（§11）。
@@ -513,7 +515,8 @@ pipa/
 │   ├── connectors.ts    # 执行命令、去重、熔断、YAML 保存
 │   ├── tools.ts         # 五个工具
 │   ├── kernel.ts        # 编排：Router 生命周期/轮换、Worker 派工池、Outbox 投递、阻塞解除
-│   ├── tui/             # @earendil-works/pi-tui 控制室（Header / Stream / AskBar / Composer / Onboarding）
+│   ├── client-api.ts    # TUI 扩展与轻客户端共用的异步业务薄接口（复用 web/contract.ts，预创建 Bus 消除首启竞态）
+│   ├── tui/             # 原生 pi InteractiveMode 底座（index.ts / onboarding.ts / extensions/{index,pipa-status,pipa-ask}.ts）
 │   └── web/server.ts    # Hono：接口、SSE、静态资源（SPA 回退）、令牌
 ├── web/                 # 前端：独立 workspace 包。TanStack Start SPA + UIArc 设计体系
 │   ├── vite.config.ts   # SPA 模式；/api 代理；产物输出到 web-dist

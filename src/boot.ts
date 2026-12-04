@@ -15,6 +15,7 @@ import {
   type Config,
 } from "./config.ts";
 import { loadConnectors, runConnector, type ConnectorDef } from "./connectors.ts";
+import type { InlineExtension } from "./host.ts";
 import { Kernel, type HostApi } from "./kernel.ts";
 import { attachNotifyChannel } from "./notify.ts";
 import { Scheduler, type ScheduleDef } from "./scheduler.ts";
@@ -30,6 +31,12 @@ export interface BootOptions {
   bus?: Bus;
   host?: HostApi;
   startScheduler?: boolean;
+  /** 以原生 pi InteractiveMode 宿主方式创建 Router 的 AgentSessionRuntime。 */
+  interactive?: boolean;
+  /** 挂载到 Router 会话的内联 pi 扩展列表。 */
+  routerExtensions?: InlineExtension[];
+  /** 延迟启动恢复扫描、日程与初始对账，待 InteractiveMode 完成挂载后调用 startBackground()。 */
+  deferBackground?: boolean;
 }
 
 export interface PipaRuntime {
@@ -46,7 +53,8 @@ export interface PipaRuntime {
   reloadConnectors: () => void;
   intakeAll: () => Promise<void>;
   saveConfig: (patch: Partial<Config>) => Config;
-  stop: () => Promise<void>;
+  startBackground: () => void;
+  stop: (opts?: { skipRouterDispose?: boolean }) => Promise<void>;
 }
 
 /**
@@ -117,6 +125,9 @@ export async function bootRuntime(opts: BootOptions): Promise<PipaRuntime> {
     routerRotateDays: config.routerRotateDays,
     scheduleInfo: () => scheduler?.info(),
     audit,
+    interactive: opts.interactive,
+    routerExtensions: opts.routerExtensions,
+    deferBackground: opts.deferBackground,
     ...(opts.host ? { host: opts.host } : {}),
   });
 
@@ -144,35 +155,45 @@ export async function bootRuntime(opts: BootOptions): Promise<PipaRuntime> {
     }
   };
 
-  if (opts.startScheduler !== false) {
-    scheduler = new Scheduler({
-      clock,
-      state: store,
-      bus,
-      hooks: {
-        isIdle: () => kernel.isIdle(),
-        run: (def: ScheduleDef, late: boolean) => {
-          const note = late ? "（这次是补跑，来晚了。）" : "";
-          if (def.reconcile) {
-            reconcile();
-            return;
-          }
-          if (def.intake) {
-            void intakeAll().then(() => {
-              if (def.wake) kernel.wake(def.wake + note);
-            });
-            return;
-          }
-          if (def.wake) kernel.wake(def.wake + note);
+  let backgroundStarted = false;
+  const startBackground = () => {
+    if (backgroundStarted || stopped) return;
+    backgroundStarted = true;
+    kernel.activateBackground();
+    if (opts.startScheduler !== false) {
+      scheduler = new Scheduler({
+        clock,
+        state: store,
+        bus,
+        hooks: {
+          isIdle: () => kernel.isIdle(),
+          run: (def: ScheduleDef, late: boolean) => {
+            const note = late ? "（这次是补跑，来晚了。）" : "";
+            if (def.reconcile) {
+              reconcile();
+              return;
+            }
+            if (def.intake) {
+              void intakeAll().then(() => {
+                if (def.wake) kernel.wake(def.wake + note);
+              });
+              return;
+            }
+            if (def.wake) kernel.wake(def.wake + note);
+          },
         },
-      },
-    });
-    scheduler.start(root);
-    reconcile();
-  }
+      });
+      scheduler.start(root);
+      reconcile();
+    }
+  };
 
   let stopped = false;
-  const stop = async () => {
+  if (!opts.deferBackground) {
+    startBackground();
+  }
+
+  const stop = async (stopOpts?: { skipRouterDispose?: boolean }) => {
     if (stopped) return;
     stopped = true;
     scheduler?.stop();
@@ -180,7 +201,7 @@ export async function bootRuntime(opts: BootOptions): Promise<PipaRuntime> {
     offBus();
     detachNotify();
     await Promise.race([
-      kernel.stop(),
+      kernel.stop(stopOpts),
       new Promise<void>((resolve) => setTimeout(resolve, 3_000).unref()),
     ]);
   };
@@ -194,7 +215,7 @@ export async function bootRuntime(opts: BootOptions): Promise<PipaRuntime> {
     store,
     audit,
     kernel,
-    scheduler,
+    get scheduler() { return scheduler; },
     connectors: () => ({ list: connectorDefs, error: connectorError }),
     reloadConnectors,
     intakeAll,
@@ -203,6 +224,7 @@ export async function bootRuntime(opts: BootOptions): Promise<PipaRuntime> {
       Object.assign(config, next);
       return next;
     },
+    startBackground,
     stop,
   };
 }

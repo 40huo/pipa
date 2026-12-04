@@ -1,9 +1,13 @@
+import { spawn } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  AgentSessionRuntime,
+  copyToClipboard,
   createAgentSession,
+  createAgentSessionRuntime,
   createEditToolDefinition,
   createFindToolDefinition,
   createGrepToolDefinition,
@@ -11,6 +15,9 @@ import {
   createWriteToolDefinition,
   DEFAULT_MAX_BYTES,
   DefaultResourceLoader,
+  highlightCode,
+  initTheme,
+  InteractiveMode,
   ModelRuntime,
   SessionManager,
   SettingsManager,
@@ -18,9 +25,19 @@ import {
   truncateLine,
   type AgentSession,
   type AgentSessionEvent,
+  type AgentSessionServices,
+  type CreateAgentSessionRuntimeFactory,
+  type CreateAgentSessionRuntimeResult,
   type ExtensionAPI,
+  type ExtensionContext,
+  type ExtensionFactory,
+  type ExtensionUIContext,
   type GrepToolInput,
+  type InlineExtension,
+  type InteractiveModeOptions,
   type McpServerConfig,
+  type SessionStartEvent,
+  type Theme,
   type ToolCallEventResult,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
@@ -29,25 +46,41 @@ import { registerBunOAuthFlows } from "@earendil-works/pi-ai/bun-oauth";
 import { setBedrockProviderModule } from "@earendil-works/pi-ai/compat";
 import type { Api, AuthOperationOptions, Credential, CredentialInfo, CredentialStore, Model } from "@earendil-works/pi-ai";
 import {
+  backgroundAnsi,
   Box,
+  CancellableLoader,
+  colorToRgb,
   CombinedAutocompleteProvider,
   Container,
   CURSOR_MARKER,
   Editor,
+  foregroundAnsi,
   fuzzyFilter,
+  getKeybindings,
+  getSelectPageIndex,
+  getTerminalColorMode,
   HStack,
+  hyperlink,
   Input,
   isKeyRelease,
   Key,
   Loader,
   Markdown,
   matchesKey,
+  mixColors,
+  MouseRegion,
+  okhslColor,
+  oklchColor,
+  parseColor,
   parseKey,
   ProcessTerminal,
+  rgbColor,
   ScrollView,
   SelectList,
+  SettingsList,
   Spacer,
   stripTerminalSequences,
+  styleText,
   Text,
   TruncatedText,
   truncateToWidth,
@@ -59,50 +92,107 @@ import {
   type AutocompleteItem,
   type AutocompleteProvider,
   type AutocompleteSuggestions,
+  type Color,
   type Component,
+  type DefaultTextStyle,
   type EditorOptions,
   type EditorTheme,
   type Focusable,
   type KeyId,
+  type MarkdownOptions,
   type MarkdownTheme,
+  type OverlayAnchor,
   type OverlayHandle,
   type OverlayOptions,
+  type ProgramStatus,
+  type RgbColor,
   type SelectItem,
   type SelectListTheme,
+  type SettingItem,
+  type SettingsListTheme,
   type SlashCommand,
   type StackChild,
   type Terminal,
+  type TerminalColorMode,
+  type TerminalColors,
+  type TerminalColorScheme,
   type TUI,
   type TuiAltScreenOptions,
   type TuiInputListener,
   type TuiInputListenerResult,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import type { CompiledRole, McpDef } from "./roles.ts";
 import { containsPath, findPackageRoot, scopedPath } from "./paths.ts";
 import { atomicWrite } from "./vault.ts";
 
+/** 安全打开外部链接（仅允许 http / https / obsidian 协议，不经由 shell）。 */
+export function openExternalUrl(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (!["http:", "https:", "obsidian:"].includes(parsed.protocol)) return false;
+  const [cmd, args] = process.platform === "darwin"
+    ? ["open", [url]]
+    : process.platform === "win32"
+      ? ["rundll32", ["url.dll,FileProtocolHandler", url]]
+      : ["xdg-open", [url]];
+  try {
+    spawn(cmd, args, { stdio: "ignore", detached: true, cwd: "/" }).on("error", () => {}).unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** 统一从 host.ts 导出 pi SDK 与 pi-tui 类型及原语，保证其余业务文件不直接依赖 @earendil-works/pi-*。 */
 export {
+  AgentSessionRuntime,
+  backgroundAnsi,
   Box,
+  CancellableLoader,
+  colorToRgb,
   CombinedAutocompleteProvider,
   Container,
+  copyToClipboard,
+  createAgentSessionRuntime,
   CURSOR_MARKER,
   Editor,
+  foregroundAnsi,
   fuzzyFilter,
+  getKeybindings,
+  getSelectPageIndex,
+  getTerminalColorMode,
+  highlightCode,
   HStack,
+  hyperlink,
+  initTheme,
   Input,
+  InteractiveMode,
   isKeyRelease,
   Key,
   Loader,
   Markdown,
   matchesKey,
+  mixColors,
+  MouseRegion,
+  okhslColor,
+  oklchColor,
+  parseColor,
   parseKey,
   ProcessTerminal,
+  rgbColor,
   ScrollView,
   SelectList,
   SessionManager,
+  SettingsList,
   Spacer,
   stripTerminalSequences,
+  styleText,
   Text,
   TruncatedText,
   truncateToWidth,
@@ -113,27 +203,51 @@ export {
   wrapTextWithAnsi,
   type AgentSession,
   type AgentSessionEvent,
+  type AgentSessionServices,
   type AutocompleteItem,
   type AutocompleteProvider,
   type AutocompleteSuggestions,
+  type Color,
   type Component,
+  type CreateAgentSessionRuntimeFactory,
+  type CreateAgentSessionRuntimeResult,
+  type DefaultTextStyle,
   type EditorOptions,
   type EditorTheme,
+  type ExtensionAPI,
+  type ExtensionContext,
+  type ExtensionFactory,
+  type ExtensionUIContext,
   type Focusable,
+  type InlineExtension,
+  type InteractiveModeOptions,
   type KeyId,
+  type MarkdownOptions,
   type MarkdownTheme,
+  type OverlayAnchor,
   type OverlayHandle,
   type OverlayOptions,
+  type ProgramStatus,
+  type RgbColor,
   type SelectItem,
   type SelectListTheme,
+  type SessionStartEvent,
+  type SettingItem,
+  type SettingsListTheme,
   type SlashCommand,
   type StackChild,
   type Terminal,
+  type TerminalColorMode,
+  type TerminalColors,
+  type TerminalColorScheme,
+  type Theme,
   type ToolDefinition,
   type TUI,
   type TuiAltScreenOptions,
   type TuiInputListener,
   type TuiInputListenerResult,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
 };
 
 /** 返回当前锁定的 pi SDK 版本号，供 Web 系统信息展示。 */
@@ -168,6 +282,13 @@ export interface SessionSpec {
   extraSystem?: string[];
   /** 额外的文件型 Prompt Template 目录（如 vault 的 90-Meta/prompts）；绝不加载用户全局目录。 */
   promptTemplatePaths?: string[];
+  /** 显式注入的内联 pi 扩展（例如 TUI 扩展）；绝不自动发现用户全局扩展。 */
+  extensions?: InlineExtension[];
+  /** 交互式 TUI 模式允许在尚未配置任何模型凭证时先进入默认 pi，供用户直接运行 /login。 */
+  allowMissingModel?: boolean;
+  /** 交互式 TUI 模式将 pi 自身设置持久化到 <VAULT>/.pipa/pi-agent/settings.json（绝不碰 ~/.pi/agent）。 */
+  persistSettings?: boolean;
+  sessionStartEvent?: SessionStartEvent;
   tools: ToolDefinition[];
   guard: Guard;
   files?: { vault: string; validateWrite: (path: string, content: string) => void };
@@ -537,19 +658,35 @@ export class Host {
     return first;
   }
 
-  async open(spec: SessionSpec): Promise<AgentSession> {
+  private async buildSession(
+    spec: SessionSpec,
+    opts: { skipBindExtensions?: boolean } = {},
+  ): Promise<CreateAgentSessionRuntimeResult> {
     const { role, cwd } = spec;
     const toolNames = spec.tools.map((t) => t.name);
-    const factories: ((pi: ExtensionAPI) => void)[] = [];
-    if (role.mcp.length) factories.push(createMcpExtension() as unknown as (pi: ExtensionAPI) => void);
-    factories.push((pi) => {
-      for (const def of role.mcp) pi.registerMcpServer(def.name, toMcpConfig(def));
+    const factories: InlineExtension[] = [];
+    if (role.mcp.length) {
+      factories.push({ name: "pipa-mcp-runtime", hidden: true, factory: createMcpExtension() as unknown as ExtensionFactory });
+      factories.push({
+        name: "pipa-mcp-servers",
+        hidden: true,
+        factory: (pi) => {
+          for (const def of role.mcp) pi.registerMcpServer(def.name, toMcpConfig(def));
+        },
+      });
+    }
+    factories.push({
+      name: "pipa-guard",
+      hidden: true,
+      factory: (pi) => {
+        pi.on("tool_call", (event) => spec.guard(event as unknown as GuardEvent));
+      },
     });
-    factories.push((pi) => {
-      pi.on("tool_call", (event) => spec.guard(event as unknown as GuardEvent));
-    });
+    if (spec.extensions?.length) factories.push(...spec.extensions);
 
-    const settingsManager = SettingsManager.inMemory();
+    const settingsManager = spec.persistSettings
+      ? SettingsManager.create(cwd, this.agentDir)
+      : SettingsManager.inMemory();
     const loader = new DefaultResourceLoader({
       cwd,
       agentDir: this.agentDir,
@@ -564,7 +701,7 @@ export class Host {
       additionalPromptTemplatePaths: spec.promptTemplatePaths,
       systemPrompt: role.prompt === "replace" ? [role.instructions, ...(spec.extraSystem ?? [])].join("\n\n") : undefined,
       appendSystemPrompt: role.prompt === "replace" ? undefined : [role.instructions, ...(spec.extraSystem ?? [])],
-      extensionFactories: factories as never,
+      extensionFactories: factories,
     });
     await loader.reload();
 
@@ -605,20 +742,31 @@ export class Host {
       } }) as unknown as ToolDefinition);
       if (expected.includes("grep")) fsTools.push(createVaultGrepTool(cwd, root, checked));
     }
-    const model = await this.resolveModel(role.model);
-    const { session } = await createAgentSession({
+
+    let model: Model<Api> | undefined;
+    try {
+      model = await this.resolveModel(role.model);
+    } catch (error) {
+      if (!spec.allowMissingModel) throw error;
+    }
+
+    const created = await createAgentSession({
       cwd,
       agentDir: this.agentDir,
       modelRuntime: this.modelRuntime,
-      model,
+      ...(model ? { model } : {}),
       thinkingLevel: role.thinking as never,
       resourceLoader: loader,
       tools: expected,
       customTools: [...spec.tools, ...fsTools],
       sessionManager: spec.sessionManager,
       settingsManager,
+      sessionStartEvent: spec.sessionStartEvent,
     });
-    await session.bindExtensions({});
+    const { session } = created;
+    if (!opts.skipBindExtensions) {
+      await session.bindExtensions({});
+    }
 
     // 启动自检：实际生效的工具必须与编译结果完全一致，否则宁可不起。
     const active = session.getActiveToolNames();
@@ -629,7 +777,50 @@ export class Host {
       throw new Error(`会话自检失败（角色 ${role.name}）：工具差异 ${JSON.stringify(mismatch)}，skill ${loadedSkills}/${role.skills.length}`);
     }
     session.subscribe(spec.onEvent);
-    return session;
+
+    const services: AgentSessionServices = {
+      cwd,
+      agentDir: this.agentDir,
+      modelRuntime: this.modelRuntime,
+      settingsManager,
+      resourceLoader: loader,
+      diagnostics: [],
+    };
+    return {
+      session,
+      extensionsResult: created.extensionsResult,
+      modelFallbackMessage: created.modelFallbackMessage,
+      services,
+      diagnostics: [],
+    };
+  }
+
+  async open(spec: SessionSpec): Promise<AgentSession> {
+    const result = await this.buildSession(spec, { skipBindExtensions: false });
+    return result.session;
+  }
+
+  /**
+   * 为原生 pi InteractiveMode 创建可替换会话的 AgentSessionRuntime。
+   * 每次 /new、/resume、/fork 或 Kernel 轮换都会复用同一工厂重建带守卫与最新 runbook 的 Router 会话。
+   */
+  async openRuntime(
+    cwd: string,
+    sessionManager: SessionManager,
+    createSpec: (opts: { sessionManager: SessionManager; sessionStartEvent?: SessionStartEvent }) => SessionSpec,
+    onSessionReady?: (session: AgentSession, reason?: SessionStartEvent["reason"]) => void,
+  ): Promise<AgentSessionRuntime> {
+    const factory: CreateAgentSessionRuntimeFactory = async ({ sessionManager: nextSm, sessionStartEvent }) => {
+      const spec = createSpec({ sessionManager: nextSm, sessionStartEvent });
+      const result = await this.buildSession({ ...spec, sessionStartEvent }, { skipBindExtensions: true });
+      onSessionReady?.(result.session, sessionStartEvent?.reason);
+      return result;
+    };
+    return createAgentSessionRuntime(factory, {
+      cwd,
+      agentDir: this.agentDir,
+      sessionManager,
+    });
   }
 
   /** "provider/model"，给界面显示。 */
