@@ -11,6 +11,7 @@ import {
   type PipaClientApi,
 } from "../src/client-api.ts";
 import {
+  attachInteractiveSidebar,
   Host,
   InteractiveMode,
   Key,
@@ -18,19 +19,36 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
   type InlineExtension,
+  type InteractiveSidebarBridge,
   type ProgramStatus,
   type Terminal,
   type Theme,
   type TUI,
   type TuiMouseEvent,
+  visibleWidth,
 } from "../src/host.ts";
 import { createPipaExtensions } from "../src/tui/extensions/index.ts";
-import { AskModalComponent, pipaAskExtension } from "../src/tui/extensions/pipa-ask.ts";
+import { AskModalComponent, pipaAskExtension, type AskExtensionBridge } from "../src/tui/extensions/pipa-ask.ts";
 import { formatPipaStatus, pipaStatusExtension } from "../src/tui/extensions/pipa-status.ts";
+import { SnapshotFeed, type SnapshotFeedState } from "../src/tui/extensions/snapshot-feed.ts";
+import { openTextViewer, plainViewerText, TextViewer, transcriptText } from "../src/tui/extensions/viewer.ts";
+import { createPipaSidebar, OverviewTab, SidebarDrawerComponent, SidebarShell, TasksTab, WorkersTab, type PipaSidebarController } from "../src/tui/extensions/sidebar/index.ts";
+import type { SidebarTabContext, SidebarTabView } from "../src/tui/extensions/sidebar/types.ts";
 import { runVaultOnboarding } from "../src/tui/onboarding.ts";
-import type { Assignment, Decision, StateSnapshot } from "../src/web/contract.ts";
+import type { Assignment, CreateTaskBody, Decision, StateSnapshot, TaskDetail, TranscriptItem } from "../src/web/contract.ts";
 
 const roots: string[] = [];
+
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
 
 afterEach(() => {
   for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
@@ -52,6 +70,10 @@ class FakeTerminal implements Terminal {
     this.onResize = onResize;
   }
   stop(): void {}
+  click(x: number, y: number): void {
+    this.onInput?.(`\x1b[<0;${x + 1};${y + 1}M`);
+    this.onInput?.(`\x1b[<0;${x + 1};${y + 1}m`);
+  }
   async drainInput(): Promise<void> {}
   write(data: string): void {
     this.writes.push(data);
@@ -127,6 +149,7 @@ describe("默认 pi InteractiveMode 底座与扩展挂载", () => {
         },
       };
 
+      let sidebarCtrl: PipaSidebarController | undefined;
       runtime = await bootRuntime({
         vault,
         globalHome,
@@ -142,6 +165,9 @@ describe("默认 pi InteractiveMode 底座与扩展挂载", () => {
               quitCalls++;
               await runtime?.stop({ skipRouterDispose: true });
             },
+            onSidebarReady: (ctrl) => {
+              sidebarCtrl = ctrl;
+            },
           }),
           extraExtension,
         ],
@@ -149,36 +175,122 @@ describe("默认 pi InteractiveMode 底座与扩展挂载", () => {
 
       const runtimeHost = runtime.kernel.routerRuntimeHost();
       expect(runtimeHost).toBeDefined();
+      expect(sidebarCtrl).toBeDefined();
 
       // 1. Router 工具面严格锁定为 5 个 pipa 工具 + 5 个安全文件工具（绝无 bash，扩展不注入新工具），且未污染 ~/.pi/agent。
       const activeTools = runtimeHost!.session.getActiveToolNames().sort();
       expect(activeTools).toEqual(["ask", "dispatch", "edit", "find", "grep", "notify", "read", "set_task", "status", "write"]);
       expect(readdirSync(fakeUserPi)).toEqual([]);
 
-      // 2. 挂载真实的原生 pi InteractiveMode 并完成 init()，不抛错且 pipa-status 已写入 footer。
+      // 2. 挂载真实的原生 pi InteractiveMode 并完成 init()，挂上宽屏侧边栏分栏，不抛错且 footer 与侧边栏同时渲染。
       const term = new FakeTerminal();
+      term.columns = 128;
       mode = new InteractiveMode(runtimeHost!, { terminal: term, tuiMode: "fullscreen" });
       await mode.init();
+      const sidebarBridge = attachInteractiveSidebar(mode, sidebarCtrl!.component, {
+        dividerChar: (focused) => sidebarCtrl!.dividerChar(focused),
+      });
+      sidebarCtrl!.bindBridge(sidebarBridge);
       runtime.startBackground();
-      await Bun.sleep(60);
+      await Bun.sleep(80);
 
       expect(extraCmdRegistered).toBe(true);
+      expect(sidebarBridge.canDock()).toBe(true);
+      expect(sidebarBridge.isDockedVisible()).toBe(true);
       expect(term.writes.length).toBeGreaterThan(0);
       const rendered = stripTerminalSequences(term.writes.join(""));
       expect(rendered).toContain("pipa:");
       expect(rendered).toContain("Workers 0/");
+      expect(rendered).toContain("1:总览");
+      expect(rendered).toContain("2:任务");
 
-      // 3. 验证通过扩展注册的命令（pipa-ask 的 /ask 与测试命令）均已绑定到会话扩展运行器。
+      // 用真实终端鼠标序列点击两栏空白处，标签点击仍交给原生组件。
+      term.click(127, 15);
+      expect(sidebarBridge.isSidebarFocused()).toBe(true);
+      term.click(0, 15);
+      expect(sidebarBridge.isSidebarFocused()).toBe(false);
+      term.onInput?.("chat focus");
+      await Bun.sleep(35);
+      expect(stripTerminalSequences(term.writes.join(""))).toContain("chat focus");
+      term.click(99, 0);
+      expect(sidebarBridge.isSidebarFocused()).toBe(true);
+      expect(sidebarCtrl!.component.getActiveTabId()).toBe("tasks");
+      term.click(70, 29);
+      expect(sidebarBridge.isSidebarFocused()).toBe(false);
+
+      // 聚焦切换与窄屏自动收起校验
+      sidebarBridge.focusSidebar();
+      expect(sidebarBridge.isSidebarFocused()).toBe(true);
+      sidebarBridge.setDockedOpen(false);
+      expect(sidebarBridge.isDockedVisible()).toBe(false);
+      expect(sidebarBridge.isSidebarFocused()).toBe(false);
+      sidebarBridge.setDockedOpen(true);
+      term.columns = 90;
+      term.onResize?.();
+      await Bun.sleep(35);
+      expect(sidebarBridge.canDock()).toBe(false);
+      expect(sidebarBridge.isDockedVisible()).toBe(false);
+      term.click(89, 15);
+      expect(sidebarBridge.isSidebarFocused()).toBe(false);
+      term.columns = 140;
+      term.onResize?.();
+      await Bun.sleep(35);
+      term.click(95, 15);
+      expect(sidebarBridge.isSidebarFocused()).toBe(false);
+      term.click(102, 15);
+      expect(sidebarBridge.isSidebarFocused()).toBe(true);
+      term.click(95, 15);
+      expect(sidebarBridge.isSidebarFocused()).toBe(false);
+
+      // 3. 验证通过扩展注册的命令（pipa-ask / pipa-sidebar / 测试命令）均已绑定到会话扩展运行器。
       const extCommands = runtimeHost!.session.extensionRunner.getRegisteredCommands();
-      expect(extCommands.some((c) => c.name === "ask")).toBe(true);
+      expect(extCommands.some((c) => c.name === "pipa:ask")).toBe(true);
+      expect(extCommands.some((c) => c.name === "pipa:panel")).toBe(true);
+      expect(extCommands.some((c) => c.name === "pipa:tasks")).toBe(true);
+      expect(extCommands.some((c) => c.name === "pipa:workers")).toBe(true);
+      expect(extCommands.some((c) => ["ask", "panel", "tasks", "workers"].includes(c.name))).toBe(false);
       expect(extCommands.some((c) => c.name === "pipa-ping")).toBe(true);
+      const promptNames = runtimeHost!.session.promptTemplates.map((prompt) => prompt.name);
+      expect(promptNames).toEqual(expect.arrayContaining(["pipa:today", "pipa:yesterday", "pipa:status", "pipa:task"]));
+      expect(promptNames.every((name) => name.startsWith("pipa:"))).toBe(true);
+      expect(runtime.kernel.routerCommands().filter((command) => command.source === "prompt").every((command) => command.name.startsWith("pipa:"))).toBe(true);
 
-      // 3.5 验证薄接口 PipaClientApi 对真实内核可用。
+      // 3.5 验证薄接口 PipaClientApi 对真实内核可用（含 tasks.create / get / setStatus）。
       const snap = await client.snapshot();
       expect(snap.setup).toBe(false);
       expect(snap.system.maxWorkers).toBeGreaterThan(0);
       expect(await client.decisions.listPending()).toEqual([]);
+      const created = await client.tasks.create({ title: "侧边栏集成测试任务" });
+      const detail = await client.tasks.get(created.id);
+      expect(detail.meta.title).toBe("侧边栏集成测试任务");
+      await client.tasks.setStatus(created.id, "ready");
+      expect((await client.tasks.get(created.id)).meta.status).toBe("ready");
       await expect(client.decisions.answer("not-exist", "ok")).rejects.toThrow();
+
+      // 浮层打开时点侧栏也应保留作答焦点，关闭浮层后恢复分栏点击。
+      await runtime.kernel.ask({ question: "焦点测试提问", options: ["确认"], timeoutMinutes: 0 });
+      term.onInput?.("\x1ba");
+      await Bun.sleep(35);
+      expect(stripTerminalSequences(term.writes.join(""))).toContain("[1] 确认");
+      term.click(139, 15);
+      expect(sidebarBridge.isSidebarFocused()).toBe(false);
+      term.onInput?.("\x1b");
+      await Bun.sleep(35);
+      term.click(139, 15);
+      expect(sidebarBridge.isSidebarFocused()).toBe(true);
+      term.click(0, 15);
+
+      // 查看器必须能在真实 InteractiveMode 浮层中打开/关闭，且不改变任务状态。
+      sidebarCtrl!.component.setActiveTab("tasks");
+      const taskTab = sidebarCtrl!.component.getActiveTab() as TasksTab;
+      taskTab.openTask(created.id);
+      await Bun.sleep(20);
+      sidebarCtrl!.component.handleInput("v");
+      await Bun.sleep(35);
+      expect(stripTerminalSequences(term.writes.join(""))).toContain("任务全文 · 只读");
+      term.onInput?.("\x1b");
+      await Bun.sleep(20);
+      expect((await client.tasks.get(created.id)).meta.status).toBe("ready");
 
       // 4. 会话切换（/new）会重建带守卫与工具面的 Router 会话并更新 state.json，且绝不误触发 quit 停机。
       const prevSessionFile = runtimeHost!.session.sessionFile;
@@ -187,7 +299,7 @@ describe("默认 pi InteractiveMode 底座与扩展挂载", () => {
       expect(quitCalls).toBe(0);
       expect(runtimeHost!.session.sessionFile).not.toBe(prevSessionFile);
       expect(runtimeHost!.session.getActiveToolNames().sort()).toEqual(activeTools);
-      expect(runtimeHost!.session.extensionRunner.getRegisteredCommands().some((c) => c.name === "ask")).toBe(true);
+      expect(runtimeHost!.session.extensionRunner.getRegisteredCommands().some((c) => c.name === "pipa:ask")).toBe(true);
       const stateJson = JSON.parse(readFileSync(join(vault, ".pipa", "state.json"), "utf8")) as { router?: { sessionFile?: string } };
       expect(stateJson.router?.sessionFile).toBe(runtimeHost!.session.sessionFile);
 
@@ -290,6 +402,14 @@ function createMemoryClient(initial: Partial<StateSnapshot> = {}) {
   const bus = new Bus();
   let snapshot = makeSnapshot(initial);
   const answerCalls: { id: string; answer: unknown }[] = [];
+  const createCalls: CreateTaskBody[] = [];
+  const statusCalls: { id: string; status: string }[] = [];
+  const dispatchCalls: { id: string; input?: { instructions?: string; role?: string; fresh?: boolean } }[] = [];
+  const abortCalls: string[] = [];
+  const messageCalls: { id: string; text: string }[] = [];
+  const taskDetails = new Map<string, TaskDetail>();
+  const transcripts = new Map<string, TranscriptItem[]>();
+
   let answerImpl: (id: string, answer: unknown) => Promise<Decision> = async (id, answer) => {
     const found = snapshot.decisions.find((d) => d.id === id);
     if (!found) throw new Error(`待决问题 ${id} 不存在`);
@@ -324,12 +444,71 @@ function createMemoryClient(initial: Partial<StateSnapshot> = {}) {
         return answerImpl(id, answer);
       },
     },
+    tasks: {
+      async artifact(_id, path) { return { kind: "text", path, size: 0, text: "测试产物" }; },
+      async get(id) {
+        const custom = taskDetails.get(id);
+        if (custom) return custom;
+        const found = snapshot.tasks.find((t) => t.id === id);
+        if (!found) throw new Error(`找不到任务 ${id}`);
+        return {
+          path: `/vault/50-Tasks/${id}.md`,
+          meta: { id: found.id, title: found.title, status: found.status, role: found.role, priority: found.priority },
+          body: `## 摘要\n${found.title}`,
+          assignments: snapshot.assignments.filter((a) => a.taskId === id),
+          artifacts: [],
+          running: snapshot.assignments.some((a) => a.taskId === id && a.status === "running"),
+        };
+      },
+      async transcript(id) {
+        return transcripts.get(id) ?? [];
+      },
+      async create(input) {
+        createCalls.push(input);
+        const id = `T-20261204-0${createCalls.length + 5}`;
+        snapshot = {
+          ...snapshot,
+          tasks: [...snapshot.tasks, { id, title: input.title, status: input.dispatch ? "running" : "ready" }],
+        };
+        bus.emit("tasks", undefined);
+        return { id };
+      },
+      async setStatus(id, status) {
+        statusCalls.push({ id, status });
+        snapshot = {
+          ...snapshot,
+          tasks: snapshot.tasks.map((t) => (t.id === id ? { ...t, status } : t)),
+        };
+        bus.emit("task", { id, meta: { id, status } });
+      },
+      async dispatch(id, input) {
+        dispatchCalls.push({ id, input });
+        return { status: "running", assignmentId: `A-${dispatchCalls.length}` };
+      },
+      async abort(id) {
+        abortCalls.push(id);
+      },
+      async message(id, text) {
+        messageCalls.push({ id, text });
+      },
+    },
   };
 
   return {
     bus,
     client,
     answerCalls,
+    createCalls,
+    statusCalls,
+    dispatchCalls,
+    abortCalls,
+    messageCalls,
+    setTaskDetail(id: string, detail: TaskDetail) {
+      taskDetails.set(id, detail);
+    },
+    setTranscript(id: string, items: TranscriptItem[]) {
+      transcripts.set(id, items);
+    },
     setSnapshot(next: Partial<StateSnapshot>) {
       snapshot = { ...snapshot, ...next };
     },
@@ -368,7 +547,11 @@ function createMockPiHarness() {
   let renderRequests = 0;
 
   const theme = makeFakeTheme();
+  const inputQueue: (string | undefined)[] = [];
+  const selectQueue: (string | undefined)[] = [];
+  const confirmQueue: boolean[] = [];
   const fakeTui = {
+    terminal: { columns: 100, rows: 30 },
     requestRender: () => {
       renderRequests++;
     },
@@ -386,6 +569,15 @@ function createMockPiHarness() {
       },
       notify(message: string, level = "info") {
         notifications.push({ message, level });
+      },
+      async input() {
+        return inputQueue.shift();
+      },
+      async select() {
+        return selectQueue.shift();
+      },
+      async confirm() {
+        return confirmQueue.shift() ?? false;
       },
       custom<T>(
         factory: (tui: TUI, t: Theme, kb: unknown, done: (v: T) => void) => MountedCustomOverlay["component"],
@@ -428,6 +620,9 @@ function createMockPiHarness() {
     notifications,
     commands,
     shortcuts,
+    inputQueue,
+    selectQueue,
+    confirmQueue,
     getActiveOverlay: () => activeOverlay,
     getRenderRequests: () => renderRequests,
     async emitEvent(name: string, payload: unknown = {}) {
@@ -662,22 +857,23 @@ describe("PipaClientApi 与 TUI 扩展（纯内存单测）", () => {
     expect(closed).toBe(1);
   });
 
-  test("pipaAskExtension 提示条自动显隐、/ask 与 Alt+A 打开浮层并完整闭环提交", async () => {
+  test("pipaAskExtension 提示条自动显隐、/pipa:ask 与 Alt+A 打开浮层并完整闭环提交", async () => {
     const mem = createMemoryClient({
       tasks: [{ id: "T-1", title: "整理发版清单", status: "inbox" }],
     });
     const harness = createMockPiHarness();
     mountExtension(pipaAskExtension(mem.client), harness.pi);
 
-    expect(harness.commands.has("ask")).toBe(true);
+    expect(harness.commands.has("pipa:ask")).toBe(true);
+    expect(harness.commands.has("ask")).toBe(false);
     expect(harness.shortcuts.has(Key.alt("a"))).toBe(true);
 
-    // 初始无待决：widget 清空，调用 /ask 仅提示无待决且不弹浮层
+    // 初始无待决：widget 清空，调用 /pipa:ask 仅提示无待决且不弹浮层
     await harness.emitEvent("session_start");
     await Bun.sleep(10);
     expect(harness.widgets.get("pipa-ask")?.content).toBeUndefined();
 
-    await harness.commands.get("ask")!.handler("", harness.ctx);
+    await harness.commands.get("pipa:ask")!.handler("", harness.ctx);
     expect(harness.getActiveOverlay()).toBeUndefined();
     expect(harness.notifications.at(-1)).toEqual({ message: "当前没有待决提问", level: "info" });
 
@@ -723,5 +919,1023 @@ describe("PipaClientApi 与 TUI 扩展（纯内存单测）", () => {
     mem.emit("decision", pendingDecision);
     await Bun.sleep(15);
     expect(harness.widgets.get("pipa-ask")?.content).toBeUndefined();
+  });
+});
+
+describe("TUI 交付检查只读查看器", () => {
+  const noop = () => {};
+  function context(snapshot: StateSnapshot, client: PipaClientApi, harness: ReturnType<typeof createMockPiHarness>): SidebarTabContext {
+    return {
+      client, getSnapshot: () => snapshot, getTheme: makeFakeTheme, requestRender: noop,
+      refreshSnapshot: async () => {}, notify: (msg, level) => harness.ctx.ui.notify(msg, level),
+      openAsk: async () => {}, switchTab: noop, openTask: noop, openWorker: noop, focusSidebar: noop,
+      getUiContext: () => harness.ctx,
+    };
+  }
+
+  test("全文查看器有界滚动、搜索、翻页、缩放和输入焦点，中文长行不越宽", () => {
+    let rows = 12;
+    let closed = false;
+    const text = Array.from({ length: 80 }, (_, i) => `第${i}行 ${i === 60 ? "目标位置" : "中文 🐈 内容"}`).join("\n");
+    const viewer = new TextViewer("全文", text, makeFakeTheme(), () => rows, noop, () => { closed = true; });
+    expect(viewer.render(42)).toHaveLength(12);
+    viewer.handleInput("\x1b[6~");
+    viewer.render(42);
+    expect(viewer.scrollView.scrollTop).toBeGreaterThan(0);
+    viewer.handleInput("/");
+    viewer.handleInput("目标位置");
+    expect(viewer.render(42).map(stripTerminalSequences).join("\n")).toContain("搜索 /");
+    viewer.handleInput("\r");
+    const searched = viewer.render(42).map(stripTerminalSequences).join("\n");
+    expect(searched).toContain("目标位置");
+    expect(searched).toContain("搜索 1/1");
+    viewer.handleInput("\x1b[F");
+    expect(viewer.render(42).join("\n")).toContain("第79行");
+    viewer.handleMouse({ ...makeClickEvent(2, 3), type: "wheel", wheelDelta: -4 });
+    viewer.render(42);
+    expect(viewer.scrollView.scrollTop).toBeLessThan(70);
+    viewer.handleInput("\x1b[H");
+    viewer.render(42);
+    expect(viewer.scrollView.scrollTop).toBe(0);
+    rows = 5;
+    viewer.invalidate();
+    const narrow = viewer.render(9);
+    expect(narrow).toHaveLength(5);
+    expect(narrow.every((line) => visibleWidth(line) <= 9)).toBe(true);
+    rows = 1;
+    expect(viewer.render(1)).toHaveLength(1);
+    viewer.handleInput("\x1b");
+    expect(closed).toBe(true);
+  });
+
+  test("搜索 n/N 循环命中、无结果可取消，输入中失焦不丢草稿", () => {
+    const text = Array.from({ length: 50 }, (_, i) => `第${i}行${i === 5 || i === 35 ? "命中" : ""}`).join("\n");
+    const viewer = new TextViewer("搜索", text, makeFakeTheme(), () => 8, noop, noop);
+    viewer.render(60);
+    viewer.handleInput("/");
+    viewer.handleInput("命中");
+    viewer.focused = false;
+    viewer.focused = true;
+    expect(viewer.render(60).map(stripTerminalSequences).join("\n")).toContain("搜索 / 命中");
+    viewer.handleInput("\r");
+    expect(viewer.scrollView.scrollTop).toBe(5);
+    viewer.handleInput("n");
+    expect(viewer.scrollView.scrollTop).toBe(35);
+    viewer.handleInput("n");
+    expect(viewer.scrollView.scrollTop).toBe(5);
+    viewer.handleInput("N");
+    expect(viewer.scrollView.scrollTop).toBe(35);
+    viewer.handleInput("/");
+    viewer.handleInput("不存在");
+    viewer.handleInput("\r");
+    expect(viewer.render(60).map(stripTerminalSequences).join("\n")).toContain("搜索 0/0");
+    viewer.handleInput("/");
+    viewer.handleInput("\x1b");
+    expect(viewer.render(60).map(stripTerminalSequences).join("\n")).not.toContain("搜索 / ");
+  });
+
+  test("产物与转录中的 ANSI/OSC/控制字符不执行，完整转录保留工具参数和结果", () => {
+    const unsafe = "正常\x1b[2J\x1b]52;c;secret\x07正文\x1b]8;;https://evil\x07链接\x1b]8;;\x07\x00";
+    const clean = plainViewerText(unsafe);
+    expect(clean).toContain("正常");
+    expect(clean).toContain("正文");
+    expect(clean).not.toContain("\x1b");
+    expect(clean).not.toContain("\x07");
+    expect(clean).not.toContain("secret");
+    const text = transcriptText([
+      { role: "assistant", text: "完成", thinking: "已有思考", calls: [{ id: "c1", name: "write", args: "完整参数" }] },
+      { role: "toolResult", text: "完整工具输出", toolCallId: "c1", toolName: "write", isError: true },
+    ]);
+    expect(text).toContain("完整参数");
+    expect(text).toContain("完整工具输出");
+    expect(text).toContain("已有思考");
+    expect(text).toContain("失败");
+  });
+
+  test("任务全文和执行记录不受侧栏截断影响，产物选择可到第十三项且不修改任务", async () => {
+    const snapshot = makeSnapshot({ tasks: [{ id: "A", title: "待验收任务", status: "review" }] });
+    const mem = createMemoryClient(snapshot);
+    const body = Array.from({ length: 90 }, (_, i) => `正文行 ${i}`).join("\n");
+    mem.setTaskDetail("A", { path: "50-Tasks/A.md", meta: { id: "A" }, body,
+      assignments: [], running: false, artifacts: Array.from({ length: 15 }, (_, i) => `产物-${i}.md`) });
+    mem.setTranscript("A", Array.from({ length: 230 }, (_, i) => ({ role: "toolResult", text: `完整记录 ${i}` })));
+    const artifacts: string[] = [];
+    mem.client.tasks.artifact = async (id, path) => {
+      expect(id).toBe("A"); artifacts.push(path);
+      return { kind: "text", path, size: 8, text: "完整产物内容" };
+    };
+    const harness = createMockPiHarness();
+    const tab = new TasksTab(context(snapshot, mem.client, harness));
+    tab.openTask("A");
+    await flushMicrotasks();
+    tab.handleInput("v");
+    await flushMicrotasks();
+    let viewer = harness.getActiveOverlay()!.component;
+    viewer.render(70);
+    viewer.handleInput?.("\x1b[F");
+    expect(viewer.render(70).join("\n")).toContain("正文行 89");
+    viewer.handleInput?.("\x1b");
+    await flushMicrotasks();
+    tab.handleInput("h");
+    await flushMicrotasks();
+    viewer = harness.getActiveOverlay()!.component;
+    expect(viewer.render(70).join("\n")).toContain("完整记录 0");
+    viewer.handleInput?.("\x1b[F");
+    expect(viewer.render(70).join("\n")).toContain("完整记录 229");
+    viewer.handleInput?.("\x1b");
+    await flushMicrotasks();
+    harness.selectQueue.push("13. 产物-12.md");
+    tab.handleInput("a");
+    await flushMicrotasks();
+    viewer = harness.getActiveOverlay()!.component;
+    expect(viewer.render(70).join("\n")).toContain("完整产物内容");
+    expect(artifacts).toEqual(["产物-12.md"]);
+    viewer.handleInput?.("\x1b");
+    await flushMicrotasks();
+    expect(mem.statusCalls).toHaveLength(0);
+    expect(mem.dispatchCalls).toHaveLength(0);
+    expect(mem.createCalls).toHaveLength(0);
+    expect(mem.messageCalls).toHaveLength(0);
+    expect(tab.renderBody(50).join("\n")).toContain("返回列表");
+  });
+
+  test("文本产物行可点击，二进制只显示说明，查看器退出后返回详情", async () => {
+    const snapshot = makeSnapshot({ tasks: [{ id: "A", title: "A", status: "review" }] });
+    const mem = createMemoryClient(snapshot);
+    mem.setTaskDetail("A", { path: "A.md", meta: {}, body: "正文", assignments: [], running: false, artifacts: ["结果.bin"] });
+    mem.client.tasks.artifact = async (_id, path) => ({ kind: "unsupported", path, size: 2048, reason: "不可预览的二进制文件" });
+    const harness = createMockPiHarness();
+    const tab = new TasksTab(context(snapshot, mem.client, harness));
+    tab.openTask("A");
+    await flushMicrotasks();
+    const lines = tab.renderBody(60).map(stripTerminalSequences);
+    const row = lines.findIndex((line) => line.includes("结果.bin"));
+    expect(tab.handleBodyClick(row, 3)).toBe(true);
+    await flushMicrotasks();
+    expect(harness.getActiveOverlay()!.component.render(70).join("\n")).toContain("不可预览的二进制文件");
+    tab.suspend();
+    await flushMicrotasks();
+    expect(harness.getActiveOverlay()).toBeUndefined();
+    expect(tab.renderBody(60).join("\n")).toContain("返回列表");
+  });
+
+  test("Worker 完整记录从薄接口重读，不使用最近 200 项缓存，关闭后保留当前 Worker", async () => {
+    const snapshot = makeSnapshot({ assignments: [makeAssignment({ id: "RUN", taskId: "A" })] });
+    const mem = createMemoryClient(snapshot);
+    const history: TranscriptItem[] = Array.from({ length: 250 }, (_, i) => ({ role: "assistant", text: `执行信息 ${i}` }));
+    mem.setTranscript("A", history);
+    const harness = createMockPiHarness();
+    const tab = new WorkersTab(context(snapshot, mem.client, harness));
+    tab.selectTask("A");
+    await flushMicrotasks();
+    expect(tab.renderBody(70).join("\n")).not.toContain("执行信息 0");
+    tab.handleInput("h");
+    await flushMicrotasks();
+    const viewer = harness.getActiveOverlay()!.component;
+    expect(viewer.render(70).join("\n")).toContain("执行信息 0");
+    viewer.handleInput?.("\x1b[F");
+    expect(viewer.render(70).join("\n")).toContain("执行信息 249");
+    viewer.handleInput?.("\x1b");
+    await flushMicrotasks();
+    expect(tab.renderBody(70).join("\n")).toContain("A");
+    expect(mem.statusCalls).toHaveLength(0);
+    tab.dispose();
+  });
+
+  test("查看器读取失败可见，等待读取时退出不打开旧浮层，重复按键不重复开窗", async () => {
+    const snapshot = makeSnapshot({ assignments: [makeAssignment({ id: "RUN", taskId: "A" })] });
+    const mem = createMemoryClient(snapshot);
+    const harness = createMockPiHarness();
+    const pending = deferred<TranscriptItem[]>();
+    let calls = 0;
+    mem.client.tasks.transcript = () => { calls++; return pending.promise; };
+    const tab = new WorkersTab(context(snapshot, mem.client, harness));
+    tab.handleInput("h");
+    tab.handleInput("h");
+    expect(calls).toBe(1);
+    tab.suspend();
+    pending.resolve([{ role: "assistant", text: "旧输出" }]);
+    await flushMicrotasks();
+    expect(harness.getActiveOverlay()).toBeUndefined();
+    tab.resume();
+    mem.client.tasks.transcript = async () => { throw new Error("无法读取转录"); };
+    tab.handleInput("h");
+    await flushMicrotasks();
+    expect(harness.notifications.at(-1)?.message).toContain("无法读取转录");
+    expect(harness.getActiveOverlay()).toBeUndefined();
+    const controller = new AbortController();
+    const loadingController = new AbortController();
+    const delayed = deferred<string>();
+    const loading = openTextViewer(harness.ctx, "等待读取", () => delayed.promise, loadingController.signal);
+    loadingController.abort();
+    await loading;
+    expect(harness.getActiveOverlay()).toBeUndefined();
+    delayed.reject(new Error("退出后迟到的读取失败"));
+    await flushMicrotasks();
+    const opened = openTextViewer(harness.ctx, "只读", async () => "正文", controller.signal);
+    await flushMicrotasks();
+    expect(harness.getActiveOverlay()).toBeDefined();
+    controller.abort();
+    await opened;
+    expect(harness.getActiveOverlay()).toBeUndefined();
+    tab.dispose();
+  });
+});
+
+describe("TUI 共享刷新与失败恢复", () => {
+  const noop = () => {};
+  function workerContext(snapshot: StateSnapshot, client: PipaClientApi, notices: string[] = []): SidebarTabContext {
+    return {
+      client, getSnapshot: () => snapshot, getTheme: makeFakeTheme, requestRender: noop,
+      refreshSnapshot: async () => {}, notify: (message) => notices.push(message), openAsk: async () => {},
+      switchTab: noop, openTask: noop, openWorker: noop, focusSidebar: noop, getUiContext: () => undefined,
+    };
+  }
+
+  test("全部扩展共用首轮与事件快照，退出后不再扫描文件", async () => {
+    const mem = createMemoryClient();
+    const snapshot = mem.client.snapshot;
+    let calls = 0;
+    mem.client.snapshot = async () => { calls++; return snapshot(); };
+    const harness = createMockPiHarness();
+    for (const ext of createPipaExtensions({ client: mem.client, onQuit: async () => {} })) mountExtension(ext, harness.pi);
+    await harness.emitEvent("session_start");
+    await flushMicrotasks();
+    expect(calls).toBe(1);
+    mem.emit("task", { id: "A", meta: {} });
+    mem.emit("tasks", undefined);
+    mem.emit("state", undefined);
+    await Bun.sleep(70);
+    expect(calls).toBe(2);
+    await harness.emitEvent("session_shutdown", { reason: "quit" });
+    mem.emit("tasks", undefined);
+    await Bun.sleep(70);
+    expect(calls).toBe(2);
+  });
+
+  test("请求中变更只串行补拉，过期快照不发布，失败保留旧数据且可恢复", async () => {
+    const mem = createMemoryClient();
+    const reads: ReturnType<typeof deferred<StateSnapshot>>[] = [];
+    mem.client.snapshot = () => { const read = deferred<StateSnapshot>(); reads.push(read); return read.promise; };
+    const feed = new SnapshotFeed(mem.client);
+    const seen: SnapshotFeedState[] = [];
+    const off = feed.subscribe((state) => seen.push(state));
+    await flushMicrotasks();
+    mem.emit("task", { id: "A", meta: {} });
+    mem.emit("tasks", undefined);
+    const joined = feed.refresh();
+    expect(reads).toHaveLength(1);
+    reads[0]!.resolve(makeSnapshot({ now: "旧" }));
+    await flushMicrotasks();
+    expect(reads).toHaveLength(2);
+    expect(seen.some((s) => s.snapshot?.now === "旧")).toBe(false);
+    const latest = makeSnapshot({ now: "新" });
+    reads[1]!.resolve(latest);
+    await joined;
+    expect(seen.at(-1)?.snapshot).toBe(latest);
+    const failed = feed.refresh();
+    await flushMicrotasks();
+    reads[2]!.reject(new Error("读取被拒绝"));
+    await failed;
+    expect(seen.at(-1)?.snapshot).toBe(latest);
+    expect(seen.at(-1)?.error).toContain("读取被拒绝");
+    const retry = feed.refresh();
+    await flushMicrotasks();
+    reads[3]!.resolve(makeSnapshot({ now: "恢复" }));
+    await retry;
+    expect(seen.at(-1)?.error).toBeUndefined();
+    expect(seen.at(-1)?.snapshot?.now).toBe("恢复");
+    off();
+  });
+
+  test("退出和重开隔离旧快照，即使旧请求最后返回也不覆盖新会话", async () => {
+    const mem = createMemoryClient();
+    const old = deferred<StateSnapshot>();
+    const next = deferred<StateSnapshot>();
+    let calls = 0;
+    mem.client.snapshot = () => ++calls === 1 ? old.promise : next.promise;
+    const feed = new SnapshotFeed(mem.client);
+    const first: SnapshotFeedState[] = [];
+    const off = feed.subscribe((s) => first.push(s));
+    await flushMicrotasks();
+    off();
+    const previousCount = first.length;
+    const second: SnapshotFeedState[] = [];
+    const offNext = feed.subscribe((s) => second.push(s));
+    await flushMicrotasks();
+    next.resolve(makeSnapshot({ now: "新会话" }));
+    await flushMicrotasks();
+    old.resolve(makeSnapshot({ now: "旧会话" }));
+    await flushMicrotasks();
+    expect(first).toHaveLength(previousCount);
+    expect(second.at(-1)?.snapshot?.now).toBe("新会话");
+    expect(second.some((s) => s.snapshot?.now === "旧会话")).toBe(false);
+    offNext();
+  });
+
+  test("重复打开 ask 只产生一个浮层，等待刷新时退出不弹出旧浮层", async () => {
+    const mem = createMemoryClient({ decisions: [makeDecision({ id: "D", question: "问题" })] });
+    const harness = createMockPiHarness();
+    mountExtension(pipaAskExtension(mem.client), harness.pi);
+    await harness.emitEvent("session_start");
+    await flushMicrotasks();
+    let overlays = 0;
+    const custom = harness.ctx.ui.custom.bind(harness.ctx.ui);
+    harness.ctx.ui.custom = ((...args: Parameters<typeof custom>) => { overlays++; return custom(...args); }) as typeof custom;
+    const one = harness.commands.get("pipa:ask")!.handler("", harness.ctx);
+    const two = harness.commands.get("pipa:ask")!.handler("", harness.ctx);
+    await flushMicrotasks();
+    expect(overlays).toBe(1);
+    harness.getActiveOverlay()!.component.handleInput?.("\x1b");
+    await Promise.all([one, two]);
+    const delayed = deferred<StateSnapshot>();
+    mem.client.snapshot = () => delayed.promise;
+    const waiting = harness.commands.get("pipa:ask")!.handler("", harness.ctx);
+    await flushMicrotasks();
+    await harness.emitEvent("session_shutdown", { reason: "new" });
+    delayed.resolve(makeSnapshot({ decisions: [makeDecision({ id: "D", question: "过期问题" })] }));
+    await waiting;
+    expect(overlays).toBe(1);
+    expect(harness.getActiveOverlay()).toBeUndefined();
+  });
+
+  test("窄屏抽屉无分栏桥时实时事件也重绘，退出重开不残留旧抽屉", async () => {
+    const mem = createMemoryClient({ assignments: [makeAssignment({ id: "RUN", taskId: "A" })] });
+    const harness = createMockPiHarness();
+    const sidebar = createPipaSidebar(mem.client);
+    mountExtension(sidebar.extension, harness.pi);
+    await harness.emitEvent("session_start");
+    await flushMicrotasks();
+    const opened = harness.commands.get("pipa:workers")!.handler("", harness.ctx);
+    await flushMicrotasks();
+    expect(harness.getActiveOverlay()).toBeDefined();
+    const before = harness.getRenderRequests();
+    mem.emit("worker_delta", { taskId: "A", assignmentId: "RUN", delta: "实时抽屉输出" });
+    expect(harness.getRenderRequests()).toBeGreaterThan(before);
+    expect(harness.getActiveOverlay()!.component.render(50).join("\n")).toContain("实时抽屉输出");
+    await harness.emitEvent("session_shutdown", { reason: "new" });
+    await harness.emitEvent("session_start");
+    await opened;
+    const next = harness.commands.get("pipa:workers")!.handler("", harness.ctx);
+    await flushMicrotasks();
+    expect(harness.getActiveOverlay()).toBeDefined();
+    harness.getActiveOverlay()!.component.handleInput?.("\x1b");
+    await next;
+    await harness.emitEvent("session_shutdown", { reason: "quit" });
+  });
+
+  test("同一任务详情合并刷新且不发布过期结果，关闭重开和退出均隔离旧响应", async () => {
+    const snapshot = makeSnapshot({ tasks: [{ id: "A", title: "A", status: "ready" }] });
+    const mem = createMemoryClient(snapshot);
+    const reads: ReturnType<typeof deferred<TaskDetail>>[] = [];
+    mem.client.tasks.get = () => { const read = deferred<TaskDetail>(); reads.push(read); return read.promise; };
+    const tab = new TasksTab(workerContext(snapshot, mem.client));
+    const detail = (body: string): TaskDetail => ({ path: "50-Tasks/A.md", meta: { id: "A" }, body, assignments: [], artifacts: [], running: false });
+    tab.openTask("A");
+    await flushMicrotasks();
+    tab.onSnapshot();
+    tab.onSnapshot();
+    expect(reads).toHaveLength(1);
+    reads[0]!.resolve(detail("旧正文"));
+    await flushMicrotasks();
+    expect(reads).toHaveLength(2);
+    expect(tab.renderBody(60).join("\n")).not.toContain("旧正文");
+    reads[1]!.resolve(detail("最新正文"));
+    await flushMicrotasks();
+    expect(tab.renderBody(60).join("\n")).toContain("最新正文");
+    tab.handleInput("r");
+    await flushMicrotasks();
+    reads[2]!.reject(new Error("详情不可读"));
+    await flushMicrotasks();
+    expect(tab.renderBody(60).join("\n")).toContain("最新正文");
+    expect(tab.renderBody(60).join("\n")).toContain("详情不可读");
+    tab.handleInput("r");
+    await flushMicrotasks();
+    tab.handleInput("\x1b");
+    tab.openTask("A");
+    await flushMicrotasks();
+    reads[4]!.resolve(detail("重开正文"));
+    await flushMicrotasks();
+    reads[3]!.resolve(detail("关闭前旧正文"));
+    await flushMicrotasks();
+    expect(tab.renderBody(60).join("\n")).toContain("重开正文");
+    expect(tab.renderBody(60).join("\n")).not.toContain("关闭前旧正文");
+    tab.handleInput("r");
+    await flushMicrotasks();
+    tab.suspend();
+    reads[5]!.resolve(detail("退出后正文"));
+    await flushMicrotasks();
+    expect(tab.renderBody(60).join("\n")).not.toContain("退出后正文");
+  });
+
+  test("Worker 步骤交接保留已完成输出，转录失败可重试并去重，旧派工事件不串轮", async () => {
+    const snapshot = makeSnapshot({ assignments: [makeAssignment({ id: "RUN-1", taskId: "A" })] });
+    const mem = createMemoryClient(snapshot);
+    const reads: ReturnType<typeof deferred<TranscriptItem[]>>[] = [];
+    mem.client.tasks.transcript = () => { const read = deferred<TranscriptItem[]>(); reads.push(read); return read.promise; };
+    const tab = new WorkersTab(workerContext(snapshot, mem.client));
+    mem.emit("worker_delta", { taskId: "A", assignmentId: "RUN-1", delta: "上一轮输出" });
+    mem.emit("worker_step", { taskId: "A", assignmentId: "RUN-1", phase: "end" });
+    await flushMicrotasks();
+    mem.emit("worker_step", { taskId: "A", assignmentId: "RUN-1", phase: "start" });
+    mem.emit("worker_delta", { taskId: "A", assignmentId: "RUN-1", delta: "当前输出" });
+    expect(tab.renderBody(60).join("\n")).toContain("上一轮输出");
+    reads[0]!.reject(new Error("转录读取失败"));
+    await flushMicrotasks();
+    expect(tab.renderBody(60).join("\n")).toContain("转录读取失败");
+    expect(tab.renderBody(60).join("\n")).toContain("上一轮输出");
+    tab.handleInput("r");
+    await flushMicrotasks();
+    reads[1]!.resolve([{ role: "assistant", text: "上一轮输出" }]);
+    await flushMicrotasks();
+    const body = tab.renderBody(60).map(stripTerminalSequences).join("\n");
+    expect(body.match(/上一轮输出/g)).toHaveLength(1);
+    expect(body).toContain("当前输出");
+    snapshot.assignments = [makeAssignment({ id: "RUN-2", taskId: "A" })];
+    mem.emit("assignment", snapshot.assignments[0]);
+    mem.emit("worker_delta", { taskId: "A", assignmentId: "RUN-1", delta: "过期派工输出" });
+    mem.emit("worker_delta", { taskId: "A", assignmentId: "RUN-2", delta: "新派工输出" });
+    expect(tab.renderBody(60).join("\n")).not.toContain("过期派工输出");
+    expect(tab.renderBody(60).join("\n")).toContain("新派工输出");
+    await flushMicrotasks();
+    tab.dispose();
+    reads[2]!.resolve([{ role: "assistant", text: "退出后转录" }]);
+    await flushMicrotasks();
+    expect(tab.renderBody(60).join("\n")).not.toContain("退出后转录");
+  });
+
+  test("转录请求期间的新完成步骤不被旧响应抹掉，刷新串行补拉且完成后不重复", async () => {
+    const snapshot = makeSnapshot({ assignments: [makeAssignment({ id: "RUN", taskId: "A" })] });
+    const mem = createMemoryClient(snapshot);
+    const reads: ReturnType<typeof deferred<TranscriptItem[]>>[] = [];
+    mem.client.tasks.transcript = () => { const read = deferred<TranscriptItem[]>(); reads.push(read); return read.promise; };
+    const tab = new WorkersTab(workerContext(snapshot, mem.client));
+    tab.selectTask("A");
+    await flushMicrotasks();
+    mem.emit("worker_delta", { taskId: "A", assignmentId: "RUN", delta: "第一步" });
+    mem.emit("worker_step", { taskId: "A", assignmentId: "RUN", phase: "end" });
+    mem.emit("worker_step", { taskId: "A", assignmentId: "RUN", phase: "start" });
+    mem.emit("worker_delta", { taskId: "A", assignmentId: "RUN", delta: "第二步" });
+    mem.emit("worker_step", { taskId: "A", assignmentId: "RUN", phase: "end" });
+    expect(reads).toHaveLength(1);
+    reads[0]!.resolve([]);
+    await flushMicrotasks();
+    expect(reads).toHaveLength(2);
+    reads[1]!.resolve([]);
+    await flushMicrotasks();
+    let body = tab.renderBody(60).join("\n");
+    expect(body).toContain("第一步");
+    expect(body).toContain("第二步");
+    tab.handleInput("r");
+    await flushMicrotasks();
+    reads[2]!.resolve([{ role: "assistant", text: "第一步" }, { role: "assistant", text: "第二步" }]);
+    await flushMicrotasks();
+    body = tab.renderBody(60).join("\n");
+    expect(body.match(/第一步/g)).toHaveLength(1);
+    expect(body.match(/第二步/g)).toHaveLength(1);
+    tab.suspend();
+    tab.resume();
+    mem.emit("worker_delta", { taskId: "A", assignmentId: "RUN", delta: "重开后的输出" });
+    tab.onSnapshot();
+    await flushMicrotasks();
+    expect(reads).toHaveLength(4);
+    tab.dispose();
+    reads[3]!.resolve([]);
+    await flushMicrotasks();
+  });
+
+  test("Worker 插话失败保留草稿和目标，回车重试成功后才清空，退出后结果不发通知", async () => {
+    const snapshot = makeSnapshot({ assignments: [makeAssignment({ id: "RUN-1", taskId: "A" })] });
+    const mem = createMemoryClient(snapshot);
+    const notices: string[] = [];
+    let attempts = 0;
+    const pending = deferred<void>();
+    mem.client.tasks.message = async (id, text) => {
+      expect(id).toBe("A");
+      expect(text).toBe("请保留我的输入");
+      if (++attempts === 1) throw new Error("暂不可发送");
+      if (attempts === 3) await pending.promise;
+    };
+    const tab = new WorkersTab(workerContext(snapshot, mem.client, notices));
+    tab.handleInput("m");
+    tab.handleInput("请保留我的输入");
+    tab.handleInput("\r");
+    await flushMicrotasks();
+    expect(tab.isCapturingInput()).toBe(true);
+    expect(tab.renderFooter(70).join("\n")).toContain("请保留我的输入");
+    expect(notices.at(-1)).toContain("草稿已保留");
+    tab.handleInput("\r");
+    await flushMicrotasks();
+    expect(attempts).toBe(2);
+    expect(tab.isCapturingInput()).toBe(false);
+    tab.handleInput("m");
+    expect(tab.renderFooter(70).join("\n")).not.toContain("请保留我的输入");
+    tab.handleInput("请保留我的输入");
+    tab.handleInput("\r");
+    tab.suspend();
+    const count = notices.length;
+    pending.resolve();
+    await flushMicrotasks();
+    expect(notices).toHaveLength(count);
+    tab.dispose();
+  });
+});
+
+describe("TUI 动态交互回归", () => {
+  const noop = () => {};
+  function tabContext(snapshot: StateSnapshot, client = createMemoryClient(snapshot).client): SidebarTabContext {
+    return {
+      client, getSnapshot: () => snapshot, getTheme: makeFakeTheme, requestRender: noop,
+      refreshSnapshot: async () => {}, notify: noop, openAsk: async () => {}, switchTab: noop,
+      openTask: noop, openWorker: noop, focusSidebar: noop, getUiContext: () => undefined,
+    };
+  }
+
+  test("待决插入和重排保持问题 ID 与草稿，删除后才回退，空队列关闭", async () => {
+    const a = makeDecision({ id: "A", question: "问题 A" });
+    const b = makeDecision({ id: "B", question: "问题 B" });
+    const c = makeDecision({ id: "C", question: "问题 C" });
+    const answers: { id: string; answer: unknown }[] = [];
+    let closed = false;
+    const modal = new AskModalComponent([a, b], makeFakeTheme(), {
+      resolveTaskTitle: () => undefined, onAnswer: async (id, answer) => { answers.push({ id, answer }); },
+      onClose: () => { closed = true; }, onRequestRender: noop,
+    }, "B");
+    modal.handleInput("保留草稿");
+    modal.updatePending([c, a, b]);
+    expect(modal.currentDecision()?.id).toBe("B");
+    expect(modal.render(70).join("\n")).toContain("保留草稿");
+    modal.handleInput("\r");
+    await Promise.resolve();
+    expect(answers).toEqual([{ id: "B", answer: "保留草稿" }]);
+    modal.updatePending([c, a]);
+    expect(modal.currentDecision()?.id).toBe("A");
+    modal.updatePending([]);
+    expect(closed).toBe(true);
+  });
+
+  test("待决重排保留多选与其余处理，提交中鼠标不切换选项", async () => {
+    const a = makeDecision({ id: "A", question: "普通问题", options: ["是", "否"] });
+    const b = makeDecision({ id: "B", question: "筛选任务", kind: "triage", options: ["T-1", "T-2"], multi: true });
+    const answers: { id: string; answer: unknown }[] = [];
+    let finish!: () => void;
+    const request = new Promise<void>((resolve) => { finish = resolve; });
+    const modal = new AskModalComponent([a, b], makeFakeTheme(), {
+      resolveTaskTitle: () => undefined,
+      onAnswer: async (id, answer) => { answers.push({ id, answer }); await request; },
+      onClose: () => {}, onRequestRender: noop,
+    }, "B");
+    modal.handleInput(" ");
+    modal.handleInput("d");
+    modal.updatePending([b, a]);
+    expect(modal.currentDecision()?.id).toBe("B");
+    modal.handleInput("\r");
+    const rows = modal.render(70).map(stripTerminalSequences);
+    const optionRow = rows.findIndex((line) => line.includes("T-2"));
+    modal.handleMouse(makeClickEvent(6, optionRow));
+    expect(answers).toEqual([{ id: "B", answer: { selected: ["T-1"], dropRest: true } }]);
+    expect(modal.render(70).map(stripTerminalSequences).find((line) => line.includes("T-2"))).toContain("[ ]");
+    finish();
+    await request;
+  });
+
+  test.each([false, true])("旧回答完成不清空或污染下一题草稿（失败=%s）", async (fail) => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve, reject) => {
+      finish = () => fail ? reject(new Error("旧问题失败")) : resolve();
+    });
+    const a = makeDecision({ id: "A", question: "旧问题" });
+    const b = makeDecision({ id: "B", question: "新问题" });
+    const modal = new AskModalComponent([a, b], makeFakeTheme(), {
+      resolveTaskTitle: () => undefined, onAnswer: () => pending, onClose: noop, onRequestRender: noop,
+    });
+    modal.handleInput("旧回复");
+    modal.handleInput("\r");
+    modal.updatePending([b]);
+    // 旧问题已从队列移除时允许起草下一题，旧请求完成不能清掉它。
+    modal.handleInput("新草稿");
+    finish();
+    await Promise.resolve();
+    await Promise.resolve();
+    const plain = modal.render(70).map(stripTerminalSequences).join("\n");
+    expect(plain).toContain("新草稿");
+    expect(plain).not.toContain("旧问题失败");
+    expect(plain).not.toContain("正在提交回答");
+  });
+
+  test("任务重排后改状态和打开详情仍针对同一 ID，删除后回退首项，空列表不执行动作", async () => {
+    const snapshot = makeSnapshot({ tasks: [
+      { id: "A", title: "任务 A", status: "ready", updated: "2026-12-04T12:00:00" },
+      { id: "B", title: "任务 B", status: "ready", updated: "2026-12-04T11:00:00" },
+    ] });
+    const mem = createMemoryClient(snapshot);
+    const harness = createMockPiHarness();
+    const ctx = tabContext(snapshot, mem.client);
+    ctx.getUiContext = () => harness.ctx;
+    const tab = new TasksTab(ctx);
+    tab.renderBody(50);
+    tab.handleInput("j");
+    snapshot.tasks[0]!.updated = "2026-12-04T10:00:00";
+    harness.selectQueue.push("done — 已完成");
+    tab.handleInput("s");
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mem.statusCalls).toEqual([{ id: "B", status: "done" }]);
+    tab.handleInput("\r");
+    await Promise.resolve();
+    expect(tab.renderBody(50).map(stripTerminalSequences).join("\n")).toContain("任务 B");
+    tab.handleInput("\x1b");
+    snapshot.tasks = snapshot.tasks.filter((t) => t.id !== "B");
+    tab.handleInput("\r");
+    await flushMicrotasks();
+    expect(tab.renderBody(50).map(stripTerminalSequences).join("\n")).toContain("任务 A");
+    tab.handleInput("\x1b");
+    snapshot.tasks = [];
+    tab.renderBody(50);
+    tab.handleInput("s");
+    expect(mem.statusCalls).toHaveLength(1);
+  });
+
+  test("总览新增待决项和重排不改变选中任务，删除后明确回退", () => {
+    const snapshot = makeSnapshot({ tasks: [
+      { id: "A", title: "任务 A", status: "ready", updated: "2026-12-04T12:00:00" },
+      { id: "B", title: "任务 B", status: "ready", updated: "2026-12-04T11:00:00" },
+    ] });
+    const opened: string[] = [];
+    const ctx = tabContext(snapshot);
+    ctx.openTask = (id) => opened.push(id);
+    const tab = new OverviewTab(ctx);
+    tab.renderBody(50);
+    tab.handleInput("j");
+    snapshot.decisions = [makeDecision({ id: "D", question: "新问题" })];
+    snapshot.tasks[0]!.updated = "2026-12-04T10:00:00";
+    tab.handleInput("\r");
+    expect(opened).toEqual(["B"]);
+    snapshot.decisions = [];
+    snapshot.tasks = snapshot.tasks.filter((t) => t.id !== "B");
+    tab.handleInput("\r");
+    expect(opened).toEqual(["B", "A"]);
+    tab.dispose();
+  });
+
+  test("抽屉翻页和滚轮不回弹，键盘选中移动后才追选，点击使用滚动后的坐标", () => {
+    let selected = 0;
+    let clicked = -1;
+    const shell = new SidebarShell({ getTheme: () => undefined, getSnapshot: () => undefined, onReleaseFocus: noop, onRequestRender: noop });
+    const tab: SidebarTabView = {
+      id: "overview", label: "总览", renderBody: () => Array.from({ length: 60 }, (_, i) => `ROW-${i}`),
+      getSelectedRow: () => selected,
+      handleInput: (data) => { if (data !== "j") return false; selected++; return true; },
+      handleBodyClick: (row) => { clicked = row; return true; },
+    };
+    shell.setTabs([tab]);
+    const drawer = new SidebarDrawerComponent(shell, noop, () => 18, noop);
+    drawer.render(40);
+    drawer.handleInput("\x1b[6~");
+    drawer.render(40);
+    const paged = shell.scrollView.scrollTop;
+    expect(paged).toBeGreaterThan(0);
+    drawer.render(40);
+    expect(shell.scrollView.scrollTop).toBe(paged);
+    drawer.handleMouse({ ...makeClickEvent(5, 5), type: "wheel", wheelDelta: 3 });
+    drawer.render(40);
+    expect(shell.scrollView.scrollTop).toBe(paged + 3);
+    drawer.handleMouse(makeClickEvent(4, 3));
+    expect(clicked).toBe(paged + 3);
+    drawer.handleInput("j");
+    drawer.render(40);
+    expect(shell.scrollView.scrollTop).toBe(1);
+    shell.dispose();
+  });
+
+  test("Worker 分栏和抽屉暂停后新输出不抢位置，End 或滚到底部恢复跟随，切页不误跟随", async () => {
+    const mem = createMemoryClient({
+      tasks: [{ id: "A", title: "运行中", status: "running" }],
+      assignments: [makeAssignment({ id: "RUN-A", taskId: "A" })],
+    });
+    const harness = createMockPiHarness();
+    const sidebar = createPipaSidebar(mem.client);
+    mountExtension(sidebar.extension, harness.pi);
+    await harness.emitEvent("session_start");
+    await Promise.resolve();
+    const shell = sidebar.component;
+    shell.setActiveTab("workers");
+    await Promise.resolve();
+    const scroll = shell.scrollView;
+    scroll.updateLayout(80, 10, noop);
+    expect(scroll.scrollTop).toBe(70);
+    // 分栏滚轮和拖动滚动条均修改同一个原生滚动对象。
+    scroll.scrollBy(-20);
+    mem.emit("worker_delta", { taskId: "A", assignmentId: "RUN-A", delta: "新输出" });
+    scroll.updateLayout(90, 10, noop);
+    expect(scroll.scrollTop).toBe(50);
+    expect(scroll.isFollowingEnd).toBe(false);
+    expect(shell.renderDrawerSections(60).footer.join("\n")).toContain("跟随已暂停");
+    shell.handleInput("\x1b[F");
+    scroll.updateLayout(100, 10, noop);
+    expect(scroll.scrollTop).toBe(90);
+    scroll.scrollTo(40);
+    scroll.scrollBy(1000);
+    scroll.updateLayout(110, 10, noop);
+    expect(scroll.scrollTop).toBe(100);
+    shell.setActiveTab("overview");
+    scroll.updateLayout(120, 10, noop);
+    expect(scroll.scrollTop).toBe(0);
+    shell.setActiveTab("workers");
+    // 抽屉复用同一个滚动对象，而不是维护第二份 scrollTop。
+    const drawer = new SidebarDrawerComponent(shell, noop, () => 18, noop);
+    mem.emit("worker_delta", { taskId: "A", assignmentId: "RUN-A", delta: Array.from({ length: 30 }, (_, i) => `\n输出 ${i}`).join("") });
+    drawer.render(40);
+    const bottom = scroll.scrollTop;
+    expect(bottom).toBeGreaterThan(0);
+    drawer.handleInput("\x1b[5~");
+    drawer.render(40);
+    const paused = scroll.scrollTop;
+    expect(paused).toBeLessThan(bottom);
+    mem.emit("worker_delta", { taskId: "A", assignmentId: "RUN-A", delta: "\n又一条输出" });
+    drawer.render(40);
+    expect(scroll.scrollTop).toBe(paused);
+    drawer.handleInput("\x1b[F");
+    drawer.render(40);
+    expect(scroll.isFollowingEnd).toBe(true);
+    await harness.emitEvent("session_shutdown", { reason: "quit" });
+  });
+});
+
+describe("pipa-sidebar 侧边栏（纯内存单测）", () => {
+  function makeMockBridge(opts: { canDock?: boolean; open?: boolean } = {}) {
+    let canDockVal = opts.canDock ?? true;
+    let dockedOpen = opts.open ?? true;
+    let focused = false;
+    let renderCount = 0;
+
+    const bridge: InteractiveSidebarBridge = {
+      canDock: () => canDockVal,
+      isDockedVisible: () => dockedOpen && canDockVal,
+      isDockedOpen: () => dockedOpen,
+      setDockedOpen(open) {
+        dockedOpen = open;
+        if (!open) focused = false;
+        renderCount++;
+      },
+      focusSidebar() {
+        if (dockedOpen && canDockVal) focused = true;
+        renderCount++;
+      },
+      focusEditor() {
+        focused = false;
+        renderCount++;
+      },
+      isSidebarFocused: () => focused,
+      requestRender() {
+        renderCount++;
+      },
+    };
+
+    return {
+      bridge,
+      setCanDock(v: boolean) {
+        canDockVal = v;
+      },
+      getRenderCount: () => renderCount,
+    };
+  }
+
+  test("总览 Tab 展示 Worker 实时工具、待决入口（联动 pipa-ask）与活跃任务跳转", async () => {
+    const mem = createMemoryClient({
+      tasks: [
+        { id: "T-20261204-01", title: "修复构建脚本", status: "running", role: "coder" },
+        { id: "T-20261204-02", title: "验收方案文档", status: "review", priority: "high" },
+      ],
+      assignments: [
+        { id: "A-1", taskId: "T-20261204-01", role: "coder", status: "running", createdAt: "2026-12-04T09:00:00", startedAt: "2026-12-04T09:00:00" },
+      ],
+      decisions: [
+        makeDecision({ id: "D-9", taskId: "T-20261204-01", question: "是否同步更新锁文件？", options: ["是", "否"] }),
+      ],
+    });
+    const askOpened: (string | undefined)[] = [];
+    const askBridge: AskExtensionBridge = {
+      open: async (id) => {
+        askOpened.push(id);
+      },
+    };
+    const harness = createMockPiHarness();
+    const sidebar = createPipaSidebar(mem.client, askBridge);
+    const { bridge } = makeMockBridge({ canDock: true, open: true });
+    sidebar.bindBridge(bridge);
+    mountExtension(sidebar.extension, harness.pi);
+
+    await harness.emitEvent("session_start");
+    await Bun.sleep(20);
+
+    // 推送实时 worker_tool 事件，总览应显示当前正在运行的工具名
+    mem.emit("worker_tool", { taskId: "T-20261204-01", id: "tc-1", name: "edit" });
+    const sections = sidebar.component.renderDrawerSections(40);
+    const bodyPlain = sections.body.map(stripTerminalSequences).join("\n");
+    expect(bodyPlain).toContain("Workers");
+    expect(bodyPlain).toContain("1/3");
+    expect(bodyPlain).toContain("T-20261204-01");
+    expect(bodyPlain).toContain("edit");
+    expect(bodyPlain).toContain("待你决定");
+    expect(bodyPlain).toContain("是否同步更新锁文件？");
+    expect(bodyPlain).toContain("验收方案文档");
+
+    // 第 1 项是 running worker：按 Enter 跳到 Workers Tab
+    sidebar.component.handleInput("\r");
+    expect(sidebar.component.getActiveTabId()).toBe("workers");
+
+    // 切回总览，向下选中待决提问按 Enter，应精准带上 decisionId 唤起 pipa-ask
+    sidebar.component.handleInput("1");
+    expect(sidebar.component.getActiveTabId()).toBe("overview");
+    sidebar.component.handleInput("j");
+    sidebar.component.handleInput("\r");
+    await Bun.sleep(10);
+    expect(askOpened).toEqual(["D-9"]);
+
+    // 再向下选中活跃任务按 Enter，跳到 Tasks Tab 并打开详情
+    sidebar.component.handleInput("j");
+    sidebar.component.handleInput("\r");
+    await Bun.sleep(15);
+    expect(sidebar.component.getActiveTabId()).toBe("tasks");
+    const detailPlain = sidebar.component.renderDrawerSections(40).body.map(stripTerminalSequences).join("\n");
+    expect(detailPlain).toContain("返回列表");
+    expect(detailPlain).toContain("T-20261204-02");
+  });
+
+  test("任务 Tab 支持筛选切换、详情预览、Esc 返回列表及新建/改状态/派工/中止操作", async () => {
+    const mem = createMemoryClient({
+      tasks: [
+        { id: "T-20261204-01", title: "活跃任务 A", status: "ready", role: "generalist" },
+        { id: "T-20261204-02", title: "候选任务 B", status: "candidate" },
+      ],
+      system: {
+        bun: "1.4.4",
+        pi: "1.6.1",
+        routerBusy: false,
+        maxWorkers: 3,
+        roles: [{ name: "generalist", description: "通用" }],
+      },
+    });
+    mem.setTaskDetail("T-20261204-01", {
+      path: "/vault/50-Tasks/T-20261204-01.md",
+      meta: { id: "T-20261204-01", title: "活跃任务 A", status: "ready", role: "generalist" },
+      body: "## 摘要\n这是详细正文内容",
+      assignments: [],
+      artifacts: ["report.md"],
+      running: false,
+    });
+
+    const harness = createMockPiHarness();
+    const sidebar = createPipaSidebar(mem.client);
+    const { bridge } = makeMockBridge({ canDock: true, open: true });
+    sidebar.bindBridge(bridge);
+    mountExtension(sidebar.extension, harness.pi);
+
+    await harness.emitEvent("session_start");
+    await Bun.sleep(20);
+    await harness.commands.get("pipa:tasks")!.handler("", harness.ctx);
+    expect(sidebar.component.getActiveTabId()).toBe("tasks");
+    expect(bridge.isSidebarFocused()).toBe(true);
+
+    // 默认筛选为「活跃」，不包含 candidate；按 f 两次切到「候选」可见候选任务 B
+    const activePlain = sidebar.component.renderDrawerSections(40).body.map(stripTerminalSequences).join("\n");
+    expect(activePlain).toContain("活跃任务 A");
+    expect(activePlain).not.toContain("候选任务 B");
+
+    sidebar.component.handleInput("f"); // review
+    sidebar.component.handleInput("f"); // candidate
+    const candPlain = sidebar.component.renderDrawerSections(40).body.map(stripTerminalSequences).join("\n");
+    expect(candPlain).toContain("候选任务 B");
+
+    // 切回 active 并进入详情
+    sidebar.component.handleInput("f"); // all
+    sidebar.component.handleInput("f"); // active
+    sidebar.component.handleInput("\r");
+    await Bun.sleep(15);
+    const detailPlain = sidebar.component.renderDrawerSections(40).body.map(stripTerminalSequences).join("\n");
+    expect(detailPlain).toContain("report.md");
+    expect(detailPlain).toContain("这是详细正文内容");
+
+    // 详情页按 s 改状态、d 派工、x 中止
+    harness.selectQueue.push("review — 待验收");
+    sidebar.component.handleInput("s");
+    await Bun.sleep(20);
+    expect(mem.statusCalls).toEqual([{ id: "T-20261204-01", status: "review" }]);
+
+    harness.selectQueue.push("generalist — 通用");
+    harness.inputQueue.push("按步骤执行");
+    sidebar.component.handleInput("d");
+    await Bun.sleep(20);
+    expect(mem.dispatchCalls).toEqual([{ id: "T-20261204-01", input: { role: "generalist", instructions: "按步骤执行" } }]);
+
+    harness.confirmQueue.push(true);
+    sidebar.component.handleInput("x");
+    await Bun.sleep(20);
+    expect(mem.abortCalls).toEqual(["T-20261204-01"]);
+
+    // 详情页按 Esc 先退回列表而不是立刻失焦侧边栏；再按 Esc 才交还焦点给主输入框
+    sidebar.component.handleInput("\x1b");
+    expect(bridge.isSidebarFocused()).toBe(true);
+    const backPlain = sidebar.component.renderDrawerSections(40).body.map(stripTerminalSequences).join("\n");
+    expect(backPlain).toContain("[活跃]");
+
+    // 列表页按 n 新建任务
+    harness.inputQueue.push("新侧栏任务", "附带说明");
+    harness.confirmQueue.push(false);
+    sidebar.component.handleInput("n");
+    await Bun.sleep(25);
+    expect(mem.createCalls).toEqual([{ title: "新侧栏任务", instructions: "附带说明", dispatch: false }]);
+
+    // 返回列表后按 Esc 释放焦点回主输入框
+    sidebar.component.handleInput("\x1b"); // 退出新建后打开的详情
+    sidebar.component.handleInput("\x1b"); // 释放侧边栏焦点
+    expect(bridge.isSidebarFocused()).toBe(false);
+  });
+
+  test("Workers Tab 支持历史转录 + 实时流渲染、内联插话与窄屏抽屉退化", async () => {
+    const mem = createMemoryClient({
+      tasks: [
+        { id: "T-20261204-01", title: "编译任务", status: "running", role: "coder" },
+        { id: "T-20261204-02", title: "已完成任务", status: "done", role: "generalist" },
+      ],
+      assignments: [
+        { id: "A-1", taskId: "T-20261204-01", role: "coder", status: "running", createdAt: "2026-12-04T09:00:00", startedAt: "2026-12-04T09:00:00" },
+        { id: "A-2", taskId: "T-20261204-02", role: "generalist", status: "done", createdAt: "2026-12-04T08:00:00", startedAt: "2026-12-04T08:00:00" },
+      ],
+    });
+    mem.setTranscript("T-20261204-01", [
+      { role: "user", text: "请修复测试" },
+      { role: "assistant", text: "开始排查", calls: [{ id: "c1", name: "read", args: "{}" }] },
+    ]);
+
+    const harness = createMockPiHarness();
+    const sidebar = createPipaSidebar(mem.client);
+    const { bridge, setCanDock } = makeMockBridge({ canDock: true, open: true });
+    sidebar.bindBridge(bridge);
+    mountExtension(sidebar.extension, harness.pi);
+
+    await harness.emitEvent("session_start");
+    await Bun.sleep(20);
+    expect([...harness.commands.keys()].sort()).toEqual(["pipa:panel", "pipa:tasks", "pipa:workers"]);
+    expect(harness.shortcuts.has(Key.alt("]"))).toBe(false);
+    expect(sidebar.component.renderDrawerSections(60).header.join("\n")).not.toContain("Alt+]");
+    expect(sidebar.component.renderDrawerSections(60).footer.join("\n")).not.toContain("Alt+]");
+    await harness.commands.get("pipa:workers")!.handler("", harness.ctx);
+    expect(bridge.isSidebarFocused()).toBe(true);
+    await Bun.sleep(20);
+
+    // 推送实时事件：工具调用 + 文本增量
+    mem.emit("worker_tool", { taskId: "T-20261204-01", id: "live-1", name: "grep" });
+    mem.emit("worker_delta", { taskId: "T-20261204-01", assignmentId: "A-1", delta: "已定位到根因" });
+
+    const livePlain = sidebar.component.renderDrawerSections(40).body.map(stripTerminalSequences).join("\n");
+    expect(livePlain).toContain("T-20261204-01");
+    expect(livePlain).toContain("开始排查");
+    expect(livePlain).toContain("grep");
+    expect(livePlain).toContain("已定位到根因");
+
+    // 按 m 进入内联插话输入态，此时按数字 '1' 不切 Tab，回车提交给 client.tasks.message
+    sidebar.component.handleInput("m");
+    sidebar.component.handleInput("1");
+    sidebar.component.handleInput("先跑单测");
+    expect(sidebar.component.getActiveTabId()).toBe("workers");
+    sidebar.component.handleInput("\r");
+    await Bun.sleep(15);
+    expect(mem.messageCalls).toEqual([{ id: "T-20261204-01", text: "1先跑单测" }]);
+
+    // 按 ] 切换到另一条派工任务
+    sidebar.component.handleInput("]");
+    const switchedPlain = sidebar.component.renderDrawerSections(40).body.map(stripTerminalSequences).join("\n");
+    expect(switchedPlain).toContain("T-20261204-02");
+
+    // 宽屏下 Alt+B 开关常驻分栏
+    await harness.shortcuts.get(Key.alt("b"))!.handler(harness.ctx);
+    expect(bridge.isDockedOpen()).toBe(false);
+    await harness.shortcuts.get(Key.alt("b"))!.handler(harness.ctx);
+    expect(bridge.isDockedOpen()).toBe(true);
+
+    // 模拟窄屏退化：canDock 为 false 时，Alt+B 弹出右侧抽屉 overlay，Esc 关闭抽屉
+    setCanDock(false);
+    const drawerPromise = harness.shortcuts.get(Key.alt("b"))!.handler(harness.ctx);
+    await Bun.sleep(15);
+    const overlay = harness.getActiveOverlay();
+    expect(overlay).toBeDefined();
+    expect(overlay!.options?.overlay).toBe(true);
+    const drawerLines = overlay!.component.render(38).map(stripTerminalSequences);
+    expect(drawerLines.join("\n")).toContain("3:Workers");
+    overlay!.component.handleInput?.("\x1b");
+    await drawerPromise;
+    expect(harness.getActiveOverlay()).toBeUndefined();
+
+    // 非 quit 的 session_shutdown（如 /new）再 session_start 后，实时订阅仍保持有效
+    await harness.emitEvent("session_shutdown", { reason: "new" });
+    await harness.emitEvent("session_start");
+    await Bun.sleep(15);
+    mem.emit("worker_delta", { taskId: "T-20261204-01", assignmentId: "A-1", delta: "续跑输出" });
+    sidebar.component.handleInput("[");
+    const afterNew = sidebar.component.renderDrawerSections(40).body.map(stripTerminalSequences).join("\n");
+    expect(afterNew).toContain("续跑输出");
   });
 });

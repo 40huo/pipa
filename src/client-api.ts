@@ -1,16 +1,15 @@
-import { join } from "node:path";
 import type { PipaRuntime } from "./boot.ts";
+import { readArtifactPreview, type ArtifactPreview } from "./artifacts.ts";
+export type { ArtifactPreview } from "./artifacts.ts";
 import type { Bus } from "./bus.ts";
-import { connectorAuthorized } from "./config.ts";
-import { piVersion } from "./host.ts";
-import { listNotes, TASKS_DIR } from "./vault.ts";
+import { buildStateSnapshot, buildTaskDetail, pendingFirst } from "./snapshot.ts";
 import type {
   ClientEvents,
-  ConnectorView,
+  CreateTaskBody,
   Decision,
   StateSnapshot,
-  SystemInfo,
-  TaskView,
+  TaskDetail,
+  TranscriptItem,
 } from "./web/contract.ts";
 
 export type ClientEventKey = keyof ClientEvents;
@@ -18,6 +17,12 @@ export type ClientEventHandler<K extends ClientEventKey> = (
   data: ClientEvents[K],
   meta: { seq: number; t: string },
 ) => void;
+
+export interface DispatchTaskInput {
+  instructions?: string;
+  role?: string;
+  fresh?: boolean;
+}
 
 /**
  * TUI 扩展（及未来任意轻客户端）访问 pipa 业务域的唯一薄接口。
@@ -39,16 +44,23 @@ export interface PipaClientApi {
     listPending(): Promise<Decision[]>;
     answer(id: string, answer: unknown): Promise<Decision>;
   };
+
+  tasks: {
+    get(id: string): Promise<TaskDetail>;
+    transcript(id: string): Promise<TranscriptItem[]>;
+    artifact(id: string, path: string): Promise<ArtifactPreview>;
+    create(input: CreateTaskBody): Promise<{ id: string }>;
+    setStatus(id: string, status: string): Promise<void>;
+    dispatch(id: string, input?: DispatchTaskInput): Promise<{ status: string; assignmentId: string }>;
+    abort(id: string): Promise<void>;
+    message(id: string, text: string): Promise<void>;
+  };
 }
 
 export interface LocalClientApiDeps {
   /** 允许在 bootRuntime() 前提前创建并传入，消除扩展首启订阅竞态。 */
   bus: Bus;
   getRuntime: () => PipaRuntime | undefined;
-}
-
-function pendingFirst(a: { status: string; createdAt: string }, b: { status: string; createdAt: string }): number {
-  return Number(b.status === "pending") - Number(a.status === "pending") || Date.parse(b.createdAt) - Date.parse(a.createdAt);
 }
 
 /** 进程内直连实现：扩展在 bootRuntime 前即可安全订阅 Bus，业务调用在运行时就绪后直达内核。 */
@@ -62,66 +74,14 @@ export function createLocalClientApi(deps: LocalClientApiDeps): PipaClientApi {
   return {
     async snapshot(): Promise<StateSnapshot> {
       const rt = requireRuntime();
-      const s = rt.store.get();
-      const today = rt.clock.date();
-      const tasks: TaskView[] = listNotes(join(rt.vault, TASKS_DIR)).map((n) => ({
-        id: String(n.meta.id ?? n.name.replace(/\.md$/, "")),
-        title: String(n.meta.title ?? n.name),
-        status: String(n.meta.status ?? ""),
-        priority: n.meta.priority ? String(n.meta.priority) : undefined,
-        planned: n.meta.planned ? String(n.meta.planned) : undefined,
-        role: n.meta.role ? String(n.meta.role) : undefined,
-        source: n.meta.source ? String(n.meta.source) : undefined,
-        sourceId: n.meta.source_id ? String(n.meta.source_id) : undefined,
-        url: n.meta.source_url ? String(n.meta.source_url) : undefined,
-        updated: n.meta.updated ? String(n.meta.updated) : undefined,
-        created: n.meta.created ? String(n.meta.created) : undefined,
-        ...(Array.isArray(n.meta.blocked_by) && n.meta.blocked_by.length
-          ? { blockedBy: n.meta.blocked_by.filter((x): x is string => typeof x === "string") }
-          : {}),
-        ...(n.meta.allow_worker_done === true ? { allowWorkerDone: true } : {}),
-      }));
-
-      const connectors: ConnectorView[] = rt.connectors().list.map((def) => {
-        const authorized = connectorAuthorized(rt.config, def.id, def.run);
-        return {
-          id: def.id,
-          run: def.run,
-          ...(def.items ? { items: def.items } : {}),
-          map: def.map,
-          ...(def.if ? { if: def.if } : {}),
-          ...(def.timeoutSeconds !== undefined ? { timeoutSeconds: def.timeoutSeconds } : {}),
-          authorized,
-          health: authorized ? s.connectors[def.id] : { fails: 0, skipped: "未在本机授权" },
-        };
+      return buildStateSnapshot({
+        config: rt.config,
+        clock: rt.clock,
+        store: rt.store,
+        kernel: rt.kernel,
+        scheduler: rt.scheduler,
+        connectors: rt.connectors(),
       });
-
-      const active = s.assignments.filter((a) => a.status === "running" || a.status === "queued");
-      const recent = s.assignments.filter((a) => a.status !== "running" && a.status !== "queued").slice(-20).reverse();
-      const system: SystemInfo = {
-        bun: Bun.version,
-        pi: piVersion(),
-        model: await rt.kernel.modelLabel(),
-        routerBusy: rt.kernel.isRouterBusy(),
-        maxWorkers: rt.config.maxWorkers,
-        roles: rt.kernel.rolesList(),
-        scheduleError: rt.scheduler?.errorText(),
-        connectorError: rt.connectors().error,
-      };
-
-      return {
-        setup: false,
-        vault: rt.vault,
-        timezone: rt.config.timezone,
-        now: rt.clock.stamp(),
-        today,
-        tasks,
-        decisions: [...s.decisions].sort(pendingFirst),
-        assignments: [...active, ...recent],
-        schedules: rt.scheduler?.info() ?? [],
-        connectors,
-        system,
-      };
     },
 
     on<K extends ClientEventKey>(type: K, handler: ClientEventHandler<K>): () => void {
@@ -149,6 +109,74 @@ export function createLocalClientApi(deps: LocalClientApiDeps): PipaClientApi {
       async answer(id: string, answer: unknown): Promise<Decision> {
         const rt = requireRuntime();
         return rt.kernel.answer(id, answer);
+      },
+    },
+
+    tasks: {
+      async get(id: string): Promise<TaskDetail> {
+        const rt = requireRuntime();
+        return buildTaskDetail(rt.vault, id, rt.store, rt.kernel);
+      },
+
+      async transcript(id: string): Promise<TranscriptItem[]> {
+        const rt = requireRuntime();
+        return rt.kernel.taskTranscript(id);
+      },
+
+      async artifact(id: string, path: string): Promise<ArtifactPreview> {
+        return readArtifactPreview(requireRuntime().vault, id, path);
+      },
+
+      async create(input: CreateTaskBody): Promise<{ id: string }> {
+        const rt = requireRuntime();
+        const title = input.title?.trim();
+        if (!title) throw new Error("请填写标题");
+        const note = await rt.kernel.createTask({
+          title,
+          instructions: input.instructions,
+          priority: input.priority,
+          body: input.body,
+          allowWorkerDone: input.allowWorkerDone === true,
+        });
+        const id = String(note.meta.id);
+        if (input.dispatch) {
+          await rt.kernel.dispatch(
+            id,
+            { instructions: input.instructions?.trim() || "请先读任务笔记，完成它。", fresh: true },
+            "human",
+          );
+        }
+        return { id };
+      },
+
+      async setStatus(id: string, status: string): Promise<void> {
+        const rt = requireRuntime();
+        await rt.kernel.setTask(id, { status }, "human");
+      },
+
+      async dispatch(id: string, input?: DispatchTaskInput): Promise<{ status: string; assignmentId: string }> {
+        const rt = requireRuntime();
+        return rt.kernel.dispatch(
+          id,
+          {
+            instructions: input?.instructions?.trim() || "请先读任务笔记，继续完成它。",
+            role: input?.role,
+            fresh: input?.fresh,
+          },
+          "human",
+        );
+      },
+
+      async abort(id: string): Promise<void> {
+        const rt = requireRuntime();
+        if (!rt.kernel.abortTask(id)) throw new Error("这个任务没有在跑的 Worker");
+      },
+
+      async message(id: string, text: string): Promise<void> {
+        const rt = requireRuntime();
+        const clean = text.trim();
+        if (!clean) throw new Error("请填写内容");
+        if (!rt.kernel.workerMessage(id, clean)) throw new Error("这个任务没有在跑的 Worker");
       },
     },
   };

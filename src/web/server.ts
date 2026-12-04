@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
@@ -7,16 +7,16 @@ import type { Bus } from "../bus.ts";
 import type { Clock } from "../clock.ts";
 import { connectorAuthorized, type Config, type NotifyChannelConfig } from "../config.ts";
 import { type ConnectorDef, loadConnectors, normalizeConnectorDef, runConnector, saveConnectors } from "../connectors.ts";
-import { piVersion } from "../host.ts";
 import type { Kernel } from "../kernel.ts";
 import { notifyChannelView, parseWebhookUrl, sendTestNotification } from "../notify.ts";
 import { containsPath, findPackageRoot, scopedPath } from "../paths.ts";
 import { isMetaTarget, listProposals, readMetaDoc, resolveProposal, saveMetaDoc } from "../proposals.ts";
 import { ALL_TOOLS, type RoleSaveInput } from "../roles.ts";
 import type { Scheduler } from "../scheduler.ts";
+import { buildStateSnapshot, buildTaskDetail } from "../snapshot.ts";
 import type { Store } from "../state.ts";
-import { TASKS_DIR, artifactDir, findNote, listNotes } from "../vault.ts";
-import type { ConnectorView, ProposalsInfo, StateSnapshot, SystemInfo, TaskDetail, TaskView } from "./contract.ts";
+import { artifactDir } from "../vault.ts";
+import type { ProposalsInfo, StateSnapshot } from "./contract.ts";
 
 export interface ServerDeps {
   config: Config;
@@ -40,17 +40,6 @@ export interface ServerDeps {
 }
 
 
-function listFiles(root: string, prefix = ""): string[] {
-  if (!existsSync(root)) return [];
-  const out: string[] = [];
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) out.push(...listFiles(join(root, entry.name), rel));
-    else if (entry.isFile()) out.push(rel);
-  }
-  return out.sort();
-}
-
 export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
   const { config, bus } = deps;
   // 每次请求都取当前值：首次 setup 后实例会切换到新 Vault 的 .pipa/ 目录。
@@ -63,80 +52,15 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
 
   const vault = () => config.vault!;
 
-  const snapshot = async (): Promise<StateSnapshot> => {
-    const s = getStore().get();
-    const clock = getClock();
-    if (!config.vault) {
-      return {
-        setup: true,
-        timezone: config.timezone,
-        now: clock.stamp(),
-        today: clock.date(),
-        tasks: [],
-        decisions: [],
-        assignments: [],
-        schedules: [],
-        connectors: [],
-        system: { bun: Bun.version, pi: piVersion(), routerBusy: false, maxWorkers: config.maxWorkers, roles: [] },
-      };
-    }
-    const today = clock.date();
-    const tasks: TaskView[] = listNotes(join(vault(), TASKS_DIR)).map((n) => ({
-      id: String(n.meta.id ?? n.name.replace(/\.md$/, "")),
-      title: String(n.meta.title ?? n.name),
-      status: String(n.meta.status ?? ""),
-      priority: n.meta.priority ? String(n.meta.priority) : undefined,
-      planned: n.meta.planned ? String(n.meta.planned) : undefined,
-      role: n.meta.role ? String(n.meta.role) : undefined,
-      source: n.meta.source ? String(n.meta.source) : undefined,
-      sourceId: n.meta.source_id ? String(n.meta.source_id) : undefined,
-      url: n.meta.source_url ? String(n.meta.source_url) : undefined,
-      updated: n.meta.updated ? String(n.meta.updated) : undefined,
-      created: n.meta.created ? String(n.meta.created) : undefined,
-      ...(Array.isArray(n.meta.blocked_by) && n.meta.blocked_by.length ? { blockedBy: n.meta.blocked_by.filter((x): x is string => typeof x === "string") } : {}),
-      ...(n.meta.allow_worker_done === true ? { allowWorkerDone: true } : {}),
-    }));
-    const pendingFirst = (a: { status: string; createdAt: string }, b: { status: string; createdAt: string }) =>
-      Number(b.status === "pending") - Number(a.status === "pending") || Date.parse(b.createdAt) - Date.parse(a.createdAt);
-    const connectorsView: ConnectorView[] = deps.connectors().list.map((def) => {
-      const authorized = connectorAuthorized(config, def.id, def.run);
-      return {
-        id: def.id,
-        run: def.run,
-        ...(def.items ? { items: def.items } : {}),
-        map: def.map,
-        ...(def.if ? { if: def.if } : {}),
-        ...(def.timeoutSeconds !== undefined ? { timeoutSeconds: def.timeoutSeconds } : {}),
-        authorized,
-        health: authorized ? s.connectors[def.id] : { fails: 0, skipped: "未在本机授权" },
-      };
+  const snapshot = async (): Promise<StateSnapshot> =>
+    buildStateSnapshot({
+      config,
+      clock: getClock(),
+      store: getStore(),
+      kernel: kernel(),
+      scheduler: scheduler(),
+      connectors: deps.connectors(),
     });
-    const active = s.assignments.filter((a) => a.status === "running" || a.status === "queued");
-    const recent = s.assignments.filter((a) => a.status !== "running" && a.status !== "queued").slice(-20).reverse();
-    const system: SystemInfo = {
-      bun: Bun.version,
-      pi: piVersion(),
-      model: await kernel()?.modelLabel(),
-      routerBusy: kernel()?.isRouterBusy() ?? false,
-      maxWorkers: config.maxWorkers,
-      roles: kernel()?.rolesList() ?? [],
-      scheduleError: scheduler()?.errorText(),
-      connectorError: deps.connectors().error,
-    };
-    return {
-      setup: false,
-      vault: vault(),
-      timezone: config.timezone,
-      now: clock.stamp(),
-      today,
-      tasks,
-      decisions: [...s.decisions].sort(pendingFirst),
-      assignments: [...active, ...recent],
-      schedules: scheduler()?.info() ?? [],
-      connectors: connectorsView,
-      system,
-    };
-  };
 
   // 本地访问的防护：令牌 + Host/Origin 校验。只绑定回环地址这件事由 main 保证。
   app.use("/api/*", async (c, next) => {
@@ -191,20 +115,7 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
 
   app.get("/api/tasks/:id", handler((c) => {
     const id = param(c, "id");
-    const note = findNote(vault(), id);
-    if (!note) throw new Error(`找不到任务 ${id}`);
-    let root: string;
-    try { root = scopedPath(vault(), artifactDir(vault(), id)); } catch { throw new Error("产物目录不可用"); }
-    const assignments = getStore().get().assignments;
-    const detail: TaskDetail = {
-      path: note.path,
-      meta: note.meta,
-      body: note.body,
-      assignments: assignments.filter((a) => a.taskId === id).slice(-20).reverse(),
-      artifacts: listFiles(root),
-      running: !!kernel() && assignments.some((a) => a.taskId === id && a.status === "running"),
-    };
-    return Response.json(detail);
+    return Response.json(buildTaskDetail(vault(), id, getStore(), kernel()));
   }));
 
   app.get("/api/tasks/:id/transcript", handler((c) => Response.json({ items: kernel()?.taskTranscript(param(c, "id")) ?? [] })));

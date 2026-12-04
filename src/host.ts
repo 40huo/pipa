@@ -250,6 +250,209 @@ export {
   type TuiMouseEventResult,
 };
 
+/** 宽屏下常驻右侧分栏的最小终端列宽；窄于此宽度时自动退化为右侧抽屉。 */
+export const SIDEBAR_SPLIT_MIN_WIDTH = 110;
+
+export interface InteractiveSidebarBridge {
+  /** 当前终端是否处于可常驻真分栏状态（fullscreen 模式且宽度达标）。 */
+  canDock(): boolean;
+  /** 当前常驻分栏是否处于展开态（由用户开关与终端宽度共同决定）。 */
+  isDockedVisible(): boolean;
+  /** 用户显式设置常驻分栏开关（仅影响宽屏分栏，窄屏由抽屉接管）。 */
+  setDockedOpen(open: boolean): void;
+  /** 读取用户开关状态（默认 true：宽屏自动展开）。 */
+  isDockedOpen(): boolean;
+  /** 把键盘焦点切到侧边栏。 */
+  focusSidebar(): void;
+  /** 把键盘焦点交还给原生主聊天输入框。 */
+  focusEditor(): void;
+  /** 侧边栏当前是否持有键盘焦点。 */
+  isSidebarFocused(): boolean;
+  /** 触发原生 TUI 重绘。 */
+  requestRender(): void;
+}
+
+export interface AttachSidebarOptions {
+  /** 宽屏触发常驻分栏的最小终端列宽，默认 110。 */
+  minSplitWidth?: number;
+  /** 侧边栏推荐宽度（列数），默认 38。 */
+  width?: number;
+  /** 侧边栏最小列宽，默认 32。 */
+  minWidth?: number;
+  /** 侧边栏最大列宽，默认 46。 */
+  maxWidth?: number;
+  /** 初始是否开启常驻分栏，默认 true（宽屏自动展开）。 */
+  initialOpen?: boolean;
+  /** 分隔线样式回调（按当前聚焦态返回 1 列宽的竖线字符）。 */
+  dividerChar?: (focused: boolean) => string;
+}
+
+interface InteractiveModeInternals {
+  renderer?: TUI & {
+    mode?: string;
+    terminal?: { columns?: number; rows?: number };
+    setLayoutRoot?: (component: Component | undefined) => void;
+    getFocusedComponent?: () => Component | null;
+    setFocus?: (component: Component | null) => void;
+    requestRender?: (force?: boolean) => void;
+  };
+  fullscreenLayoutRoot?: Component;
+  editor?: Component;
+}
+
+interface FullscreenLayoutBox {
+  component: Component;
+  rect: { x: number; y: number; width: number; height: number };
+}
+
+interface FullscreenMouseInternals {
+  currentLayout?: { root: FullscreenLayoutBox & { children: FullscreenLayoutBox[] } };
+  handleMouseEvent(event: { x: number; y: number; button: number; release: boolean }): void;
+}
+
+/** 竖直分隔线组件：在 HStack 中占 1 列，填满当前视口高度。 */
+class VerticalDivider implements Component {
+  private readonly getHeight: () => number;
+  private readonly renderChar: () => string;
+
+  constructor(getHeight: () => number, renderChar: () => string) {
+    this.getHeight = getHeight;
+    this.renderChar = renderChar;
+  }
+
+  invalidate(): void {}
+
+  render(_width: number): readonly string[] {
+    const rows = Math.max(1, this.getHeight());
+    const ch = this.renderChar();
+    return Array.from({ length: rows }, () => ch);
+  }
+}
+
+/**
+ * 为已初始化的原生 pi InteractiveMode 挂载真左右分栏侧边栏（全仓库唯一触碰 InteractiveMode 布局根的适配点）。
+ *
+ * - 仅在 fullscreen（TuiAltScreen）模式下将布局根包为 HStack([聊天视口, 分隔线, 侧边栏])；
+ * - 替换 mode.fullscreenLayoutRoot，使 pi 内部切换/重挂载全屏布局时自动保留侧边栏；
+ * - 终端宽度低于 minSplitWidth 或用户关闭时，HStack 自动把 100% 宽度归还给主聊天视口，并安全释放侧边栏焦点。
+ */
+export function attachInteractiveSidebar(
+  mode: InteractiveMode,
+  sidebar: Component,
+  options: AttachSidebarOptions = {},
+): InteractiveSidebarBridge {
+  const internal = mode as unknown as InteractiveModeInternals;
+  const minSplitWidth = options.minSplitWidth ?? SIDEBAR_SPLIT_MIN_WIDTH;
+  const basis = options.width ?? 38;
+  const minWidth = options.minWidth ?? 32;
+  const maxWidth = options.maxWidth ?? 46;
+  let dockedOpen = options.initialOpen ?? true;
+
+  const getRenderer = () => internal.renderer;
+  const getTermWidth = () => getRenderer()?.terminal?.columns ?? 0;
+  const getTermHeight = () => getRenderer()?.terminal?.rows ?? 24;
+  const isFullscreen = () => getRenderer()?.mode === "fullscreen";
+  const canDock = () => isFullscreen() && getTermWidth() >= minSplitWidth;
+  const isDockedVisible = () => dockedOpen && canDock();
+  const isSidebarFocused = () => getRenderer()?.getFocusedComponent?.() === sidebar;
+
+  const focusEditor = () => {
+    const r = getRenderer();
+    if (!r || !internal.editor) return;
+    r.setFocus?.(internal.editor);
+    r.requestRender?.();
+  };
+
+  const focusSidebar = () => {
+    const r = getRenderer();
+    if (!r || !isDockedVisible()) return;
+    r.setFocus?.(sidebar);
+    r.requestRender?.();
+  };
+
+  const requestRender = () => {
+    getRenderer()?.requestRender?.();
+  };
+
+  const originalRoot = internal.fullscreenLayoutRoot;
+  if (originalRoot) {
+    let mouseRenderer: TUI | undefined;
+    const bindMouseFocus = () => {
+      const renderer = getRenderer();
+      if (renderer?.mode !== "fullscreen" || renderer === mouseRenderer) return;
+      mouseRenderer = renderer;
+      const mouse = renderer as unknown as FullscreenMouseInternals;
+      const handleMouseEvent = mouse.handleMouseEvent.bind(mouse);
+      // 滚动条会先于组件收到事件。先按实际分栏边界聚焦，再交还原生分发处理点击和拖选。
+      mouse.handleMouseEvent = (event) => {
+        const editor = internal.editor;
+        const layout = mouse.currentLayout?.root;
+        if (event.button === 0 && !event.release && editor && layout?.component === splitRoot &&
+            isDockedVisible() && !renderer.hasOverlay()) {
+          const focused = renderer.getFocusedComponent?.();
+          const [chat, , panel] = layout.children;
+          const destination = focused === sidebar ? chat : focused === editor ? panel : undefined;
+          if (panel && destination) {
+            const { x, y, width, height } = destination.rect;
+            if (event.x >= x && event.x < x + width && event.y >= y && event.y < y + height) {
+              renderer.setFocus(focused === sidebar ? editor : sidebar);
+              renderer.requestRender();
+            }
+          }
+        }
+        handleMouseEvent(event);
+      };
+    };
+
+    const showSplit = (viewport: { width: number }) => {
+      const visible = dockedOpen && viewport.width >= minSplitWidth;
+      // 切换全屏模式会重建渲染器，布局挂载时需为当前实例绑定鼠标焦点。
+      if (visible) bindMouseFocus();
+      // 终端变窄导致常驻侧边栏隐藏时，自动把焦点还给主输入框，防止按键打空。
+      if (!visible && isSidebarFocused() && internal.editor) {
+        getRenderer()?.setFocus?.(internal.editor);
+      }
+      return visible;
+    };
+
+    const divider = new VerticalDivider(
+      getTermHeight,
+      () => options.dividerChar?.(isSidebarFocused()) ?? "│",
+    );
+
+    const splitRoot = new HStack(
+      [
+        { component: originalRoot, basis: 0, grow: 1, shrink: 1, minSize: 52 },
+        { component: divider, basis: 1, grow: 0, shrink: 0, minSize: 1, maxSize: 1, visible: showSplit },
+        { component: sidebar, basis, grow: 0, shrink: 1, minSize: minWidth, maxSize: maxWidth, visible: showSplit },
+      ],
+      { align: "stretch" },
+    );
+
+    internal.fullscreenLayoutRoot = splitRoot;
+    const renderer = getRenderer();
+    if (renderer?.mode === "fullscreen" && typeof renderer.setLayoutRoot === "function") {
+      renderer.setLayoutRoot(splitRoot);
+      renderer.requestRender?.(true);
+    }
+  }
+
+  return {
+    canDock,
+    isDockedVisible,
+    isDockedOpen: () => dockedOpen,
+    setDockedOpen(open: boolean) {
+      dockedOpen = open;
+      if (!open && isSidebarFocused()) focusEditor();
+      requestRender();
+    },
+    focusSidebar,
+    focusEditor,
+    isSidebarFocused,
+    requestRender,
+  };
+}
+
 /** 返回当前锁定的 pi SDK 版本号，供 Web 系统信息展示。 */
 export function piVersion(): string {
   try {
@@ -699,6 +902,14 @@ export class Host {
       noThemes: true,
       additionalSkillPaths: role.skills,
       additionalPromptTemplatePaths: spec.promptTemplatePaths,
+      // Vault 模板也属于 pipa 命令；只改运行时名称，不重写人的文件或与原生命令混用。
+      promptsOverride: (base) => ({
+        ...base,
+        prompts: base.prompts.map((prompt) => ({
+          ...prompt,
+          name: prompt.name.startsWith("pipa:") ? prompt.name : `pipa:${prompt.name}`,
+        })),
+      }),
       systemPrompt: role.prompt === "replace" ? [role.instructions, ...(spec.extraSystem ?? [])].join("\n\n") : undefined,
       appendSystemPrompt: role.prompt === "replace" ? undefined : [role.instructions, ...(spec.extraSystem ?? [])],
       extensionFactories: factories,

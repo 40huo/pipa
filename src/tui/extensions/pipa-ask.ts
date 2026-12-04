@@ -1,4 +1,5 @@
 import type { PipaClientApi } from "../../client-api.ts";
+import { SnapshotFeed } from "./snapshot-feed.ts";
 import {
   Container,
   Input,
@@ -101,7 +102,11 @@ export class AskModalComponent implements Component, Focusable {
   private selected = new Set<string>();
   private dropRest = false;
   private freeMode = false;
-  private submitting = false;
+  private submittingId?: string;
+
+  private get submitting(): boolean {
+    return this.submittingId !== undefined && this.submittingId === this.currentId;
+  }
   private errorMsg?: string;
   private currentId?: string;
   private clickRegions: ClickRegion[] = [];
@@ -109,8 +114,12 @@ export class AskModalComponent implements Component, Focusable {
   private readonly theme: Theme;
   private readonly cb: AskModalCallbacks;
 
-  constructor(decisions: Decision[], theme: Theme, cb: AskModalCallbacks) {
+  constructor(decisions: Decision[], theme: Theme, cb: AskModalCallbacks, initialDecisionId?: string) {
     this.decisions = decisions.filter((d) => d.status === "pending");
+    if (initialDecisionId) {
+      const found = this.decisions.findIndex((d) => d.id === initialDecisionId);
+      if (found >= 0) this.activeIdx = found;
+    }
     this.theme = theme;
     this.cb = cb;
     this.freeInput = new Input({
@@ -137,14 +146,17 @@ export class AskModalComponent implements Component, Focusable {
   }
 
   updatePending(list: Decision[]): void {
+    const activeId = this.currentId;
+    // 刷新到下一帧之前，不让上一题的点击区域提交过期选项。
+    this.clickRegions = [];
     this.decisions = list.filter((d) => d.status === "pending");
     if (this.decisions.length === 0) {
       this.cb.onClose();
       return;
     }
-    if (this.activeIdx >= this.decisions.length) {
-      this.activeIdx = Math.max(0, this.decisions.length - 1);
-    }
+    // 队列插入或重排不应换掉人正在回答的问题；原问题消失才回退到相邻项。
+    const retained = this.decisions.findIndex((d) => d.id === activeId);
+    this.activeIdx = retained >= 0 ? retained : Math.min(this.activeIdx, this.decisions.length - 1);
     this.syncDecisionState();
     this.cb.onRequestRender();
   }
@@ -173,17 +185,18 @@ export class AskModalComponent implements Component, Focusable {
   }
 
   private async submitAnswer(id: string, answer: unknown): Promise<void> {
-    if (this.submitting) return;
-    this.submitting = true;
+    if (this.submittingId) return;
+    this.submittingId = id;
     this.errorMsg = undefined;
     this.cb.onRequestRender();
     try {
       await this.cb.onAnswer(id, answer);
-      this.freeInput.setValue("");
+      if (this.currentId === id) this.freeInput.setValue("");
     } catch (err) {
-      this.errorMsg = err instanceof Error ? err.message : String(err);
+      // 回答期间队列可能已移到下一题，旧请求不能清空新草稿或污染新题错误。
+      if (this.currentId === id) this.errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
-      this.submitting = false;
+      this.submittingId = undefined;
       this.cb.onRequestRender();
     }
   }
@@ -194,6 +207,7 @@ export class AskModalComponent implements Component, Focusable {
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     if (event.type === "click" && event.button === "left") {
+      if (this.submitting) return { handled: true, focus: true };
       for (const region of this.clickRegions) {
         if (event.y === region.row && event.x >= region.startX && event.x < region.endX) {
           region.action();
@@ -439,12 +453,17 @@ export class AskModalComponent implements Component, Focusable {
   }
 }
 
+export interface AskExtensionBridge {
+  /** 由 pipa-ask 注册外部唤起入口，供侧边栏等扩展直接打开并定位指定待决项。 */
+  open?: (decisionId?: string) => Promise<void>;
+}
+
 /**
  * pipa 待决提问扩展（仅依赖 PipaClientApi）：
  * - 有待决问题时在编辑器上方展示可点击的原生风格提示条，无待决时自动收起为 0 行；
- * - 注册 `/ask` 命令与 `Alt+A` 快捷键，打开 `ctx.ui.custom({ overlay: true, blocked })` 交互作答浮层。
+ * - 注册 `/pipa:ask` 命令与 `Alt+A` 快捷键，打开 `ctx.ui.custom({ overlay: true, blocked })` 交互作答浮层。
  */
-export function pipaAskExtension(client: PipaClientApi): InlineExtension {
+export function pipaAskExtension(client: PipaClientApi, bridge?: AskExtensionBridge, snapshots = new SnapshotFeed(client)): InlineExtension {
   return {
     name: "pipa-ask",
     hidden: true,
@@ -455,19 +474,26 @@ export function pipaAskExtension(client: PipaClientApi): InlineExtension {
       let taskTitles = new Map<string, string>();
       let openModal: AskModalComponent | undefined;
       let overlayRunning = false;
+      let generation = 0;
+      let closeOverlay: (() => void) | undefined;
+      let refreshError: string | undefined;
 
       const teardown = () => {
+        generation++;
+        closeOverlay?.();
+        closeOverlay = undefined;
         for (const off of unsubs) off();
         unsubs = [];
         openModal = undefined;
         overlayRunning = false;
         activeCtx = undefined;
+        if (bridge) bridge.open = undefined;
       };
 
       const renderDock = (ctx: ExtensionContext) => {
         if (!ctx.hasUI) return;
         if (pending.length === 0) {
-          ctx.ui.setWidget("pipa-ask", undefined);
+          ctx.ui.setWidget("pipa-ask", refreshError ? [refreshError + " · /pipa:ask 重试"] : undefined);
           return;
         }
         const first = pending[0];
@@ -482,7 +508,7 @@ export function pipaAskExtension(client: PipaClientApi): InlineExtension {
             const box = new Container();
             box.addChild(
               new Text(
-                `${theme.bold(theme.fg("warning", `◆ 待你决定${countTag}`))}${theme.fg("muted", `${taskTag}${timeoutTag}`)} ${theme.fg("dim", "· 按 Alt+A / /ask 或点击作答")}`,
+                `${theme.bold(theme.fg("warning", `◆ 待你决定${countTag}`))}${theme.fg("muted", `${taskTag}${timeoutTag}`)} ${theme.fg("dim", "· 按 Alt+A / /pipa:ask 或点击作答")}`,
                 1,
                 0,
               ),
@@ -500,33 +526,23 @@ export function pipaAskExtension(client: PipaClientApi): InlineExtension {
         );
       };
 
-      const syncPending = async (ctx: ExtensionContext) => {
-        try {
-          pending = await client.decisions.listPending();
-          // triage 场景需要解析任务 ID 对应的标题，拉一次轻量快照缓存标题映射。
-          if (pending.some((d) => d.kind === "triage")) {
-            const snap = await client.snapshot();
-            taskTitles = new Map(snap.tasks.map((t) => [t.id, t.title]));
-          }
-        } catch {
-          return;
-        }
-        if (activeCtx !== ctx) return;
-        renderDock(ctx);
-        openModal?.updatePending(pending);
-      };
-
-      const openAskOverlay = async (ctx: ExtensionContext) => {
-        if (!ctx.hasUI || overlayRunning) return;
-        await syncPending(ctx);
-        if (pending.length === 0) {
-          ctx.ui.notify("当前没有待决提问", "info");
-          return;
-        }
-
+      const openAskOverlay = async (ctx: ExtensionContext, decisionId?: string) => {
+        if (!ctx.hasUI || overlayRunning || !activeCtx) return;
+        const epoch = generation;
         overlayRunning = true;
-        const firstQuestion = pending[0].question.replace(/\s+/g, " ").slice(0, 60);
         try {
+          await snapshots.refresh();
+          if (epoch !== generation) return;
+          if (refreshError) {
+            ctx.ui.notify(refreshError, "error");
+            return;
+          }
+          if (pending.length === 0) {
+            ctx.ui.notify("当前没有待决提问", "info");
+            return;
+          }
+          const target = (decisionId ? pending.find((d) => d.id === decisionId) : undefined) ?? pending[0];
+          const firstQuestion = target.question.replace(/\s+/g, " ").slice(0, 60);
           await ctx.ui.custom<void>(
             (tui, theme, _kb, done) => {
               let closed = false;
@@ -535,16 +551,18 @@ export function pipaAskExtension(client: PipaClientApi): InlineExtension {
                 closed = true;
                 done();
               };
+              closeOverlay = closeOnce;
               const modal = new AskModalComponent(pending, theme, {
                 resolveTaskTitle: (id) => taskTitles.get(id),
                 onAnswer: async (id, answer) => {
                   await client.decisions.answer(id, answer);
+                  if (epoch !== generation) return;
                   ctx.ui.notify("已提交回答", "info");
-                  await syncPending(ctx);
+                  await snapshots.refresh();
                 },
                 onClose: closeOnce,
                 onRequestRender: () => tui.requestRender(),
-              });
+              }, decisionId);
               openModal = modal;
               return Object.assign(modal, {
                 dispose: () => {
@@ -559,13 +577,16 @@ export function pipaAskExtension(client: PipaClientApi): InlineExtension {
             },
           );
         } finally {
-          overlayRunning = false;
-          openModal = undefined;
-          if (activeCtx === ctx) renderDock(ctx);
+          if (epoch === generation) {
+            overlayRunning = false;
+            openModal = undefined;
+            closeOverlay = undefined;
+            renderDock(ctx);
+          }
         }
       };
 
-      pi.registerCommand("ask", {
+      pi.registerCommand("pipa:ask", {
         description: "打开 pipa 待决提问 / 晨报筛选作答面板（Alt+A）",
         handler: async (_args, ctx) => {
           await openAskOverlay(ctx);
@@ -583,15 +604,16 @@ export function pipaAskExtension(client: PipaClientApi): InlineExtension {
         teardown();
         if (!ctx.hasUI) return;
         activeCtx = ctx;
-        unsubs.push(
-          client.on("decision", () => {
-            void syncPending(ctx);
-          }),
-          client.on("state", () => {
-            void syncPending(ctx);
-          }),
-        );
-        void syncPending(ctx);
+        if (bridge) {
+          bridge.open = (decisionId?: string) => openAskOverlay(ctx, decisionId);
+        }
+        unsubs.push(snapshots.subscribe(({ snapshot, error }) => {
+          refreshError = error;
+          pending = snapshot?.decisions.filter((d) => d.status === "pending") ?? [];
+          taskTitles = new Map(snapshot?.tasks.map((t) => [t.id, t.title]) ?? []);
+          renderDock(ctx);
+          openModal?.updatePending(pending);
+        }));
       });
 
       pi.on("session_shutdown", () => {

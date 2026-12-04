@@ -4,10 +4,11 @@ import { bootRuntime, type PipaRuntime } from "../boot.ts";
 import { Bus } from "../bus.ts";
 import { createLocalClientApi } from "../client-api.ts";
 import { discoverVault, migrateLegacyIfNeeded, PIPA_HOME, vaultRuntimeDir } from "../config.ts";
-import { InteractiveMode, type InteractiveModeOptions, type Terminal } from "../host.ts";
+import { attachInteractiveSidebar, InteractiveMode, type InteractiveModeOptions, type Terminal } from "../host.ts";
 import { LogCapture } from "../logger.ts";
 import { ensureVault } from "../template.ts";
 import { createPipaExtensions } from "./extensions/index.ts";
+import type { PipaSidebarController } from "./extensions/sidebar/index.ts";
 import { runVaultOnboarding } from "./onboarding.ts";
 
 export interface RunTuiOptions {
@@ -76,10 +77,14 @@ export async function runTuiMode(opts: RunTuiOptions = {}): Promise<void> {
     // 在 bootRuntime() 之前先建 Bus 与薄接口，保证扩展工厂阶段即可安全订阅且不漏首启后台事件。
     const bus = new Bus();
     const client = createLocalClientApi({ bus, getRuntime: () => runtime });
+    let sidebar: PipaSidebarController | undefined;
     const extensions = createPipaExtensions({
       client,
       // 由 AgentSessionRuntime.dispose() 触发 session_shutdown(quit)，Router 会话由 runtimeHost 自己释放。
       onQuit: () => stopBackground(true),
+      onSidebarReady: (ctrl) => {
+        sidebar = ctrl;
+      },
     });
 
     runtime = await bootRuntime({
@@ -102,8 +107,14 @@ export async function runTuiMode(opts: RunTuiOptions = {}): Promise<void> {
       ...(opts.terminal ? { terminal: opts.terminal } : {}),
     });
 
-    // 先完成 InteractiveMode 初始化与事件订阅，再启动后台调度、恢复扫描与 Outbox 投递。
+    // 先完成 InteractiveMode 初始化与事件订阅，挂载宽屏真分栏侧边栏，再启动后台调度与恢复扫描。
     await mode.init();
+    if (sidebar) {
+      const bridge = attachInteractiveSidebar(mode, sidebar.component, {
+        dividerChar: (focused) => sidebar!.dividerChar(focused),
+      });
+      sidebar.bindBridge(bridge);
+    }
     runtime.startBackground();
     await mode.run();
   } catch (error) {

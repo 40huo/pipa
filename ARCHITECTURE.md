@@ -2,7 +2,13 @@
 
 > **基于 pi 的个人 Agent：定时采集 → 晨报筛选 → 看板派发 → 角色化执行 → 知识落库 → 日报反思**
 >
-> 版本 v0.5.2 · 状态：开发中
+> 版本 v0.5.8 · 状态：开发中
+> v0.5.8 变更：pipa 自定义斜杠命令统一使用 `pipa:` 命名空间（ask/panel/tasks/workers），Vault 提示模板在 `host.ts` 加载时同样加前缀（如 `/pipa:today`、`/pipa:status`），已带前缀不重复添加，不改写 Vault 文件；移除侧栏 `Alt+]` 焦点切换与提示，改用命令或鼠标聚焦、Esc 返回。pi 原生命令和 Alt+A/Alt+B 保持不变（§15）。
+> v0.5.7 变更：TUI 补齐只读交付检查——任务详情 `v` 查看全文、`a` 选择全部产物并安全预览、`h` 查看当前 Worker 会话完整转录；Worker 页同样支持 `h`。共用原生 Input/ScrollView 的有界全文查看器支持翻页、首尾、搜索与命中导航，清理外部文本中的终端控制序列，退出回到原详情；新增仅供人类客户端使用的 `tasks.artifact()`，按任务产物根验证路径并拒绝符号链接、硬链接和特殊文件，只预览不超过 512 KiB 的严格 UTF-8 文本，不自动打开或执行产物（§15）。
+> v0.5.6 变更：TUI 共用会话级 SnapshotFeed，合并状态栏/待决/侧栏的快照请求与事件刷新，串行补拉失效结果、隔离退出后响应，刷新失败保留旧数据并提供重试提示；任务详情增加请求代次与串行合并；Worker 按派工 ID 隔离实时流，步骤完成先暂存再与正式转录交接，限制转录缓存并展示读取错误；插话成功后才清草稿，失败可回车重试，会话切换后旧请求不再触发通知（§15）。
+> v0.5.5 变更：加固 TUI 动态交互——任务与总览按稳定 ID 保持选择，待决队列重排不切换当前问题或丢草稿，旧回答请求不污染下一题；分栏与抽屉共用原生 ScrollView，修复抽屉翻页回弹，仅键盘导航追选；Worker 输出支持暂停/恢复跟随，向上滚动不抢视口、End 或滚到底部恢复，切换 Worker 默认跟随（§15）。
+> v0.5.4 变更：TUI 全屏分栏按实际渲染边界处理鼠标焦点。左键按下左栏时聚焦 Router 输入框，按下右栏时聚焦侧边栏，空白区也可切换。原生 pi 继续处理点击、拖选与滚动，活动浮层优先持有焦点（§15）。
+> v0.5.3 变更：落地 TUI 右侧控制室侧边栏并统一快照投影——抽出 `src/snapshot.ts` 供 `src/client-api.ts` 与 `src/web/server.ts` 复用（消除 `StateSnapshot` / `TaskDetail` 双份拼装），`PipaClientApi` 增量补齐 `tasks.{get,transcript,create,setStatus,dispatch,abort,message}`；`src/host.ts` 新增 `attachInteractiveSidebar()`（全仓库唯一触碰 `InteractiveMode` 全屏布局根的薄适配层），在宽屏（≥110 列 + `fullscreen`）以 `HStack` 挂载不遮挡对话的常驻右侧真分栏，窄屏或 `regular` 模式自动退化为右侧抽屉 overlay；新增 `pipa-sidebar` 扩展（`src/tui/extensions/sidebar/`）提供「总览 / 任务 / Workers 实时盯盘」三页（含 Worker 实时工具与增量输出流、内联插话、任务筛选/详情/新建/改状态/派工/中止、以及经 `AskExtensionBridge` 联动 `pipa-ask` 定位作答），支持 `Alt+B` 开关、`Alt+]` 焦点切换、`/panel` `/tasks` `/workers` 命令与鼠标点击滚动（§15）。
 > v0.5.2 变更：引入轻客户端薄接口 `src/client-api.ts`（`PipaClientApi` / `createLocalClientApi`）并落地首批两个原生 pi TUI 扩展——`runTuiMode()` 在 `bootRuntime()` 前预创建 `Bus` 并注入 `createLocalClientApi({ bus, getRuntime })`，消除扩展首启订阅竞态，同时设置 `PI_SKIP_VERSION_CHECK=1` 关闭 pi 自带版本升级提示；`PipaClientApi` 复用 `src/web/contract.ts` 公开契约且统一为异步 Promise，功能扩展仅依赖该接口不接触 Kernel/Vault 内部实现；首批扩展含 `pipa-status`（原生 footer 状态条展示 Worker 槽位/待审或活跃任务/待决提醒 + 通知分流转发至 `ctx.ui.notify`）与 `pipa-ask`（有待决时在编辑器上方展示可点击 `aboveEditor` 提示条、无待决时收起为 0 行，提供 `/ask` 命令与 `Alt+A` 快捷键弹出居中 `blocked` 作答浮层，支持单选快答、鼠标点击、自由文本与晨报 triage 滚动多选）；扩展单测全部基于内存假 `PipaClientApi` 运行（§15）。
 > v0.5.1 变更：TUI 底座切换为 100% 原生 pi `InteractiveMode` + 扩展演进架构——`host.ts` 新增 `Host.openRuntime()`（封装 `createAgentSessionRuntime`）并统一转出 `InteractiveMode` / `AgentSessionRuntime` / `InlineExtension`，支持交互式模式无凭证直入原生 pi `/login`（`allowMissingModel`）并将 pi 设置持久化至 `<VAULT>/.pipa/pi-agent/settings.json`（严格零污染 `~/.pi/agent/`）；`kernel.ts` 与 `boot.ts` 支持 `interactive`、`routerExtensions` 与 `deferBackground` / `startBackground()`，由 `AgentSessionRuntime` 统一承载 Router 会话所有权（`/new`、`/resume`、`rotateRouter()` 与 `runbook.md` 热重开自动同步双向重绑）；`src/tui/` 精简为原生 `InteractiveMode` 入口（`index.ts`）、最小 Vault 首启引导（`onboarding.ts`）与扩展装配点（`extensions/index.ts`，当前仅挂隐藏的 `pipa-core` 生命周期停机钩子），为后续通过 pi 扩展渐进叠加 pipa TUI 能力打好底座（§2、§15）。
 > v0.5.0 变更：TUI 控制室、Vault 双层配置与 npm 分发包（阶段 1 + 2 + 4）——拆分无头 `src/boot.ts` 与 CLI 入口 `src/cli.ts`（默认进 `pi-tui`，保留 `pipa web` 与 `pipa init`）；配置与运行态迁入 `<VAULT>/90-Meta/pipa.yaml`（可同步）与 `<VAULT>/.pipa/`（本机隔离并自动写 `.gitignore`，全局指针落于 `~/.config/pipa/last-vault`，并兼容旧版 `~/.pipa/` 无损复制迁移）；`host.ts` 实现 `LayeredCredentialStore` 严格零写入 `~/.pi/agent/`、统一转出 `@earendil-works/pi-tui@1.6.1` 并修复 `piVersion()` 查找包根；新增 `src/logger.ts` 日志接管、`src/tui/` 终端控制室（Header / Stream / AskBar / Composer / 首启引导）与 `paths.ts` `findPackageRoot()` 统一解析 `dist/`/`src/` 资源路径；`package.json` 面向 `@pipaio/pipa` 公开包配置 `bin`/`files`/`build`/`prepublishOnly`；`guard.ts` 将 `pipa.yaml` 纳入 `capability_file` 只读保护，`.pipa/` 受隐藏路径守卫保护；`kernel.recover()` 清理重启打断 Worker 遗留的孤儿待决提问（§2、§4、§11–13、§15）。
@@ -488,6 +494,44 @@ Router 对话页按 `AGENTS.md` 规则区分内核唤醒（带时间戳头的 `[
 
 ## 15. 代码结构与量级
 
+### TUI 命令
+
+pipa 命令统一以 `/pipa:` 开头，不保留无前缀的别名，避免与 pi 原生或其他扩展混淆。pi 的 `/login`、`/new` 等原生命令不变。
+
+| 命令 | 行为 |
+|---|---|
+| `/pipa:ask` | 打开待决作答面板（仍支持 Alt+A） |
+| `/pipa:panel` | 展开/收起侧栏；不自动切换焦点（仍支持 Alt+B） |
+| `/pipa:tasks` | 打开任务页并聚焦侧栏；窄屏打开抽屉 |
+| `/pipa:workers` | 打开 Worker 页并聚焦侧栏；窄屏打开抽屉 |
+| `/pipa:today`、`/pipa:yesterday`、`/pipa:status`、`/pipa:task` | Vault 自带提示模板；参数展开仍由 pi 执行 |
+
+`90-Meta/prompts/*.md` 仅在资源加载时给命令名加 `pipa:`，不修改文件名或内容；用户自建模板同样适用，已带前缀则保持原名。Web 的命令发现也透传这些运行时名称。取消 `Alt+]`，点击侧栏或用上述任务/Worker 命令聚焦，Esc 返回输入（任务详情先返回列表）。旧版本变更行保留历史命令名，以本节为准。
+
+### TUI 交互不变量
+
+- 任务列表与总览以稳定 ID 保持选择，后台插入/重排不改变操作目标；对象消失后回退到当前列表首项，空列表无选中项。待决问题保留当前 ID 与草稿，当前问题消失后回退至原索引相邻项；队列清空关闭浮层。
+- 回答请求绑定原问题 ID，旧请求返回不清空下一题草稿或显示上一题错误；提交期间不接受重复键盘/鼠标作答，队列更新立即清理旧点击区域。
+- 常驻分栏与窄屏抽屉共用原生 `ScrollView` 的滚动与跟随状态。只有键盘导航/切页才追选，后台重绘、PageUp/PageDown 和滚轮不把列表拉回选中项。
+- Worker 页默认跟随末尾；手动上滚暂停，后续增量不强制到底，底栏提示当前跟随状态。`End` 或滚回底部恢复，`Home` 定位开头；显式切换 Worker 恢复跟随。任务与总览不随内容增长自动到底。
+
+### TUI 读取与恢复
+
+- `extensions/snapshot-feed.ts` 是可重建的会话级 UI 读模型，不保存第二份任务账本。`createPipaExtensions()` 为三类扩展注入同一实例；单独挂载扩展时可独立创建。首轮请求合并，目录/状态事件短暂合并，提问及时刷新。请求期间收到变更或显式刷新会串行补拉，不发布已失效结果；最后一个订阅者退出后清缓存与订阅，并用代次隔离未完成请求。
+- 快照失败保留上一次成功数据，状态栏、侧栏显示错误；`r`、`/pipa:ask` 可重试。待决浮层在加载前即占用打开锁，防止并发开窗；退出关闭旧浮层，旧请求不能覆盖新会话。
+- 任务详情按视图代次隔离，关闭重开同一任务也不接收旧响应。同一详情刷新串行合并，错误可见且不抹掉已有正文。
+- Worker 流按派工 ID 隔离。步骤完成先保留临时转录，只有正式转录确认包含该项才移交；读取失败、下一轮开始或请求期间新步骤完成都不删除未确认输出。单任务读取串行合并；正式转录缓存最多 24 个任务、每任务最近 200 项，临时完成消息每任务最多 12 项；这些均是 UI 预览缓存，不修改原始会话。
+- Router 会话切换时暂停任务详情与 Worker 读取，旧响应不回写；重开后重新读取 Worker 历史。Worker 插话草稿绑定输入时的任务，成功才清空，失败保留并可回车重试；请求期间不接受重复提交或点击换目标。
+
+### TUI 交付检查
+
+- 任务详情保留摘要，`v` 重新读取完整任务正文；`a` 从全部产物中选择（不受侧栏前 12 项限制），点击产物行也可预览；`h` 重新读取当前/最近一次 Worker 会话的完整转录，不受侧栏最近 12 项、缓存 200 项和单条 8 行摘要限制。Worker 页同样提供 `h`。完整记录包含输入、正文、已有思考、工具参数与结果，是打开时的只读快照，不代表跨所有派工的合并历史。
+- `extensions/viewer.ts` 使用原生 `ScrollView` 与 `Input` 提供有界视口、方向键/翻页、Home/End、`/` 搜索和 `n`/`N` 命中导航；所有外部文字先清除终端指令与控制字符，仅按原文显示，HTML 不执行。Esc 返回原视图，不改变任务状态，也不替人或模型验收；既有人工改状态/插话路径保持不变。
+- `src/artifacts.ts` 为人类客户端提供只读 `tasks.artifact(id, path)`；不属于模型工具，不扩大 Worker/Router 能力。校验任务 ID、相对路径与真实路径，禁止逃出该任务产物目录和经任一级符号链接访问；以只读/NOFOLLOW/NONBLOCK 打开并检查独立普通文件，拒绝硬链接与特殊文件。读取有 512 KiB 上限，严格 UTF-8 解码；非文本、无效编码和超限文件仅返回大小/原因，不返回正文或机器绝对路径，不调用外部程序。Web 产物仍只以附件下载，此次没有新增 HTTP 预览路由。
+- 查看器一次只开一个，读取失败显示错误；会话退出会关闭浮层并隔离晚到结果。打开全文/转录始终经薄接口读取，不复用截断后的摘要。无任何任务、产物、能力文件写入。
+
+### 文件结构
+
 ```
 pipa/
 ├── ARCHITECTURE.md
@@ -515,8 +559,10 @@ pipa/
 │   ├── connectors.ts    # 执行命令、去重、熔断、YAML 保存
 │   ├── tools.ts         # 五个工具
 │   ├── kernel.ts        # 编排：Router 生命周期/轮换、Worker 派工池、Outbox 投递、阻塞解除
+│   ├── artifacts.ts     # 人类客户端只读产物预览：路径/独立文件守卫与有界 UTF-8 读取
+│   ├── snapshot.ts      # Web 与 TUI 轻客户端共用的 StateSnapshot / TaskDetail 投影
 │   ├── client-api.ts    # TUI 扩展与轻客户端共用的异步业务薄接口（复用 web/contract.ts，预创建 Bus 消除首启竞态）
-│   ├── tui/             # 原生 pi InteractiveMode 底座（index.ts / onboarding.ts / extensions/{index,pipa-status,pipa-ask}.ts）
+│   ├── tui/             # 原生 pi InteractiveMode 底座（index.ts / onboarding.ts / extensions/{index,snapshot-feed,viewer,pipa-status,pipa-ask,sidebar/*}.ts）
 │   └── web/server.ts    # Hono：接口、SSE、静态资源（SPA 回退）、令牌
 ├── web/                 # 前端：独立 workspace 包。TanStack Start SPA + UIArc 设计体系
 │   ├── vite.config.ts   # SPA 模式；/api 代理；产物输出到 web-dist

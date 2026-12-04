@@ -19,12 +19,16 @@ test("pi 1.6 的真实批量 edit 契约：只允许保留 frontmatter 的修改
   try {
     mkdirSync(models);
     createNote(join(vault, path), { id: "T-20261125-01", status: "ready" }, "## 摘要\n\n原来的正文\n");
+    const prompts = join(vault, "90-Meta", "prompts");
+    mkdirSync(prompts, { recursive: true });
+    writeFileSync(join(prompts, "status.md"), "---\ndescription: 模板测试\n---\n执行模板 $ARGUMENTS");
+    writeFileSync(join(prompts, "pipa:custom.md"), "自定义模板 $ARGUMENTS");
     const host = await Host.create(join(root, "pipa"), models);
     await host.modelRuntime.setRuntimeApiKey(model.provider, "isolated-test-fixture");
     const observed: unknown[] = [];
     session = await host.open({
       role: { name: "router", description: "fixture", instructions: "fixture", tools: ["edit"], model: `${model.provider}/${model.id}`, skills: [], mcp: [], maxMinutes: 1, prompt: "append", allowDone: false },
-      cwd: vault, tools: [], files: { vault, validateWrite: (path, content) => {
+      cwd: vault, tools: [], promptTemplatePaths: [prompts], files: { vault, validateWrite: (path, content) => {
         if (!sameTaskMeta(readFileSync(path, "utf8"), content)) throw new Error("不允许修改任务属性");
       } }, sessionManager: SessionManager.inMemory(vault),
       guard: async (event) => { observed.push(event.input.edits); return runGuard("router", undefined, { vault, cwd: vault }, event); },
@@ -47,7 +51,9 @@ test("pi 1.6 的真实批量 edit 契约：只允许保留 frontmatter 的修改
       stream.end();
       return stream;
     };
-    await session.prompt("跑测试脚本");
+    expect(session.promptTemplates.map((prompt) => prompt.name).sort()).toEqual(["pipa:custom", "pipa:status"]);
+    await session.prompt("/pipa:status 跑测试脚本");
+    expect(session.messages.some((message) => message.role === "user" && JSON.stringify(message).includes("执行模板 跑测试脚本"))).toBe(true);
     expect(observed).toHaveLength(2);
     const results = session.messages.filter((m) => m.role === "toolResult");
     expect(results.map((m) => m.isError)).toEqual([true, false]);
