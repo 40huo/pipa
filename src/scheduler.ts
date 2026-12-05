@@ -3,13 +3,17 @@ import { join } from "node:path";
 import { Cron } from "croner";
 import type { Bus } from "./bus.ts";
 import type { Clock } from "./clock.ts";
-import type { Store } from "./state.ts";
-import { META_DIR, watchDir } from "./vault.ts";
+import type { ScheduleDelivery, Store } from "./state.ts";
+import { atomicWrite, META_DIR, watchDir } from "./vault.ts";
 
 /** 90-Meta/schedules.yaml 里的一条。 */
 export interface ScheduleDef {
   id: string;
-  /** 五段 cron，按配置的时区。 */
+  /** 可选展示名称，便于桌面端列表阅读。 */
+  label?: string;
+  /** 一次性本地墙钟时刻，如 "2026-12-06T03:00:00"（按配置时区）。与 cron/every/idle 互斥。 */
+  at?: string;
+  /** 五段 cron，按配置的时区（亦兼容 Croner ISO 时刻字符串）。 */
   cron?: string;
   /** 固定间隔，如 "10m"。与 cron 二选一。 */
   every?: string;
@@ -27,17 +31,66 @@ export interface ScheduleDef {
   wake?: string;
 }
 
+export type ScheduleKind = "at" | "cron" | "every" | "idle";
+
 export interface ScheduleInfo {
   def: ScheduleDef;
+  kind?: ScheduleKind;
   lastRun?: string;
   nextRun?: string;
+  missedAt?: string;
+  cancelledAt?: string;
   disabled: boolean;
+  deliveries?: ScheduleDelivery[];
+}
+
+export interface ScheduleDraftInput {
+  id?: string;
+  label?: string;
+  kind: "at" | "every" | "cron";
+  /** 一次性：相对当前提交时刻的分钟数（会在预览/保存时固化为绝对墙钟）。 */
+  afterMinutes?: number;
+  /** 一次性：本地墙钟 "YYYY-MM-DDTHH:mm" 或 "YYYY-MM-DDTHH:mm:ss"。 */
+  at?: string;
+  /** 固定间隔："10m" / "2h" 等。 */
+  every?: string;
+  /** 周期 cron："0 9 * * 1-5" 等。 */
+  cron?: string;
+  window?: string;
+  catchUp?: string;
+  intake?: boolean;
+  wake?: string;
+}
+
+export interface SchedulePreviewSlot {
+  at: string;
+  weekday: string;
+  timezone: string;
+  display: string;
+}
+
+export interface ScheduleDstCandidate {
+  at: string;
+  offsetLabel: string;
+  display: string;
+}
+
+export interface SchedulePreview {
+  valid: boolean;
+  error?: string;
+  kind: "at" | "every" | "cron";
+  timezone: string;
+  /** 对「30 分钟后」固化后的绝对本地墙钟（用于保存为 def.at）。 */
+  resolvedAt?: string;
+  occurrences: SchedulePreviewSlot[];
+  dstWarning?: string;
+  dstCandidates?: ScheduleDstCandidate[];
 }
 
 export interface SchedulerHooks {
   /** 系统是否空闲：没有在跑的 Worker，Router 也不忙。 */
   isIdle: () => boolean;
-  run: (def: ScheduleDef, late: boolean) => void;
+  run: (def: ScheduleDef, late: boolean) => unknown;
 }
 
 export type Due = { kind: "fire"; at: number; lateMs: number } | { kind: "skip"; at: number } | undefined;
@@ -45,6 +98,16 @@ export type Due = { kind: "fire"; at: number; lateMs: number } | { kind: "skip";
 const TICK_MS = 30_000;
 const DEFAULT_CATCHUP_MS = 2 * 3_600_000;
 const IDLE_SPACING_MS = 30 * 60_000;
+
+const WEEKDAY_ZH: Record<string, string> = {
+  Sun: "周日",
+  Mon: "周一",
+  Tue: "周二",
+  Wed: "周三",
+  Thu: "周四",
+  Fri: "周五",
+  Sat: "周六",
+};
 
 export function parseDuration(text: string | undefined, fallbackMs: number): number {
   if (!text) return fallbackMs;
@@ -58,12 +121,284 @@ export function parseDuration(text: string | undefined, fallbackMs: number): num
 export function parseWindow(window: string): [number, number] | undefined {
   const m = window.trim().match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/);
   if (!m) return undefined;
-  return [Number(m[1]) * 60 + Number(m[2]), Number(m[3]) * 60 + Number(m[4])];
+  const start = Number(m[1]) * 60 + Number(m[2]);
+  const end = Number(m[3]) * 60 + Number(m[4]);
+  if (start < 0 || end > 24 * 60 || start >= end) return undefined;
+  return [start, end];
 }
 
 export function inWindow(minute: number, window: string | undefined): boolean {
   const range = window ? parseWindow(window) : undefined;
   return !range || (minute >= range[0] && minute < range[1]);
+}
+
+function normalizeWallStamp(raw: string): { y: number; mo: number; d: number; h: number; mi: number; s: number; text: string } | undefined {
+  const m = raw.trim().match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return undefined;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const h = Number(m[4]);
+  const mi = Number(m[5]);
+  const s = Number(m[6] ?? "0");
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || s > 59) return undefined;
+  const probe = new Date(Date.UTC(y, mo - 1, d));
+  if (probe.getUTCFullYear() !== y || probe.getUTCMonth() !== mo - 1 || probe.getUTCDate() !== d) return undefined;
+  const text = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${String(s).padStart(2, "0")}`;
+  return { y, mo, d, h, mi, s, text };
+}
+
+function formatOffsetLabel(utcMs: number, clock: Clock): string {
+  const p = clock.parts(new Date(utcMs));
+  const wallUtc = Date.UTC(Number(p.y), Number(p.mo) - 1, Number(p.d), Number(p.h), Number(p.mi), Number(p.s));
+  const diffMin = Math.round((wallUtc - utcMs) / 60_000);
+  const sign = diffMin >= 0 ? "+" : "-";
+  const abs = Math.abs(diffMin);
+  const hh = String(Math.floor(abs / 60)).padStart(2, "0");
+  const mm = String(abs % 60).padStart(2, "0");
+  return mm === "00" ? `UTC${sign}${Number(hh)}` : `UTC${sign}${hh}:${mm}`;
+}
+
+export interface WallClockResolution {
+  ok: boolean;
+  utcMs?: number;
+  normalized: string;
+  dstKind?: "nonexistent" | "ambiguous";
+  dstCandidates?: ScheduleDstCandidate[];
+}
+
+/**
+ * 将本地墙钟字符串在配置时区下解析为 epoch 毫秒，并检测夏令时缺失/重复时刻。
+ */
+export function resolveWallClock(raw: string, clock: Clock): WallClockResolution | undefined {
+  const parsed = normalizeWallStamp(raw);
+  if (!parsed) return undefined;
+  const targetUtc = Date.UTC(parsed.y, parsed.mo - 1, parsed.d, parsed.h, parsed.mi, parsed.s);
+  const wallAt = (ms: number) => {
+    const p = clock.parts(new Date(ms));
+    return Date.UTC(Number(p.y), Number(p.mo) - 1, Number(p.d), Number(p.h), Number(p.mi), Number(p.s));
+  };
+
+  let guess = targetUtc - (wallAt(targetUtc) - targetUtc);
+  const secondDiff = wallAt(guess) - targetUtc;
+  if (secondDiff !== 0) {
+    guess -= secondDiff;
+  }
+
+  const matched: number[] = [];
+  // 扫 ±2 小时内的半小时步长，兼容任意整点或半点偏移时区，找出所有映射到同一墙钟的时刻。
+  for (let delta = -7_200_000; delta <= 7_200_000; delta += 1_800_000) {
+    const probe = guess + delta;
+    const w = wallAt(probe);
+    const exact = probe + (targetUtc - w);
+    if (wallAt(exact) === targetUtc && !matched.some((m) => Math.abs(m - exact) < 1000)) {
+      matched.push(exact);
+    }
+  }
+  matched.sort((a, b) => a - b);
+
+  if (matched.length === 0) {
+    // 处于夏令时跳过区间（nonexistent）：给出跳变前1分钟和跳变后可用时刻供人选择。
+    const afterMs = guess;
+    const afterStamp = clock.stamp(new Date(afterMs));
+    const beforeMs = afterMs - 3_660_000;
+    const beforeStamp = clock.stamp(new Date(beforeMs));
+    const candidates: ScheduleDstCandidate[] = [beforeMs, afterMs].map((ms) => {
+      const at = clock.stamp(new Date(ms));
+      const wd = WEEKDAY_ZH[clock.parts(new Date(ms)).wd] ?? "";
+      return { at, offsetLabel: formatOffsetLabel(ms, clock), display: `${at.replace("T", " ")} ${wd} (${formatOffsetLabel(ms, clock)})` };
+    });
+    void afterStamp;
+    void beforeStamp;
+    return {
+      ok: false,
+      normalized: parsed.text,
+      dstKind: "nonexistent",
+      dstCandidates: candidates,
+    };
+  }
+
+  if (matched.length > 1) {
+    const candidates: ScheduleDstCandidate[] = matched.map((ms) => {
+      const at = clock.stamp(new Date(ms));
+      const wd = WEEKDAY_ZH[clock.parts(new Date(ms)).wd] ?? "";
+      const off = formatOffsetLabel(ms, clock);
+      return { at, offsetLabel: off, display: `${at.replace("T", " ")} ${wd} (${off})` };
+    });
+    return {
+      ok: true,
+      utcMs: matched[0],
+      normalized: parsed.text,
+      dstKind: "ambiguous",
+      dstCandidates: candidates,
+    };
+  }
+
+  return { ok: true, utcMs: matched[0], normalized: parsed.text };
+}
+
+function toPreviewSlot(ms: number, clock: Clock): SchedulePreviewSlot {
+  const p = clock.parts(new Date(ms));
+  const at = clock.stamp(new Date(ms));
+  const weekday = WEEKDAY_ZH[p.wd] ?? p.wd;
+  return {
+    at,
+    weekday,
+    timezone: clock.tz,
+    display: `${at.slice(0, 10)} ${weekday} ${at.slice(11)} (${clock.tz})`,
+  };
+}
+
+export function previewSchedule(input: ScheduleDraftInput, clock: Clock, nowMs: number = Date.now()): SchedulePreview {
+  const tz = clock.tz;
+  if (input.window && !parseWindow(input.window)) {
+    return { valid: false, kind: input.kind, timezone: tz, occurrences: [], error: "时间窗口格式应为 HH:MM-HH:MM（如 07:00-22:00）" };
+  }
+  if (input.catchUp !== undefined && input.catchUp !== "0" && parseDuration(input.catchUp, -1) < 0) {
+    return { valid: false, kind: input.kind, timezone: tz, occurrences: [], error: "补跑宽限格式应为 2h、30m 或 0" };
+  }
+
+  if (input.kind === "at") {
+    let targetStamp = input.at?.trim();
+    if (input.afterMinutes !== undefined) {
+      if (!Number.isFinite(input.afterMinutes) || input.afterMinutes <= 0) {
+        return { valid: false, kind: "at", timezone: tz, occurrences: [], error: "延迟分钟数必须大于 0" };
+      }
+      const targetMs = nowMs + Math.round(input.afterMinutes * 60_000);
+      targetStamp = clock.stamp(new Date(targetMs));
+    }
+    if (!targetStamp) {
+      return { valid: false, kind: "at", timezone: tz, occurrences: [], error: "请填写触发时间或选择快捷预设" };
+    }
+    const resolved = resolveWallClock(targetStamp, clock);
+    if (!resolved) {
+      return { valid: false, kind: "at", timezone: tz, occurrences: [], error: "时间格式应为 YYYY-MM-DDTHH:mm[:ss]" };
+    }
+    if (resolved.dstKind === "nonexistent") {
+      return {
+        valid: false,
+        kind: "at",
+        timezone: tz,
+        resolvedAt: resolved.normalized,
+        occurrences: [],
+        error: `该时刻在时区 ${tz} 因夏令时切换而不存在，请改选下方实际时间`,
+        dstWarning: `夏令时缺失时刻：${resolved.normalized}`,
+        dstCandidates: resolved.dstCandidates,
+      };
+    }
+    const ms = resolved.utcMs!;
+    return {
+      valid: true,
+      kind: "at",
+      timezone: tz,
+      resolvedAt: resolved.normalized,
+      occurrences: [toPreviewSlot(ms, clock)],
+      ...(resolved.dstKind === "ambiguous"
+        ? {
+            dstWarning: `该时刻在时区 ${tz} 因夏令时回拨会重复出现两次，将按首次出现触发`,
+            dstCandidates: resolved.dstCandidates,
+          }
+        : {}),
+    };
+  }
+
+  if (input.kind === "every") {
+    const everyMs = parseDuration(input.every, 0);
+    if (!everyMs) {
+      return { valid: false, kind: "every", timezone: tz, occurrences: [], error: "间隔格式应为 10m、1h 或 30s" };
+    }
+    const occurrences: SchedulePreviewSlot[] = [];
+    let cursor = nowMs;
+    for (let i = 0; i < 400 && occurrences.length < 5; i++) {
+      if (inWindow(minuteIn(clock, cursor), input.window)) {
+        occurrences.push(toPreviewSlot(cursor, clock));
+      }
+      cursor += everyMs;
+    }
+    return { valid: true, kind: "every", timezone: tz, occurrences };
+  }
+
+  const expr = input.cron?.trim();
+  if (!expr) {
+    return { valid: false, kind: "cron", timezone: tz, occurrences: [], error: "请填写五段 cron 表达式" };
+  }
+  try {
+    const job = new Cron(expr, { timezone: tz, paused: true });
+    const occurrences: SchedulePreviewSlot[] = [];
+    let cursor = new Date(nowMs);
+    for (let i = 0; i < 200 && occurrences.length < 5; i++) {
+      const next = job.nextRun(cursor);
+      if (!next) break;
+      const ms = next.getTime();
+      if (inWindow(minuteIn(clock, ms), input.window)) {
+        occurrences.push(toPreviewSlot(ms, clock));
+      }
+      cursor = new Date(ms + 1000);
+    }
+    return { valid: true, kind: "cron", timezone: tz, occurrences };
+  } catch (error) {
+    return { valid: false, kind: "cron", timezone: tz, occurrences: [], error: `cron 表达式不合法：${(error as Error).message}` };
+  }
+}
+
+export function scheduleKindOf(def: ScheduleDef): ScheduleKind {
+  if (def.at) return "at";
+  if (def.idle) return "idle";
+  if (def.every) return "every";
+  return "cron";
+}
+
+function yamlScalar(value: string | number | boolean): string {
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (
+    value === "" ||
+    /[\n:"#\[\]{}&*!|>'%@`,]/.test(value) ||
+    /^\s|\s$/.test(value) ||
+    /^(true|false|null|~|-?\d)/i.test(value) ||
+    value.endsWith(":") ||
+    value.includes(": ")
+  ) {
+    return JSON.stringify(value);
+  }
+  return value;
+}
+
+/** 原子保存 90-Meta/schedules.yaml。 */
+export function saveSchedules(vault: string, schedules: ScheduleDef[]): string {
+  const seen = new Set<string>();
+  const lines = ["# 定时与闲时日程。可在桌面端或 Obsidian 修改，内核监听文件变化后生效。", "schedules:"];
+  for (const def of schedules) {
+    const id = def.id?.trim();
+    if (!id || !/^[a-zA-Z0-9._-]+$/.test(id)) {
+      throw new Error(`日程 ID 不合法：${def.id ?? "(空)"}（仅允许字母、数字、._-）`);
+    }
+    if (seen.has(id)) throw new Error(`日程 ID 重复：${id}`);
+    seen.add(id);
+    const kindCount = Number(!!def.at) + Number(!!def.cron) + Number(!!def.every) + Number(!!def.idle);
+    if (kindCount !== 1) throw new Error(`日程 ${id} 必须且只能指定 at / cron / every / idle 之一`);
+    lines.push(`  - id: ${yamlScalar(id)}`);
+    if (def.label?.trim()) lines.push(`    label: ${yamlScalar(def.label.trim())}`);
+    if (def.at) lines.push(`    at: ${yamlScalar(def.at)}`);
+    if (def.cron) lines.push(`    cron: ${yamlScalar(def.cron)}`);
+    if (def.every) lines.push(`    every: ${yamlScalar(def.every)}`);
+    if (def.idle) {
+      lines.push("    idle:");
+      if (def.idle.windows?.length) {
+        lines.push(`      windows: [${def.idle.windows.map((w) => yamlScalar(w)).join(", ")}]`);
+      } else {
+        lines.push("      windows: []");
+      }
+    }
+    if (def.window) lines.push(`    window: ${yamlScalar(def.window)}`);
+    if (def.catchUp !== undefined) lines.push(`    catchUp: ${yamlScalar(def.catchUp)}`);
+    if (def.intake) lines.push("    intake: true");
+    if (def.reconcile) lines.push("    reconcile: true");
+    if (def.wake !== undefined) lines.push(`    wake: ${yamlScalar(def.wake)}`);
+  }
+  if (schedules.length === 0) lines[1] = "schedules: []";
+  const file = join(vault, META_DIR, "schedules.yaml");
+  atomicWrite(file, `${lines.join("\n")}\n`);
+  return file;
 }
 
 export function loadSchedules(vault: string): { schedules: ScheduleDef[]; error?: string } {
@@ -106,6 +441,7 @@ export class Scheduler {
 
   start(vault: string): void {
     this.reload(vault);
+    this.replayPendingDeliveries();
     this.unwatch = watchDir(join(vault, META_DIR), (name) => {
       if (name === "schedules.yaml") this.reload(vault);
     });
@@ -125,6 +461,10 @@ export class Scheduler {
     this.bus.emit("schedules", undefined);
   }
 
+  definitions(): ScheduleDef[] {
+    return [...this.defs];
+  }
+
   private catchUpMs(def: ScheduleDef): number {
     return def.catchUp === undefined ? DEFAULT_CATCHUP_MS : parseDuration(def.catchUp, DEFAULT_CATCHUP_MS);
   }
@@ -139,14 +479,28 @@ export class Scheduler {
     }
   }
 
+  private atMs(def: ScheduleDef): number | undefined {
+    if (!def.at) return undefined;
+    const res = resolveWallClock(def.at, this.clock);
+    if (!res?.ok || res.utcMs === undefined) return undefined;
+    return res.utcMs;
+  }
+
   /** 上次运行之后（含宽限期）最近的一次触发时刻。 */
   private latestOccurrence(def: ScheduleDef, now: number, last: number | undefined): number | undefined {
+    if (def.at) {
+      if (last !== undefined) return undefined;
+      if (this.state.get().cancelledSchedules?.[def.id]) return undefined;
+      const target = this.atMs(def);
+      if (target === undefined || target > now) return undefined;
+      return target;
+    }
     if (def.cron) {
       const cron = this.cron(def);
       if (!cron) return undefined;
       // 从没跑过就只看宽限期内，避免一启动就补一大堆。
       const from = last !== undefined ? last + 1000 : now - this.catchUpMs(def);
-      let next = cron.nextRun(new Date(from));
+      const next = cron.nextRun(new Date(from));
       if (!next || next.getTime() > now) return undefined;
       let at = next.getTime();
       // 错过了好几次也只补最近的一次。
@@ -176,10 +530,59 @@ export class Scheduler {
     return { kind: "fire", at, lateMs: now - at };
   }
 
+  private upsertDelivery(entry: ScheduleDelivery): void {
+    this.state.update((s) => {
+      const list = (s.scheduleDeliveries ??= []);
+      const idx = list.findIndex((item) => item.id === entry.id);
+      if (idx >= 0) list[idx] = entry;
+      else list.push(entry);
+    });
+  }
+
+  private deliverAndConfirm(def: ScheduleDef, deliveryId: string, late: boolean): void {
+    const finalize = () => {
+      this.state.update((s) => {
+        const item = s.scheduleDeliveries?.find((x) => x.id === deliveryId);
+        if (item && item.status === "planned") {
+          item.status = "delivered";
+          item.deliveredAt = this.clock.stamp();
+        }
+      });
+      this.bus.emit("schedule_run", { id: def.id, late, at: this.clock.stamp() });
+    };
+    try {
+      const result = this.hooks.run(def, late);
+      if (result && typeof (result as Promise<unknown>).then === "function") {
+        void (result as Promise<unknown>).then(finalize).catch((error: unknown) => {
+          console.error(`[scheduler] 日程 ${def.id} 投递失败：`, error);
+        });
+      } else {
+        finalize();
+      }
+    } catch (error) {
+      console.error(`[scheduler] 日程 ${def.id} 投递失败：`, error);
+    }
+  }
+
+  /** 重启后补投上次在「记为 planned 后、确认 delivered 前」崩溃的触发记录。 */
+  replayPendingDeliveries(): void {
+    const pending = (this.state.get().scheduleDeliveries ?? []).filter((d) => d.status === "planned");
+    for (const item of pending) {
+      if (this.state.get().cancelledSchedules?.[item.scheduleId]) {
+        this.upsertDelivery({ ...item, status: "cancelled" });
+        continue;
+      }
+      const def = this.defs.find((d) => d.id === item.scheduleId);
+      if (!def) continue;
+      this.deliverAndConfirm(def, item.id, true);
+    }
+  }
+
   tick(now: number = Date.now()): void {
     const state = this.state.get();
     for (const def of this.defs) {
       if (state.disabled.includes(def.id)) continue;
+      if (state.cancelledSchedules?.[def.id]) continue;
       const last = state.runs[def.id];
       if (def.idle) {
         this.tickIdle(def, now, last);
@@ -192,21 +595,44 @@ export class Scheduler {
         this.markRun(def.id, verdict.at);
         continue;
       }
+      const deliveryId = `${def.id}@${verdict.at}`;
       if (verdict.lateMs > this.catchUpMs(def)) {
         this.state.update((s) => {
           s.runs[def.id] = verdict.at;
           s.missed[def.id] = verdict.at;
+          const list = (s.scheduleDeliveries ??= []);
+          if (!list.some((x) => x.id === deliveryId)) {
+            list.push({
+              id: deliveryId,
+              scheduleId: def.id,
+              scheduledAtMs: verdict.at,
+              scheduledAt: this.clock.stamp(new Date(verdict.at)),
+              late: true,
+              status: "missed",
+              note: "超过补跑宽限期",
+            });
+          }
         });
         this.bus.emit("schedule_missed", { id: def.id, at: this.clock.stamp(new Date(verdict.at)) });
         continue;
       }
-      // 先记后做：即使这次唤醒失败，也不会每 30 秒重来一遍。
-      // 记的是这一次的计划时刻，不是 tick 的时刻：账本回答的是「哪个计划时刻已经处理过」，
-      // 同一个计划时刻因此只会被处理一次；every 也因此锚在固定刻度上，不随 tick 的延迟漂移。
-      this.markRun(def.id, verdict.at);
       const late = verdict.lateMs > TICK_MS * 2;
-      this.bus.emit("schedule_run", { id: def.id, late, at: this.clock.stamp() });
-      this.hooks.run(def, late);
+      // 两阶段可靠投递：先持久化计划触发记录与 runs 锚点，再执行投递并在成功后标为 delivered。
+      this.state.update((s) => {
+        s.runs[def.id] = verdict.at;
+        const list = (s.scheduleDeliveries ??= []);
+        if (!list.some((x) => x.id === deliveryId)) {
+          list.push({
+            id: deliveryId,
+            scheduleId: def.id,
+            scheduledAtMs: verdict.at,
+            scheduledAt: this.clock.stamp(new Date(verdict.at)),
+            late,
+            status: "planned",
+          });
+        }
+      });
+      this.deliverAndConfirm(def, deliveryId, late);
     }
   }
 
@@ -216,9 +642,20 @@ export class Scheduler {
     if (windows.length && !windows.some((w) => inWindow(minute, w))) return;
     if (last !== undefined && now - last < IDLE_SPACING_MS) return;
     if (!this.hooks.isIdle()) return;
-    this.markRun(def.id, now);
-    this.bus.emit("schedule_run", { id: def.id, late: false, at: this.clock.stamp() });
-    this.hooks.run(def, false);
+    const deliveryId = `${def.id}@${now}`;
+    this.state.update((s) => {
+      s.runs[def.id] = now;
+      const list = (s.scheduleDeliveries ??= []);
+      list.push({
+        id: deliveryId,
+        scheduleId: def.id,
+        scheduledAtMs: now,
+        scheduledAt: this.clock.stamp(new Date(now)),
+        late: false,
+        status: "planned",
+      });
+    });
+    this.deliverAndConfirm(def, deliveryId, false);
   }
 
   private markRun(id: string, at: number): void {
@@ -230,9 +667,24 @@ export class Scheduler {
   runNow(id: string): boolean {
     const def = this.defs.find((s) => s.id === id);
     if (!def) return false;
-    this.markRun(def.id, Date.now());
+    const now = Date.now();
+    const deliveryId = `${def.id}@manual-${now}`;
+    this.state.update((s) => {
+      s.runs[def.id] = now;
+      const list = (s.scheduleDeliveries ??= []);
+      list.push({
+        id: deliveryId,
+        scheduleId: def.id,
+        scheduledAtMs: now,
+        scheduledAt: this.clock.stamp(new Date(now)),
+        late: false,
+        status: "delivered",
+        deliveredAt: this.clock.stamp(new Date(now)),
+        note: "手动触发",
+      });
+    });
     this.bus.emit("schedule_run", { id: def.id, late: false, at: this.clock.stamp(), manual: true });
-    this.hooks.run(def, false);
+    void this.hooks.run(def, false);
     return true;
   }
 
@@ -242,12 +694,60 @@ export class Scheduler {
     });
   }
 
+  cancelSchedule(id: string): void {
+    const stamp = this.clock.stamp();
+    this.state.update((s) => {
+      const map = (s.cancelledSchedules ??= {});
+      map[id] = stamp;
+      for (const item of s.scheduleDeliveries ?? []) {
+        if (item.scheduleId === id && item.status === "planned") {
+          item.status = "cancelled";
+        }
+      }
+    });
+    this.bus.emit("schedules", undefined);
+  }
+
+  clearCancelled(id: string): void {
+    this.state.update((s) => {
+      if (s.cancelledSchedules && Object.hasOwn(s.cancelledSchedules, id)) {
+        delete s.cancelledSchedules[id];
+      }
+    });
+  }
+
   info(): ScheduleInfo[] {
     const state = this.state.get();
+    const deliveries = state.scheduleDeliveries ?? [];
+    const now = Date.now();
     return this.defs.map((def) => {
+      const kind = scheduleKindOf(def);
       const last = state.runs[def.id];
-      const next = !def.idle ? this.cron(def)?.nextRun(new Date()) : undefined;
-      return { def, lastRun: last !== undefined ? this.clock.stamp(new Date(last)) : undefined, nextRun: next ? this.clock.stamp(next) : undefined, disabled: state.disabled.includes(def.id) };
+      const missed = state.missed[def.id];
+      const cancelledAt = state.cancelledSchedules?.[def.id];
+      let next: Date | undefined;
+      if (!cancelledAt && !state.disabled.includes(def.id)) {
+        if (kind === "at") {
+          const atMs = this.atMs(def);
+          if (atMs !== undefined && last === undefined && atMs > now) next = new Date(atMs);
+        } else if (kind === "cron") {
+          next = this.cron(def)?.nextRun(new Date()) ?? undefined;
+        } else if (kind === "every") {
+          const every = parseDuration(def.every, 0);
+          if (every > 0) next = new Date(last !== undefined ? Math.max(now, last + every) : now);
+        }
+      }
+      const recentDeliveries = deliveries.filter((d) => d.scheduleId === def.id).slice(-5).reverse();
+      return {
+        def,
+        kind,
+        lastRun: last !== undefined ? this.clock.stamp(new Date(last)) : undefined,
+        nextRun: next ? this.clock.stamp(next) : undefined,
+        missedAt: missed !== undefined ? this.clock.stamp(new Date(missed)) : undefined,
+        ...(cancelledAt ? { cancelledAt } : {}),
+        disabled: state.disabled.includes(def.id),
+        ...(recentDeliveries.length ? { deliveries: recentDeliveries } : {}),
+      };
     });
   }
 
