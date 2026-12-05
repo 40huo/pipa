@@ -2,7 +2,7 @@
 
 > **基于 pi 的个人 Agent：定时采集 → 晨报筛选 → 看板派发 → 角色化执行 → 知识落库 → 日报反思**
 >
-> 版本 v0.6.8 · 状态：开发中 · [变更历史](CHANGELOG.md)
+> 版本 v0.6.9 · 状态：开发中 · [变更历史](CHANGELOG.md)
 
 **标注约定**：✅ 已在本机实测；⏳ 尚未验证。日期和证据见附录 C。
 
@@ -480,6 +480,10 @@ TUI 底栏和 App 设置页显示 daemon PID。`pipa daemon` 输出 PID、Vault 
 
 桌面测试：`bun run check:desktop` 检查 NSH 项目及实际 TS/TSX 源码，`bun run test:desktop` 运行 Rust、客户端状态与水位回归和无头 UI 测试，`bun run test:desktop:smoke` 在 AppKit 上走真实 Rust Unix socket、daemon 和临时 Vault，使用假模型覆盖流式断线恢复、另一客户端切换 Vault、写入回执丢失及无法确认的分支。后者不是安装包验证。
 
+### 桌面规则与审计
+
+侧栏「规则与审计」（Cmd+6）提供 runbook / memory 原文查看与完整文档编辑、提案原文审阅及应用或归档、最近 200 条审计记录的只读搜索。`review.get`、`review.save`、`review.resolve`、`audit.tail` 均绑定当前 Vault；写请求携带 requestId，与 Vault 切换共用串行裁决队列。保存前比较读取时的内容修订，提案应用同时校验提案与目标文档的修订，冲突时要求重新读取，不自动合并或覆盖。修订检查不构成与外部编辑器之间的文件事务。应用时目标文档原子写入后归档提案，两文件操作不是事务，异常时核对实际文件。回执丢失只查询原 Vault，不重放写入。审计记录不新增正文内容。界面在切换 Vault 时清空旧编辑上下文，断线保留本页草稿并禁止保存；离开页面不持久化草稿。模型工具面不变。
+
 ### TUI 命令
 
 pipa 命令统一以 `/pipa:` 开头，不保留无前缀的别名，避免与 pi 原生或其他扩展混淆。pi 的 `/login`、`/new` 等原生命令不变。
@@ -569,7 +573,7 @@ pipa/
 │       ├── src/client/  # transport.ts（真实传输）、transport-api.ts（接口）、fake-transport.ts（测试）
 │       │                # create-store.ts（可实例化工作区）、preferences.ts（应用偏好）、store.ts（装配）
 │       ├── src/components/ # Sidebar / TitleBar / CommandPalette
-│       ├── src/screens/ # Setup / Chat / Decisions / Tasks / Schedules / Settings
+│       ├── src/screens/ # Setup / Chat / Decisions / Tasks / Schedules / Review / Settings
 │       ├── ext/pipa-native/ # Rust 原生 crate：UnixStream NDJSON 客户端与文件夹/保存/Finder/Daemon 启动桥接
 │       └── scripts/     # package-macos.sh（编译内嵌 pipa-daemon + nsh package + codesign）
 ├── web/                 # 前端：独立 workspace 包。TanStack Start SPA + UIArc 设计体系
