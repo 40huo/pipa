@@ -44,6 +44,8 @@ import {
   Well,
 } from "../ui";
 
+import { TaskArchiveButton } from "./TaskArchiveButton";
+
 type TaskFilter = "all" | "running" | "review" | "waiting" | "ready" | "done";
 type DetailTab = "exec" | "note" | "artifacts";
 
@@ -223,6 +225,7 @@ export function TasksScreen() {
               onChange={(v) => search.set(v)}
             />
           </View>
+          <TaskArchiveButton />
           <Button
             testID="tasks-new-btn"
             label="新建任务"

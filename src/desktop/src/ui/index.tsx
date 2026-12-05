@@ -658,6 +658,7 @@ export function Field(props: {
   onChange: (value: string) => void;
   placeholder?: string;
   multiline?: boolean;
+  masked?: boolean;
   numberOfLines?: number;
   disabled?: boolean;
   readonly?: boolean;
@@ -692,6 +693,7 @@ export function Field(props: {
         value={props.value}
         placeholder={props.placeholder}
         multiline={props.multiline}
+        masked={props.masked}
         disabled={props.disabled}
         readonly={props.readonly}
         accessibilityLabel={props.accessibilityLabel}

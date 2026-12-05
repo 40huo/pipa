@@ -50,6 +50,31 @@ test("decisions: triage multi-select, concurrency conflict refresh, linked task 
   await app.waitFor("text:/本周工作台验收总结/");
 });
 
+test("archive: preview then move completed task", async () => {
+  const app = await open("./src/test-entry-ready.tsx", desktop);
+  await app.waitFor("id:nav-tasks");
+  await app.press("id:nav-tasks");
+  await app.press("id:tasks-archive-btn");
+  await app.waitFor("text:可归档 1 项任务");
+  await app.press("id:tasks-archive-confirm");
+  await app.waitFor("text:已归档 1 项任务");
+  expect(app.shows("id:task-row-task-archive-fixture")).toBe(false);
+});
+
+test("webhook: save masked address, send test, and clear", async () => {
+  const app = await open("./src/test-entry-ready.tsx", desktop);
+  await app.waitFor("id:nav-settings");
+  await app.press("id:nav-settings");
+  await app.waitFor("id:webhook-url");
+  await app.type("id:webhook-url", "https://example.invalid/private-fixture");
+  await app.press("id:webhook-save");
+  await app.waitFor("text:已配置 · example.invalid");
+  await app.press("id:webhook-test");
+  await app.waitFor("text:Webhook 测试已发送");
+  await app.press("id:webhook-clear");
+  await app.waitFor("text:Webhook 地址已清除");
+});
+
 test("management: create role and revoke connector permission", async () => {
   const app = await open("./src/test-entry-ready.tsx", desktop);
   await app.waitFor("id:nav-management");

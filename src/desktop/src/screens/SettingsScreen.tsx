@@ -35,6 +35,8 @@ import {
   Well,
 } from "../ui";
 
+import { WebhookSettings } from "./WebhookSettings";
+
 const THEME_OPTIONS: { value: AppearancePref; label: string }[] = [
   { value: "system", label: "跟随系统" },
   { value: "dark", label: "深色石墨" },
@@ -203,6 +205,8 @@ export function SettingsScreen() {
         <If when={modelsInfo()?.models.length === 0}>
           <Card title="尚无可用模型" subtitle="安装 pipa CLI 后，在终端运行 pipa 并输入 /login 配置模型凭据；完成后回到本页重连。" />
         </If>
+
+        <WebhookSettings />
 
         <Card title="对话、通知与外观" subtitle="自定义 Router 称呼、系统高优先级通知与桌面外观">
           <Row first>

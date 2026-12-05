@@ -1,5 +1,6 @@
 import type {
   AuditEvent, ReviewInfo, MetaSaveInput, ProposalResolveInput, ManagementInfo, ManagementChange,
+  NotifySaveInput, NotifySettings, TaskArchivePreview, TaskArchiveResult,
   ArtifactExportResult,
   ArtifactPreview,
   CreateTaskBody,
@@ -51,6 +52,25 @@ export class FakeTransport implements PipaTransport {
   private requestJournal = new Map<string, unknown>();
   private routerTimers: ReturnType<typeof setTimeout>[] = [];
 
+  private notifyState: NotifySettings = { enabled: false, webhookConfigured: false, levels: ["ask", "urgent"], revision: "1" };
+  async notifyGet(_vaultId: string): Promise<NotifySettings> { return { ...this.notifyState }; }
+  async notifySave(_vaultId: string, input: NotifySaveInput): Promise<NotifySettings> {
+    if (input.revision !== this.notifyState.revision) throw new RpcClientError({ code: "REVIEW_CONFLICT", message: "通知配置已变更" });
+    const host = input.webhookUrl === undefined ? this.notifyState.webhookHost : input.webhookUrl ? new URL(input.webhookUrl).host : undefined;
+    this.notifyState = { enabled: input.enabled, levels: input.levels, webhookHost: host, webhookConfigured: !!host, revision: input.revision + "-next" };
+    return this.notifyGet(_vaultId);
+  }
+  async notifyTest(_vaultId: string, _revision: string): Promise<void> {}
+  async archivePreview(_vaultId: string): Promise<TaskArchivePreview> {
+    const ids = this.tasks.filter(t => t.id === "task-archive-fixture" && t.status === "done").map(t => t.id);
+    return { ids, revision: ids.join(",") };
+  }
+  async archiveTasks(vaultId: string, revision: string): Promise<TaskArchiveResult> {
+    const plan = await this.archivePreview(vaultId);
+    if (plan.revision !== revision) throw new RpcClientError({ code: "REVIEW_CONFLICT", message: "可归档任务已变更" });
+    this.tasks = this.tasks.filter(t => !plan.ids.includes(t.id));
+    return { archived: plan.ids, count: plan.ids.length };
+  }
   private management: ManagementInfo = {
     roles: [{ name: "generalist", description: "通用角色", body: "整理工作资料", builtin: false, trusted: false, revision: "r1", effective: { tools: ["read", "ls", "write", "edit"], skills: [], mcp: [], maxMinutes: 45, allowDone: false } }],
     connectors: [{ id: "demo", run: "demo-source", map: { id: "id", title: "title" }, authorized: true }], connectorRevision: "c1",
@@ -92,6 +112,7 @@ export class FakeTransport implements PipaTransport {
   private currentModel = "anthropic/claude-sonnet-4-5";
   private routerBusy = false;
   private tasks: TaskView[] = [
+    { id: "task-archive-fixture", title: "已结束的归档样例", status: "done", updated: "2020-01-01T10:00:00" },
     {
       id: "task-101",
       title: "整理本周工作台待验收清单",

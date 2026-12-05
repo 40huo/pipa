@@ -643,6 +643,14 @@ export function createAppStore(initialTransport: PipaTransport) {
         batch(() => {
           snapshot.set(snap);
           daemonStatus.set(st);
+          // 已归档或移除的任务不能把旧详情留给回退选中的另一项。
+          const selected = selectedTaskId();
+          if (selected && !snap.tasks.some(task => task.id === selected)) {
+            selectedTaskId.set(null);
+            taskDetail.set(null);
+            taskTranscript.set([]);
+            artifactPreviews.set({});
+          }
         });
         updateBadge(snap.decisions.filter((d) => d.status === "pending").length);
       }

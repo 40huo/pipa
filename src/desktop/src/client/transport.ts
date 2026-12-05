@@ -1,6 +1,7 @@
 import { PipaClient, PipaPlatform } from "pipa-native";
 import type {
   AuditEvent, ReviewInfo, MetaSaveInput, ProposalResolveInput, ManagementInfo, ManagementChange,
+  NotifySaveInput, NotifySettings, TaskArchivePreview, TaskArchiveResult,
   ArtifactExportResult,
   ArtifactPreview,
   CreateTaskBody,
@@ -405,6 +406,13 @@ export class RealTransport implements PipaTransport {
     throw new WriteOutcomeUnknown(requestId);
   }
 
+  archivePreview(vaultId: string) { return this.call<TaskArchivePreview>("tasks.archivePreview", undefined, undefined, vaultId); }
+  archiveTasks(vaultId: string, revision: string) { return this.writeWithReceipt<TaskArchiveResult>("tasks.archive", { revision }, newRequestId("archive"), vaultId); }
+  notifyGet(vaultId: string) { return this.call<NotifySettings>("notify.get", undefined, undefined, vaultId); }
+  notifySave(vaultId: string, input: NotifySaveInput) { return this.writeWithReceipt<NotifySettings>("notify.save", input, newRequestId("notify-save"), vaultId); }
+  async notifyTest(vaultId: string, revision: string) {
+    await this.writeWithReceipt("notify.test", { revision }, newRequestId("notify-test"), vaultId);
+  }
   managementGet(vaultId: string) { return this.call<ManagementInfo>("management.get", undefined, undefined, vaultId); }
   async managementChange(vaultId: string, input: ManagementChange) {
     await this.writeWithReceipt("management.change", input, newRequestId("management"), vaultId);
