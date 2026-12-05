@@ -1156,6 +1156,7 @@ export class Kernel implements KernelApi {
   }
 
   roleDetails(): RoleDetail[] {
+    this.roles.load();
     const trusted = new Set(this.o.trustedRoles ?? []);
     return this.roles.listDetails(this.defaults(), trusted);
   }
@@ -1172,6 +1173,14 @@ export class Kernel implements KernelApi {
     this.o.bus.emit("roles", undefined);
     this.o.bus.emit("state", undefined);
     return detail;
+  }
+
+  editRoleText(name: string, description: string, body: string): void {
+    const path = this.roles.editText(name, description, body);
+    this.o.audit.noteSelfWrite(path);
+    this.o.audit.add("human", "role.save", { role: name });
+    this.o.bus.emit("roles", undefined);
+    this.o.bus.emit("state", undefined);
   }
 
   deleteRole(name: string): void {

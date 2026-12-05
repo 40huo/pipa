@@ -8,7 +8,8 @@ import { makeFakeHost } from "./fixtures/fake-daemon-host.ts";
 import { acquireVaultLock, DaemonAlreadyRunningError, VaultLockError } from "../src/daemon/lock.ts";
 import { encodeFrame, parseClientFrame, parseServerFrame } from "../src/daemon/protocol.ts";
 import samples from "./fixtures/protocol-samples.json";
-import type { ReviewInfo, AuditEvent } from "../src/contract.ts";
+import type { ReviewInfo, AuditEvent, ManagementInfo } from "../src/contract.ts";
+import { saveConnectors } from "../src/connectors.ts";
 
 const roots: string[] = [];
 const daemons: PipaDaemon[] = [];
@@ -150,6 +151,48 @@ describe("NDJSON 协议与后台 Unix Socket Daemon", () => {
     await client.selectVault(second);
     await expect(client.call("review.save", document, opts)).rejects.toMatchObject({ code: "VAULT_CHANGED" });
     expect(readFileSync(join(second, "90-Meta", "memory.md"), "utf8")).not.toBe(document.content);
+  });
+
+  test("角色正文管理保留能力声明，来源编辑撤销旧许可，拒绝过期修订", async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-management-"));
+    roots.push(root);
+    const vault = join(root, "vault");
+    mkdirSync(vault);
+    const d = await startDaemon({ vault, globalHome: join(root, "home"), host: makeFakeHost(), startScheduler: false });
+    daemons.push(d);
+    const client = new PipaDaemonClient({ socketPath: d.socketPath, autoReconnect: false });
+    clients.push(client); await client.connect();
+    const opts = { vaultId: d.status().vaultId! };
+    const get = () => client.call<ManagementInfo>("management.get", undefined, opts);
+    const change = (input: unknown) => client.call("management.change", input, opts);
+    await change({ kind: "role.create", name: "editor", description: "整理笔记", body: "检查格式" });
+    const role = (await get()).roles.find(r => r.name === "editor")!;
+    expect(role.trusted).toBe(false);
+    const file = join(vault, "90-Meta", "roles", "editor.md");
+    const original = readFileSync(file, "utf8");
+    await change({ kind: "role.edit", name: "editor", revision: role.revision, description: "新说明", body: "新正文" });
+    const updated = (await get()).roles.find(r => r.name === "editor")!;
+    expect(updated.effective.tools).toEqual(role.effective.tools);
+    expect(updated.body).toBe("新正文");
+    expect(readFileSync(file, "utf8")).not.toBe(original);
+    await expect(change({ kind: "role.delete", name: "editor", revision: role.revision })).rejects.toMatchObject({ code: "REVIEW_CONFLICT" });
+    await change({ kind: "role.delete", name: "editor", revision: updated.revision });
+    expect(existsSync(file)).toBe(false);
+    const def = { id: "fixture", run: "fixture-source", map: { id: "id", title: "title" } };
+    saveConnectors(vault, [def]);
+    d.runtime()!.saveConfig({ trustedConnectors: { fixture: def.run } });
+    const before = await get();
+    expect(before.connectors.find(c => c.id === "fixture")?.authorized).toBe(true);
+    await change({ kind: "connector.revoke", id: "fixture", revision: before.connectorRevision });
+    expect((await get()).connectors.find(c => c.id === "fixture")?.authorized).toBe(false);
+    d.runtime()!.saveConfig({ trustedConnectors: { fixture: def.run } });
+    await change({ kind: "connector.save", revision: before.connectorRevision, definition: { ...def, items: "items" } });
+    const after = await get();
+    expect(after.connectors.find(c => c.id === "fixture")?.authorized).toBe(false);
+    expect(d.runtime()!.config.trustedConnectors).toEqual({});
+    await expect(change({ kind: "connector.delete", id: "fixture", revision: before.connectorRevision })).rejects.toMatchObject({ code: "REVIEW_CONFLICT" });
+    await change({ kind: "connector.delete", id: "fixture", revision: after.connectorRevision });
+    expect((await get()).connectors).toEqual([]);
   });
 
   test("切换 Vault 后只广播当前内核的事件", async () => {

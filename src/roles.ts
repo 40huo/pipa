@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, lstatSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { scopedPath } from "./paths.ts";
@@ -316,6 +316,22 @@ export class Roles {
     const detail = this.listDetails(defaults, trusted).find((r) => r.name === name);
     if (!detail) throw new Error(`保存角色「${name}」失败`);
     return { detail, path: file };
+  }
+
+  /** 只编辑说明和正文，保留原始能力声明（包含继承增删语义）。 */
+  editText(name: string, description: string, body: string): string {
+    if (!ROLE_NAME_RE.test(name) || !this.raw.has(name)) throw new Error("角色不存在");
+    const file = scopedPath(this.vault, join(this.vault, META_DIR, "roles", `${name}.md`));
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("角色必须是独立普通文件");
+    const raw = readFileSync(file, "utf8");
+    const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(raw);
+    if (!match) throw new Error("角色缺少合法 frontmatter");
+    const meta = Bun.YAML.parse(match[1]) as Record<string, unknown>;
+    if (!meta || typeof meta !== "object" || Array.isArray(meta) || (meta.name !== undefined && meta.name !== name)) throw new Error("角色元数据不合法");
+    atomicWrite(file, `---\n${Bun.YAML.stringify({ ...meta, description })}\n---\n\n${body.trim()}\n`);
+    this.load();
+    return file;
   }
 
   /** 删除自定义角色（内置 base / router 与被其他角色继承的角色不可删除）。 */

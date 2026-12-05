@@ -336,6 +336,31 @@ export interface ConnectorView {
   health?: ConnectorHealth;
 }
 
+export interface ManagedRole {
+  name: string;
+  description: string;
+  body: string;
+  builtin: boolean;
+  trusted: boolean;
+  extends?: string;
+  effective: RoleDetail["effective"];
+  error?: string;
+  revision: string;
+}
+export type ConnectorDefinition = Omit<ConnectorView, "authorized" | "health">;
+export interface ManagementInfo {
+  roles: ManagedRole[];
+  connectors: ConnectorView[];
+  connectorRevision: string;
+  connectorError?: string;
+}
+export type ManagementChange =
+  | { kind: "role.create"; name: string; description: string; body: string }
+  | { kind: "role.edit"; name: string; revision: string; description: string; body: string }
+  | { kind: "role.delete"; name: string; revision: string }
+  | { kind: "connector.save"; revision: string; definition: ConnectorDefinition }
+  | { kind: "connector.delete" | "connector.revoke"; revision: string; id: string };
+
 export interface ProposalsInfo {
   proposals: ProposalView[];
   runbook: string;

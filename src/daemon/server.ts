@@ -36,6 +36,8 @@ import { buildStateSnapshot } from "../snapshot.ts";
 import { isMetaTarget, readReview, saveReviewedMeta, resolveReviewedProposal, ReviewConflictError } from "../proposals.ts";
 import type { MetaSaveInput, ProposalResolveInput } from "../contract.ts";
 import { Store } from "../state.ts";
+import { readManagement, changeManagement } from "./management.ts";
+import type { ManagementChange } from "../contract.ts";
 import { atomicWrite } from "../vault.ts";
 
 const MAX_LINE_BYTES = 32 * 1024 * 1024;
@@ -144,7 +146,7 @@ function metaInput(value: unknown): MetaSaveInput {
 
 function entityKeyFor(method: ProtocolMethod, params: unknown): string {
   const obj = params && typeof params === "object" && !Array.isArray(params) ? (params as Record<string, unknown>) : {};
-  if (method === "vault.select" || method === "daemon.shutdown" || method.startsWith("review.")) return "vault";
+  if (method === "vault.select" || method === "daemon.shutdown" || method.startsWith("review.") || method.startsWith("management.")) return "vault";
   if (method.startsWith("router.")) return "router";
   if (method.startsWith("schedules.")) return "schedules";
   if (method === "decisions.answer" && typeof obj.id === "string") return `decision:${obj.id}`;
@@ -390,6 +392,14 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
         }, 20);
         return { ok: true };
       }
+      case "management.get":
+        return readManagement(requireRuntime());
+      case "management.change": {
+        const p = asObj(params);
+        if (typeof p.kind !== "string") throw new DaemonRpcError("INVALID_PARAMS", "缺少配置操作类型");
+        changeManagement(requireRuntime(), p as unknown as ManagementChange);
+        return { ok: true };
+      }
       case "review.get": {
         const rt = requireRuntime();
         return readReview(rt.vault, rt.clock);
@@ -574,7 +584,7 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
     const wrongVault = (): RequestOutcome => ({ ok: false, error: {
       code: "VAULT_CHANGED", message: "当前 Vault 已切换，请回到原 Vault 检查操作结果。",
     } });
-    const reviewMethod = frame.method.startsWith("review.") || frame.method === "audit.tail";
+    const reviewMethod = frame.method.startsWith("review.") || frame.method.startsWith("management.") || frame.method === "audit.tail";
     if (reviewMethod && (!frame.vaultId || (isWrite && !reqId))) return { ok: false, error: { code: "INVALID_PARAMS", message: "操作必须绑定 Vault，写入必须携带请求编号" } };
     if (frame.vaultId && frame.vaultId !== statusInfo().vaultId) return wrongVault();
     if (reqId) {
