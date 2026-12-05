@@ -68,6 +68,7 @@ export function CommandPalette() {
         onSelect: () => activeSection.set("settings"),
       },
       { id: "nav-review", group: "导航", label: "前往：规则与审计", icon: "file", shortcut: "mod+6", checked: activeSection() === "review", keywords: ["runbook", "memory", "audit", "提案"], onSelect: () => activeSection.set("review") },
+      { id: "nav-management", group: "导航", label: "前往：角色与来源", icon: "folder", shortcut: "mod+7", checked: activeSection() === "management", keywords: ["roles", "connectors", "角色", "采集"], onSelect: () => activeSection.set("management") },
       {
         id: "act-new-task",
         group: "操作",

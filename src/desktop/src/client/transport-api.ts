@@ -1,5 +1,5 @@
 import type {
-  AuditEvent, ReviewInfo, MetaSaveInput, ProposalResolveInput,
+  AuditEvent, ReviewInfo, MetaSaveInput, ProposalResolveInput, ManagementInfo, ManagementChange,
   ArtifactExportResult,
   ArtifactPreview,
   CreateTaskBody,
@@ -48,7 +48,7 @@ export class WriteOutcomeUnknown extends Error {
   }
 }
 
-export type TrackedWrite = "router.message" | "tasks.create" | "schedules.runNow" | "review.save" | "review.resolve";
+export type TrackedWrite = "router.message" | "tasks.create" | "schedules.runNow" | "review.save" | "review.resolve" | "management.change";
 export type RequestReceipt = { requestId: string; method: string } & (
   { ok: true; result: unknown } | { ok: false; error: ProtocolError }
 );
@@ -65,6 +65,8 @@ export interface PipaTransport {
   vaultSelect(vault: string): Promise<DaemonStatusInfo>;
   shutdownDaemon(): Promise<void>;
   snapshot(): Promise<StateSnapshot>;
+  managementGet(vaultId: string): Promise<ManagementInfo>;
+  managementChange(vaultId: string, input: ManagementChange): Promise<void>;
   reviewGet(vaultId: string): Promise<ReviewInfo>;
   reviewSave(vaultId: string, input: MetaSaveInput): Promise<void>;
   reviewResolve(vaultId: string, input: ProposalResolveInput): Promise<void>;

@@ -1,5 +1,5 @@
 import type {
-  AuditEvent, ReviewInfo, MetaSaveInput, ProposalResolveInput,
+  AuditEvent, ReviewInfo, MetaSaveInput, ProposalResolveInput, ManagementInfo, ManagementChange,
   ArtifactExportResult,
   ArtifactPreview,
   CreateTaskBody,
@@ -51,6 +51,21 @@ export class FakeTransport implements PipaTransport {
   private requestJournal = new Map<string, unknown>();
   private routerTimers: ReturnType<typeof setTimeout>[] = [];
 
+  private management: ManagementInfo = {
+    roles: [{ name: "generalist", description: "通用角色", body: "整理工作资料", builtin: false, trusted: false, revision: "r1", effective: { tools: ["read", "ls", "write", "edit"], skills: [], mcp: [], maxMinutes: 45, allowDone: false } }],
+    connectors: [{ id: "demo", run: "demo-source", map: { id: "id", title: "title" }, authorized: true }], connectorRevision: "c1",
+  };
+  async managementGet(_vaultId: string): Promise<ManagementInfo> { return JSON.parse(JSON.stringify(this.management)); }
+  async managementChange(_vaultId: string, change: ManagementChange): Promise<void> {
+    const data = this.management;
+    if (change.kind === "role.create") data.roles.push({ name: change.name, description: change.description, body: change.body, builtin: false, trusted: false, revision: "new", effective: { tools: ["read", "ls", "write", "edit"], skills: [], mcp: [], maxMinutes: 45, allowDone: false } });
+    else if (change.kind === "role.edit") data.roles = data.roles.map(r => r.name === change.name ? { ...r, description: change.description, body: change.body, revision: r.revision + "-next" } : r);
+    else if (change.kind === "role.delete") data.roles = data.roles.filter(r => r.name !== change.name);
+    else if (change.kind === "connector.save") data.connectors = [...data.connectors.filter(c => c.id !== change.definition.id), { ...change.definition, authorized: false }];
+    else if (change.kind === "connector.delete") data.connectors = data.connectors.filter(c => c.id !== change.id);
+    else if (change.kind === "connector.revoke") data.connectors = data.connectors.map(c => c.id === change.id ? { ...c, authorized: false } : c);
+    data.connectorRevision += "-next";
+  }
   private review: ReviewInfo = {
     runbook: "# 行为规则\n人工确认后交付。", memory: "# 长期记忆\n偏好简洁摘要。",
     revisions: { runbook: "r1", memory: "m1" }, proposalRevisions: { "review.md": "p1" },

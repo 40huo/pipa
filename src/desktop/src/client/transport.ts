@@ -1,6 +1,6 @@
 import { PipaClient, PipaPlatform } from "pipa-native";
 import type {
-  AuditEvent, ReviewInfo, MetaSaveInput, ProposalResolveInput,
+  AuditEvent, ReviewInfo, MetaSaveInput, ProposalResolveInput, ManagementInfo, ManagementChange,
   ArtifactExportResult,
   ArtifactPreview,
   CreateTaskBody,
@@ -405,6 +405,10 @@ export class RealTransport implements PipaTransport {
     throw new WriteOutcomeUnknown(requestId);
   }
 
+  managementGet(vaultId: string) { return this.call<ManagementInfo>("management.get", undefined, undefined, vaultId); }
+  async managementChange(vaultId: string, input: ManagementChange) {
+    await this.writeWithReceipt("management.change", input, newRequestId("management"), vaultId);
+  }
   reviewGet(vaultId: string) { return this.call<ReviewInfo>("review.get", undefined, undefined, vaultId); }
   async reviewSave(vaultId: string, input: MetaSaveInput) {
     await this.writeWithReceipt("review.save", input, newRequestId("meta"), vaultId);

@@ -61,6 +61,7 @@ const NAV_ITEMS: NavEntry[] = [
   },
   { id: "schedules", label: "日程", icon: "clock" },
   { id: "review", label: "规则与审计", icon: "file" },
+  { id: "management", label: "角色与来源", icon: "folder" },
   { id: "settings", label: "设置", icon: "settings" },
 ];
 

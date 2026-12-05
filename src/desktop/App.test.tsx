@@ -50,6 +50,23 @@ test("decisions: triage multi-select, concurrency conflict refresh, linked task 
   await app.waitFor("text:/本周工作台验收总结/");
 });
 
+test("management: create role and revoke connector permission", async () => {
+  const app = await open("./src/test-entry-ready.tsx", desktop);
+  await app.waitFor("id:nav-management");
+  await app.press("id:nav-management");
+  await app.waitFor("id:management-role-edit-generalist");
+  await app.press("id:management-new-role");
+  await app.type("id:management-role-name", "reviewer");
+  await app.type("id:management-role-description", "文档审阅");
+  await app.type("id:management-role-body", "核对笔记格式");
+  await app.press("id:management-save");
+  await app.waitFor("id:management-role-edit-reviewer");
+  await app.press("id:management-tab-connectors");
+  await app.waitFor("id:management-revoke-demo");
+  await app.press("id:management-revoke-demo");
+  await app.waitFor("text:未授权");
+});
+
 test("review: edit document, apply proposal, and inspect audit", async () => {
   const app = await open("./src/test-entry-ready.tsx", desktop);
   await app.waitFor("id:nav-review");
