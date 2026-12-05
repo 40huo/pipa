@@ -1,0 +1,5 @@
+.nsh/
+target/
+out/
+ext/*/target/
+/generated-daemon-*.test.ts

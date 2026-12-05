@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "pipa-native",
+      "version": "0.1.0",
+      "path": "ext/pipa-native",
+      "module": "pipa-native"
+    }
+  ]
+}

@@ -2,7 +2,7 @@
   "name": "@pipaio/pipa",
   "version": "0.1.3",
   "type": "module",
-  "description": "pipa：基于 pi 的个人 agent。内核、pi SDK 会话、TUI 控制室与 Web 界面跑在同一个 Bun 进程里。",
+  "description": "pipa：基于 pi 的个人 agent，原生 TUI 与 macOS App 共用本机后台服务。",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/40huo/pipa.git"
@@ -34,6 +34,10 @@
     "tui": "bun src/cli.ts",
     "cli": "bun src/cli.ts",
     "dev:web": "bun run --cwd web dev",
+    "dev:desktop": "cd src/desktop && nsh dev",
+    "check:desktop": "cd src/desktop && nsh check",
+    "test:desktop": "cd src/desktop && nsh test",
+    "test:desktop:smoke": "bun tests/fixtures/run-desktop-smoke.ts --target macos",
     "check": "tsc --noEmit && bun run --cwd web typecheck",
     "build:web": "bun run --cwd web build",
     "build:cli": "bun build src/cli.ts --outfile dist/cli.js --target bun --packages=external && chmod +x dist/cli.js",

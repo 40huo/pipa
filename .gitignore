@@ -21,3 +21,9 @@ web-dist/
 
 # 缓存
 .tmp*/
+
+# NSH macOS App 构建产物
+src/desktop/.nsh/
+src/desktop/target/
+src/desktop/ext/*/target/
+src/desktop/out/

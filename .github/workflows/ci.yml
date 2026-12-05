@@ -33,3 +33,44 @@ jobs:
 
       - name: Test
         run: bun test
+
+  desktop:
+    name: macOS desktop checks
+    runs-on: macos-15
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install NSH 0.8.1 (Apple Silicon)
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          archive="$RUNNER_TEMP/nsh-macos-arm64.tar.gz"
+          curl --retry 3 -fsSL https://github.com/longbridge/nsh/releases/download/v0.8.1/nsh-macos-arm64.tar.gz -o "$archive"
+          printf '%s  %s\n' 9ecbf28fb7ecca8793c07adda622df5aaed51bf16bdd148c98738750f2f12c55 "$archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
+
+      - name: Check desktop project
+        run: bun run check:desktop
+
+      - name: Run Rust and headless UI tests
+        run: bun run test:desktop
+
+      - name: Exercise shared daemon and native TUI
+        run: |
+          test -x /usr/bin/screen
+          bun test tests/daemon-terminal.test.ts
+
+      - name: Smoke test AppKit with real daemon
+        run: bun run test:desktop:smoke

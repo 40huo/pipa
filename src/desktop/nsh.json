@@ -1,0 +1,42 @@
+{
+  "name": "pipa",
+  "id": "io.pipa.desktop",
+  "version": "0.1.0",
+  "build": 1,
+  "icon": "assets/icon.png",
+  "appearance": "system",
+  "window": {
+    "title": "pipa",
+    "titleBar": {
+      "style": "hidden",
+      "height": 44
+    }
+  },
+  "theme": "src/theme.json",
+  "dependencies": {
+    "pipa-native": {
+      "path": "ext/pipa-native"
+    }
+  },
+  "capabilities": {
+    "clipboard": true,
+    "notifications": true,
+    "statusBar": true,
+    "openUrl": {
+      "schemes": [
+        "https",
+        "obsidian"
+      ]
+    },
+    "windows": {
+      "kinds": [
+        "normal",
+        "dialog",
+        "panel",
+        "popup"
+      ]
+    },
+    "application": true,
+    "homeDir": true
+  }
+}

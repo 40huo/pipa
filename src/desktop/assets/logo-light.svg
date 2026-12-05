@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="pg-light" x1="0" y1="16" x2="0" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#a7d834"/>
+      <stop offset="1" stop-color="#7eb314"/>
+    </linearGradient>
+  </defs>
+  <rect x="14" y="14" width="100" height="100" rx="28" fill="#ffffff" stroke="#cacbcd" stroke-width="4"/>
+  <circle cx="64" cy="64" r="26" fill="none" stroke="url(#pg-light)" stroke-width="12" stroke-linecap="round"/>
+  <circle cx="64" cy="64" r="8" fill="#101319"/>
+</svg>
