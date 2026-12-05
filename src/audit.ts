@@ -16,21 +16,8 @@ function endsWithNewline(file: string): boolean {
   return last[0] === 10;
 }
 
-/**
- * 谁做的。kernel 是内核自己的事实性改动（置 running、记失败、补送……）；router / worker 是模型经工具做的；
- * human 是人在页面上的操作，以及内核之外对任务笔记的修改（通常是人在 Obsidian 里改）。
- */
-export type Actor = "human" | "router" | "worker" | "kernel";
-
-/** 审计日志里的一行：谁、何时、做了什么、对哪个任务。只记事实，不记内容。 */
-export interface AuditEvent {
-  /** 本地墙钟，无时区后缀。 */
-  t: string;
-  actor: Actor;
-  action: string;
-  taskId?: string;
-  [field: string]: unknown;
-}
+import type { Actor, AuditEvent } from "./contract.ts";
+export type { Actor, AuditEvent } from "./contract.ts";
 
 /**
  * 像密钥的片段。审计日志也是日志，不许进密钥（AGENTS.md 硬约束 8）。

@@ -2,22 +2,8 @@ import type { Clock } from "./clock.ts";
 import type { AgentSession } from "./host.ts";
 import type { TokenUsage } from "./state.ts";
 
-export interface TranscriptItem {
-  role: "user" | "assistant" | "toolResult";
-  text: string;
-  /** 转录的本地墙钟时间，旧记录可能没有。 */
-  at?: string;
-  /** 单次模型响应的实测时间与用量，供对话页合计。 */
-  durationMs?: number;
-  outcome?: "stop" | "error" | "aborted";
-  usage?: Omit<TokenUsage, "cost">;
-  /** 模型的思考文本（被安全策略脱敏的思考不外传），仅 assistant 行有。 */
-  thinking?: string;
-  calls?: { id: string; name: string; args: string }[];
-  toolName?: string;
-  toolCallId?: string;
-  isError?: boolean;
-}
+import type { TranscriptItem } from "./contract.ts";
+export type { TranscriptItem } from "./contract.ts";
 
 export function textOf(content: unknown): string {
   if (typeof content === "string") return content;

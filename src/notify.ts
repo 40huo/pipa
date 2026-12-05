@@ -2,12 +2,8 @@ import type { Bus } from "./bus.ts";
 import type { Clock } from "./clock.ts";
 import type { NotifyChannelConfig } from "./config.ts";
 
-export interface NotifyChannelView {
-  enabled: boolean;
-  webhookConfigured: boolean;
-  webhookHost?: string;
-  levels: ("info" | "ask" | "urgent")[];
-}
+import type { NotifyChannelView } from "./contract.ts";
+export type { NotifyChannelView } from "./contract.ts";
 
 const DEFAULT_LEVELS: ("info" | "ask" | "urgent")[] = ["ask", "urgent"];
 

@@ -4,15 +4,8 @@ import type { Clock } from "./clock.ts";
 import { scopedPath } from "./paths.ts";
 import { META_DIR, atomicWrite, readFileIfExists } from "./vault.ts";
 
-export type MetaTarget = "runbook" | "memory";
-
-export interface ProposalView {
-  name: string;
-  title: string;
-  updatedAt: string;
-  target?: MetaTarget;
-  content: string;
-}
+import type { MetaTarget, ProposalView } from "./contract.ts";
+export type { MetaTarget, ProposalView } from "./contract.ts";
 
 const PROPOSALS_DIR = "proposals";
 const ARCHIVED_SUBDIR = "archived";

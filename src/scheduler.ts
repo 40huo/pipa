@@ -6,86 +6,8 @@ import type { Clock } from "./clock.ts";
 import type { ScheduleDelivery, Store } from "./state.ts";
 import { atomicWrite, META_DIR, watchDir } from "./vault.ts";
 
-/** 90-Meta/schedules.yaml 里的一条。 */
-export interface ScheduleDef {
-  id: string;
-  /** 可选展示名称，便于桌面端列表阅读。 */
-  label?: string;
-  /** 一次性本地墙钟时刻，如 "2026-12-06T03:00:00"（按配置时区）。与 cron/every/idle 互斥。 */
-  at?: string;
-  /** 五段 cron，按配置的时区（亦兼容 Croner ISO 时刻字符串）。 */
-  cron?: string;
-  /** 固定间隔，如 "10m"。与 cron 二选一。 */
-  every?: string;
-  /** 只在这个本地时间窗口内触发，如 "07:00-22:00"。 */
-  window?: string;
-  /** 补跑宽限，默认 2h；为 0 表示错过就跳过。 */
-  catchUp?: string;
-  /** 闲时任务：只在这些窗口内、且系统空闲时触发。 */
-  idle?: { windows: string[] };
-  /** 触发后先执行采集。 */
-  intake?: boolean;
-  /** 对账：触发时只数积压（ready 且没在跑的任务），有积压才叫 Router。 */
-  reconcile?: boolean;
-  /** 触发后给 Router 的唤醒消息；省略则只做事（例如只采集）。 */
-  wake?: string;
-}
-
-export type ScheduleKind = "at" | "cron" | "every" | "idle";
-
-export interface ScheduleInfo {
-  def: ScheduleDef;
-  kind?: ScheduleKind;
-  lastRun?: string;
-  nextRun?: string;
-  missedAt?: string;
-  cancelledAt?: string;
-  disabled: boolean;
-  deliveries?: ScheduleDelivery[];
-}
-
-export interface ScheduleDraftInput {
-  id?: string;
-  label?: string;
-  kind: "at" | "every" | "cron";
-  /** 一次性：相对当前提交时刻的分钟数（会在预览/保存时固化为绝对墙钟）。 */
-  afterMinutes?: number;
-  /** 一次性：本地墙钟 "YYYY-MM-DDTHH:mm" 或 "YYYY-MM-DDTHH:mm:ss"。 */
-  at?: string;
-  /** 固定间隔："10m" / "2h" 等。 */
-  every?: string;
-  /** 周期 cron："0 9 * * 1-5" 等。 */
-  cron?: string;
-  window?: string;
-  catchUp?: string;
-  intake?: boolean;
-  wake?: string;
-}
-
-export interface SchedulePreviewSlot {
-  at: string;
-  weekday: string;
-  timezone: string;
-  display: string;
-}
-
-export interface ScheduleDstCandidate {
-  at: string;
-  offsetLabel: string;
-  display: string;
-}
-
-export interface SchedulePreview {
-  valid: boolean;
-  error?: string;
-  kind: "at" | "every" | "cron";
-  timezone: string;
-  /** 对「30 分钟后」固化后的绝对本地墙钟（用于保存为 def.at）。 */
-  resolvedAt?: string;
-  occurrences: SchedulePreviewSlot[];
-  dstWarning?: string;
-  dstCandidates?: ScheduleDstCandidate[];
-}
+import type { ScheduleDef, ScheduleKind, ScheduleInfo, ScheduleDraftInput, SchedulePreviewSlot, ScheduleDstCandidate, SchedulePreview } from "./contract.ts";
+export type { ScheduleDef, ScheduleKind, ScheduleInfo, ScheduleDraftInput, SchedulePreviewSlot, ScheduleDstCandidate, SchedulePreview } from "./contract.ts";
 
 export interface SchedulerHooks {
   /** 系统是否空闲：没有在跑的 Worker，Router 也不忙。 */

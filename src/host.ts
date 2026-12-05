@@ -127,6 +127,8 @@ import {
 import type { CompiledRole, McpDef } from "./roles.ts";
 import { containsPath, findPackageRoot, scopedPath } from "./paths.ts";
 import { atomicWrite } from "./vault.ts";
+import type { ContextUsageView, SlashCommandView } from "./contract.ts";
+export type { ContextUsageView, SlashCommandView } from "./contract.ts";
 
 /** 安全打开外部链接（仅允许 http / https / obsidian 协议，不经由 shell）。 */
 export function openExternalUrl(url: string): boolean {
@@ -533,13 +535,6 @@ export interface SessionSpec {
   files?: { vault: string; validateWrite: (path: string, content: string) => void };
   sessionManager: SessionManager;
   onEvent: (event: AgentSessionEvent) => void;
-}
-
-/** 上下文占用的只读投影：pi SDK 的 ContextUsage 原样转出，null 表示模型还没给出可用估算。 */
-export interface ContextUsageView {
-  tokens: number | null;
-  contextWindow: number;
-  percent: number | null;
 }
 
 /** 从已打开的会话读取上下文占用；不发请求、不改状态。测试用假会话时允许缺这个方法。 */
@@ -1080,13 +1075,6 @@ export class Host {
 }
 
 /** 会话页 `/` 浮层的命令视图：来自 pi SDK 自动发现的文件模板与 skill，前端零硬编码。 */
-export interface SlashCommandView {
-  name: string;
-  description?: string;
-  argumentHint?: string;
-  source: "prompt" | "skill";
-}
-
 /** 从一个已打开的会话纯读取可用命令；不发请求、不改状态。 */
 export function sessionCommands(session: AgentSession): SlashCommandView[] {
   const commands: SlashCommandView[] = session.promptTemplates.map((t) => ({

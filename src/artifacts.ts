@@ -6,15 +6,8 @@ import { artifactDir, taskPath } from "./vault.ts";
 export const ARTIFACT_PREVIEW_MAX_BYTES = 512 * 1024;
 export const ARTIFACT_EXPORT_MAX_BYTES = 20 * 1024 * 1024;
 
-export type ArtifactPreview =
-  | { kind: "text"; path: string; size: number; text: string }
-  | { kind: "unsupported"; path: string; size: number; reason: string };
-
-export interface ArtifactExportResult {
-  path: string;
-  size: number;
-  bytesBase64: string;
-}
+import type { ArtifactPreview, ArtifactExportResult } from "./contract.ts";
+export type { ArtifactPreview, ArtifactExportResult } from "./contract.ts";
 
 function readArtifactBytes(vault: string, taskId: string, path: string, maxBytes: number, tooLargeMessage: string): { size: number; bytes?: Buffer; reason?: string } {
   taskPath(vault, taskId);

@@ -4,68 +4,8 @@ import { join } from "node:path";
 import { scopedPath } from "./paths.ts";
 import { META_DIR, atomicWrite, listNotes, readNote } from "./vault.ts";
 
-/** MCP server 的连接定义，字段与 pi 的 mcp.json 同形。 */
-export interface McpDef {
-  name: string;
-  command?: string;
-  args?: string[];
-  env?: Record<string, string>;
-  cwd?: string;
-  url?: string;
-  headers?: Record<string, string>;
-  exposure?: "direct" | "codemode" | "deferred";
-  description?: string;
-  enabled?: boolean;
-  timeout?: number;
-}
-
-export interface AvailableSkill {
-  name: string;
-  description?: string;
-  source: "vault" | "home" | "meta";
-}
-
-export interface RoleDetail {
-  name: string;
-  description: string;
-  extends?: string;
-  model?: string;
-  thinking?: string;
-  maxMinutes?: number;
-  prompt: "append" | "replace";
-  /** 是否允许该角色的 Worker 直接将任务置为 done（跳过 Router 验收）；默认 false。 */
-  allowDone?: boolean;
-  tools?: string[];
-  skills: string[];
-  mcp: McpDef[];
-  body: string;
-  builtin: boolean;
-  trusted?: boolean;
-  effective: {
-    tools: string[];
-    skills: string[];
-    mcp: string[];
-    model?: string;
-    maxMinutes: number;
-    allowDone: boolean;
-  };
-  error?: string;
-}
-
-export interface RoleSaveInput {
-  name: string;
-  description?: string;
-  extends?: string;
-  model?: string;
-  thinking?: string;
-  maxMinutes?: number;
-  prompt?: "append" | "replace";
-  allowDone?: boolean;
-  tools?: string[];
-  skills?: string[];
-  mcp?: McpDef[];
-  body?: string;
-}
+import type { McpDef, AvailableSkill, RoleDetail, RoleSaveInput } from "./contract.ts";
+export type { McpDef, AvailableSkill, RoleDetail, RoleSaveInput } from "./contract.ts";
 
 export const ROLE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,48}$/;
 export const BUILTIN_ROLES = new Set(["base", "router"]);
