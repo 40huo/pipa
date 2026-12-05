@@ -17,7 +17,7 @@ import {
 import { loadConnectors, runConnector, type ConnectorDef } from "./connectors.ts";
 import type { InlineExtension } from "./host.ts";
 import { Kernel, type HostApi } from "./kernel.ts";
-import { acquireVaultLock, type VaultLock } from "./lock.ts";
+import { acquireVaultLock, type VaultLock } from "./daemon/lock.ts";
 import { attachNotifyChannel } from "./notify.ts";
 import { Scheduler, type ScheduleDef } from "./scheduler.ts";
 import { Store } from "./state.ts";

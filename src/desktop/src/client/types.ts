@@ -1,4 +1,4 @@
-// 桌面端客户端使用的共享契约类型（与 src/contract.ts / src/protocol.ts 保持精确同构，不含任何 Node/Bun 依赖）。
+// 桌面端客户端使用的共享契约类型（与 src/contract.ts / src/daemon/protocol.ts 保持精确同构，不含任何 Node/Bun 依赖）。
 
 export type TaskStatus =
   | "candidate"

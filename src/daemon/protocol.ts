@@ -1,4 +1,4 @@
-import type { DaemonStatusInfo, StateSnapshot } from "./contract.ts";
+import type { DaemonStatusInfo, StateSnapshot } from "../contract.ts";
 
 export const PROTOCOL_VERSION = 1 as const;
 

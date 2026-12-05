@@ -1,5 +1,5 @@
 import { createConnection, type Socket } from "node:net";
-import type { ClientEventHandler, ClientEventKey, PipaFullClientApi, RequestOptions } from "./client-api.ts";
+import type { ClientEventHandler, ClientEventKey, PipaFullClientApi, RequestOptions } from "../client-api.ts";
 import type {
   ArtifactExportResult,
   ArtifactPreview,
@@ -17,7 +17,7 @@ import type {
   StateSnapshot,
   TaskDetail,
   TranscriptItem,
-} from "./contract.ts";
+} from "../contract.ts";
 import {
   encodeFrame,
   parseServerFrame,

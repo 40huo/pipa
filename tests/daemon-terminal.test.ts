@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { PipaDaemonClient } from "../src/daemon-client.ts";
+import { PipaDaemonClient } from "../src/daemon/client.ts";
 
 async function until(check: () => boolean, ms = 8_000) {
   const deadline = performance.now() + ms;

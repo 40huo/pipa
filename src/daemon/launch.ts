@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { PipaDaemonClient } from "./daemon-client.ts";
+import { PipaDaemonClient } from "./client.ts";
 import { ensurePrivateRunDir, resolveSocketPath } from "./lock.ts";
 
 export interface LaunchOptions {
@@ -10,7 +10,7 @@ export interface LaunchOptions {
 }
 
 function endpoint(opts: LaunchOptions, runDir: string): string {
-  if (opts.socketPath) return opts.socketPath;
+  if (opts.socketPath) return resolveSocketPath("pipa", opts.globalHome, opts.socketPath);
   const file = join(runDir, "daemon.json");
   if (existsSync(file)) {
     try {

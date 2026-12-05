@@ -1,8 +1,8 @@
 import { mkdirSync } from "node:fs";
 import { discoverVault, PIPA_HOME } from "../config.ts";
 import type { DaemonStatusInfo } from "../contract.ts";
-import { attachScreen, connectOrStartDaemon } from "../daemon-launch.ts";
-import { canonicalVaultPath } from "../lock.ts";
+import { attachScreen, connectOrStartDaemon } from "../daemon/launch.ts";
+import { canonicalVaultPath } from "../daemon/lock.ts";
 import { runVaultOnboarding } from "./onboarding.ts";
 
 export async function runTuiMode(opts: { vaultArg?: string; envVault?: string; globalHome?: string } = {}): Promise<void> {

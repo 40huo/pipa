@@ -1,14 +1,14 @@
 import { chmodSync, existsSync, lstatSync, readFileSync, unlinkSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
-import type { PipaRuntime } from "./boot.ts";
-import { bootDaemonVault, type DaemonRuntime, type DaemonTerminal } from "./tui/daemon-view.ts";
-import { Bus, type OutEvent } from "./bus.ts";
-import { createLocalClientApi, type PipaFullClientApi } from "./client-api.ts";
-import { Clock } from "./clock.ts";
-import { defaultConfig, discoverVault, expandHome, PIPA_HOME } from "./config.ts";
-import type { DaemonStatusInfo, StateSnapshot } from "./contract.ts";
-import type { HostApi } from "./kernel.ts";
+import type { PipaRuntime } from "../boot.ts";
+import { bootDaemonVault, type DaemonRuntime, type DaemonTerminal } from "../tui/daemon-view.ts";
+import { Bus, type OutEvent } from "../bus.ts";
+import { createLocalClientApi, type PipaFullClientApi } from "../client-api.ts";
+import { Clock } from "../clock.ts";
+import { defaultConfig, discoverVault, expandHome, PIPA_HOME } from "../config.ts";
+import type { DaemonStatusInfo, StateSnapshot } from "../contract.ts";
+import type { HostApi } from "../kernel.ts";
 import {
   acquireDaemonLock,
   acquireVaultLock,
@@ -20,7 +20,7 @@ import {
   verifyPeerUid,
   type VaultLock,
 } from "./lock.ts";
-import { findPackageRoot } from "./paths.ts";
+import { findPackageRoot } from "../paths.ts";
 import {
   encodeFrame,
   parseClientFrame,
@@ -32,9 +32,9 @@ import {
   type ServerEventFrame,
   type ServerFrame,
 } from "./protocol.ts";
-import { buildStateSnapshot } from "./snapshot.ts";
-import { Store } from "./state.ts";
-import { atomicWrite } from "./vault.ts";
+import { buildStateSnapshot } from "../snapshot.ts";
+import { Store } from "../state.ts";
+import { atomicWrite } from "../vault.ts";
 
 const MAX_LINE_BYTES = 32 * 1024 * 1024;
 const MAX_JOURNAL_ENTRIES = 500;
@@ -189,7 +189,8 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
   const socketPath = resolveSocketPath("pipa", globalHome, opts.socketPath);
   const daemonMetaFile = join(runDir, "daemon.json");
   const instanceId = crypto.randomUUID();
-  const startedAt = new Date().toISOString();
+  const serviceClock = new Clock(defaultConfig().timezone);
+  const startedAt = serviceClock.stamp();
   const serverVersion = readPackageVersion();
 
   // 只清理残留的 Unix socket 文件，绝不删除符号链接或普通文件。
@@ -555,7 +556,7 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
         try {
           // Vault 选择改变了运行态；其回执仍记到选中的 Vault，兼容首启。
           const receiptJournal = frame.method === "vault.select" && outcome.ok ? journal : requestJournal;
-          receiptJournal.record({ requestId: reqId, method: frame.method, ...outcome, recordedAt: new Date().toISOString() });
+          receiptJournal.record({ requestId: reqId, method: frame.method, ...outcome, recordedAt: serviceClock.stamp() });
         } catch {
           // 副作用可能已完成；不能把落盘失败伪装成操作失败并鼓励重试。
           console.error("[daemon] 无法保存请求回执");
@@ -578,7 +579,8 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
   const sockets = new Set<Socket>();
   const server: Server = createServer((socket) => {
     const fd = (socket as unknown as { _handle?: { fd?: number } })._handle?.fd;
-    if (typeof fd === "number" && fd >= 0 && !verifyPeerUid(fd)) {
+    // macOS 必须校验对端 UID；Linux 依赖绑定前校验的私有目录与 socket 权限。
+    if (process.platform === "darwin" && !verifyPeerUid(fd)) {
       socket.destroy();
       return;
     }
@@ -615,7 +617,7 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
       }
 
       if (frame.type === "ping") {
-        send({ type: "pong", id: frame.id, now: new Date().toISOString() });
+        send({ type: "pong", id: frame.id, now: serviceClock.stamp() });
         return;
       }
 

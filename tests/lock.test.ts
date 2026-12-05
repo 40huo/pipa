@@ -1,10 +1,11 @@
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { bootRuntime } from "../src/boot.ts";
 import type { HostApi } from "../src/kernel.ts";
-import { acquireVaultLock, canonicalVaultPath, VaultLockError } from "../src/lock.ts";
+import { acquireVaultLock, canonicalVaultPath, ensurePrivateRunDir, resolveSocketPath, verifyPeerUid, VaultLockError } from "../src/daemon/lock.ts";
 
 const roots: string[] = [];
 
@@ -36,6 +37,86 @@ function makeFakeHost(): HostApi {
     modelRuntime: { getAvailable: async () => [] } as never,
   };
 }
+
+describe("私有运行目录与连接身份", () => {
+  test("默认配置目录与显式传入默认值共用同一锁和 socket（隔离子进程）", () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-run-dir-"));
+    roots.push(root);
+    const globalHome = join(root, "home");
+    const script = `
+      import { PIPA_HOME } from ${JSON.stringify(join(process.cwd(), "src/config.ts"))};
+      import { acquireVaultLock, ensurePrivateRunDir, resolveSocketPath, VaultLockError } from ${JSON.stringify(join(process.cwd(), "src/daemon/lock.ts"))};
+      if (ensurePrivateRunDir() !== ensurePrivateRunDir(PIPA_HOME)) throw new Error("运行目录分叉");
+      if (resolveSocketPath("pipa") !== resolveSocketPath("pipa", PIPA_HOME)) throw new Error("socket 分叉");
+      const vault = ${JSON.stringify(join(root, "vault"))};
+      const held = acquireVaultLock(vault);
+      try {
+        try { acquireVaultLock(vault, { globalHome: PIPA_HOME }).release(); }
+        catch (error) { if (error instanceof VaultLockError) process.exit(0); throw error; }
+        throw new Error("Vault 锁分叉");
+      } finally { held.release(); }
+    `;
+    const child = Bun.spawnSync([process.execPath, "-e", script], {
+      env: { ...process.env, HOME: root, PIPA_HOME: globalHome }, stdout: "pipe", stderr: "pipe",
+    });
+    expect(child.exitCode, child.stderr.toString()).toBe(0);
+    expect(existsSync(join(globalHome, "run"))).toBe(true);
+  });
+
+  test("运行目录收紧权限，拒绝文件与符号链接；自定义 socket 不修改父目录权限", () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-run-perms-"));
+    roots.push(root);
+    const home = join(root, "home");
+    mkdirSync(home);
+    const run = join(home, "run");
+    mkdirSync(run);
+    chmodSync(run, 0o755);
+    expect(ensurePrivateRunDir(home)).toBe(run);
+    expect(lstatSync(run).mode & 0o777).toBe(0o700);
+    const explicit = join(run, "custom.sock");
+    expect(resolveSocketPath("pipa", home, explicit)).toBe(explicit);
+    chmodSync(run, 0o755);
+    expect(() => resolveSocketPath("pipa", home, explicit)).toThrow("0700");
+    expect(lstatSync(run).mode & 0o777).toBe(0o755);
+    rmSync(run, { recursive: true });
+    writeFileSync(run, "not a directory");
+    expect(() => ensurePrivateRunDir(home)).toThrow();
+    rmSync(run);
+    symlinkSync(root, run);
+    expect(() => ensurePrivateRunDir(home)).toThrow("符号链接");
+    expect(() => resolveSocketPath("pipa", home, explicit)).toThrow("0700");
+  });
+
+  test("无法确认 UID 的 fd 不视为认证通过", () => {
+    expect(verifyPeerUid(undefined)).toBe(false);
+    expect(verifyPeerUid(-1)).toBe(false);
+    expect(verifyPeerUid(1.5)).toBe(false);
+  });
+
+  test.skipIf(process.platform !== "darwin")("macOS 真实 Unix socket 可取得 fd 并核实同用户 UID", async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-peer-"));
+    roots.push(root);
+    const path = join(root, "peer.sock");
+    const peer = Promise.withResolvers<boolean>();
+    const server = createServer((socket) => {
+      const fd = (socket as unknown as { _handle?: { fd?: number } })._handle?.fd;
+      peer.resolve(verifyPeerUid(fd));
+      socket.end();
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(path, resolve);
+    });
+    const client = createConnection(path);
+    client.on("error", peer.reject);
+    try {
+      expect(await peer.promise).toBe(true);
+    } finally {
+      client.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
 
 describe("OS 级 Vault 独占锁", () => {
   test("符号链接与路径别名指向同一 Vault 时互斥，释放后可立即重新加锁", () => {
@@ -85,7 +166,7 @@ describe("OS 级 Vault 独占锁", () => {
     mkdirSync(vault, { recursive: true });
 
     const script = [
-      `import { acquireVaultLock } from ${JSON.stringify(join(process.cwd(), "src", "lock.ts"))};`,
+      `import { acquireVaultLock } from ${JSON.stringify(join(process.cwd(), "src", "daemon", "lock.ts"))};`,
       `acquireVaultLock(${JSON.stringify(vault)}, { globalHome: ${JSON.stringify(globalHome)}, mode: "child" });`,
       `console.log("LOCKED");`,
       `setInterval(() => {}, 1000);`,

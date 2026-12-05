@@ -2,8 +2,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { startDaemon, type PipaDaemon } from "../../src/daemon.ts";
-import { PipaDaemonClient } from "../../src/daemon-client.ts";
+import { startDaemon, type PipaDaemon } from "../../src/daemon/server.ts";
+import { PipaDaemonClient } from "../../src/daemon/client.ts";
 import { saveSchedules } from "../../src/scheduler.ts";
 import { makeFakeHost } from "./fake-daemon-host.ts";
 

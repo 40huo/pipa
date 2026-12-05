@@ -1,12 +1,12 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
-import { startDaemon, type PipaDaemon } from "../src/daemon.ts";
-import { DaemonClientError, PipaDaemonClient } from "../src/daemon-client.ts";
+import { startDaemon, type PipaDaemon } from "../src/daemon/server.ts";
+import { DaemonClientError, PipaDaemonClient } from "../src/daemon/client.ts";
 import { makeFakeHost } from "./fixtures/fake-daemon-host.ts";
-import { acquireVaultLock, DaemonAlreadyRunningError, VaultLockError } from "../src/lock.ts";
-import { encodeFrame, parseClientFrame, parseServerFrame } from "../src/protocol.ts";
+import { acquireVaultLock, DaemonAlreadyRunningError, VaultLockError } from "../src/daemon/lock.ts";
+import { encodeFrame, parseClientFrame, parseServerFrame } from "../src/daemon/protocol.ts";
 import samples from "./fixtures/protocol-samples.json";
 
 const roots: string[] = [];
@@ -39,6 +39,26 @@ describe("NDJSON 协议与后台 Unix Socket Daemon", () => {
       expect(encoded.endsWith("\n")).toBe(true);
       expect(parseServerFrame(encoded)).toEqual(f as never);
     }
+  });
+
+  test("自定义 socket 要求私有目录；拒绝后仍能正常启动", async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-daemon-perms-"));
+    roots.push(root);
+    const globalHome = join(root, "home");
+    const dir = join(root, "socket-dir");
+    mkdirSync(dir);
+    chmodSync(dir, 0o755);
+    const socketPath = join(dir, "svc.sock");
+    const opts = { globalHome, socketPath, discoverLastVault: false, startScheduler: false };
+    await expect(startDaemon(opts)).rejects.toThrow("0700");
+    chmodSync(dir, 0o700);
+    const daemon = await startDaemon(opts);
+    daemons.push(daemon);
+    expect(lstatSync(socketPath).mode & 0o777).toBe(0o600);
+    const client = new PipaDaemonClient({ socketPath, autoReconnect: false });
+    clients.push(client);
+    await client.connect();
+    expect((await client.systemStatus()).instanceId).toBe(daemon.instanceId);
   });
 
   test("同一 Vault 并发启动 Daemon 只有一个内核，且未选 Vault 时支持 setup -> vault.select", async () => {

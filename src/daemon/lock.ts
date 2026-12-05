@@ -1,9 +1,9 @@
 import { dlopen, FFIType } from "bun:ffi";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { Clock } from "../clock.ts";
 import { basename, dirname, join, resolve } from "node:path";
-import { expandHome, PIPA_HOME } from "./config.ts";
+import { expandHome, PIPA_HOME } from "../config.ts";
 
 const LOCK_EX = 2;
 const LOCK_NB = 4;
@@ -40,15 +40,19 @@ function getPeerEidFn(): GetPeerEidSymbol | undefined {
   return cachedGetPeerEid;
 }
 
-/** 校验 Unix domain socket 对端 UID 是否属于当前用户（非同用户立即拒绝）。 */
-export function verifyPeerUid(fd: number): boolean {
-  const fn = getPeerEidFn();
-  if (!fn || !process.getuid) return true;
-  const euid = new Uint32Array(1);
-  const egid = new Uint32Array(1);
-  const rc = fn(fd, euid, egid);
-  if (rc !== 0) return false;
-  return euid[0] === process.getuid();
+/** macOS 对端凭据校验：无法取得凭据时拒绝，不将未知身份视为同用户。 */
+export function verifyPeerUid(fd: number | undefined): boolean {
+  if (typeof fd !== "number" || !Number.isInteger(fd) || fd < 0 || !process.getuid) return false;
+  try {
+    const fn = getPeerEidFn();
+    if (!fn) return false;
+    const euid = new Uint32Array(1);
+    const egid = new Uint32Array(1);
+    return fn(fd, euid, egid) === 0 && euid[0] === process.getuid();
+  } catch {
+    // FFI 不可用时同样不能确认身份。
+    return false;
+  }
 }
 
 /** 将可能不存在或含符号链接的 vault 路径归一到唯一真实路径。 */
@@ -74,12 +78,8 @@ export function vaultIdOf(canonicalVault: string): string {
 /**
  * 解析并校验本机用户私有运行目录（0700、非符号链接、归属当前 UID）。
  */
-export function ensurePrivateRunDir(globalHome?: string): string {
-  const dir = globalHome
-    ? join(resolve(expandHome(globalHome)), "run")
-    : process.platform === "darwin"
-      ? join(homedir(), "Library", "Caches", "pipa", "run")
-      : join(PIPA_HOME, "run");
+export function ensurePrivateRunDir(globalHome = PIPA_HOME): string {
+  const dir = join(resolve(expandHome(globalHome)), "run");
 
   if (existsSync(dir)) {
     const lst = lstatSync(dir);
@@ -91,12 +91,12 @@ export function ensurePrivateRunDir(globalHome?: string): string {
 
   const stat = lstatSync(dir);
   if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`运行目录不合法：${dir}`);
-  if (process.getuid && stat.uid !== process.getuid()) {
+  if (!process.getuid || stat.uid !== process.getuid()) {
     throw new Error(`运行目录不属于当前用户：${dir}`);
   }
-  if ((stat.mode & 0o077) !== 0) {
+  if ((stat.mode & 0o777) !== 0o700) {
     chmodSync(dir, 0o700);
-    if ((lstatSync(dir).mode & 0o077) !== 0) {
+    if ((lstatSync(dir).mode & 0o777) !== 0o700) {
       throw new Error(`无法收紧运行目录权限至 0700：${dir}`);
     }
   }
@@ -104,12 +104,22 @@ export function ensurePrivateRunDir(globalHome?: string): string {
 }
 
 /** 为 Unix socket 生成满足 104 字节 sun_path 限制的私有路径。 */
-export function resolveSocketPath(name: string, globalHome?: string, explicitSocketPath?: string): string {
-  if (explicitSocketPath) return explicitSocketPath;
+export function resolveSocketPath(name: string, globalHome = PIPA_HOME, explicitSocketPath?: string): string {
+  if (explicitSocketPath) {
+    const path = resolve(expandHome(explicitSocketPath));
+    const parent = dirname(path);
+    const stat = lstatSync(parent);
+    // 自定义路径可能属于其他应用，不能擅自 chmod；必须由调用方提供私有目录。
+    if (!stat.isDirectory() || stat.isSymbolicLink() || !process.getuid || stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o700) {
+      throw new Error(`自定义 socket 必须位于当前用户的 0700 私有目录：${parent}`);
+    }
+    return join(realpathSync(parent), basename(path));
+  }
   const runDir = ensurePrivateRunDir(globalHome);
   const candidate = join(runDir, `${name}.sock`);
   if (Buffer.byteLength(candidate) <= 96) return candidate;
-  const uid = process.getuid ? process.getuid() : 0;
+  if (!process.getuid) throw new Error("无法确定当前用户 UID");
+  const uid = process.getuid();
   const fallbackDir = `/tmp/pipa-run-${uid}`;
   if (existsSync(fallbackDir)) {
     const lst = lstatSync(fallbackDir);
@@ -118,8 +128,9 @@ export function resolveSocketPath(name: string, globalHome?: string, explicitSoc
   } else {
     mkdirSync(fallbackDir, { recursive: true, mode: 0o700 });
   }
-  if ((lstatSync(fallbackDir).mode & 0o077) !== 0) chmodSync(fallbackDir, 0o700);
-  const scope = globalHome ? `-${createHash("sha256").update(resolve(expandHome(globalHome))).digest("hex").slice(0, 8)}` : "";
+  if ((lstatSync(fallbackDir).mode & 0o777) !== 0o700) chmodSync(fallbackDir, 0o700);
+  if ((lstatSync(fallbackDir).mode & 0o777) !== 0o700) throw new Error(`无法收紧回退运行目录权限：${fallbackDir}`);
+  const scope = `-${createHash("sha256").update(resolve(expandHome(globalHome))).digest("hex").slice(0, 8)}`;
   return join(fallbackDir, `${name}${scope}.sock`);
 }
 
@@ -205,7 +216,7 @@ export function acquireVaultLock(vault: string, opts: AcquireVaultLockOptions = 
     const meta = JSON.stringify({
       pid: process.pid,
       mode: opts.mode ?? "runtime",
-      startedAt: new Date().toISOString(),
+      startedAt: new Clock(Intl.DateTimeFormat().resolvedOptions().timeZone).stamp(),
       vault: canonical,
       vaultId,
       ...(opts.instanceId ? { instanceId: opts.instanceId } : {}),
