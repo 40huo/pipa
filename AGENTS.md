@@ -60,7 +60,10 @@
 
 | 文件 | 职责 |
 |---|---|
-| `src/cli.ts` | CLI 入口：解析参数，分发 TUI / Web / init |
+| `src/cli.ts` | CLI 入口：解析参数，分发 TUI / daemon / Web / init |
+| `src/daemon/` | 本机后台服务、NDJSON 协议、客户端、启动与 OS 锁 |
+| `src/contract.ts` | 人类客户端共享业务契约 |
+| `src/desktop/` | NSH macOS App 与 Rust 原生桥接 |
 | `src/boot.ts` | 无头启动：加载 Vault 双层配置、Store、Audit、Kernel、Scheduler 与 Connectors |
 | `src/main.ts` | `bun start`/`bun dev` Web 兼容入口 |
 | `src/logger.ts` | TUI 模式下接管 `console.*` 脱敏并重定向到 `.pipa/pipa.log` |
@@ -73,7 +76,7 @@
 | `src/vault.ts` | frontmatter 解析、局部原子写入、目录监听 |
 | `src/roles.ts` | 角色读取与继承编译（工具只能收窄） |
 | `src/host.ts` | pi SDK 与 pi-tui 的唯一引入点：LayeredCredentialStore、ModelRuntime、建会话、原语转出 |
-| `src/tui/` | 基于 `@earendil-works/pi-tui` 的终端控制室（Header / Stream / AskBar / Composer / Onboarding） |
+| `src/tui/` | 原生 pi InteractiveMode 附着、首启引导与控制室扩展 |
 | `src/tools.ts` | 五个工具，模型看到的全部自定义能力 |
 | `src/guard.ts` | 纯守卫规则、`DENY`、frontmatter 校验与 Router/Worker 工具收窄 |
 | `src/transcript.ts` | 会话消息转录与用量投影 |
@@ -84,7 +87,7 @@
 | `src/scheduler.ts` | 墙钟调度、补跑、闲时闸门 |
 | `src/connectors.ts` | 执行连接器命令、去重、熔断退避、YAML 保存 |
 | `src/web/server.ts` | Hono：接口、SSE、静态托管、令牌 |
-| `src/web/contract.ts` | 给前端的类型 |
+| `src/web/contract.ts` | Web 兼容转出共享契约（Web 功能冻结） |
 | `template/meta/` | 首次启动落盘的 vault 骨架：runbook、角色、日程、连接器 |
 | `web/` | 前端独立包（TanStack Start SPA + UIArc 组件体系） |
 | `tests/` | bun test；守卫矩阵与各不变量的落点 |
@@ -92,5 +95,5 @@
 ## 交付前自检
 
 - `bun check`、`bun test` 通过。
-- 动过行为 → ARCHITECTURE.md 同步（含顶部版本与变更行）。
+- 动过行为 → ARCHITECTURE.md 同步当前事实与顶部版本，CHANGELOG.md 记录变更。
 - 动过硬约束相关的代码 → 对照「硬约束」逐条自查；守卫行为有变化 → 在不变量用例里如实增改，不许为了让测试通过而放宽断言。
