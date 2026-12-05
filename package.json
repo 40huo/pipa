@@ -35,7 +35,7 @@
     "cli": "bun src/cli.ts",
     "dev:web": "bun run --cwd web dev",
     "dev:desktop": "cd src/desktop && nsh dev",
-    "check:desktop": "cd src/desktop && nsh check",
+    "check:desktop": "cd src/desktop && nsh check && ../../node_modules/.bin/tsc --noEmit",
     "test:desktop": "cd src/desktop && nsh test",
     "test:desktop:smoke": "bun tests/fixtures/run-desktop-smoke.ts --target macos",
     "check": "tsc --noEmit && bun run --cwd web typecheck",

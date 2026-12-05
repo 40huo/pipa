@@ -183,15 +183,11 @@ export const pointer = platform.desktop;
 export const density = { title: 13, note: 12, body: 13, row: 36, pad: 14, gap: 12, surface: 10 } as const;
 
 export const scrollbarTheme = {
-  track: "transparent",
-  get thumb() {
-    return token("scrollbar-thumb");
+  minThumbLength: 28,
+  vertical: {
+    style: { width: 6, backgroundColor: "transparent" },
+    get thumbStyle() {
+      return { backgroundColor: token("scrollbar-thumb"), borderRadius: 3 };
+    },
   },
-  get thumbHover() {
-    return token("scrollbar-thumb-hover");
-  },
-  size: 6,
-  radius: 3,
-  padding: 2,
-  minLength: 28,
-} as const;
+} satisfies NonNullable<import("nsh").ScrollProps["scrollbar"]>;

@@ -183,7 +183,7 @@ export function Card(props: {
   right?: JSX.Element;
   flush?: boolean;
   style?: ViewStyle;
-  children: JSX.Element;
+  children?: JSX.Element;
 }) {
   return (
     <View style={[{ gap: 8 }, props.style ?? null]}>

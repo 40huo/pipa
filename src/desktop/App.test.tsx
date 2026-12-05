@@ -2,6 +2,12 @@ import { expect, open, test } from "nsh/test";
 
 const desktop = { platform: "macos", width: 1160, height: 740 } as const;
 
+test("client: isolated stores, transcript recovery, watermarks and reconnect", async () => {
+  const app = await open("./src/test-entry-client.tsx", desktop);
+  await app.waitFor("text:/client cases (passed|failed)/");
+  expect(app.shows("text:client cases passed")).toBe(true);
+});
+
 test("setup: chooses vault path and enters main workspace", async () => {
   const app = await open("./src/test-entry-setup.tsx", desktop);
   await app.waitFor("text:欢迎使用 pipa");
