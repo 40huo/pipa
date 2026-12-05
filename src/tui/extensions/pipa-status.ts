@@ -1,6 +1,6 @@
 import type { PipaClientApi } from "../../client-api.ts";
 import type { ExtensionContext, InlineExtension, Theme } from "../../host.ts";
-import type { Notification, StateSnapshot } from "../../web/contract.ts";
+import type { Notification, StateSnapshot } from "../../contract.ts";
 import { SnapshotFeed } from "./snapshot-feed.ts";
 
 /** 根据最新快照渲染挂载到原生 pi footer 的紧凑 pipa 状态摘要。 */
@@ -19,7 +19,7 @@ export function formatPipaStatus(snapshot: StateSnapshot, theme: Theme): string 
 }
 
 /** 状态栏共用快照；通知仍单独透传，避免文件扫描影响即时告警。 */
-export function pipaStatusExtension(client: PipaClientApi, snapshots = new SnapshotFeed(client)): InlineExtension {
+export function pipaStatusExtension(client: PipaClientApi, snapshots = new SnapshotFeed(client), daemonPid?: number): InlineExtension {
   return {
     name: "pipa-status",
     hidden: true,
@@ -44,6 +44,7 @@ export function pipaStatusExtension(client: PipaClientApi, snapshots = new Snaps
         teardown();
         if (!ctx.hasUI) return;
         activeCtx = ctx;
+        if (daemonPid) ctx.ui.setStatus("pipa-daemon", ctx.ui.theme.fg("dim", `daemon · PID ${daemonPid}`));
         unsubs.push(
           snapshots.subscribe(({ snapshot, error }) => {
             if (activeCtx !== ctx) return;

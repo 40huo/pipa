@@ -6,7 +6,7 @@ import {
   type InteractiveSidebarBridge,
   type Theme,
 } from "../../../host.ts";
-import type { StateSnapshot } from "../../../web/contract.ts";
+import type { StateSnapshot } from "../../../contract.ts";
 import type { AskExtensionBridge } from "../pipa-ask.ts";
 import { SnapshotFeed } from "../snapshot-feed.ts";
 import { OverviewTab } from "./overview-tab.ts";

@@ -1,0 +1,270 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, test } from "bun:test";
+import { startDaemon, type PipaDaemon } from "../src/daemon.ts";
+import { DaemonClientError, PipaDaemonClient } from "../src/daemon-client.ts";
+import { makeFakeHost } from "./fixtures/fake-daemon-host.ts";
+import { acquireVaultLock, DaemonAlreadyRunningError, VaultLockError } from "../src/lock.ts";
+import { encodeFrame, parseClientFrame, parseServerFrame } from "../src/protocol.ts";
+import samples from "./fixtures/protocol-samples.json";
+
+const roots: string[] = [];
+const daemons: PipaDaemon[] = [];
+const clients: PipaDaemonClient[] = [];
+
+afterEach(async () => {
+  for (const c of clients.splice(0)) c.disconnect();
+  for (const d of daemons.splice(0)) await d.stop();
+  for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
+});
+
+async function waitFor(fn: () => boolean, ms = 3000): Promise<void> {
+  const start = Date.now();
+  while (!fn()) {
+    if (Date.now() - start > ms) throw new Error("等待条件超时");
+    await Bun.sleep(10);
+  }
+}
+
+describe("NDJSON 协议与后台 Unix Socket Daemon", () => {
+  test("协议样本文件全部通过编码与解析验证", () => {
+    for (const f of samples.clientFrames) {
+      const encoded = encodeFrame(f as never);
+      expect(encoded.endsWith("\n")).toBe(true);
+      expect(parseClientFrame(encoded)).toEqual(f as never);
+    }
+    for (const f of samples.serverFrames) {
+      const encoded = encodeFrame(f as never);
+      expect(encoded.endsWith("\n")).toBe(true);
+      expect(parseServerFrame(encoded)).toEqual(f as never);
+    }
+  });
+
+  test("同一 Vault 并发启动 Daemon 只有一个内核，且未选 Vault 时支持 setup -> vault.select", async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-daemon-setup-"));
+    roots.push(root);
+    const globalHome = join(root, "home");
+    const vault = join(root, "vault");
+    mkdirSync(vault, { recursive: true });
+
+    const d1 = await startDaemon({
+      globalHome,
+      host: makeFakeHost(),
+      startScheduler: false,
+      discoverLastVault: false,
+    });
+    daemons.push(d1);
+    expect(d1.status().setup).toBe(true);
+
+    const client = new PipaDaemonClient({ socketPath: d1.socketPath, autoReconnect: false });
+    clients.push(client);
+    const hello = await client.connect();
+    expect(hello.snapshot?.setup).toBe(true);
+
+    await expect(startDaemon({ globalHome, discoverLastVault: false })).rejects.toThrow(DaemonAlreadyRunningError);
+    expect((await client.systemStatus()).instanceId).toBe(d1.instanceId);
+    const statusAfter = await client.selectVault(vault);
+    expect(statusAfter.setup).toBe(false);
+    expect(statusAfter.vault).toBe(vault);
+
+    expect(() => acquireVaultLock(vault, { globalHome })).toThrow(VaultLockError);
+    // 即便指定另一个 socket，也不能绕过用户级单例。
+    await expect(
+      startDaemon({
+        vault,
+        globalHome,
+        socketPath: join(root, "second.sock"),
+        host: makeFakeHost(),
+        startScheduler: false,
+      }),
+    ).rejects.toThrow(DaemonAlreadyRunningError);
+  });
+
+  test("切换 Vault 后只广播当前内核的事件", async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-daemon-vault-"));
+    roots.push(root);
+    const first = join(root, "first");
+    const second = join(root, "second");
+    mkdirSync(first);
+    mkdirSync(second);
+    const daemon = await startDaemon({
+      vault: first, globalHome: join(root, "home"), host: makeFakeHost(), startScheduler: false,
+    });
+    daemons.push(daemon);
+    const oldBus = daemon.runtime()!.bus;
+    const client = new PipaDaemonClient({ socketPath: daemon.socketPath, autoReconnect: false });
+    clients.push(client);
+    await client.connect();
+    const events: string[] = [];
+    client.on("state", (data) => {
+      if ((data as { vaultChanged?: boolean } | undefined)?.vaultChanged) events.push("switch");
+    });
+    client.on("router_delta", (data) => events.push(data.delta));
+    await client.selectVault(second);
+    oldBus.emit("router_delta", { delta: "old" });
+    daemon.runtime()!.bus.emit("router_delta", { delta: "current" });
+    await waitFor(() => events.includes("current"));
+    expect(events).toEqual(["switch", "current"]);
+  });
+
+  test("在途写入的回执留在原 Vault，切换后拒绝旧 Vault 的写入与查询", async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-receipt-"));
+    roots.push(root);
+    const first = join(root, "first");
+    const second = join(root, "second");
+    mkdirSync(first);
+    mkdirSync(second);
+    const daemon = await startDaemon({
+      vault: first, globalHome: join(root, "home"), host: makeFakeHost(), startScheduler: false,
+    });
+    daemons.push(daemon);
+    const client = new PipaDaemonClient({ socketPath: daemon.socketPath, autoReconnect: false });
+    clients.push(client);
+    await client.connect();
+    const { vaultId } = await client.systemStatus();
+    expect(vaultId).toBeDefined();
+    const kernel = daemon.runtime()!.kernel;
+    const create = kernel.createTask.bind(kernel);
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    kernel.createTask = async (input) => {
+      const result = await create(input);
+      started.resolve();
+      await release.promise;
+      return result;
+    };
+    const requestId = "task-in-first-vault";
+    const write = client.call<{ id: string }>("tasks.create", { title: "Only in first Vault" }, { requestId, vaultId });
+    try {
+      await started.promise;
+      await client.selectVault(second);
+      expect(await client.getRequestResult(requestId)).toBeNull();
+      await expect(client.call("requests.get", { requestId }, { vaultId })).rejects.toMatchObject({ code: "VAULT_CHANGED" });
+      await expect(client.call("tasks.create", { title: "Wrong Vault" }, { requestId: "stale", vaultId }))
+        .rejects.toMatchObject({ code: "VAULT_CHANGED" });
+    } finally {
+      release.resolve();
+      await write;
+    }
+    expect(await client.getRequestResult(requestId)).toBeNull();
+    expect((await client.snapshot()).tasks.some((task) => task.title === "Wrong Vault")).toBe(false);
+    await client.selectVault(first);
+    expect(await client.getRequestResult(requestId)).toMatchObject({ ok: true, result: await write });
+  });
+
+  test("Router 对话流式事件、requestId 幂等去重、并发答同一待决、产物安全边界与断线重连", async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-daemon-full-"));
+    roots.push(root);
+    const globalHome = join(root, "home");
+    const vault = join(root, "vault");
+    mkdirSync(vault, { recursive: true });
+
+    let daemon = await startDaemon({
+      vault,
+      globalHome,
+      host: makeFakeHost(),
+      startScheduler: true,
+    });
+    daemons.push(daemon);
+
+    const c1 = new PipaDaemonClient({ socketPath: daemon.socketPath, autoReconnect: false });
+    const c2 = new PipaDaemonClient({ socketPath: daemon.socketPath, autoReconnect: false });
+    clients.push(c1, c2);
+
+    await c1.connect();
+    await c2.connect();
+
+    // 1. Router 发消息与流式增量
+    const deltas: string[] = [];
+    c1.on("router_delta", (d) => deltas.push(d.delta));
+    await c1.router.message("你好 pipa");
+    await waitFor(() => deltas.some((d) => d.includes("收到：你好 pipa")));
+    const rInfo = await c1.router.info();
+    expect(rInfo.transcript.some((item) => item.text.includes("收到：你好 pipa"))).toBe(true);
+
+    // 2. requestId 幂等去重（重复提交 tasks.create 只生成一个任务）
+    const reqId = "create-task-once";
+    const t1 = await c1.tasks.create({ title: "幂等任务" }, { requestId: reqId });
+    const t2 = await c2.tasks.create({ title: "幂等任务" }, { requestId: reqId });
+    expect(t2.id).toBe(t1.id);
+    const snapAfterCreate = await c1.snapshot();
+    expect(snapAfterCreate.tasks.filter((t) => t.title === "幂等任务").length).toBe(1);
+
+    // requests.get 可查回原结果
+    const journalEntry = await c1.getRequestResult(reqId);
+    expect(journalEntry?.ok).toBe(true);
+    expect((journalEntry?.result as { id: string }).id).toBe(t1.id);
+
+    // 3. 两个客户端并发回答同一待决：第一个成功，第二个拿到 DECISION_ALREADY_RESOLVED + 最新已答状态
+    const askRes = await daemon.runtime()!.kernel.ask({ question: "合并 PR？", options: ["同意", "暂缓"], taskId: t1.id });
+    if (!("decisionId" in askRes)) throw new Error("expected pending askResult");
+    const [r1, r2] = await Promise.allSettled([
+      c1.decisions.answer(askRes.decisionId, "同意"),
+      c2.decisions.answer(askRes.decisionId, "暂缓"),
+    ]);
+    const okCount = [r1, r2].filter((r) => r.status === "fulfilled").length;
+    const errRes = [r1, r2].find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
+    expect(okCount).toBe(1);
+    expect(errRes?.reason).toBeInstanceOf(DaemonClientError);
+    const err = errRes!.reason as DaemonClientError;
+    expect(err.code).toBe("DECISION_ALREADY_RESOLVED");
+    expect((err.details as { decision?: { status: string } })?.decision?.status).toBe("answered");
+
+    // 4. 日程预览与创建一次性日程
+    const preview = await c1.schedules.preview({ kind: "at", afterMinutes: 30 });
+    expect(preview.valid).toBe(true);
+    const schedList = await c1.schedules.upsert({
+      id: "once-test",
+      label: "半小时后检查",
+      kind: "at",
+      at: preview.resolvedAt,
+      wake: "检查任务",
+    }, { requestId: "sched-once-1" });
+    expect(schedList.some((s) => s.def.id === "once-test")).toBe(true);
+
+    // 5. 产物预览/导出与路径安全边界
+    const artDir = join(vault, "50-Tasks", "artifacts", t1.id);
+    mkdirSync(artDir, { recursive: true });
+    writeFileSync(join(artDir, "report.md"), "# 完成报告\n一切正常");
+    const secretFile = join(root, "secret.txt");
+    writeFileSync(secretFile, "top-secret");
+    symlinkSync(secretFile, join(artDir, "evil-link.txt"));
+
+    const artPrev = await c1.tasks.artifact(t1.id, "report.md");
+    expect(artPrev.kind).toBe("text");
+    if (artPrev.kind === "text") expect(artPrev.text).toContain("完成报告");
+
+    const artExp = await c1.tasks.artifactExport(t1.id, "report.md");
+    expect(Buffer.from(artExp.bytesBase64, "base64").toString("utf8")).toContain("完成报告");
+
+    await expect(c1.tasks.artifact(t1.id, "../secret.txt")).rejects.toThrow();
+    await expect(c1.tasks.artifact(t1.id, "evil-link.txt")).rejects.toThrow();
+
+    // 6. Daemon 重启（instanceId 变化）：新连接与断线重连都能拿回完整待决与请求幂等记录
+    const oldInstance = daemon.instanceId;
+    const sockPath = daemon.socketPath;
+    await daemon.stop();
+    daemons.pop();
+
+    daemon = await startDaemon({
+      vault,
+      globalHome,
+      socketPath: sockPath,
+      host: makeFakeHost(),
+      startScheduler: false,
+    });
+    daemons.push(daemon);
+    expect(daemon.instanceId).not.toBe(oldInstance);
+
+    const c3 = new PipaDaemonClient({ socketPath: sockPath, autoReconnect: false });
+    clients.push(c3);
+    const reconnected = await c3.connect();
+    expect(reconnected.instanceId).toBe(daemon.instanceId);
+    expect(reconnected.snapshot?.decisions.some((d) => d.id === askRes.decisionId && d.status === "answered")).toBe(true);
+
+    // 重启后重复请求同一个 requestId 仍命中持久化去重日志
+    const t3 = await c3.tasks.create({ title: "幂等任务" }, { requestId: reqId });
+    expect(t3.id).toBe(t1.id);
+  });
+});

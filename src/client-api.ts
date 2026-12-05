@@ -1,16 +1,30 @@
 import type { PipaRuntime } from "./boot.ts";
-import { readArtifactPreview, type ArtifactPreview } from "./artifacts.ts";
-export type { ArtifactPreview } from "./artifacts.ts";
+import { readArtifactExport, readArtifactPreview, type ArtifactExportResult, type ArtifactPreview } from "./artifacts.ts";
+export type { ArtifactExportResult, ArtifactPreview } from "./artifacts.ts";
 import type { Bus } from "./bus.ts";
+import {
+  previewSchedule,
+  saveSchedules,
+  type ScheduleDef,
+  type ScheduleDraftInput,
+  type ScheduleInfo,
+  type SchedulePreview,
+} from "./scheduler.ts";
 import { buildStateSnapshot, buildTaskDetail, pendingFirst } from "./snapshot.ts";
 import type {
   ClientEvents,
   CreateTaskBody,
   Decision,
+  DispatchTaskInput,
+  ModelsInfo,
+  RouterInfo,
+  ScheduleSaveInput,
   StateSnapshot,
   TaskDetail,
   TranscriptItem,
-} from "./web/contract.ts";
+} from "./contract.ts";
+
+export type { DispatchTaskInput } from "./contract.ts";
 
 export type ClientEventKey = keyof ClientEvents;
 export type ClientEventHandler<K extends ClientEventKey> = (
@@ -18,20 +32,17 @@ export type ClientEventHandler<K extends ClientEventKey> = (
   meta: { seq: number; t: string },
 ) => void;
 
-export interface DispatchTaskInput {
-  instructions?: string;
-  role?: string;
-  fresh?: boolean;
+export interface RequestOptions {
+  requestId?: string;
 }
 
 /**
- * TUI 扩展（及未来任意轻客户端）访问 pipa 业务域的唯一薄接口。
- * - 全部复用 src/web/contract.ts 公开契约，绝不暴露 Kernel / Store / Vault 内部对象；
- * - 全部方法统一返回 Promise，对未来切换远程 Daemon（HTTP/SSE）透明；
- * - 按需随扩展增量生长，不包含已由原生 pi InteractiveMode 接管的 Router 对话与模型能力。
+ * 轻客户端（TUI 扩展 / 桌面端）访问 pipa 业务域的唯一薄接口。
+ * - 全部复用 src/contract.ts 公开契约，绝不暴露 Kernel / Store / Vault 内部对象；
+ * - 全部方法统一返回 Promise，对跨进程传输（Unix socket / HTTP）透明。
  */
 export interface PipaClientApi {
-  /** 拉取完整快照（结构与 GET /api/state 一致）。 */
+  /** 拉取完整快照（结构与 state.snapshot / GET /api/state 一致）。 */
   snapshot(): Promise<StateSnapshot>;
 
   /** 订阅单类强类型事件，返回取消订阅函数。 */
@@ -42,20 +53,51 @@ export interface PipaClientApi {
 
   decisions: {
     listPending(): Promise<Decision[]>;
-    answer(id: string, answer: unknown): Promise<Decision>;
+    get?(id: string): Promise<Decision>;
+    answer(id: string, answer: unknown, opts?: RequestOptions): Promise<Decision>;
   };
 
   tasks: {
     get(id: string): Promise<TaskDetail>;
     transcript(id: string): Promise<TranscriptItem[]>;
     artifact(id: string, path: string): Promise<ArtifactPreview>;
-    create(input: CreateTaskBody): Promise<{ id: string }>;
-    setStatus(id: string, status: string): Promise<void>;
-    dispatch(id: string, input?: DispatchTaskInput): Promise<{ status: string; assignmentId: string }>;
-    abort(id: string): Promise<void>;
-    message(id: string, text: string): Promise<void>;
+    artifactExport?(id: string, path: string): Promise<ArtifactExportResult>;
+    create(input: CreateTaskBody, opts?: RequestOptions): Promise<{ id: string }>;
+    setStatus(id: string, status: string, opts?: RequestOptions): Promise<void>;
+    dispatch(id: string, input?: DispatchTaskInput, opts?: RequestOptions): Promise<{ status: string; assignmentId: string }>;
+    abort(id: string, opts?: RequestOptions): Promise<void>;
+    message(id: string, text: string, opts?: RequestOptions): Promise<void>;
+  };
+
+  router?: {
+    info(): Promise<RouterInfo>;
+    message(text: string, mode?: "steer" | "auto", opts?: RequestOptions): Promise<void>;
+    abort(): Promise<void>;
+    rotate(): Promise<void>;
+    models(): Promise<ModelsInfo>;
+    setModel(ref: string): Promise<void>;
+  };
+
+  schedules?: {
+    list(): Promise<ScheduleInfo[]>;
+    preview(input: ScheduleDraftInput): Promise<SchedulePreview>;
+    upsert(input: ScheduleSaveInput, opts?: RequestOptions): Promise<ScheduleInfo[]>;
+    remove(id: string, opts?: RequestOptions): Promise<ScheduleInfo[]>;
+    toggle(id: string, disabled: boolean, opts?: RequestOptions): Promise<void>;
+    runNow(id: string, opts?: RequestOptions): Promise<void>;
   };
 }
+
+export type PipaFullClientApi = PipaClientApi & {
+  decisions: PipaClientApi["decisions"] & {
+    get(id: string): Promise<Decision>;
+  };
+  tasks: PipaClientApi["tasks"] & {
+    artifactExport(id: string, path: string): Promise<ArtifactExportResult>;
+  };
+  router: NonNullable<PipaClientApi["router"]>;
+  schedules: NonNullable<PipaClientApi["schedules"]>;
+};
 
 export interface LocalClientApiDeps {
   /** 允许在 bootRuntime() 前提前创建并传入，消除扩展首启订阅竞态。 */
@@ -63,8 +105,26 @@ export interface LocalClientApiDeps {
   getRuntime: () => PipaRuntime | undefined;
 }
 
+function buildScheduleDef(input: ScheduleSaveInput, rt: PipaRuntime): ScheduleDef {
+  const id = input.id?.trim();
+  if (!id) throw new Error("请填写日程 ID");
+  const check = previewSchedule(input, rt.clock);
+  if (!check.valid) throw new Error(check.error ?? "日程配置无效");
+  const base: ScheduleDef = {
+    id,
+    ...(input.label?.trim() ? { label: input.label.trim() } : {}),
+    ...(input.window?.trim() ? { window: input.window.trim() } : {}),
+    ...(input.catchUp !== undefined && input.catchUp.trim() !== "" ? { catchUp: input.catchUp.trim() } : {}),
+    ...(input.intake ? { intake: true } : {}),
+    ...(input.wake !== undefined ? { wake: input.wake } : {}),
+  };
+  if (input.kind === "at") return { ...base, at: check.resolvedAt ?? input.at?.trim() };
+  if (input.kind === "every") return { ...base, every: input.every?.trim() };
+  return { ...base, cron: input.cron?.trim() };
+}
+
 /** 进程内直连实现：扩展在 bootRuntime 前即可安全订阅 Bus，业务调用在运行时就绪后直达内核。 */
-export function createLocalClientApi(deps: LocalClientApiDeps): PipaClientApi {
+export function createLocalClientApi(deps: LocalClientApiDeps): PipaFullClientApi {
   const requireRuntime = (): PipaRuntime => {
     const rt = deps.getRuntime();
     if (!rt) throw new Error("pipa 内核尚未就绪");
@@ -106,6 +166,13 @@ export function createLocalClientApi(deps: LocalClientApiDeps): PipaClientApi {
           .sort(pendingFirst);
       },
 
+      async get(id: string): Promise<Decision> {
+        const rt = requireRuntime();
+        const found = rt.store.get().decisions.find((d) => d.id === id);
+        if (!found) throw new Error(`找不到这个问题 ${id}`);
+        return found;
+      },
+
       async answer(id: string, answer: unknown): Promise<Decision> {
         const rt = requireRuntime();
         return rt.kernel.answer(id, answer);
@@ -125,6 +192,10 @@ export function createLocalClientApi(deps: LocalClientApiDeps): PipaClientApi {
 
       async artifact(id: string, path: string): Promise<ArtifactPreview> {
         return readArtifactPreview(requireRuntime().vault, id, path);
+      },
+
+      async artifactExport(id: string, path: string): Promise<ArtifactExportResult> {
+        return readArtifactExport(requireRuntime().vault, id, path);
       },
 
       async create(input: CreateTaskBody): Promise<{ id: string }> {
@@ -177,6 +248,103 @@ export function createLocalClientApi(deps: LocalClientApiDeps): PipaClientApi {
         const clean = text.trim();
         if (!clean) throw new Error("请填写内容");
         if (!rt.kernel.workerMessage(id, clean)) throw new Error("这个任务没有在跑的 Worker");
+      },
+    },
+
+    router: {
+      async info(): Promise<RouterInfo> {
+        const rt = requireRuntime();
+        return {
+          busy: rt.kernel.isRouterBusy(),
+          model: await rt.kernel.modelLabel(),
+          commands: rt.kernel.routerCommands(),
+          contextUsage: rt.kernel.routerContextUsage(),
+          transcript: rt.kernel.routerTranscript(),
+        };
+      },
+
+      async message(text: string, mode: "steer" | "auto" = "auto"): Promise<void> {
+        const rt = requireRuntime();
+        const clean = text.trim();
+        if (!clean) throw new Error("请填写内容");
+        rt.kernel.routerMessage(clean, mode);
+      },
+
+      async abort(): Promise<void> {
+        const rt = requireRuntime();
+        if (!rt.kernel.abortRouter()) throw new Error("Router 当前没有在跑");
+      },
+
+      async rotate(): Promise<void> {
+        const rt = requireRuntime();
+        const ok = await rt.kernel.rotateRouter("人手动触发");
+        if (!ok) throw new Error("Router 当前正忙，请空闲后再轮换");
+      },
+
+      async models(): Promise<ModelsInfo> {
+        const rt = requireRuntime();
+        return rt.kernel.listModels();
+      },
+
+      async setModel(ref: string): Promise<void> {
+        const rt = requireRuntime();
+        if (!ref.trim()) throw new Error("请提供模型 ref");
+        rt.audit.add("human", "router.model", { ref: ref.trim() });
+        await rt.kernel.setRouterModel(ref.trim());
+      },
+    },
+
+    schedules: {
+      async list(): Promise<ScheduleInfo[]> {
+        const rt = requireRuntime();
+        return rt.scheduler?.info() ?? [];
+      },
+
+      async preview(input: ScheduleDraftInput): Promise<SchedulePreview> {
+        const rt = requireRuntime();
+        return previewSchedule(input, rt.clock);
+      },
+
+      async upsert(input: ScheduleSaveInput): Promise<ScheduleInfo[]> {
+        const rt = requireRuntime();
+        if (!rt.scheduler) throw new Error("调度器未启动");
+        const nextDef = buildScheduleDef(input, rt);
+        const current = rt.scheduler.definitions();
+        const idx = current.findIndex((s) => s.id === nextDef.id);
+        const nextList = idx >= 0 ? current.map((s, i) => (i === idx ? nextDef : s)) : [...current, nextDef];
+        const file = saveSchedules(rt.vault, nextList);
+        rt.audit.noteSelfWrite(file);
+        rt.audit.add("human", "schedule.save", { id: nextDef.id, kind: input.kind });
+        rt.scheduler.clearCancelled(nextDef.id);
+        rt.scheduler.reload(rt.vault);
+        return rt.scheduler.info();
+      },
+
+      async remove(id: string): Promise<ScheduleInfo[]> {
+        const rt = requireRuntime();
+        if (!rt.scheduler) throw new Error("调度器未启动");
+        const current = rt.scheduler.definitions();
+        const target = current.find((s) => s.id === id);
+        if (!target) throw new Error(`没有这个日程 ${id}`);
+        if (target.at) rt.scheduler.cancelSchedule(id);
+        const nextList = current.filter((s) => s.id !== id);
+        const file = saveSchedules(rt.vault, nextList);
+        rt.audit.noteSelfWrite(file);
+        rt.audit.add("human", "schedule.delete", { id });
+        rt.scheduler.reload(rt.vault);
+        return rt.scheduler.info();
+      },
+
+      async toggle(id: string, disabled: boolean): Promise<void> {
+        const rt = requireRuntime();
+        if (!rt.scheduler) throw new Error("调度器未启动");
+        rt.scheduler.setDisabled(id, disabled);
+        rt.audit.add("human", "schedule.toggle", { id, disabled });
+      },
+
+      async runNow(id: string): Promise<void> {
+        const rt = requireRuntime();
+        if (!rt.scheduler?.runNow(id)) throw new Error(`没有这个日程 ${id}`);
       },
     },
   };

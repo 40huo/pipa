@@ -11,7 +11,7 @@ import {
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from "../../../host.ts";
-import type { StateSnapshot } from "../../../web/contract.ts";
+import type { StateSnapshot } from "../../../contract.ts";
 import { fitLine, uiColor, type ClickRegion, type SidebarTabId, type SidebarTabView } from "./types.ts";
 
 export interface SidebarShellCallbacks {

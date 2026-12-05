@@ -43,6 +43,8 @@ function fakeHost(): HostApi {
 describe("CLI 参数解析", () => {
   test("支持默认 TUI、web、init、help、version 及错误提示", () => {
     expect(parseCliArgs([])).toEqual({ mode: "tui", vaultArg: undefined });
+    expect(parseCliArgs(["tui", "~/notes"])).toEqual({ mode: "tui", vaultArg: "~/notes" });
+    expect(parseCliArgs(["tui"])).toEqual({ mode: "tui", vaultArg: undefined });
     expect(parseCliArgs(["~/notes"])).toEqual({ mode: "tui", vaultArg: "~/notes" });
     expect(parseCliArgs(["web"])).toEqual({ mode: "web" });
     expect(parseCliArgs(["web", "--port", "8080", "/tmp/v"])).toEqual({ mode: "web", port: 8080, vaultArg: "/tmp/v" });

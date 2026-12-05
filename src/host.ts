@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,6 +15,7 @@ import {
   createWriteToolDefinition,
   DEFAULT_MAX_BYTES,
   DefaultResourceLoader,
+  getPackageDir,
   highlightCode,
   initTheme,
   InteractiveMode,
@@ -285,6 +286,41 @@ export interface AttachSidebarOptions {
   initialOpen?: boolean;
   /** 分隔线样式回调（按当前聚焦态返回 1 列宽的竖线字符）。 */
   dividerChar?: (focused: boolean) => string;
+}
+
+/** pi 的编译版从可执行文件旁读取主题、导出模板和交互资源。 */
+export function copyPiTerminalAssets(target: string): void {
+  const pkg = getPackageDir();
+  const dist = join(pkg, "dist");
+  for (const [source, name] of [
+    ["modes/interactive/theme", "theme"],
+    ["modes/interactive/assets", "assets"],
+    ["core/export-html", "export-html"],
+  ]) {
+    cpSync(join(dist, source), join(target, name), {
+      recursive: true,
+      // 编译产物自带实现，App 资源只需要运行时读取的主题、图片和导出模板。
+      filter: (path) => !path.endsWith(".d.ts") && !path.endsWith(".map"),
+    });
+  }
+}
+
+/** pi 默认在 /quit、Ctrl+D 后退出进程。daemon 托管时仅断开前台终端，信号由 daemon 入口接管。 */
+export function createDaemonInteractiveMode(runtime: AgentSessionRuntime, detach: () => void, options?: InteractiveModeOptions): InteractiveMode {
+  const mode = new InteractiveMode(runtime, options);
+  const lifecycle = mode as unknown as {
+    shutdownRequested: boolean;
+    registerSignalHandlers(): void;
+    shutdown(): Promise<void>;
+    handleCtrlZ(): void;
+  };
+  lifecycle.registerSignalHandlers = () => {};
+  lifecycle.shutdown = async () => {
+    lifecycle.shutdownRequested = false;
+    detach();
+  };
+  lifecycle.handleCtrlZ = detach;
+  return mode;
 }
 
 interface InteractiveModeInternals {

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 /** 从模块路径或 file:// URL 向上查找最近的包根目录（同时兼容 src/ 与打包后的 dist/）。 */
 export function findPackageRoot(fromFileOrUrl: string): string {
   const raw = fromFileOrUrl.startsWith("file://") ? fileURLToPath(fromFileOrUrl) : fromFileOrUrl;
+  if (Bun.main.startsWith("/$bunfs/") && raw.startsWith("/$bunfs/")) return dirname(process.execPath);
   let start = raw;
   try {
     start = realpathSync(raw);

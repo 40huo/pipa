@@ -1,5 +1,5 @@
 import type { PipaClientApi } from "../../client-api.ts";
-import type { StateSnapshot } from "../../web/contract.ts";
+import type { StateSnapshot } from "../../contract.ts";
 
 export interface SnapshotFeedState {
   snapshot?: StateSnapshot;

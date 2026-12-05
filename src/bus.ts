@@ -12,6 +12,10 @@ export class Bus {
   private seq = 0;
   private listeners = new Set<Listener>();
 
+  currentSeq(): number {
+    return this.seq;
+  }
+
   on(listener: Listener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);

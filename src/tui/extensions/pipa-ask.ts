@@ -19,7 +19,7 @@ import {
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from "../../host.ts";
-import type { Decision } from "../../web/contract.ts";
+import type { Decision } from "../../contract.ts";
 
 export interface AskModalCallbacks {
   resolveTaskTitle: (taskId: string) => string | undefined;

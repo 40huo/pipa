@@ -1,5 +1,5 @@
 import { Input, Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../../../host.ts";
-import type { Assignment, StateSnapshot, TranscriptItem } from "../../../web/contract.ts";
+import type { Assignment, StateSnapshot, TranscriptItem } from "../../../contract.ts";
 import { openTextViewer, transcriptText } from "../viewer.ts";
 import {
   fitLine,

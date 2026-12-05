@@ -9,7 +9,8 @@ import { createPipaSidebar, type PipaSidebarController } from "./sidebar/index.t
 export interface PipaExtensionHost {
   client: PipaClientApi;
   /** 仅给隐藏的 pipa-core 生命周期扩展使用。 */
-  onQuit: () => Promise<void>;
+  onQuit?: () => Promise<void>;
+  daemonPid?: number;
   /** 可选：接收侧边栏控制器，供 InteractiveMode.init() 完成后挂载真左右分栏。 */
   onSidebarReady?: (sidebar: PipaSidebarController) => void;
 }
@@ -29,7 +30,7 @@ export function createPipaExtensions(host: PipaExtensionHost): InlineExtension[]
     factory: (pi) => {
       pi.on("session_shutdown", async (event) => {
         if (event.reason !== "quit") return;
-        await host.onQuit();
+        await host.onQuit?.();
       });
     },
   };
@@ -40,8 +41,8 @@ export function createPipaExtensions(host: PipaExtensionHost): InlineExtension[]
   host.onSidebarReady?.(sidebar);
 
   return [
-    coreLifecycle,
-    pipaStatusExtension(host.client, snapshots),
+    ...(host.onQuit ? [coreLifecycle] : []),
+    pipaStatusExtension(host.client, snapshots, host.daemonPid),
     pipaAskExtension(host.client, askBridge, snapshots),
     sidebar.extension,
   ];

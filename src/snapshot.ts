@@ -9,7 +9,7 @@ import { scopedPath } from "./paths.ts";
 import type { Scheduler } from "./scheduler.ts";
 import type { Store } from "./state.ts";
 import { artifactDir, findNote, listNotes, TASKS_DIR } from "./vault.ts";
-import type { ConnectorView, StateSnapshot, SystemInfo, TaskDetail, TaskView } from "./web/contract.ts";
+import type { ConnectorView, StateSnapshot, SystemInfo, TaskDetail, TaskView } from "./contract.ts";
 
 /** 待决项排序：未回答（pending）优先，同状态按创建时间倒序。 */
 export function pendingFirst(a: { status: string; createdAt: string }, b: { status: string; createdAt: string }): number {

@@ -1,6 +1,6 @@
 import type { PipaClientApi } from "../../../client-api.ts";
 import { truncateToWidth, visibleWidth, type ExtensionContext, type Theme } from "../../../host.ts";
-import { STATUS_LABEL, type StateSnapshot } from "../../../web/contract.ts";
+import { STATUS_LABEL, type StateSnapshot } from "../../../contract.ts";
 
 export type SidebarTabId = "overview" | "tasks" | "workers";
 

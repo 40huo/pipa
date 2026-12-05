@@ -2,7 +2,7 @@ import {
   Input, Key, matchesKey, ScrollView, stripTerminalSequences, truncateToWidth, wrapTextWithAnsi,
   type Component, type ExtensionContext, type Focusable, type Theme, type TuiMouseEvent, type TuiMouseEventResult,
 } from "../../host.ts";
-import type { TranscriptItem } from "../../web/contract.ts";
+import type { TranscriptItem } from "../../contract.ts";
 
 /** 不信任笔记、转录与产物中的终端指令；只将纯文本送入查看器。 */
 export function plainViewerText(text: string): string {

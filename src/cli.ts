@@ -1,21 +1,14 @@
 #!/usr/bin/env bun
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Audit } from "./audit.ts";
 import { bootRuntime, type PipaRuntime } from "./boot.ts";
 import { Bus } from "./bus.ts";
 import { Clock } from "./clock.ts";
-import {
-  defaultConfig,
-  discoverVault,
-  expandHome,
-  loadVaultConfig,
-  migrateLegacyIfNeeded,
-  PIPA_HOME,
-  saveVaultConfig,
-  writeLastVault,
-  type Config,
-} from "./config.ts";
+import { defaultConfig, discoverVault, expandHome, loadVaultConfig, migrateLegacyIfNeeded, PIPA_HOME, saveVaultConfig, writeLastVault, type Config } from "./config.ts";
+import { connectOrStartDaemon, detachScreen } from "./daemon-launch.ts";
+import { DaemonAlreadyRunningError, ensurePrivateRunDir } from "./lock.ts";
+import { startDaemon } from "./daemon.ts";
 import { findPackageRoot } from "./paths.ts";
 import { Store } from "./state.ts";
 import { ensureVault } from "./template.ts";
@@ -26,6 +19,7 @@ import { startServer } from "./web/server.ts";
 export type CliCommand =
   | { mode: "tui"; vaultArg?: string }
   | { mode: "web"; port?: number; vaultArg?: string }
+  | { mode: "daemon"; vaultArg?: string; socketPath?: string; ensure?: boolean }
   | { mode: "init"; dir?: string }
   | { mode: "help" }
   | { mode: "version" };
@@ -33,11 +27,12 @@ export type CliCommand =
 const HELP_TEXT = `pipa — 基于 pi 的个人 Agent 控制室
 
 用法：
-  pipa [vaultPath]             进入终端 TUI 控制室（默认）
-  pipa web [--port 7420] [dir] 启动浏览器 Web 服务
-  pipa init [dir]              初始化一个新 Vault 目录骨架
-  pipa -h, --help              显示帮助
-  pipa -v, --version           显示版本号
+  pipa [tui] [vaultPath]              进入终端 TUI 控制室（默认）
+  pipa daemon [--vault dir] [--socket path] 启动后台 Unix socket 服务
+  pipa web [--port 7420] [dir]        启动浏览器 Web 服务
+  pipa init [dir]                     初始化一个新 Vault 目录骨架
+  pipa -h, --help                     显示帮助
+  pipa -v, --version                  显示版本号
 `;
 
 function parsePort(raw: string | undefined): number {
@@ -65,6 +60,41 @@ export function parseCliArgs(argv: string[]): CliCommand {
     return { mode: "init", dir };
   }
 
+  if (first === "daemon") {
+    let vaultArg: string | undefined;
+    let socketPath: string | undefined;
+    let ensure = false;
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "-h" || arg === "--help") return { mode: "help" };
+      if (arg === "--ensure") { ensure = true; continue; }
+      if (arg === "--vault") {
+        const val = rest[++i];
+        if (!val) throw new Error("--vault 缺少目录参数");
+        vaultArg = val;
+        continue;
+      }
+      if (arg.startsWith("--vault=")) {
+        vaultArg = arg.slice("--vault=".length);
+        continue;
+      }
+      if (arg === "--socket") {
+        const val = rest[++i];
+        if (!val) throw new Error("--socket 缺少路径参数");
+        socketPath = val;
+        continue;
+      }
+      if (arg.startsWith("--socket=")) {
+        socketPath = arg.slice("--socket=".length);
+        continue;
+      }
+      if (arg.startsWith("-")) throw new Error(`daemon 不支持选项：${arg}`);
+      if (vaultArg !== undefined) throw new Error(`daemon 只接受一个 Vault 路径，多余参数：${arg}`);
+      vaultArg = arg;
+    }
+    return { mode: "daemon", ...(ensure ? { ensure } : {}), ...(vaultArg ? { vaultArg } : {}), ...(socketPath ? { socketPath } : {}) };
+  }
+
   if (first === "web") {
     let port: number | undefined;
     let vaultArg: string | undefined;
@@ -87,7 +117,7 @@ export function parseCliArgs(argv: string[]): CliCommand {
   }
 
   let vaultArg: string | undefined;
-  for (const arg of argv) {
+  for (const arg of first === "tui" ? rest : argv) {
     if (arg === "-h" || arg === "--help") return { mode: "help" };
     if (arg === "-v" || arg === "--version") return { mode: "version" };
     if (arg.startsWith("-")) throw new Error(`不支持的选项：${arg}`);
@@ -209,7 +239,44 @@ export async function runWebMode(opts: { vaultArg?: string; port?: number; envVa
   process.on("SIGTERM", () => void shutdown());
 }
 
+async function runDaemonHost(cmd: Extract<CliCommand, { mode: "daemon" }>, session: string): Promise<void> {
+  process.title = "pipa-daemon";
+  const daemon = await startDaemon({
+    vault: cmd.vaultArg,
+    socketPath: cmd.socketPath,
+    globalHome: PIPA_HOME,
+    terminal: { session, detach: () => detachScreen(PIPA_HOME, session) },
+    onShutdown: () => process.exit(0),
+  });
+
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    await daemon.stop();
+    process.exit(0);
+  };
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
+}
+
 async function main(): Promise<void> {
+  const [first, ...rest] = process.argv.slice(2);
+  if (first === "daemon-host") {
+    const id = process.env.PIPA_LAUNCH_ID;
+    const session = process.env.STY;
+    if (!id || !/^pipa-[0-9a-f]{12}$/.test(id) || !session?.endsWith("." + id)) throw new Error("后台宿主需要由 pipa daemon 启动");
+    const cmd = parseCliArgs(["daemon", ...rest]);
+    if (cmd.mode !== "daemon") throw new Error("后台宿主参数错误");
+    try {
+      await runDaemonHost(cmd, session);
+    } catch (error) {
+      if (error instanceof DaemonAlreadyRunningError) return;
+      writeFileSync(join(ensurePrivateRunDir(PIPA_HOME), id + ".error"), error instanceof Error ? error.message : String(error), { mode: 0o600 });
+      throw error;
+    }
+    return;
+  }
   const cmd = parseCliArgs(process.argv.slice(2));
   if (cmd.mode === "help") {
     console.log(HELP_TEXT.trimEnd());
@@ -221,6 +288,25 @@ async function main(): Promise<void> {
   }
   if (cmd.mode === "init") {
     await runInitMode(cmd.dir, PIPA_HOME);
+    return;
+  }
+  if (cmd.mode === "daemon") {
+    const discovered = discoverVault({ cliArg: cmd.vaultArg, envVault: process.env.PIPA_VAULT, globalHome: PIPA_HOME });
+    const { client, started, screen } = await connectOrStartDaemon({ vault: discovered?.vault, socketPath: cmd.socketPath, globalHome: PIPA_HOME });
+    const status = await client.systemStatus();
+    if (cmd.ensure) {
+      console.log(JSON.stringify({ started, socketPath: status.socketPath }));
+    } else {
+      console.log(`pipa daemon · PID ${status.pid} · ${status.vault ?? "等待选择 Vault"} · ${status.socketPath}`);
+    }
+    if (started && !cmd.ensure && screen) {
+      const stop = () => { void client.shutdownDaemon().catch(() => client.disconnect()); };
+      process.once("SIGINT", stop);
+      process.once("SIGTERM", stop);
+      screen.ref();
+      await screen.exited;
+    }
+    client.disconnect();
     return;
   }
   if (cmd.mode === "web") {

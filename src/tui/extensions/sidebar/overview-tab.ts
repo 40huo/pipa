@@ -1,5 +1,5 @@
 import { Key, matchesKey, truncateToWidth } from "../../../host.ts";
-import type { StateSnapshot, TaskView } from "../../../web/contract.ts";
+import type { StateSnapshot, TaskView } from "../../../contract.ts";
 import {
   fitLine,
   formatElapsedSince,

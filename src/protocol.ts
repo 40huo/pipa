@@ -1,0 +1,237 @@
+import type { DaemonStatusInfo, StateSnapshot } from "./contract.ts";
+
+export const PROTOCOL_VERSION = 1 as const;
+
+export const PROTOCOL_METHODS = [
+  "system.status",
+  "terminal.open",
+  "vault.select",
+  "daemon.shutdown",
+  "state.snapshot",
+  "router.info",
+  "router.message",
+  "router.abort",
+  "router.rotate",
+  "router.models",
+  "router.setModel",
+  "decisions.list",
+  "decisions.get",
+  "decisions.answer",
+  "tasks.get",
+  "tasks.transcript",
+  "tasks.artifactPreview",
+  "tasks.artifactExport",
+  "tasks.create",
+  "tasks.setStatus",
+  "tasks.dispatch",
+  "tasks.abort",
+  "tasks.message",
+  "schedules.list",
+  "schedules.preview",
+  "schedules.upsert",
+  "schedules.remove",
+  "schedules.toggle",
+  "schedules.runNow",
+  "requests.get",
+] as const;
+
+export type ProtocolMethod = (typeof PROTOCOL_METHODS)[number];
+
+export const WRITE_METHODS = new Set<ProtocolMethod>([
+  "vault.select",
+  "daemon.shutdown",
+  "router.message",
+  "router.abort",
+  "router.rotate",
+  "router.setModel",
+  "decisions.answer",
+  "tasks.create",
+  "tasks.setStatus",
+  "tasks.dispatch",
+  "tasks.abort",
+  "tasks.message",
+  "schedules.upsert",
+  "schedules.remove",
+  "schedules.toggle",
+  "schedules.runNow",
+]);
+
+export type ProtocolErrorCode =
+  | "BAD_FRAME"
+  | "UNSUPPORTED_VERSION"
+  | "NOT_HELLO"
+  | "UNKNOWN_METHOD"
+  | "INVALID_PARAMS"
+  | "VAULT_LOCKED"
+  | "SETUP_REQUIRED"
+  | "DECISION_ALREADY_RESOLVED"
+  | "NOT_FOUND"
+  | "FORBIDDEN"
+  | "INTERNAL_ERROR";
+
+export interface ProtocolError {
+  code: ProtocolErrorCode | string;
+  message: string;
+  details?: unknown;
+}
+
+export interface ClientHelloFrame {
+  type: "hello";
+  id: string;
+  protocolVersion: number;
+  client: { name: string; version: string };
+}
+
+export interface ClientSubscribeFrame {
+  type: "subscribe";
+  id: string;
+  includeSnapshot?: boolean;
+}
+
+export interface ClientReqFrame {
+  type: "req";
+  id: string;
+  method: ProtocolMethod;
+  params?: unknown;
+  requestId?: string;
+  /** 写入与回执查询所属的 Vault。旧客户端可省略。 */
+  vaultId?: string;
+}
+
+export interface ClientPingFrame {
+  type: "ping";
+  id: string;
+}
+
+export type ClientFrame = ClientHelloFrame | ClientSubscribeFrame | ClientReqFrame | ClientPingFrame;
+
+export interface ServerHelloOkFrame {
+  type: "hello_ok";
+  id: string;
+  protocolVersion: typeof PROTOCOL_VERSION;
+  instanceId: string;
+  vault?: string;
+  vaultId?: string;
+  setup: boolean;
+  serverVersion: string;
+  watermark: number;
+}
+
+export interface ServerSubscribedFrame {
+  type: "subscribed";
+  id: string;
+  instanceId: string;
+  watermark: number;
+  snapshot?: StateSnapshot;
+  /** 与快照同一 Vault 的状态；兼容不返回此字段的旧 daemon。 */
+  status?: DaemonStatusInfo;
+}
+
+export type ServerResFrame =
+  | {
+      type: "res";
+      id: string;
+      ok: true;
+      result: unknown;
+      watermark: number;
+    }
+  | {
+      type: "res";
+      id: string;
+      ok: false;
+      error: ProtocolError;
+      watermark: number;
+    };
+
+export interface ServerEventFrame {
+  type: "event";
+  instanceId: string;
+  seq: number;
+  event: string;
+  data: unknown;
+  t: string;
+}
+
+export interface ServerPongFrame {
+  type: "pong";
+  id: string;
+  now: string;
+}
+
+export type ServerFrame =
+  | ServerHelloOkFrame
+  | ServerSubscribedFrame
+  | ServerResFrame
+  | ServerEventFrame
+  | ServerPongFrame;
+
+const METHOD_SET = new Set<string>(PROTOCOL_METHODS);
+
+export function encodeFrame(frame: ClientFrame | ServerFrame): string {
+  return `${JSON.stringify(frame)}\n`;
+}
+
+export function parseFrame(line: string): Record<string, unknown> {
+  const trimmed = line.trim();
+  if (!trimmed) throw new Error("空协议帧");
+  const parsed = JSON.parse(trimmed) as unknown;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("协议帧必须是 JSON 对象");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+export function parseClientFrame(line: string): ClientFrame {
+  const obj = parseFrame(line);
+  const type = obj.type;
+  if (type === "hello") {
+    if (typeof obj.id !== "string" || !obj.id) throw new Error("hello 缺少 id");
+    if (typeof obj.protocolVersion !== "number") throw new Error("hello 缺少 protocolVersion");
+    const c = obj.client as Record<string, unknown> | undefined;
+    if (!c || typeof c.name !== "string" || typeof c.version !== "string") {
+      throw new Error("hello 缺少 client 信息");
+    }
+    return {
+      type: "hello",
+      id: obj.id,
+      protocolVersion: obj.protocolVersion,
+      client: { name: c.name, version: c.version },
+    };
+  }
+  if (type === "subscribe") {
+    if (typeof obj.id !== "string" || !obj.id) throw new Error("subscribe 缺少 id");
+    return {
+      type: "subscribe",
+      id: obj.id,
+      ...(typeof obj.includeSnapshot === "boolean" ? { includeSnapshot: obj.includeSnapshot } : {}),
+    };
+  }
+  if (type === "req") {
+    if (typeof obj.id !== "string" || !obj.id) throw new Error("req 缺少 id");
+    if (typeof obj.method !== "string" || !METHOD_SET.has(obj.method)) {
+      throw new Error(`未知协议方法：${String(obj.method ?? "")}`);
+    }
+    return {
+      type: "req",
+      id: obj.id,
+      method: obj.method as ProtocolMethod,
+      ...(obj.params !== undefined ? { params: obj.params } : {}),
+      ...(typeof obj.requestId === "string" && obj.requestId.trim() ? { requestId: obj.requestId.trim() } : {}),
+      ...(typeof obj.vaultId === "string" && obj.vaultId ? { vaultId: obj.vaultId } : {}),
+    };
+  }
+  if (type === "ping") {
+    if (typeof obj.id !== "string" || !obj.id) throw new Error("ping 缺少 id");
+    return { type: "ping", id: obj.id };
+  }
+  throw new Error(`未知客户端帧类型：${String(type ?? "")}`);
+}
+
+export function parseServerFrame(line: string): ServerFrame {
+  const obj = parseFrame(line);
+  const type = obj.type;
+  if (type === "hello_ok" || type === "subscribed" || type === "res" || type === "event" || type === "pong") {
+    return obj as unknown as ServerFrame;
+  }
+  throw new Error(`未知服务端帧类型：${String(type ?? "")}`);
+}

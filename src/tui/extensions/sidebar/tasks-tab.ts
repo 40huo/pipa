@@ -1,6 +1,6 @@
 import { Key, matchesKey, visibleWidth, wrapTextWithAnsi } from "../../../host.ts";
 import { openTextViewer, plainViewerText, transcriptText } from "../viewer.ts";
-import { STATUS_LABEL, STATUSES, type StateSnapshot, type TaskDetail, type TaskView } from "../../../web/contract.ts";
+import { STATUS_LABEL, STATUSES, type StateSnapshot, type TaskDetail, type TaskView } from "../../../contract.ts";
 import {
   fitLine,
   formatStatusTag,
