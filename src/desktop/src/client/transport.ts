@@ -1,5 +1,6 @@
 import { PipaClient, PipaPlatform } from "pipa-native";
 import type {
+  AuditEvent, ReviewInfo, MetaSaveInput, ProposalResolveInput,
   ArtifactExportResult,
   ArtifactPreview,
   CreateTaskBody,
@@ -366,8 +367,9 @@ export class RealTransport implements PipaTransport {
     });
   }
 
-  private async writeWithReceipt<T>(method: TrackedWrite, params: unknown, requestId: string): Promise<T> {
+  private async writeWithReceipt<T>(method: TrackedWrite, params: unknown, requestId: string, vaultId?: string): Promise<T> {
     const origin = this.baselineStatus;
+    if (vaultId && origin?.vaultId !== vaultId) throw new RpcClientError({ code: "VAULT_CHANGED", message: "当前 Vault 已切换" });
     try {
       return await this.call<T>(method, params, requestId, origin?.vaultId);
     } catch (error) {
@@ -403,6 +405,14 @@ export class RealTransport implements PipaTransport {
     throw new WriteOutcomeUnknown(requestId);
   }
 
+  reviewGet(vaultId: string) { return this.call<ReviewInfo>("review.get", undefined, undefined, vaultId); }
+  async reviewSave(vaultId: string, input: MetaSaveInput) {
+    await this.writeWithReceipt("review.save", input, newRequestId("meta"), vaultId);
+  }
+  async reviewResolve(vaultId: string, input: ProposalResolveInput) {
+    await this.writeWithReceipt("review.resolve", input, newRequestId("proposal"), vaultId);
+  }
+  auditTail(vaultId: string, limit: number) { return this.call<AuditEvent[]>("audit.tail", { limit }, undefined, vaultId); }
   systemStatus() {
     return this.call<DaemonStatusInfo>("system.status");
   }

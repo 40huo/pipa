@@ -60,6 +60,7 @@ const NAV_ITEMS: NavEntry[] = [
     tone: () => (runningCount() > 0 ? "accent" : "neutral"),
   },
   { id: "schedules", label: "日程", icon: "clock" },
+  { id: "review", label: "规则与审计", icon: "file" },
   { id: "settings", label: "设置", icon: "settings" },
 ];
 

@@ -669,6 +669,7 @@ export function Field(props: {
   inputStyle?: InputStyle;
   ref?: (r: InputRef) => void;
   onSubmit?: (text: string) => void;
+  submitBehavior?: SubmitBehavior;
   onKeyPress?: (key: string) => void;
   onCompositionChange?: (composing: boolean) => void;
   testID?: string;
@@ -702,6 +703,7 @@ export function Field(props: {
           props.inputStyle ?? null,
         ]}
         onChange={({ value }) => props.onChange(value)}
+        submitBehavior={props.submitBehavior}
         onSubmit={({ text }) => props.onSubmit?.(text)}
         onKeyPress={({ key }) => props.onKeyPress?.(key)}
         onCompositionChange={({ composing }) => props.onCompositionChange?.(composing)}

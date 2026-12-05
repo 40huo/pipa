@@ -67,6 +67,7 @@ export function CommandPalette() {
         keywords: ["settings", "daemon", "设置"],
         onSelect: () => activeSection.set("settings"),
       },
+      { id: "nav-review", group: "导航", label: "前往：规则与审计", icon: "file", shortcut: "mod+6", checked: activeSection() === "review", keywords: ["runbook", "memory", "audit", "提案"], onSelect: () => activeSection.set("review") },
       {
         id: "act-new-task",
         group: "操作",

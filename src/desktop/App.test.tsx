@@ -50,6 +50,29 @@ test("decisions: triage multi-select, concurrency conflict refresh, linked task 
   await app.waitFor("text:/本周工作台验收总结/");
 });
 
+test("review: edit document, apply proposal, and inspect audit", async () => {
+  const app = await open("./src/test-entry-ready.tsx", desktop);
+  await app.waitFor("id:nav-review");
+  await app.press("id:nav-review");
+  await app.waitFor("id:review-edit");
+  await app.press("id:review-edit");
+  await app.waitFor("id:review-editor");
+  await app.type("id:review-editor", "人工补充规则");
+  await app.press("id:review-save");
+  await app.waitFor("text:文档已保存");
+  await app.press("id:review-tab-proposals");
+  await app.waitFor("id:proposal-review.md");
+  await app.press("id:review-edit");
+  await app.press("id:review-save");
+  await app.waitFor("text:提案已归档");
+  await app.waitFor("text:暂无待审提案");
+  await app.press("id:review-tab-audit");
+  await app.waitFor("text:proposal.apply");
+  await app.type("id:audit-search", "meta.save");
+  await app.waitFor("text:meta.save");
+  expect(app.shows("text:proposal.apply")).toBe(false);
+});
+
 test("schedules: 30-minute one-shot & weekday presets, preview, save, and toggle", async () => {
   const app = await open("./src/test-entry-ready.tsx", desktop);
   await app.waitFor("id:nav-schedules");

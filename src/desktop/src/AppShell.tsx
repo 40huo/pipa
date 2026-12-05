@@ -18,6 +18,7 @@ import { TitleBar } from "./components/TitleBar";
 import { ChatScreen } from "./screens/ChatScreen";
 import { DecisionsScreen } from "./screens/DecisionsScreen";
 import { SchedulesScreen } from "./screens/SchedulesScreen";
+import { ReviewScreen } from "./screens/ReviewScreen";
 import { SettingsScreen } from "./screens/SettingsScreen";
 import { SetupScreen } from "./screens/SetupScreen";
 import { TasksScreen } from "./screens/TasksScreen";
@@ -39,6 +40,7 @@ export function PipaDesktopShell(props: { transport?: PipaTransport; autoLaunchD
   keymap.bind("mod+3", () => activeSection.set("tasks"));
   keymap.bind("mod+4", () => activeSection.set("schedules"));
   keymap.bind("mod+5", () => activeSection.set("settings"));
+  keymap.bind("mod+6", () => activeSection.set("review"));
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.background }}>
@@ -71,6 +73,9 @@ export function PipaDesktopShell(props: { transport?: PipaTransport; autoLaunchD
                 </If>
                 <If when={activeSection() === "schedules"}>
                   <SchedulesScreen />
+                </If>
+                <If when={activeSection() === "review"}>
+                  <ReviewScreen />
                 </If>
                 <If when={activeSection() === "settings"}>
                   <SettingsScreen />

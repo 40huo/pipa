@@ -1,4 +1,5 @@
 import type {
+  AuditEvent, ReviewInfo, MetaSaveInput, ProposalResolveInput,
   ArtifactExportResult,
   ArtifactPreview,
   CreateTaskBody,
@@ -49,6 +50,29 @@ export class FakeTransport implements PipaTransport {
   private resyncListeners = new Set<(snapshot: StateSnapshot, status: DaemonStatusInfo) => void>();
   private requestJournal = new Map<string, unknown>();
   private routerTimers: ReturnType<typeof setTimeout>[] = [];
+
+  private review: ReviewInfo = {
+    runbook: "# 行为规则\n人工确认后交付。", memory: "# 长期记忆\n偏好简洁摘要。",
+    revisions: { runbook: "r1", memory: "m1" }, proposalRevisions: { "review.md": "p1" },
+    proposals: [{ name: "review.md", title: "调整验收规则", content: "建议在验收时检查产物。", updatedAt: "2026-12-05T02:00:00", target: "runbook" }],
+  };
+  private auditEvents: AuditEvent[] = [{ t: "2026-12-05T02:00:00", actor: "human", action: "task.create", taskId: "task-101" }];
+
+  async reviewGet(_vaultId: string): Promise<ReviewInfo> { return JSON.parse(JSON.stringify(this.review)); }
+  async reviewSave(_vaultId: string, input: MetaSaveInput) {
+    if (this.review.revisions[input.target] !== input.revision) throw new RpcClientError({ code: "REVIEW_CONFLICT", message: "文档已变更" });
+    this.review[input.target] = input.content;
+    this.review.revisions[input.target] += "-next";
+    this.auditEvents.push({ t: formatLocalIso(new Date()), actor: "human", action: "meta.save", target: input.target });
+  }
+  async reviewResolve(vaultId: string, input: ProposalResolveInput) {
+    if (this.review.proposalRevisions[input.name] !== input.revision) throw new RpcClientError({ code: "REVIEW_CONFLICT", message: "提案已变更" });
+    if (input.action === "apply") await this.reviewSave(vaultId, input.document);
+    this.review.proposals = this.review.proposals.filter(p => p.name !== input.name);
+    delete this.review.proposalRevisions[input.name];
+    this.auditEvents.push({ t: formatLocalIso(new Date()), actor: "human", action: `proposal.${input.action}`, name: input.name });
+  }
+  async auditTail(_vaultId: string, limit: number) { return this.auditEvents.slice(-limit); }
 
   private currentModel = "anthropic/claude-sonnet-4-5";
   private routerBusy = false;

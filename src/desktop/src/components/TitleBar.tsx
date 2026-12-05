@@ -19,6 +19,7 @@ const SECTION_TITLE: Record<AppSection, string> = {
   tasks: "任务工作台",
   schedules: "定时日程",
   settings: "设置",
+  review: "规则与审计",
 };
 
 function connectionIndicator(): { label: string; tone: Tone } {

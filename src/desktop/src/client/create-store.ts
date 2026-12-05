@@ -29,7 +29,7 @@ import type {
 import { createPreferences } from "./preferences";
 export { DEFAULT_ROUTER_NAME, type AppearancePref } from "./preferences";
 
-export type AppSection = "chat" | "decisions" | "tasks" | "schedules" | "settings";
+export type AppSection = "chat" | "decisions" | "tasks" | "schedules" | "settings" | "review";
 export interface LiveToolItem {
   id: string;
   name: string;

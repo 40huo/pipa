@@ -62,6 +62,15 @@ export function testDaemon(fixture: DaemonFixture) {
     expect(app.shows("text:Vault A note")).toBe(false);
     await app.press(`id:task-row-${fixture.nextTaskId}`);
     await app.waitFor("text:Vault B note");
+    await app.press("id:nav-review");
+    await app.waitFor("id:review-edit");
+    await app.press("id:review-target-memory");
+    await app.press("id:review-edit");
+    await app.type("id:review-editor", "desktop review smoke marker");
+    await app.press("id:review-save");
+    await app.waitFor("text:文档已保存");
+    await app.press("id:review-tab-audit");
+    await app.waitFor("text:meta.save");
     await app.press("id:nav-chat");
     await app.waitFor("id:chat-composer-input");
     expect(app.shows("text:收到：desktop ipc check")).toBe(false);

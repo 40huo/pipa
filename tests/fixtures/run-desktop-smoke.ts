@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -159,6 +159,9 @@ try {
   }
   for (const text of ["chat receipt check", missingReceipt]) {
     if (prompts.get(text) !== 1) throw new Error("Router 消息未恰好触发一次");
+  }
+  if (!readFileSync(join(nextVault, "90-Meta", "memory.md"), "utf8").includes("desktop review smoke marker")) {
+    throw new Error("桌面规则编辑未写入当前 Vault");
   }
   await client.selectVault(firstVault);
   const snap = await client.snapshot();

@@ -137,6 +137,7 @@ function App() {
           { label: "任务工作台", shortcut: "mod+3", onSelect: () => activeSection.set("tasks") },
           { label: "定时日程", shortcut: "mod+4", onSelect: () => activeSection.set("schedules") },
           { label: "设置", shortcut: "mod+5", onSelect: () => activeSection.set("settings") },
+          { label: "规则与审计", shortcut: "mod+6", onSelect: () => activeSection.set("review") },
         ],
       },
       {
