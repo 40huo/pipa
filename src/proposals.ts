@@ -1,10 +1,11 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import type { Clock } from "./clock.ts";
 import { scopedPath } from "./paths.ts";
 import { META_DIR, atomicWrite, readFileIfExists } from "./vault.ts";
 
-import type { MetaTarget, ProposalView } from "./contract.ts";
+import type { MetaTarget, ProposalView, ReviewInfo, MetaSaveInput, ProposalResolveInput } from "./contract.ts";
 export type { MetaTarget, ProposalView } from "./contract.ts";
 
 const PROPOSALS_DIR = "proposals";
@@ -71,12 +72,21 @@ export function listProposals(vault: string, clock: Clock): ProposalView[] {
 }
 
 export function readMetaDoc(vault: string, target: MetaTarget): string {
-  return readFileIfExists(targetPath(vault, target)) ?? "";
+  const path = targetPath(vault, target);
+  if (existsSync(path)) {
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("规则文档必须是独立普通文件");
+  }
+  return readFileIfExists(path) ?? "";
 }
 
-/** 仅由人经 Web 或 Obsidian 调用：原子写入 runbook.md 或 memory.md。 */
+/** 仅由人经客户端调用：原子写入 runbook.md 或 memory.md。 */
 export function saveMetaDoc(vault: string, target: MetaTarget, content: string): string {
   const path = targetPath(vault, target);
+  if (existsSync(path)) {
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("规则文档必须是独立普通文件");
+  }
   atomicWrite(path, content);
   return path;
 }
@@ -96,6 +106,14 @@ export function resolveProposal(
   const stat = lstatSync(src);
   if (!stat.isFile() || stat.nlink !== 1) throw new Error(`提案不是普通文件：${name}`);
 
+  // 先确认归档目录可用，再改变目标文档；两个文件操作仍不是事务。
+  const root = scopedPath(vault, vault);
+  const archiveDir = scopedPath(vault, join(vault, META_DIR, PROPOSALS_DIR, ARCHIVED_SUBDIR));
+  mkdirSync(archiveDir, { recursive: true });
+  let dest = scopedPath(root, join(archiveDir, name));
+  if (existsSync(dest)) {
+    dest = scopedPath(root, join(archiveDir, `${name.replace(/\.md$/, "")}-${crypto.randomUUID()}.md`));
+  }
   let writtenTarget: string | undefined;
   if (opts.action === "apply") {
     if (!opts.target || !isMetaTarget(opts.target)) throw new Error("应用提案必须指定目标文档（runbook 或 memory）");
@@ -103,14 +121,44 @@ export function resolveProposal(
     writtenTarget = saveMetaDoc(vault, opts.target, opts.content);
   }
 
-  const root = scopedPath(vault, vault);
-  const archiveDir = scopedPath(vault, join(vault, META_DIR, PROPOSALS_DIR, ARCHIVED_SUBDIR));
-  mkdirSync(archiveDir, { recursive: true });
-  let dest = scopedPath(root, join(archiveDir, name));
-  if (existsSync(dest)) {
-    const stem = name.replace(/\.md$/, "");
-    dest = scopedPath(root, join(archiveDir, `${stem}-${Date.now()}.md`));
-  }
   renameSync(src, dest);
   return { archivedPath: dest, ...(writtenTarget ? { targetPath: writtenTarget } : {}) };
+}
+
+function revision(content: string): string {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+export class ReviewConflictError extends Error {
+  constructor() { super("文档或提案已变更，请重新读取并核对后再提交"); }
+}
+
+export function readReview(vault: string, clock: Clock): ReviewInfo {
+  const proposals = listProposals(vault, clock);
+  const runbook = readMetaDoc(vault, "runbook");
+  const memory = readMetaDoc(vault, "memory");
+  return { proposals, runbook, memory, revisions: { runbook: revision(runbook), memory: revision(memory) },
+    proposalRevisions: Object.fromEntries(proposals.map(p => [p.name, revision(p.content)])) };
+}
+
+function checkDocument(vault: string, input: MetaSaveInput): void {
+  if (revision(readMetaDoc(vault, input.target)) !== input.revision) throw new ReviewConflictError();
+}
+
+export function saveReviewedMeta(vault: string, input: MetaSaveInput): string {
+  checkDocument(vault, input);
+  return saveMetaDoc(vault, input.target, input.content);
+}
+
+export function resolveReviewedProposal(vault: string, input: ProposalResolveInput) {
+  const path = proposalPath(vault, input.name);
+  if (!existsSync(path)) throw new ReviewConflictError();
+  const stat = lstatSync(path);
+  if (!stat.isFile() || stat.nlink !== 1) throw new Error("提案必须是独立普通文件");
+  if (revision(readFileSync(path, "utf8")) !== input.revision) throw new ReviewConflictError();
+  if (input.action === "apply") {
+    checkDocument(vault, input.document);
+    return resolveProposal(vault, input.name, { action: "apply", target: input.document.target, content: input.document.content });
+  }
+  return resolveProposal(vault, input.name, { action: "dismiss" });
 }

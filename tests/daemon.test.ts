@@ -1,4 +1,4 @@
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -8,6 +8,7 @@ import { makeFakeHost } from "./fixtures/fake-daemon-host.ts";
 import { acquireVaultLock, DaemonAlreadyRunningError, VaultLockError } from "../src/daemon/lock.ts";
 import { encodeFrame, parseClientFrame, parseServerFrame } from "../src/daemon/protocol.ts";
 import samples from "./fixtures/protocol-samples.json";
+import type { ReviewInfo, AuditEvent } from "../src/contract.ts";
 
 const roots: string[] = [];
 const daemons: PipaDaemon[] = [];
@@ -99,6 +100,56 @@ describe("NDJSON 协议与后台 Unix Socket Daemon", () => {
         startScheduler: false,
       }),
     ).rejects.toThrow(DaemonAlreadyRunningError);
+  });
+
+  test("规则审阅绑定 Vault 和文档修订，审计只返回事实", async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-review-"));
+    roots.push(root);
+    const vault = join(root, "first");
+    const second = join(root, "second");
+    mkdirSync(vault); mkdirSync(second);
+    const d = await startDaemon({ vault, globalHome: join(root, "home"), host: makeFakeHost(), startScheduler: false });
+    daemons.push(d);
+    const client = new PipaDaemonClient({ socketPath: d.socketPath, autoReconnect: false });
+    clients.push(client); await client.connect();
+    const vaultId = d.status().vaultId!;
+    const opts = { vaultId };
+    const file = join(vault, "90-Meta", "memory.md");
+    const dir = join(vault, "90-Meta", "proposals");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "test.md"), "# 提案\n");
+    await expect(client.call("review.get")).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+    const initial = await client.call<ReviewInfo>("review.get", undefined, opts);
+    writeFileSync(file, "外部修改");
+    await expect(client.call("review.save", { target: "memory", content: "旧草稿", revision: initial.revisions.memory }, opts)).rejects.toMatchObject({ code: "REVIEW_CONFLICT" });
+    expect(readFileSync(file, "utf8")).toBe("外部修改");
+    const current = await client.call<ReviewInfo>("review.get", undefined, opts);
+    await client.call("review.save", { target: "runbook", content: "# 审阅后的规则\n", revision: current.revisions.runbook }, opts);
+    expect(readFileSync(join(vault, "90-Meta", "runbook.md"), "utf8")).toBe("# 审阅后的规则\n");
+    const document = { target: "memory", content: "人工审阅后的内容", revision: current.revisions.memory };
+    writeFileSync(join(dir, "test.md"), "更新后的提案");
+    await expect(client.call("review.resolve", { name: "test.md", revision: current.proposalRevisions["test.md"], action: "apply", document }, opts)).rejects.toMatchObject({ code: "REVIEW_CONFLICT" });
+    expect(readFileSync(file, "utf8")).toBe("外部修改");
+    const latest = await client.call<ReviewInfo>("review.get", undefined, opts);
+    const resolve = { name: "test.md", revision: latest.proposalRevisions["test.md"], action: "apply", document };
+    await client.call("review.resolve", resolve, { ...opts, requestId: "review-once" });
+    await client.call("review.resolve", resolve, { ...opts, requestId: "review-once" });
+    expect(readFileSync(file, "utf8")).toBe(document.content);
+    expect(existsSync(join(dir, "archived", "test.md"))).toBe(true);
+    writeFileSync(join(dir, "dismiss.md"), "# 不采用\n");
+    const pending = await client.call<ReviewInfo>("review.get", undefined, opts);
+    await client.call("review.resolve", { name: "dismiss.md", action: "dismiss", revision: pending.proposalRevisions["dismiss.md"] }, opts);
+    expect(existsSync(join(dir, "archived", "dismiss.md"))).toBe(true);
+    expect(readFileSync(file, "utf8")).toBe(document.content);
+    const events = await client.call<AuditEvent[]>("audit.tail", { limit: 500 }, opts);
+    expect(events.filter(e => e.action === "proposal.apply")).toHaveLength(1);
+    expect(events.filter(e => e.action === "proposal.dismiss")).toHaveLength(1);
+    expect(events.filter(e => e.action === "meta.save")).toHaveLength(1);
+    expect(JSON.stringify(events)).not.toContain(document.content);
+    await expect(client.call("audit.tail", { limit: 501 }, opts)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+    await client.selectVault(second);
+    await expect(client.call("review.save", document, opts)).rejects.toMatchObject({ code: "VAULT_CHANGED" });
+    expect(readFileSync(join(second, "90-Meta", "memory.md"), "utf8")).not.toBe(document.content);
   });
 
   test("切换 Vault 后只广播当前内核的事件", async () => {

@@ -342,6 +342,20 @@ export interface ProposalsInfo {
   memory: string;
 }
 
+/** 编辑时记住读取的版本，不把旧草稿写到后来修改的文件上。 */
+export interface ReviewInfo extends ProposalsInfo {
+  revisions: Record<MetaTarget, string>;
+  proposalRevisions: Record<string, string>;
+}
+export interface MetaSaveInput {
+  target: MetaTarget;
+  content: string;
+  revision: string;
+}
+export type ProposalResolveInput = { name: string; revision: string } & (
+  { action: "dismiss" } | { action: "apply"; document: MetaSaveInput }
+);
+
 export interface SystemInfo {
   bun: string;
   pi: string;

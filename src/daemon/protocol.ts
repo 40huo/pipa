@@ -33,6 +33,10 @@ export const PROTOCOL_METHODS = [
   "schedules.toggle",
   "schedules.runNow",
   "requests.get",
+  "review.get",
+  "review.save",
+  "review.resolve",
+  "audit.tail",
 ] as const;
 
 export type ProtocolMethod = (typeof PROTOCOL_METHODS)[number];
@@ -54,6 +58,8 @@ export const WRITE_METHODS = new Set<ProtocolMethod>([
   "schedules.remove",
   "schedules.toggle",
   "schedules.runNow",
+  "review.save",
+  "review.resolve",
 ]);
 
 export type ProtocolErrorCode =

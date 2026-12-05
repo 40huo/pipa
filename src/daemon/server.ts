@@ -33,6 +33,8 @@ import {
   type ServerFrame,
 } from "./protocol.ts";
 import { buildStateSnapshot } from "../snapshot.ts";
+import { isMetaTarget, readReview, saveReviewedMeta, resolveReviewedProposal, ReviewConflictError } from "../proposals.ts";
+import type { MetaSaveInput, ProposalResolveInput } from "../contract.ts";
 import { Store } from "../state.ts";
 import { atomicWrite } from "../vault.ts";
 
@@ -103,6 +105,7 @@ function toProtocolError(error: unknown): ProtocolError {
   if (error instanceof DaemonRpcError) {
     return { code: error.code, message: error.message, ...(error.details !== undefined ? { details: error.details } : {}) };
   }
+  if (error instanceof ReviewConflictError) return { code: "REVIEW_CONFLICT", message: error.message };
   if (error instanceof VaultLockError) {
     return { code: error.code, message: error.message, ...(error.holder ? { details: { holder: error.holder } } : {}) };
   }
@@ -132,9 +135,16 @@ function asStr(value: unknown, field: string): string {
   return value.trim();
 }
 
+function metaInput(value: unknown): MetaSaveInput {
+  const p = asObj(value);
+  const target = asStr(p.target, "target");
+  if (!isMetaTarget(target) || typeof p.content !== "string") throw new DaemonRpcError("INVALID_PARAMS", "请指定规则或记忆文档及完整正文");
+  return { target, content: p.content, revision: asStr(p.revision, "revision") };
+}
+
 function entityKeyFor(method: ProtocolMethod, params: unknown): string {
   const obj = params && typeof params === "object" && !Array.isArray(params) ? (params as Record<string, unknown>) : {};
-  if (method === "vault.select" || method === "daemon.shutdown") return "vault";
+  if (method === "vault.select" || method === "daemon.shutdown" || method.startsWith("review.")) return "vault";
   if (method.startsWith("router.")) return "router";
   if (method.startsWith("schedules.")) return "schedules";
   if (method === "decisions.answer" && typeof obj.id === "string") return `decision:${obj.id}`;
@@ -380,6 +390,40 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
         }, 20);
         return { ok: true };
       }
+      case "review.get": {
+        const rt = requireRuntime();
+        return readReview(rt.vault, rt.clock);
+      }
+      case "review.save": {
+        const rt = requireRuntime();
+        const input = metaInput(params);
+        const path = saveReviewedMeta(rt.vault, input);
+        rt.audit.noteSelfWrite(path);
+        rt.audit.add("human", "meta.save", { target: input.target, chars: input.content.length });
+        bus.emit("state", undefined);
+        return { ok: true };
+      }
+      case "review.resolve": {
+        const rt = requireRuntime();
+        const p = asObj(params);
+        const base = { name: asStr(p.name, "name"), revision: asStr(p.revision, "revision") };
+        let input: ProposalResolveInput;
+        if (p.action === "apply") input = { ...base, action: "apply", document: metaInput(p.document) };
+        else if (p.action === "dismiss") input = { ...base, action: "dismiss" };
+        else throw new DaemonRpcError("INVALID_PARAMS", "请明确应用或归档提案");
+        const result = resolveReviewedProposal(rt.vault, input);
+        if (result.targetPath) rt.audit.noteSelfWrite(result.targetPath);
+        rt.audit.add("human", input.action === "apply" ? "proposal.apply" : "proposal.dismiss", { name: input.name, ...(input.action === "apply" ? { target: input.document.target } : {}) });
+        bus.emit("state", undefined);
+        return { ok: true };
+      }
+      case "audit.tail": {
+        const rt = requireRuntime();
+        const p = params === undefined ? {} : asObj(params);
+        const limit = p.limit ?? 100;
+        if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 500) throw new DaemonRpcError("INVALID_PARAMS", "审计条数必须是 1–500 的整数");
+        return rt.audit.tail(limit);
+      }
       case "router.info":
         requireRuntime();
         return localApi.router.info();
@@ -530,6 +574,8 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
     const wrongVault = (): RequestOutcome => ({ ok: false, error: {
       code: "VAULT_CHANGED", message: "当前 Vault 已切换，请回到原 Vault 检查操作结果。",
     } });
+    const reviewMethod = frame.method.startsWith("review.") || frame.method === "audit.tail";
+    if (reviewMethod && (!frame.vaultId || (isWrite && !reqId))) return { ok: false, error: { code: "INVALID_PARAMS", message: "操作必须绑定 Vault，写入必须携带请求编号" } };
     if (frame.vaultId && frame.vaultId !== statusInfo().vaultId) return wrongVault();
     if (reqId) {
       const existing = requestJournal.get(reqId);
