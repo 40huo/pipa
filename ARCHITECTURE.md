@@ -2,7 +2,7 @@
 
 > **基于 pi 的个人 Agent：定时采集 → 晨报筛选 → 看板派发 → 角色化执行 → 知识落库 → 日报反思**
 >
-> 版本 v0.6.9 · 状态：开发中 · [变更历史](CHANGELOG.md)
+> 版本 v0.6.10 · 状态：开发中 · [变更历史](CHANGELOG.md)
 
 **标注约定**：✅ 已在本机实测；⏳ 尚未验证。日期和证据见附录 C。
 
@@ -480,6 +480,12 @@ TUI 底栏和 App 设置页显示 daemon PID。`pipa daemon` 输出 PID、Vault 
 
 桌面测试：`bun run check:desktop` 检查 NSH 项目及实际 TS/TSX 源码，`bun run test:desktop` 运行 Rust、客户端状态与水位回归和无头 UI 测试，`bun run test:desktop:smoke` 在 AppKit 上走真实 Rust Unix socket、daemon 和临时 Vault，使用假模型覆盖流式断线恢复、另一客户端切换 Vault、写入回执丢失及无法确认的分支。后者不是安装包验证。
 
+### 桌面角色与来源
+
+侧栏「角色与来源」（Cmd+7）提供角色列表、配置能力查看、普通角色新建/说明及正文编辑/删除；新建角色使用默认受限工具面，编辑保留原有能力声明，内置和受信角色以及它们依赖的父角色不在此入口编辑。采集来源支持定义编辑、新建、删除、查看健康状态和撤销本机授权，保存定义时先撤销该来源的旧授权，不自动执行采集。新增高权限授权及角色能力配置仍沿用既有本机管理流程，本页面不提供授权升级。撤销不会中断已经开始的采集。
+
+`management.get` 与 `management.change` 绑定 Vault，写入携带 requestId，与 Vault 切换串行裁决；已有角色及来源配置以内容修订检查冲突。桌面在切换 Vault 时清除编辑上下文，断线禁止保存。保存及授权撤销跨文件操作不是事务，异常时应刷新核对。
+
 ### 桌面规则与审计
 
 侧栏「规则与审计」（Cmd+6）提供 runbook / memory 原文查看与完整文档编辑、提案原文审阅及应用或归档、最近 200 条审计记录的只读搜索。`review.get`、`review.save`、`review.resolve`、`audit.tail` 均绑定当前 Vault；写请求携带 requestId，与 Vault 切换共用串行裁决队列。保存前比较读取时的内容修订，提案应用同时校验提案与目标文档的修订，冲突时要求重新读取，不自动合并或覆盖。修订检查不构成与外部编辑器之间的文件事务。应用时目标文档原子写入后归档提案，两文件操作不是事务，异常时核对实际文件。回执丢失只查询原 Vault，不重放写入。审计记录不新增正文内容。界面在切换 Vault 时清空旧编辑上下文，断线保留本页草稿并禁止保存；离开页面不持久化草稿。模型工具面不变。
@@ -561,6 +567,7 @@ pipa/
 │   │   ├── client.ts   # Bun/Node Unix socket 客户端
 │   │   ├── protocol.ts # NDJSON v1 帧与方法清单
 │   │   ├── lock.ts     # flock、运行目录、安全边界
+│   │   ├── management.ts # 人类客户端角色与来源配置管理
 │   │   └── launch.ts   # 后台启动、Screen 附着与分离
 │   ├── artifacts.ts     # 人类客户端只读产物预览与安全导出：路径/独立文件守卫与有界 UTF-8 读取
 │   ├── snapshot.ts      # Web、TUI 与桌面端轻客户端共用的 StateSnapshot / TaskDetail 投影
@@ -573,7 +580,7 @@ pipa/
 │       ├── src/client/  # transport.ts（真实传输）、transport-api.ts（接口）、fake-transport.ts（测试）
 │       │                # create-store.ts（可实例化工作区）、preferences.ts（应用偏好）、store.ts（装配）
 │       ├── src/components/ # Sidebar / TitleBar / CommandPalette
-│       ├── src/screens/ # Setup / Chat / Decisions / Tasks / Schedules / Review / Settings
+│       ├── src/screens/ # Setup / Chat / Decisions / Tasks / Schedules / Review / Management / Settings
 │       ├── ext/pipa-native/ # Rust 原生 crate：UnixStream NDJSON 客户端与文件夹/保存/Finder/Daemon 启动桥接
 │       └── scripts/     # package-macos.sh（编译内嵌 pipa-daemon + nsh package + codesign）
 ├── web/                 # 前端：独立 workspace 包。TanStack Start SPA + UIArc 设计体系
