@@ -44,5 +44,12 @@ describe("推送通道", () => {
 
     const failFetch = (async () => new Response("bad", { status: 502 })) as unknown as typeof fetch;
     await expect(sendTestNotification({ enabled: true, webhookUrl: "https://hooks.example.com/test" }, clock, failFetch)).rejects.toThrow("HTTP 502");
+    let redirect: RequestRedirect | undefined;
+    const networkFailure = (async (_url: unknown, init?: RequestInit) => {
+      redirect = init?.redirect;
+      throw new Error("网络错误包含 /private-fixture");
+    }) as unknown as typeof fetch;
+    await expect(sendTestNotification({ enabled: false, webhookUrl: "https://hooks.example.com/private-fixture" }, clock, networkFailure)).rejects.toThrow(/^Webhook 连接失败或超时，请检查地址与网络$/);
+    expect(redirect).toBe("manual");
   });
 });

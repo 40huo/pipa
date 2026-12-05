@@ -183,23 +183,20 @@ export function findNote(vault: string, id: string): Note | undefined {
   return readNote(scopedPath(vault, taskPath(vault, id)));
 }
 
-/**
- * 将已结束（done / dropped）且超过 olderThanDays 天未更新的任务笔记移入 60-Archive/。
- * 保持 50-Tasks/ 轻量，无需引入破坏「vault 是事实」的内存缓存。
- */
-export function archiveFinishedTasks(
+/** 从当前笔记计算候选，不创建归档目录或改动笔记。 */
+export function planTaskArchive(
   vault: string,
   clock: Clock,
   olderThanDays = 30,
   skipIds: ReadonlySet<string> = new Set(),
   now = Date.now(),
-): string[] {
+) {
   const days = Math.max(0, Number.isFinite(olderThanDays) ? olderThanDays : 30);
   const cutoffWall = Date.parse(`${clock.stamp(new Date(now - days * 86_400_000))}Z`);
   const root = scopedPath(vault, vault);
   const archiveRoot = scopedPath(vault, join(vault, ARCHIVE_DIR));
-  const archived: string[] = [];
-  for (const note of listNotes(join(vault, TASKS_DIR))) {
+  const candidates: { id: string; src: string; dest: string }[] = [];
+  for (const note of listNotes(scopedPath(root, join(root, TASKS_DIR)))) {
     const id = note.name.replace(/\.md$/, "");
     if (!TASK_ID_RE.test(id) || skipIds.has(id)) continue;
     const status = String(note.meta.status ?? "");
@@ -209,9 +206,29 @@ export function archiveFinishedTasks(
       const stampWall = stamp ? Date.parse(`${stamp}Z`) : NaN;
       if (!Number.isFinite(stampWall) || stampWall > cutoffWall) continue;
     }
-    mkdirSync(archiveRoot, { recursive: true });
-    const src = scopedPath(vault, note.path);
-    const dest = scopedPath(root, join(archiveRoot, note.name));
+    const dest = join(archiveRoot, note.name);
+    if (lstatSync(dest, { throwIfNoEntry: false })) continue;
+    candidates.push({ id, src: scopedPath(root, note.path), dest });
+  }
+  return candidates;
+}
+
+export function archiveFinishedTasks(
+  vault: string,
+  clock: Clock,
+  olderThanDays = 30,
+  skipIds: ReadonlySet<string> = new Set(),
+  now = Date.now(),
+): string[] {
+  return moveTaskArchive(planTaskArchive(vault, clock, olderThanDays, skipIds, now));
+}
+
+/** 只移动调用方刚校验过的计划；不重新扫描纳入未经确认的任务。 */
+export function moveTaskArchive(plan: ReturnType<typeof planTaskArchive>): string[] {
+  const archived: string[] = [];
+  for (const { id, src, dest } of plan) {
+    mkdirSync(dirname(dest), { recursive: true });
+    if (lstatSync(dest, { throwIfNoEntry: false })) continue;
     renameSync(src, dest);
     archived.push(id);
   }

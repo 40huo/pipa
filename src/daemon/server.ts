@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, lstatSync, readFileSync, unlinkSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import type { PipaRuntime } from "../boot.ts";
 import { bootDaemonVault, type DaemonRuntime, type DaemonTerminal } from "../tui/daemon-view.ts";
 import { Bus, type OutEvent } from "../bus.ts";
@@ -37,6 +38,7 @@ import { isMetaTarget, readReview, saveReviewedMeta, resolveReviewedProposal, Re
 import type { MetaSaveInput, ProposalResolveInput } from "../contract.ts";
 import { Store } from "../state.ts";
 import { readManagement, changeManagement } from "./management.ts";
+import { createNotifySettings } from "./notify-settings.ts";
 import type { ManagementChange } from "../contract.ts";
 import { atomicWrite } from "../vault.ts";
 
@@ -146,7 +148,7 @@ function metaInput(value: unknown): MetaSaveInput {
 
 function entityKeyFor(method: ProtocolMethod, params: unknown): string {
   const obj = params && typeof params === "object" && !Array.isArray(params) ? (params as Record<string, unknown>) : {};
-  if (method === "vault.select" || method === "daemon.shutdown" || method.startsWith("review.") || method.startsWith("management.")) return "vault";
+  if (method === "vault.select" || method === "daemon.shutdown" || method.startsWith("review.") || method.startsWith("management.") || method.startsWith("notify.") || method === "tasks.archive") return "vault";
   if (method.startsWith("router.")) return "router";
   if (method.startsWith("schedules.")) return "schedules";
   if (method === "decisions.answer" && typeof obj.id === "string") return `decision:${obj.id}`;
@@ -167,6 +169,8 @@ export interface DaemonOptions {
   /** 测试可关闭自动发现 last-vault，显式测试未选 vault（setup）态。 */
   discoverLastVault?: boolean;
   onShutdown?: () => void;
+  /** 为测试发送注入替身，不影响后台通知订阅。 */
+  notifyTestFetch?: typeof fetch;
 }
 
 export interface PipaDaemon {
@@ -201,6 +205,7 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
   const socketPath = resolveSocketPath("pipa", globalHome, opts.socketPath);
   const daemonMetaFile = join(runDir, "daemon.json");
   const instanceId = crypto.randomUUID();
+  const notifySettings = createNotifySettings(crypto.randomUUID(), opts.notifyTestFetch);
   const serviceClock = new Clock(defaultConfig().timezone);
   const startedAt = serviceClock.stamp();
   const serverVersion = readPackageVersion();
@@ -392,6 +397,28 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
         }, 20);
         return { ok: true };
       }
+      case "tasks.archivePreview":
+      case "tasks.archive": {
+        const rt = requireRuntime();
+        const days = 30;
+        const revision = (ids: string[]) => createHash("sha256").update(JSON.stringify(ids)).digest("hex");
+        if (method === "tasks.archivePreview") {
+          const ids = rt.kernel.previewTaskArchive(days);
+          return { ids, revision: revision(ids) };
+        }
+        const expected = asStr(asObj(params).revision, "revision");
+        const archived = rt.kernel.archiveTasks(days, "human", ids => {
+          if (expected !== revision(ids)) throw new DaemonRpcError("REVIEW_CONFLICT", "可归档任务已变更，请重新预览");
+        });
+        return { archived, count: archived.length };
+      }
+      case "notify.get":
+        return notifySettings.get(requireRuntime());
+      case "notify.save":
+        return notifySettings.save(requireRuntime(), asObj(params));
+      case "notify.test":
+        await notifySettings.test(requireRuntime(), asObj(params).revision);
+        return { ok: true };
       case "management.get":
         return readManagement(requireRuntime());
       case "management.change": {
@@ -584,8 +611,8 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
     const wrongVault = (): RequestOutcome => ({ ok: false, error: {
       code: "VAULT_CHANGED", message: "当前 Vault 已切换，请回到原 Vault 检查操作结果。",
     } });
-    const reviewMethod = frame.method.startsWith("review.") || frame.method.startsWith("management.") || frame.method === "audit.tail";
-    if (reviewMethod && (!frame.vaultId || (isWrite && !reqId))) return { ok: false, error: { code: "INVALID_PARAMS", message: "操作必须绑定 Vault，写入必须携带请求编号" } };
+    const scopedMethod = frame.method.startsWith("review.") || frame.method.startsWith("management.") || frame.method.startsWith("notify.") || frame.method === "audit.tail" || frame.method === "tasks.archive" || frame.method === "tasks.archivePreview";
+    if (scopedMethod && (!frame.vaultId || (isWrite && !reqId))) return { ok: false, error: { code: "INVALID_PARAMS", message: "操作必须绑定 Vault，写入必须携带请求编号" } };
     if (frame.vaultId && frame.vaultId !== statusInfo().vaultId) return wrongVault();
     if (reqId) {
       const existing = requestJournal.get(reqId);

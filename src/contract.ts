@@ -201,6 +201,18 @@ export interface NotifyChannelView {
   levels: ("info" | "ask" | "urgent")[];
 }
 
+export type NotifyLevel = NotifyChannelView["levels"][number];
+export interface NotifySettings extends NotifyChannelView { revision: string }
+export interface NotifySaveInput {
+  revision: string;
+  enabled: boolean;
+  levels: NotifyLevel[];
+  /** 缺省保留、null 清除、字符串替换；响应永不返回完整 URL。 */
+  webhookUrl?: string | null;
+}
+export interface TaskArchivePreview { ids: string[]; revision: string }
+export interface TaskArchiveResult { archived: string[]; count: number }
+
 export type MetaTarget = "runbook" | "memory";
 
 export interface ProposalView {

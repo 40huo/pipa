@@ -47,7 +47,7 @@ import {
   zeroUsage,
   type TranscriptItem,
 } from "./transcript.ts";
-import { META_DIR, STATUSES, TASKS_DIR, TASK_ID_RE, appendUnderHeading, archiveFinishedTasks, artifactDir, createNote, findNote, listNotes, readNote, readFileIfExists, taskPath, watchDir, writeMeta, type Note, type Status } from "./vault.ts";
+import { META_DIR, STATUSES, TASKS_DIR, TASK_ID_RE, appendUnderHeading, moveTaskArchive, planTaskArchive, artifactDir, createNote, findNote, listNotes, readNote, readFileIfExists, taskPath, watchDir, writeMeta, type Note, type Status } from "./vault.ts";
 
 // 保持既有对外导出兼容（守卫矩阵、转录测试与 contract.ts）。
 export { runGuard, sameTaskMeta, taskRevision, toTranscript, type TranscriptItem };
@@ -1138,10 +1138,19 @@ export class Kernel implements KernelApi {
     return listNotes(join(this.o.vault, TASKS_DIR)).filter((n) => String(n.meta.status) === "ready" && !active.has(String(n.meta.id))).length;
   }
 
-  /** 将超过 olderThanDays 天的已完成/已取消任务移入 60-Archive/，保持 50-Tasks/ 轻量。 */
-  archiveTasks(olderThanDays = 30, actor: Actor = "human"): string[] {
-    const active = new Set(this.o.state.get().assignments.filter((a) => a.status === "running" || a.status === "queued").map((a) => a.taskId));
-    const archived = archiveFinishedTasks(this.o.vault, this.o.clock, olderThanDays, active);
+  private activeAssignmentTaskIds(): Set<string> {
+    return new Set(this.o.state.get().assignments.filter(a => a.status === "running" || a.status === "queued").map(a => a.taskId));
+  }
+
+  previewTaskArchive(olderThanDays: number, now = Date.now()): string[] {
+    return planTaskArchive(this.o.vault, this.o.clock, olderThanDays, this.activeAssignmentTaskIds(), now).map(task => task.id);
+  }
+
+  /** 将超过 olderThanDays 天的已完成/已取消任务移入 60-Archive/。 */
+  archiveTasks(olderThanDays = 30, actor: Actor = "human", confirm?: (ids: string[]) => void): string[] {
+    const plan = planTaskArchive(this.o.vault, this.o.clock, olderThanDays, this.activeAssignmentTaskIds());
+    confirm?.(plan.map(task => task.id));
+    const archived = moveTaskArchive(plan);
     if (archived.length) {
       for (const id of archived) this.o.audit.noteSelfWrite(taskPath(this.o.vault, id));
       this.o.audit.add(actor, "tasks.archive", { count: archived.length, olderThanDays });

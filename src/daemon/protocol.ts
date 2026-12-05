@@ -39,6 +39,11 @@ export const PROTOCOL_METHODS = [
   "audit.tail",
   "management.get",
   "management.change",
+  "tasks.archivePreview",
+  "tasks.archive",
+  "notify.get",
+  "notify.save",
+  "notify.test",
 ] as const;
 
 export type ProtocolMethod = (typeof PROTOCOL_METHODS)[number];
@@ -63,6 +68,9 @@ export const WRITE_METHODS = new Set<ProtocolMethod>([
   "review.save",
   "review.resolve",
   "management.change",
+  "tasks.archive",
+  "notify.save",
+  "notify.test",
 ]);
 
 export type ProtocolErrorCode =

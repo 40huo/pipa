@@ -8,8 +8,9 @@ import { makeFakeHost } from "./fixtures/fake-daemon-host.ts";
 import { acquireVaultLock, DaemonAlreadyRunningError, VaultLockError } from "../src/daemon/lock.ts";
 import { encodeFrame, parseClientFrame, parseServerFrame } from "../src/daemon/protocol.ts";
 import samples from "./fixtures/protocol-samples.json";
-import type { ReviewInfo, AuditEvent, ManagementInfo } from "../src/contract.ts";
+import type { ReviewInfo, AuditEvent, ManagementInfo, NotifySettings, TaskArchivePreview } from "../src/contract.ts";
 import { saveConnectors } from "../src/connectors.ts";
+import { createNote, taskPath, ARCHIVE_DIR } from "../src/vault.ts";
 
 const roots: string[] = [];
 const daemons: PipaDaemon[] = [];
@@ -193,6 +194,68 @@ describe("NDJSON 协议与后台 Unix Socket Daemon", () => {
     await expect(change({ kind: "connector.delete", id: "fixture", revision: before.connectorRevision })).rejects.toMatchObject({ code: "REVIEW_CONFLICT" });
     await change({ kind: "connector.delete", id: "fixture", revision: after.connectorRevision });
     expect((await get()).connectors).toEqual([]);
+  });
+
+  test("归档预览只读，确认绑定候选和 Vault，重复回执不重复归档", async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-archive-"));
+    roots.push(root);
+    const vault = join(root, "vault");
+    mkdirSync(vault);
+    const d = await startDaemon({ vault, globalHome: join(root, "home"), host: makeFakeHost(), startScheduler: false });
+    daemons.push(d);
+    const client = new PipaDaemonClient({ socketPath: d.socketPath, autoReconnect: false });
+    clients.push(client); await client.connect();
+    const opts = { vaultId: d.status().vaultId! };
+    const id = "T-20200101-01";
+    const file = taskPath(vault, id);
+    const write = (status: string) => createNote(file, { id, status, title: "归档样例", updated: "2020-01-01T12:00:00" }, "# 保留正文");
+    const preview = () => client.call<TaskArchivePreview>("tasks.archivePreview", undefined, opts);
+    write("done");
+    const { ids, revision } = await preview();
+    expect(ids).toEqual([id]);
+    expect(existsSync(file)).toBe(true);
+    write("ready");
+    await expect(client.call("tasks.archive", { revision }, opts)).rejects.toMatchObject({ code: "REVIEW_CONFLICT" });
+    write("done");
+    await expect(client.call("tasks.archive", { revision }, { vaultId: "old-vault" })).rejects.toMatchObject({ code: "VAULT_CHANGED" });
+    const apply = () => client.call("tasks.archive", { revision }, { ...opts, requestId: "archive-once" });
+    expect(await apply()).toEqual({ archived: [id], count: 1 });
+    expect(await apply()).toEqual({ archived: [id], count: 1 });
+    expect(existsSync(file)).toBe(false);
+    expect(readFileSync(join(vault, ARCHIVE_DIR, id + ".md"), "utf8")).toContain("# 保留正文");
+  });
+
+  test("Webhook 地址只保存于本机配置，测试发送按修订校验且不重放", async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-notify-rpc-"));
+    roots.push(root);
+    const vault = join(root, "vault");
+    mkdirSync(vault);
+    const url = "https://example.invalid/private-fixture?token=not-a-key";
+    const sent: string[] = [];
+    const notifyTestFetch = (async (input: string) => {
+      sent.push(input);
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    const d = await startDaemon({ vault, globalHome: join(root, "home"), host: makeFakeHost(), startScheduler: false, notifyTestFetch });
+    daemons.push(d);
+    const client = new PipaDaemonClient({ socketPath: d.socketPath, autoReconnect: false });
+    clients.push(client); await client.connect();
+    const opts = { vaultId: d.status().vaultId! };
+    const previous = await client.call<NotifySettings>("notify.get", undefined, opts);
+    const saved = await client.call<NotifySettings>("notify.save", { revision: previous.revision, enabled: false, levels: ["urgent"], webhookUrl: url }, opts);
+    expect(saved).toMatchObject({ webhookConfigured: true, webhookHost: "example.invalid", enabled: false });
+    expect(JSON.stringify(saved)).not.toContain("private-fixture");
+    expect(readFileSync(join(vault, ".pipa", "local.json"), "utf8")).toContain(url);
+    await expect(client.call("notify.test", { revision: previous.revision }, opts)).rejects.toMatchObject({ code: "REVIEW_CONFLICT" });
+    const send = () => client.call("notify.test", { revision: saved.revision }, { ...opts, requestId: "notify-test-once" });
+    await send(); await send();
+    expect(sent).toEqual([url]);
+    const kept = await client.call<NotifySettings>("notify.save", { revision: saved.revision, enabled: false, levels: ["ask"] }, opts);
+    expect(kept.webhookConfigured).toBe(true);
+    const cleared = await client.call<NotifySettings>("notify.save", { revision: kept.revision, enabled: false, levels: ["ask"], webhookUrl: null }, opts);
+    expect(cleared.webhookConfigured).toBe(false);
+    expect(readFileSync(join(vault, ".pipa", "requests.json"), "utf8")).not.toContain("private-fixture");
+    expect(JSON.stringify(await client.call("audit.tail", {}, opts))).not.toContain("private-fixture");
   });
 
   test("切换 Vault 后只广播当前内核的事件", async () => {

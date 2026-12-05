@@ -50,12 +50,21 @@ export interface WebhookPayload {
 
 async function postWebhook(url: string, payload: WebhookPayload, fetchFn: typeof fetch = fetch): Promise<void> {
   parseWebhookUrl(url);
-  const res = await fetchFn(url, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(8_000),
-  });
+  let res: Response;
+  try {
+    res = await fetchFn(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+      redirect: "manual",
+      signal: AbortSignal.timeout(8_000),
+    });
+  } catch {
+    // 网络异常可能包含完整 URL，不传播到请求回执或日志。
+    throw new Error("Webhook 连接失败或超时，请检查地址与网络");
+  }
+  // 只消费状态，不读取接收端正文。
+  await res.body?.cancel().catch(() => {});
   if (!res.ok) throw new Error(`推送通道返回 HTTP ${res.status}`);
 }
 

@@ -75,7 +75,13 @@ describe("任务归档到 60-Archive", () => {
     createNote(taskPath(vault, "T-20261001-04"), { type: "task", id: "T-20261001-04", title: "旧但在 skipIds", status: "done", updated: oldStamp }, "## 摘要\n");
     createNote(taskPath(vault, "T-20261128-01"), { type: "task", id: "T-20261128-01", title: "新完成", status: "done", updated: recentStamp }, "## 摘要\n");
 
+    const duplicate = "T-20261001-05";
+    createNote(taskPath(vault, duplicate), { id: duplicate, status: "done", updated: oldStamp }, "保持源笔记");
+    mkdirSync(join(vault, ARCHIVE_DIR), { recursive: true });
+    writeFileSync(join(vault, ARCHIVE_DIR, duplicate + ".md"), "保持已有归档");
     const archived = archiveFinishedTasks(vault, clock, 30, new Set(["T-20261001-04"]), now);
+    expect(findNote(vault, duplicate)?.body).toContain("保持源笔记");
+    expect(readFileSync(join(vault, ARCHIVE_DIR, duplicate + ".md"), "utf8")).toBe("保持已有归档");
     expect(archived).toEqual(["T-20261001-01", "T-20261001-02"]);
     expect(findNote(vault, "T-20261001-01")).toBeUndefined();
     expect(readFileSync(join(vault, ARCHIVE_DIR, "T-20261001-01.md"), "utf8")).toContain("旧完成");
