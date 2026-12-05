@@ -20,7 +20,7 @@ NSH v0.8.1 要求 macOS 14+，建议以此作为首版最低版本，由已签�
 1. App 先用假服务做「收到待决 → 回答 → 看关联任务」和「创建日程 → 看下次触发」两条路径。客户端只发送结构化意图。预览产物需沿用内核路径检查，导出经文件选择器写入指定位置。
 2. 第一版协议用有版本的逐行 JSON。握手返回协议版本、服务实例 ID、vault 标识。读取返回快照和事件水位，服务在同一串行边界登记订阅并缓冲水位后的事件。现有 Bus 的 seq 只在本进程有效；实例变化、断线或序号跳跃时重新订阅并取快照及所需转录。流式片段仅用于临时显示。
 3. 写命令携带 requestId。涉及派工、建任务、添加日程的重试需要稳定实体 ID 或持久去重记录；响应丢失后可查询原结果。答题由 DecisionManager 检查 pending 和 triage 修订。两个界面同时回答时，后到者刷新决策结果。
-4. 独占锁要覆盖所有能启动内核的入口，且早于迁移、初始化和恢复。建议由 OS 持锁到进程退出，避免仅凭 PID 文件判断。当前原生 pi InteractiveMode 持有进程内 Router，仅把 tasks/decisions 接到远程接口无法迁移聊天。在 TUI 支持远程会话前，两种宿主对同一 vault 互斥，并保留独立 TUI 启动方式。两个客户端共用后台的验收需等 TUI 能附着同一会话。
+4. App 和终端都从同一用户的 daemon 获取当前 Vault。daemon 首先取得用户级锁，然后取得 Vault 锁并初始化内核。App 使用本地 RPC，终端附着到 daemon 内的原生 pi InteractiveMode，复用 Router、会话管理与侧栏。
 5. 放弃 Web 可分两次提交：先将共享契约移出 src/web，让内核、TUI 与 App 独立构建；等新入口可用，再清理前端与 Web 打包、npm files、默认启动和 CI。当前 TUI 工作树已有 client-api、snapshot 和 artifacts 改动，应在它落定后衔接。
 
 ## 定时语义
@@ -60,7 +60,7 @@ schedules:
 
 | 阶段 | 交付与验收 |
 |---|---|
-| 1. 宿主与协议 | 临时 vault、假模型启动服务；并发启动只有一个内核，客户端断开重连能看到完整待决与转录；当前 TUI 独立可运行。 |
+| 1. 宿主与协议 | 临时 vault、假模型启动服务；并发启动只有一个内核，客户端断开重连能看到完整待决与转录；TUI 能附着到同一后台 Router。 |
 | 2. 可用的桌面闭环 | 选 vault、Router 对话、待决通知与回答、任务和产物。关闭窗口再打开仍能续接，两个客户端重复提交只产生一个结果。 |
 | 3. 日程与分发 | 一次性、间隔、周一至周五的预览和编辑；模拟休眠、重启、超宽限、取消及投递中断。签名安装包在干净 Mac 上运行，后台授权可见可撤销。 |
 | 4. 退役与实验 | 共享契约脱离 Web 后移除 Web 发行链；插件试验单独排期，不成为发布依赖。 |
@@ -86,6 +86,6 @@ schedules:
 
 已验证的 NSH 能力覆盖长会话列表、流式更新期间的输入、中文输入法、安装后的通知回调和原生扩展访问 Unix socket。桌面方案采用 NSH TSX + Rust 平台适配 + 独立 Bun 服务，最低 macOS 14。正式后台服务注册、完整 pi 会话跨进程连接与发布签名继续按前述实现阶段验收。
 
-实验源文件保存在本机 `/tmp/pipa-nsh-GmYX0NNS`，该路径可能由系统清理。`probe/` 包含两条长会话测试，`ipc/` 包含 Unix socket 原生模块测试，`client/`、`notify/` 与 `backend.ts` 包含通知闭环。复测长会话可在 `probe/` 依次运行 `../nsh/bin/nsh check`、`../nsh/bin/nsh test`、`../nsh/bin/nsh test --target macos`。复测 Unix socket 需先由 `bun ping.ts /tmp/pipa-nsh-GmYX0NNS/ping.sock` 启动本地响应器，再在 `ipc/` 运行 `../nsh/bin/nsh test --target macos`。通知测试使用的临时后台服务已经卸载，需要重新加载实验服务并安装 helper 后复测。
+NSH 0.8.1 工具链现已迁至官方布局 `~/.nsh`，通过 PATH 中的 `~/.local/bin/nsh` 运行；正式桌面源码位于 `src/desktop/`。实验源文件保存在本机 `/tmp/pipa-nsh-GmYX0NNS`，该路径可能由系统清理。`probe/` 包含两条长会话测试，`ipc/` 包含 Unix socket 原生模块测试，`client/`、`notify/` 与 `backend.ts` 包含通知闭环。复测长会话可在 `probe/` 依次运行 `nsh check`、`nsh test`、`nsh test --target macos`。复测 Unix socket 需先由 `bun ping.ts /tmp/pipa-nsh-GmYX0NNS/ping.sock` 启动本地响应器，再在 `ipc/` 运行 `nsh test --target macos`。通知测试使用的临时后台服务已经卸载，需要重新加载实验服务并安装 helper 后复测。
 
 本机仓库检查 `bun check` 通过，`bun test` 重跑为 271 通过、0 失败。首次全量测试在原生宿主编译期间出现一条 5 秒超时，重跑通过，超时原因尚未单独定位。编译与试验源文件留在临时目录供排查，系统中运行的测试服务和测试窗口已停止。

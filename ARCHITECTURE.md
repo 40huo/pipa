@@ -2,7 +2,14 @@
 
 > **基于 pi 的个人 Agent：定时采集 → 晨报筛选 → 看板派发 → 角色化执行 → 知识落库 → 日报反思**
 >
-> 版本 v0.5.8 · 状态：开发中
+> 版本 v0.6.6 · 状态：开发中
+> v0.6.6 变更：桌面聊天、建任务、立即触发日程遇到回执丢失时，仅从原 Vault 查询原请求，不自动重放写入；统一停止后台确认，区分登录时打开 App、后台日程与通知（§15）。
+> v0.6.5 变更：桌面端先应用订阅快照再消费增量；断线和切换 Vault 时丢弃过期读取，恢复正式 Router 转录。macOS CI 补充真实 Rust socket / daemon 冒烟测试（§15）。
+> v0.6.4 变更：桌面对话每轮默认折叠工作过程，单行显示耗时、调用数和失败数。展开后按步骤浏览思考和工具操作，正文始终可见（§15）。
+> v0.6.3 变更：桌面对话中的工具调用以单行列表展示，按模型步骤汇总次数和失败数。参数和输出按需展开，流式记录交接给正式转录时保留展开状态（§15）。
+> v0.6.2 变更：桌面端与 TUI 启动时自动连接或拉起同一用户的 daemon，原生 pi TUI 与侧栏附着到后台 Router。终端退出后，后台日程和会话继续运行（§15）。
+> v0.6.1 变更：桌面应用整体迁入 `src/desktop/`，同步打包脚本、忽略规则、独立 TypeScript 检查与 Rust 测试夹具路径；NSH 0.8.1 使用官方 `~/.nsh` 安装布局及 `~/.local/bin/nsh` 命令入口，根目录提供 `dev:desktop` / `check:desktop` / `test:desktop`；对话输入 `/` 自动显示命令补全，支持名称与描述过滤、↑/↓ 选择、Enter/Tab 填入、Esc 关闭，显式使用 Enter 发送与 Shift+Enter 换行并保留中文组合输入保护，移除输入栏命令按钮与交接会话按钮（§15）。
+> v0.6.0 变更：macOS 桌面端与独立后台服务架构（阶段 1–3）——将共享轻客户端契约从 `src/web/contract.ts` 抽至 `src/contract.ts`（`src/web/contract.ts` 保留兼容转出）；新增 OS 级 `flock` Vault 排他独占锁与 Unix socket 对端 UID（`getpeereid`）校验及 `0700` 本机私有运行目录（`src/lock.ts`），覆写保护覆盖 `bootRuntime`、`pipa daemon` 与 `pipa tui`；新增独立用户级后台服务 `pipa daemon`（`src/daemon.ts` / `src/protocol.ts` / `src/daemon-client.ts`），经本机私有 Unix domain socket 暴露有版本的 NDJSON v1 协议，支持原子订阅水位与事件缓冲、同实体串行裁决队列、持久化 `requestId` 幂等记录、多客户端并发答 `DECISION_ALREADY_RESOLVED` 冲突响应、安全产物只读预览与 Base64 导出；调度器 `src/scheduler.ts` 与 `src/state.ts` 新增一次性 `at` 日程、带 DST 检测与工作日前瞻的本地墙钟预览、取消记录及崩溃安全两段式投递（`planned` -> `delivered`）；新增 NSH v0.8.1 混合模式 macOS 原生桌面应用（`src/desktop/` + Rust 原生扩展 `src/desktop/ext/pipa-native`），提供 Gallery 视觉体系控制台（Vault 初始化、Router 对话与中文 IME 保护、待决作答与冲突刷新、任务工作台与产物导出、定时日程预览与预设、设置与生命周期控制）、菜单栏状态栏图标与通知深链回跳及 `src/desktop/scripts/package-macos.sh` 打包脚本（§9、§10、§15）。
 > v0.5.8 变更：pipa 自定义斜杠命令统一使用 `pipa:` 命名空间（ask/panel/tasks/workers），Vault 提示模板在 `host.ts` 加载时同样加前缀（如 `/pipa:today`、`/pipa:status`），已带前缀不重复添加，不改写 Vault 文件；移除侧栏 `Alt+]` 焦点切换与提示，改用命令或鼠标聚焦、Esc 返回。pi 原生命令和 Alt+A/Alt+B 保持不变（§15）。
 > v0.5.7 变更：TUI 补齐只读交付检查——任务详情 `v` 查看全文、`a` 选择全部产物并安全预览、`h` 查看当前 Worker 会话完整转录；Worker 页同样支持 `h`。共用原生 Input/ScrollView 的有界全文查看器支持翻页、首尾、搜索与命中导航，清理外部文本中的终端控制序列，退出回到原详情；新增仅供人类客户端使用的 `tasks.artifact()`，按任务产物根验证路径并拒绝符号链接、硬链接和特殊文件，只预览不超过 512 KiB 的严格 UTF-8 文本，不自动打开或执行产物（§15）。
 > v0.5.6 变更：TUI 共用会话级 SnapshotFeed，合并状态栏/待决/侧栏的快照请求与事件刷新，串行补拉失效结果、隔离退出后响应，刷新失败保留旧数据并提供重试提示；任务详情增加请求代次与串行合并；Worker 按派工 ID 隔离实时流，步骤完成先暂存再与正式转录交接，限制转录缓存并展示读取错误；插话成功后才清草稿，失败可回车重试，会话切换后旧请求不再触发通知（§15）。
@@ -102,7 +109,7 @@ flowchart TB
 
 ## 2. 运行时与进程
 
-- **一个 Bun 进程，双前端形态。** 默认 `pipa [vault]` 启动 `@earendil-works/pi-tui` 终端控制室，同进程直连 `bootRuntime()` 编排的 Kernel、Scheduler 与 Connectors，不启 HTTP 服务、不占端口；`pipa web [--port 7420]` 保留现有 Hono 服务通过 `Bun.serve` 托管 `web-dist/` 与 SSE。
+- **TUI 和 App 共用 daemon。** 两个入口连接同一用户的 Unix socket，后台持有 Kernel、Scheduler 与 Connectors，原生 pi TUI 通过持久伪终端附着到同一个 Router（§15）。`pipa web [--port 7420]` 单独启动 Hono 服务，托管 `web-dist/` 与 SSE。
 - **前端是 TanStack Start（SPA 模式）**：React + Tailwind v4（仅作布局工具类）+ UIArc 官方组件体系（`web/src/components/arc/`，foundation 令牌 + CSS Modules，Pro 的 Kanban Board 与 AI Chat 经源码接入）+ TanStack Router/Query，Lucide 图标，Motion 动效。开发用 `bun dev:web` 起 Vite dev server（HMR，`/api` 代理到 7420）；生产 `bun run build:web` 用 Vite 构建成静态产物（`web-dist/`），仍由 Hono 在同一进程托管——生产不需要第二个进程。改后端用 `bun dev`（--hot）；改前端用 `dev:web` 或重新构建。`bun start` 在源码目录存在且产物缺失或过期时自动重建。
 - **pi 精确锁定在 1.6.1**，全部 `@earendil-works/pi-*`（含 `pi-tui`）仅从 `src/host.ts` 引入与转出。会话与模型缓存写在 `<VAULT>/.pipa/pi-agent/`，凭证经 `LayeredCredentialStore` 优先读写 `<VAULT>/.pipa/pi-agent/auth.json`，未命中时严格只读回退 `~/.pi/agent/auth.json` 与 `models.json`，对用户 `~/.pi/agent/` 零写入 ✅。
 - **pi 官方支持 Bun** 📄：SDK 文档写明可以嵌在 "Node.js or Bun process" 里。pi 给 Bun 准备的两步（注册 Bun 的 OAuth 流、挂上 Bedrock 的懒加载模块）pipa 照做 ✅。
@@ -337,10 +344,11 @@ schedules:
 
 - **墙钟驱动**：每 30 秒按 `Date.now()` 检查哪些日程到期，不用长定时器。系统休眠期间单调时钟不走，长定时器会在唤醒后迟到 ⏳。
 - **补跑**：错过的触发在宽限期内（默认 2 小时）补一次并标注迟到，超期跳过。同一种唤醒不重叠。
-- **幂等锚**：`state.json` 的 `runs` 记的是每个日程"最近一次已处理的计划触发时刻"，不是 tick 的时刻。先记后做，同一个计划时刻只会被处理一次。`every` 日程因此锚在固定刻度上，不随 tick 的延迟漂移；从没跑过时以启动时刻为第一格。cron 与 `every` 都一样，错过了很多次也只补最近的一次。
+- **幂等锚与两段式投递**：`state.json` 的 `runs` 记计划触发时刻，`scheduleDeliveries` 在交付前先行落盘 `planned` 记录、执行确认后置为 `delivered`，启动恢复时自动补送滞留的 `planned` 交付；`every` 锚在固定刻度上，从没跑过时以启动时刻为第一格。
+- **一次性与本地墙钟预览**：除 `cron`/`every`/`idle` 外，正式支持一次性 `at` 日程（「30 分钟后」在提交时刻一次性计算并固化，编辑与重启不重复倒数），`previewSchedule()` 基于配置时区返回完整日期/星期及夏令时缺失或重复时刻建议；取消或过期分别落入 `cancelledSchedules` 与 `missed`。
 - **闲时**：只在没有定时任务、没有交互、Worker 都空闲时才发。
 
-日程在 Obsidian 里改；设置页可以启停和"立即运行"。
+日程在 Obsidian 或桌面端「定时日程」页维护；桌面端与 Web 设置页均支持启停与「立即运行」。
 
 ---
 
@@ -494,6 +502,22 @@ Router 对话页按 `AGENTS.md` 规则区分内核唤醒（带时间戳头的 `[
 
 ## 15. 代码结构与量级
 
+### 本机启动与终端连接
+
+同一个用户配置目录对应一个 daemon。在选择 Vault 之前就取得 `run/daemon.lock` 的 OS 排他锁。App 和 `pipa [tui] [vault]` 启动时优先连接已就绪的 Unix socket，同时启动时共同等待持锁实例。显式指定 Vault 会切换共享的当前 Vault。Web 兼容入口继续独立运行并遵守 Vault 锁。
+
+daemon 拥有 Kernel、Scheduler 和 Router。App 使用 Unix socket 请求和事件。后台进程运行在 GNU Screen 提供的持久伪终端中（macOS 自带 `/usr/bin/screen`，Linux 需要安装 GNU Screen）。在第一次终端连接时挂载 pi 的 `InteractiveMode`、已有扩展与侧栏。`/login`、`/new`、`/resume` 由原生 pi 处理；终端重连继续原会话，第二个终端接手显示。关闭终端或输入 `/quit` 只断开显示。切换 Vault 会断开旧 Vault 的终端，再次运行 `pipa` 可进入新 Vault。
+
+每个 Vault 运行态有独立的事件总线；daemon 只转发当前 Vault 的事件，并在切换时通知已连接的桌面端重新订阅。订阅快照附带同一 Vault 的后台状态；桌面先应用快照和水位，再消费后续事件。连接或 Vault 变更后忽略旧读响应，断线期间保留最后一次工作区视图，切换 Vault 时清除旧详情和未发送队列。首次连接未拿到快照前单独显示连接状态，不进入空工作台。
+
+桌面聊天发送、建任务、立即触发日程各自使用稳定的 `requestId`，离线聊天项在入队时就分配编号。写入或回执查询绑定原 Vault；切换时在途写入的回执仍归原 Vault。丢失回执时，桌面会在有限时间内只读查询 `requests.get`；查不到或切换了 Vault 时提示「结果待确认」，不自动重放。回执表示 daemon 接收或裁决请求，不代表 Router 或日程的后续工作已完成；业务变更与回执账本也不是同一个事务。
+
+关闭窗口保留 App（含菜单栏和通知）及后台；Cmd+Q 退出 App 后后台继续，但 App 不再发送系统通知。登录项启动的是 App，而非独立的后台登录服务；桌面设置和菜单栏共用停止确认。
+
+TUI 底栏和 App 设置页显示 daemon PID。`pipa daemon` 输出 PID、Vault 和 socket，前台新启动的 daemon 可用 Ctrl+C 停止；连接已有实例时仅输出状态。
+
+桌面测试：`bun run check:desktop` 检查 NSH 项目，`bun run test:desktop` 运行 Rust 和无头 UI 测试，`bun run test:desktop:smoke` 在 AppKit 上走真实 Rust Unix socket、daemon 和临时 Vault，使用假模型覆盖流式断线恢复、另一客户端切换 Vault、写入回执丢失及无法确认的分支。后者不是安装包验证。
+
 ### TUI 命令
 
 pipa 命令统一以 `/pipa:` 开头，不保留无前缀的别名，避免与 pi 原生或其他扩展混淆。pi 的 `/login`、`/new` 等原生命令不变。
@@ -530,6 +554,12 @@ pipa 命令统一以 `/pipa:` 开头，不保留无前缀的别名，避免与 p
 - `src/artifacts.ts` 为人类客户端提供只读 `tasks.artifact(id, path)`；不属于模型工具，不扩大 Worker/Router 能力。校验任务 ID、相对路径与真实路径，禁止逃出该任务产物目录和经任一级符号链接访问；以只读/NOFOLLOW/NONBLOCK 打开并检查独立普通文件，拒绝硬链接与特殊文件。读取有 512 KiB 上限，严格 UTF-8 解码；非文本、无效编码和超限文件仅返回大小/原因，不返回正文或机器绝对路径，不调用外部程序。Web 产物仍只以附件下载，此次没有新增 HTTP 预览路由。
 - 查看器一次只开一个，读取失败显示错误；会话退出会关闭浮层并隔离晚到结果。打开全文/转录始终经薄接口读取，不复用截断后的摘要。无任何任务、产物、能力文件写入。
 
+桌面端位于 `src/desktop/`，使用自己的 `tsconfig.json` 和 NSH JSX 类型，由 `bun run check:desktop` 检查；根 TypeScript 工程排除该目录。开发机按 NSH 官方布局将完整发行包安装到 `~/.nsh`，`~/.local/bin/nsh` 链接到 `~/.nsh/bin/nsh`，并将 `~/.local/bin` 加入 PATH。首次安装可运行 `curl -fsSL https://nsh.dev/install.sh | NSH_VERSION=v0.8.1 sh`，CLI 与 Rust 扩展均使用 0.8.1。在仓库根目录用 `bun run dev:desktop` 启动，在 `src/desktop/` 内也可直接用 `nsh dev`；测试运行 `bun run test:desktop`，真实原生输入验证用 `nsh test --target macos --filter chat`（在 `src/desktop/` 内运行）。
+
+桌面对话输入以开头的 `/` 命令词触发浮层，从 Router 返回的 `commands` 读取名称与描述并过滤，支持鼠标、↑/↓ 与 Enter/Tab 补全，Esc 关闭。补全后保留输入焦点并追加空格以填写参数。默认 Enter 发送，Shift+Enter 换行；补全打开且存在候选时 Enter 填入候选，中文输入法组合期间让原生输入处理选词。输入底栏保留模型选择、上下文与发送/停止操作。
+
+桌面对话把一轮回复的工作过程默认折叠成单行摘要，汇总耗时、调用数和失败数。展开后按步骤列出思考、工具调用与文件编辑。思考正文、工具参数和结果可逐项展开。回复正文始终可见，流式记录交接为正式转录时保留工作过程和工具详情的展开状态。历史记录缺少工具结果时标为「无执行结果」。
+
 ### 文件结构
 
 ```
@@ -555,15 +585,28 @@ pipa/
 │   ├── decisions.ts     # 非阻塞问人、triage 冲突校验、墙钟到期与重启恢复
 │   ├── proposals.ts     # 90-Meta/proposals 审阅归档与 runbook/memory 原子写入
 │   ├── notify.ts        # 可选外部 Webhook 推送通道与测试发送
-│   ├── scheduler.ts     # 墙钟检查、补跑、闲时闸门
+│   ├── scheduler.ts     # 墙钟检查、一次性 at 与两段式投递、DST 预览、补跑、闲时闸门
 │   ├── connectors.ts    # 执行命令、去重、熔断、YAML 保存
 │   ├── tools.ts         # 五个工具
 │   ├── kernel.ts        # 编排：Router 生命周期/轮换、Worker 派工池、Outbox 投递、阻塞解除
-│   ├── artifacts.ts     # 人类客户端只读产物预览：路径/独立文件守卫与有界 UTF-8 读取
-│   ├── snapshot.ts      # Web 与 TUI 轻客户端共用的 StateSnapshot / TaskDetail 投影
-│   ├── client-api.ts    # TUI 扩展与轻客户端共用的异步业务薄接口（复用 web/contract.ts，预创建 Bus 消除首启竞态）
+│   ├── contract.ts      # 跨前端/TUI/桌面端共享契约与协议 DTO（src/web/contract.ts 兼容转出）
+│   ├── lock.ts          # OS 级 flock Vault 独占锁、0700 私有运行目录与 Unix socket UID 校验
+│   ├── protocol.ts      # Unix domain socket NDJSON v1 帧解析与方法清单
+│   ├── daemon.ts        # 独立用户级后台服务（pipa daemon）：订阅水位、实体队列与请求幂等
+│   ├── daemon-client.ts # Bun/Node 侧 Unix socket 重连客户端（用于测试与 CLI 交互）
+│   ├── artifacts.ts     # 人类客户端只读产物预览与安全导出：路径/独立文件守卫与有界 UTF-8 读取
+│   ├── snapshot.ts      # Web、TUI 与桌面端轻客户端共用的 StateSnapshot / TaskDetail 投影
+│   ├── client-api.ts    # TUI 扩展与轻客户端共用的异步业务薄接口（复用 contract.ts，预创建 Bus 消除首启竞态）
 │   ├── tui/             # 原生 pi InteractiveMode 底座（index.ts / onboarding.ts / extensions/{index,snapshot-feed,viewer,pipa-status,pipa-ask,sidebar/*}.ts）
-│   └── web/server.ts    # Hono：接口、SSE、静态资源（SPA 回退）、令牌
+│   ├── web/server.ts    # Hono：接口、SSE、静态资源（SPA 回退）、令牌
+│   └── desktop/         # NSH v0.8.1 macOS 原生桌面端（独立 nsh / TypeScript 工程）
+│       ├── App.tsx      # macOS Window / Tray / ApplicationMenu / Notifications 生命周期入口
+│       ├── src/ui/      # Gallery 视觉设计系统（theme / looks / icons / Select / Choice / Markdown / Toast）
+│       ├── src/client/  # 协议传输层（RealTransport / FakeTransport）与全局响应式 store
+│       ├── src/components/ # Sidebar / TitleBar / CommandPalette
+│       ├── src/screens/ # Setup / Chat / Decisions / Tasks / Schedules / Settings
+│       ├── ext/pipa-native/ # Rust 原生 crate：UnixStream NDJSON 客户端与文件夹/保存/Finder/Daemon 启动桥接
+│       └── scripts/     # package-macos.sh（编译内嵌 pipa-daemon + nsh package + codesign）
 ├── web/                 # 前端：独立 workspace 包。TanStack Start SPA + UIArc 设计体系
 │   ├── vite.config.ts   # SPA 模式；/api 代理；产物输出到 web-dist
 │   └── src/

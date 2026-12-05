@@ -11,9 +11,11 @@
 |---|---|
 | `bun dev` | 开发运行（`--hot`）；前端另开 `bun run dev:web`（HMR，`/api` 代理到 7420） |
 | `bun start` | 生产方式启动（Hono 托管 `web-dist/` 静态产物，单进程） |
-| `bun tui` | 启动终端 TUI 控制室（同进程直连 Kernel + Bus，不占端口） |
+| `bun tui` | 连接或拉起本机 daemon，进入原生 pi TUI 控制室 |
 | `bun check` | `tsc --noEmit` + 前端 typecheck |
 | `bun test` | 跑 `tests/`；不碰真实网络、key 与用户目录 |
+| `bun run check:desktop` / `bun run test:desktop` | NSH 桌面检查 / Rust 和无头 UI 测试 |
+| `bun run test:desktop:smoke` | macOS AppKit + 真实 daemon 冒烟测试；仅临时 Vault 与假模型 |
 | `bun run build:web` | Vite 构建前端到 `web-dist/` |
 | `bun run build:cli` | 打包 CLI 产物到 `dist/cli.js`（外部依赖保留在 `node_modules`） |
 | `bun run build` | 一并构建 `web-dist/` 与 `dist/cli.js` 供 npm 发布 |
