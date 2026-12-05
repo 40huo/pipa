@@ -14,7 +14,7 @@
 | `bun tui` | 连接或拉起本机 daemon，进入原生 pi TUI 控制室 |
 | `bun check` | `tsc --noEmit` + 前端 typecheck |
 | `bun test` | 跑 `tests/`；不碰真实网络、key 与用户目录 |
-| `bun run check:desktop` / `bun run test:desktop` | NSH 桌面检查 / Rust 和无头 UI 测试 |
+| `bun run check:desktop` / `bun run test:desktop` | NSH 与桌面 TS/TSX 类型检查 / Rust、客户端状态与无头 UI 测试 |
 | `bun run test:desktop:smoke` | macOS AppKit + 真实 daemon 冒烟测试；仅临时 Vault 与假模型 |
 | `bun run build:web` | Vite 构建前端到 `web-dist/` |
 | `bun run build:cli` | 打包 CLI 产物到 `dist/cli.js`（外部依赖保留在 `node_modules`） |
@@ -62,7 +62,7 @@
 |---|---|
 | `src/cli.ts` | CLI 入口：解析参数，分发 TUI / daemon / Web / init |
 | `src/daemon/` | 本机后台服务、NDJSON 协议、客户端、启动与 OS 锁 |
-| `src/contract.ts` | 人类客户端共享业务契约 |
+| `src/contract.ts` | 人类客户端共享纯数据契约，不依赖宿主运行时；桌面不另写 DTO |
 | `src/desktop/` | NSH macOS App 与 Rust 原生桥接 |
 | `src/boot.ts` | 无头启动：加载 Vault 双层配置、Store、Audit、Kernel、Scheduler 与 Connectors |
 | `src/main.ts` | `bun start`/`bun dev` Web 兼容入口 |

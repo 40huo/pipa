@@ -2,7 +2,7 @@
 
 > **基于 pi 的个人 Agent：定时采集 → 晨报筛选 → 看板派发 → 角色化执行 → 知识落库 → 日报反思**
 >
-> 版本 v0.6.7 · 状态：开发中 · [变更历史](CHANGELOG.md)
+> 版本 v0.6.8 · 状态：开发中 · [变更历史](CHANGELOG.md)
 
 **标注约定**：✅ 已在本机实测；⏳ 尚未验证。日期和证据见附录 C。
 
@@ -476,7 +476,9 @@ daemon 拥有 Kernel、Scheduler 和 Router。App 使用 Unix socket 请求和�
 
 TUI 底栏和 App 设置页显示 daemon PID。`pipa daemon` 输出 PID、Vault 和 socket，前台新启动的 daemon 可用 Ctrl+C 停止；连接已有实例时仅输出状态。
 
-桌面测试：`bun run check:desktop` 检查 NSH 项目，`bun run test:desktop` 运行 Rust 和无头 UI 测试，`bun run test:desktop:smoke` 在 AppKit 上走真实 Rust Unix socket、daemon 和临时 Vault，使用假模型覆盖流式断线恢复、另一客户端切换 Vault、写入回执丢失及无法确认的分支。后者不是安装包验证。
+桌面端直接复用 `src/contract.ts` 的纯数据类型、状态标签及 `src/daemon/protocol.ts` 的帧定义和版本号，不维护 DTO 副本。内核模块原有类型导入路径保留兼容转出。`createAppStore(transport)` 独立持有每个实例的工作区、读取代次、实时缓冲和离线队列；`store.ts` 只装配 App 使用的实例，外观与草稿偏好由 `preferences.ts` 管理。释放实例时取消订阅、断开传输并清理工作区及刷新定时器。Router 结束时，正式转录读取失败不会立即抹掉临时回复；成功读取且仍属同一轮时才完成交接。
+
+桌面测试：`bun run check:desktop` 检查 NSH 项目及实际 TS/TSX 源码，`bun run test:desktop` 运行 Rust、客户端状态与水位回归和无头 UI 测试，`bun run test:desktop:smoke` 在 AppKit 上走真实 Rust Unix socket、daemon 和临时 Vault，使用假模型覆盖流式断线恢复、另一客户端切换 Vault、写入回执丢失及无法确认的分支。后者不是安装包验证。
 
 ### TUI 命令
 
@@ -564,7 +566,8 @@ pipa/
 │   └── desktop/         # NSH v0.8.1 macOS 原生桌面端（独立 nsh / TypeScript 工程）
 │       ├── App.tsx      # macOS Window / Tray / ApplicationMenu / Notifications 生命周期入口
 │       ├── src/ui/      # Gallery 视觉设计系统（theme / looks / icons / Select / Choice / Markdown / Toast）
-│       ├── src/client/  # 协议传输层（RealTransport / FakeTransport）与全局响应式 store
+│       ├── src/client/  # transport.ts（真实传输）、transport-api.ts（接口）、fake-transport.ts（测试）
+│       │                # create-store.ts（可实例化工作区）、preferences.ts（应用偏好）、store.ts（装配）
 │       ├── src/components/ # Sidebar / TitleBar / CommandPalette
 │       ├── src/screens/ # Setup / Chat / Decisions / Tasks / Schedules / Settings
 │       ├── ext/pipa-native/ # Rust 原生 crate：UnixStream NDJSON 客户端与文件夹/保存/Finder/Daemon 启动桥接
