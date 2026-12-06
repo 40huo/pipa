@@ -2,6 +2,12 @@
 
 > 架构演进版本独立于 npm 包版本，历史记录中的路径和章节编号以当时为准。
 
+## v0.6.12
+
+- **AI-Native 工具面与采集重构**：移除独立连接器子系统（`src/connectors.ts`、`connectors.yaml`、`trustedConnectors`、日程 `intake`），统一改为定时日程 + 角色化 Worker 采集；Router 工具面扩展为七个（新增 `create_task` 与 `schedule`），Worker `set_task` 收窄为 `status` / `tags`；`set_task` 置 `blocked` / `dropped` 自动中止活跃 Worker 并保留目标状态。
+- **父子任务与授权继承**：任务 frontmatter 新增不可改挂的 `parent` 字段；`create_task` 支持父任务、指定角色与 `(source, source_id)` 去重；Worker 依然默认禁写 `done`，父任务经人开启 `allow_worker_done` 后子任务自动继承授权；日程支持 `startAt` / `endAt` 绝对起止墙钟和绑定 `taskId`。
+- **桌面端补齐**：任务页新增父子任务总览/互跳与 `allow_worker_done` 开关；日程页支持 `startAt` / `endAt` 与关联任务跳转；设置页新增「手动轮换 Router 会话」；「角色管理」升级为完整角色编辑器（继承、工具、skills、MCP、模型、时限、`allow_done` 与本机 `trustedRoles` 授权）。
+
 ## v0.6.11
 
 - 桌面任务页支持预览和确认归档；跳过活跃派工和已存在同名归档的笔记，保留产物。

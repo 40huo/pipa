@@ -276,7 +276,6 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
       config: cfg,
       clock,
       store,
-      connectors: { list: [] },
     });
   };
 
@@ -538,6 +537,8 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
           title: asStr(p.title, "title"),
           ...(typeof p.instructions === "string" ? { instructions: p.instructions } : {}),
           ...(typeof p.priority === "string" ? { priority: p.priority } : {}),
+          ...(typeof p.role === "string" && p.role.trim() ? { role: p.role.trim() } : {}),
+          ...(typeof p.parent === "string" && p.parent.trim() ? { parent: p.parent.trim() } : {}),
           ...(typeof p.body === "string" ? { body: p.body } : {}),
           ...(p.dispatch === true ? { dispatch: true } : {}),
           ...(p.allowWorkerDone === true ? { allowWorkerDone: true } : {}),
@@ -547,6 +548,13 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
         requireRuntime();
         const p = asObj(params);
         await localApi.tasks.setStatus(asStr(p.id, "id"), asStr(p.status, "status"));
+        return { ok: true };
+      }
+      case "tasks.setOptions": {
+        requireRuntime();
+        const p = asObj(params);
+        if (typeof p.allowWorkerDone !== "boolean") throw new DaemonRpcError("INVALID_PARAMS", "allowWorkerDone 必须是布尔值");
+        await localApi.tasks.setOptions(asStr(p.id, "id"), p.allowWorkerDone);
         return { ok: true };
       }
       case "tasks.dispatch": {

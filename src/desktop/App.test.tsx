@@ -73,23 +73,31 @@ test("webhook: save masked address, send test, and clear", async () => {
   await app.waitFor("text:Webhook 测试已发送");
   await app.press("id:webhook-clear");
   await app.waitFor("text:Webhook 地址已清除");
+  expect(app.shows("id:settings-rotate-router-btn")).toBe(true);
 });
 
-test("management: create role and revoke connector permission", async () => {
+test("tasks: toggle allow_worker_done option in task detail", async () => {
+  const app = await open("./src/test-entry-ready.tsx", desktop);
+  await app.waitFor("id:nav-tasks");
+  await app.press("id:nav-tasks");
+  await app.waitFor("id:task-allow-done-toggle");
+  await app.press("id:task-allow-done-toggle");
+  await app.waitFor("text:/已在本任务开启/");
+});
+
+test("management: create role with allowDone and toggle local trust", async () => {
   const app = await open("./src/test-entry-ready.tsx", desktop);
   await app.waitFor("id:nav-management");
   await app.press("id:nav-management");
   await app.waitFor("id:management-role-edit-generalist");
   await app.press("id:management-new-role");
-  await app.type("id:management-role-name", "reviewer");
-  await app.type("id:management-role-description", "文档审阅");
-  await app.type("id:management-role-body", "核对笔记格式");
+  await app.type("id:management-role-name", "finance");
+  await app.type("id:management-role-description", "金融数据监控");
+  await app.press("id:management-role-allow-done");
+  await app.type("id:management-role-body", "查询行情并输出摘要");
   await app.press("id:management-save");
-  await app.waitFor("id:management-role-edit-reviewer");
-  await app.press("id:management-tab-connectors");
-  await app.waitFor("id:management-revoke-demo");
-  await app.press("id:management-revoke-demo");
-  await app.waitFor("text:未授权");
+  await app.waitFor("id:management-role-edit-finance");
+  expect(app.shows("text:允许自完成 (done)")).toBe(true);
 });
 
 test("review: edit document, apply proposal, and inspect audit", async () => {

@@ -67,15 +67,6 @@ export interface Assignment {
   usage?: TokenUsage;
 }
 
-export interface ConnectorHealth {
-  fails: number;
-  lastOk?: string;
-  lastError?: string;
-  backoffUntil?: string;
-  lastCreated?: number;
-  skipped?: string;
-}
-
 export interface ScheduleDelivery {
   id: string;
   scheduleId: string;
@@ -100,15 +91,19 @@ export interface ScheduleDef {
   every?: string;
   /** 只在这个本地时间窗口内触发，如 "07:00-22:00"。 */
   window?: string;
+  /** 可选绝对生效起点（本地墙钟 YYYY-MM-DDTHH:mm[:ss]），早于此时刻不触发。 */
+  startAt?: string;
+  /** 可选绝对截止终点（本地墙钟 YYYY-MM-DDTHH:mm[:ss]），晚于此时刻自动停止触发。 */
+  endAt?: string;
   /** 补跑宽限，默认 2h；为 0 表示错过就跳过。 */
   catchUp?: string;
   /** 闲时任务：只在这些窗口内、且系统空闲时触发。 */
   idle?: { windows: string[] };
-  /** 触发后先执行采集。 */
-  intake?: boolean;
   /** 对账：触发时只数积压（ready 且没在跑的任务），有积压才叫 Router。 */
   reconcile?: boolean;
-  /** 触发后给 Router 的唤醒消息；省略则只做事（例如只采集）。 */
+  /** 可选关联的父任务 ID（例如周期监控日程绑定其父任务）。 */
+  taskId?: string;
+  /** 触发后给 Router 的唤醒消息；省略则只做事（例如只对账）。 */
   wake?: string;
 }
 
@@ -121,6 +116,8 @@ export interface ScheduleInfo {
   nextRun?: string;
   missedAt?: string;
   cancelledAt?: string;
+  /** 超过 endAt 后已自然结束。 */
+  expired?: boolean;
   disabled: boolean;
   deliveries?: ScheduleDelivery[];
 }
@@ -128,7 +125,7 @@ export interface ScheduleInfo {
 export interface ScheduleDraftInput {
   id?: string;
   label?: string;
-  kind: "at" | "every" | "cron";
+  kind: "at" | "every" | "cron" | "idle";
   /** 一次性：相对当前提交时刻的分钟数（会在预览/保存时固化为绝对墙钟）。 */
   afterMinutes?: number;
   /** 一次性：本地墙钟 "YYYY-MM-DDTHH:mm" 或 "YYYY-MM-DDTHH:mm:ss"。 */
@@ -137,9 +134,13 @@ export interface ScheduleDraftInput {
   every?: string;
   /** 周期 cron："0 9 * * 1-5" 等。 */
   cron?: string;
+  /** 闲时窗口，如 ["12:30-13:30", "19:30-23:00"]。 */
+  idleWindows?: string[];
   window?: string;
+  startAt?: string;
+  endAt?: string;
   catchUp?: string;
-  intake?: boolean;
+  taskId?: string;
   wake?: string;
 }
 
@@ -159,7 +160,7 @@ export interface ScheduleDstCandidate {
 export interface SchedulePreview {
   valid: boolean;
   error?: string;
-  kind: "at" | "every" | "cron";
+  kind: "at" | "every" | "cron" | "idle";
   timezone: string;
   /** 对「30 分钟后」固化后的绝对本地墙钟（用于保存为 def.at）。 */
   resolvedAt?: string;
@@ -317,6 +318,15 @@ export interface SlashCommandView {
   source: "prompt" | "skill";
 }
 
+export interface SubtaskCounts {
+  total: number;
+  running: number;
+  done: number;
+  review: number;
+  failed: number;
+  blocked: number;
+}
+
 export interface TaskView {
   id: string;
   title: string;
@@ -324,6 +334,7 @@ export interface TaskView {
   priority?: string;
   planned?: string;
   role?: string;
+  parent?: string;
   source?: string;
   sourceId?: string;
   url?: string;
@@ -331,47 +342,27 @@ export interface TaskView {
   created?: string;
   /** 在等哪些任务先完成（frontmatter 的 blocked_by）；都在 done / dropped 时内核会清掉。 */
   blockedBy?: string[];
-  /** 是否经人显式授权允许 Worker 直接将此任务置为 done。 */
+  /** 是否经人显式授权允许 Worker 直接将此任务（及其子任务）置为 done。 */
   allowWorkerDone?: boolean;
+  /** 若该任务下有子任务，汇总子任务数量与运行状态。 */
+  subtasks?: SubtaskCounts;
 }
 
-export interface ConnectorView {
-  id: string;
-  run: string;
-  items?: string;
-  map: { id: string; title: string; url?: string; time?: string };
-  /** 前置条件（如 "dws"）。 */
-  if?: string;
-  timeoutSeconds?: number;
-  /** 本机 .pipa/local.json 是否已授权当前命令原文。 */
-  authorized: boolean;
-  health?: ConnectorHealth;
-}
-
-export interface ManagedRole {
-  name: string;
-  description: string;
-  body: string;
-  builtin: boolean;
+export interface ManagedRole extends RoleDetail {
   trusted: boolean;
-  extends?: string;
-  effective: RoleDetail["effective"];
-  error?: string;
   revision: string;
 }
-export type ConnectorDefinition = Omit<ConnectorView, "authorized" | "health">;
+
 export interface ManagementInfo {
   roles: ManagedRole[];
-  connectors: ConnectorView[];
-  connectorRevision: string;
-  connectorError?: string;
+  skills: AvailableSkill[];
+  tools: string[];
 }
+
 export type ManagementChange =
-  | { kind: "role.create"; name: string; description: string; body: string }
-  | { kind: "role.edit"; name: string; revision: string; description: string; body: string }
+  | { kind: "role.save"; input: RoleSaveInput; revision?: string; trusted?: boolean }
   | { kind: "role.delete"; name: string; revision: string }
-  | { kind: "connector.save"; revision: string; definition: ConnectorDefinition }
-  | { kind: "connector.delete" | "connector.revoke"; revision: string; id: string };
+  | { kind: "role.trust"; name: string; trusted: boolean };
 
 export interface ProposalsInfo {
   proposals: ProposalView[];
@@ -401,7 +392,6 @@ export interface SystemInfo {
   maxWorkers: number;
   roles: { name: string; description?: string }[];
   scheduleError?: string;
-  connectorError?: string;
 }
 
 /** 后台服务实例状态（Unix socket 握手与 system.status 返回）。 */
@@ -431,7 +421,6 @@ export interface StateSnapshot {
   decisions: Decision[];
   assignments: Assignment[];
   schedules: ScheduleInfo[];
-  connectors: ConnectorView[];
   system: SystemInfo;
 }
 
@@ -444,6 +433,12 @@ export interface TaskDetail {
   /** 产物目录下的文件，相对路径。 */
   artifacts: string[];
   running: boolean;
+  /** 所属父任务摘要（若是子任务）。 */
+  parent?: TaskView;
+  /** 该任务下的子任务列表（按创建时间正序）。 */
+  children?: TaskView[];
+  /** 是否直接或继承自父任务开启了允许 Worker 直接完成。 */
+  effectiveAllowWorkerDone?: boolean;
 }
 
 /** GET /api/router 或 router.info */
@@ -476,10 +471,12 @@ export interface CreateTaskBody {
   title: string;
   instructions?: string;
   priority?: string;
+  role?: string;
+  parent?: string;
   body?: string;
-  /** 为 true 时建完立刻派给 Worker（用 generalist 角色）。 */
+  /** 为 true 时建完立刻派给 Worker（用指定角色或 generalist）。 */
   dispatch?: boolean;
-  /** 为 true 时显式授权 Worker 直接将此任务标记为 done（跳过验收）。 */
+  /** 为 true 时显式授权 Worker 直接将此任务（及其子任务）标记为 done（跳过验收）。 */
   allowWorkerDone?: boolean;
 }
 
@@ -492,13 +489,17 @@ export interface DispatchTaskInput {
 export interface ScheduleSaveInput {
   id: string;
   label?: string;
-  kind: "at" | "every" | "cron";
+  kind: "at" | "every" | "cron" | "idle";
+  afterMinutes?: number;
   at?: string;
   every?: string;
   cron?: string;
+  idleWindows?: string[];
   window?: string;
+  startAt?: string;
+  endAt?: string;
   catchUp?: string;
-  intake?: boolean;
+  taskId?: string;
   wake?: string;
 }
 

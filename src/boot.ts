@@ -1,10 +1,9 @@
 import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { Audit } from "./audit.ts";
+import { Audit, type Actor } from "./audit.ts";
 import { Bus } from "./bus.ts";
 import { Clock } from "./clock.ts";
 import {
-  connectorAuthorized,
   expandHome,
   loadVaultConfig,
   localConfigPath,
@@ -14,15 +13,18 @@ import {
   writeLastVault,
   type Config,
 } from "./config.ts";
-import { loadConnectors, runConnector, type ConnectorDef } from "./connectors.ts";
 import type { InlineExtension } from "./host.ts";
 import { Kernel, type HostApi } from "./kernel.ts";
 import { acquireVaultLock, type VaultLock } from "./daemon/lock.ts";
 import { attachNotifyChannel } from "./notify.ts";
-import { Scheduler, type ScheduleDef } from "./scheduler.ts";
+import { parseDuration, previewSchedule, saveSchedules, Scheduler, type ScheduleDef } from "./scheduler.ts";
 import { Store } from "./state.ts";
 import { ensureVault } from "./template.ts";
-import { META_DIR, watchDir } from "./vault.ts";
+import type { ScheduleToolRequest } from "./tools.ts";
+import { findNote } from "./vault.ts";
+
+const MAX_MODEL_SCHEDULES = 50;
+const MIN_MODEL_EVERY_MS = 60_000;
 
 export interface BootOptions {
   vault: string;
@@ -55,16 +57,13 @@ export interface PipaRuntime {
   kernel: Kernel;
   scheduler?: Scheduler;
   lock: VaultLock;
-  connectors: () => { list: ConnectorDef[]; error?: string };
-  reloadConnectors: () => void;
-  intakeAll: () => Promise<void>;
   saveConfig: (patch: Partial<Config>) => Config;
   startBackground: () => void;
   stop: (opts?: { skipRouterDispose?: boolean }) => Promise<void>;
 }
 
 /**
- * 无头启动整套 pipa 运行时（Kernel + Scheduler + Connectors + Audit）。
+ * 无头启动整套 pipa 运行时（Kernel + Scheduler + Audit）。
  * 供 TUI、Daemon 与 Web 前端共用，不启动 HTTP 服务、不触发前端构建。
  */
 export async function bootRuntime(opts: BootOptions): Promise<PipaRuntime> {
@@ -75,7 +74,6 @@ export async function bootRuntime(opts: BootOptions): Promise<PipaRuntime> {
   let stopped = false;
   let offBus: (() => void) | undefined;
   let detachNotify: (() => void) | undefined;
-  let unwatchConnectors: (() => void) | undefined;
   let scheduler: Scheduler | undefined;
   let kernel: Kernel | undefined;
 
@@ -110,22 +108,101 @@ export async function bootRuntime(opts: BootOptions): Promise<PipaRuntime> {
     });
     detachNotify = attachNotifyChannel(bus, () => config.notify, clock);
 
-    let connectorDefs: ConnectorDef[] = [];
-    let connectorError: string | undefined;
-    const reloadConnectors = () => {
-      const loaded = loadConnectors(root);
-      connectorDefs = loaded.connectors;
-      connectorError = loaded.error;
-      bus.emit("state", undefined);
-    };
+    const manageSchedule = async (req: ScheduleToolRequest, actor: Actor): Promise<Record<string, unknown>> => {
+      if (!scheduler) throw new Error("调度器未启动");
+      const id = req.id?.trim();
+      if (!id) throw new Error("请填写日程 ID");
+      const current = scheduler.definitions();
 
-    const intakeAll = async () => {
-      for (const def of connectorDefs) {
-        if (!connectorAuthorized(config, def.id, def.run)) continue;
-        await runConnector(def, { vault: root, clock, state: store, bus, audit }).catch((error: unknown) =>
-          console.error(`[intake] 来源 ${def.id} 执行失败：`, error),
-        );
+      if (req.action === "toggle") {
+        if (!current.some((s) => s.id === id)) throw new Error(`没有这个日程 ${id}`);
+        if (typeof req.disabled !== "boolean") throw new Error("toggle 需要提供 disabled 布尔值");
+        scheduler.setDisabled(id, req.disabled);
+        audit.add(actor, "schedule.toggle", { id, disabled: req.disabled });
+        return { ok: true, id, disabled: req.disabled };
       }
+
+      if (req.action === "remove") {
+        const target = current.find((s) => s.id === id);
+        if (!target) throw new Error(`没有这个日程 ${id}`);
+        if (target.at) scheduler.cancelSchedule(id);
+        const nextList = current.filter((s) => s.id !== id);
+        const file = saveSchedules(root, nextList);
+        audit.noteSelfWrite(file);
+        audit.add(actor, "schedule.delete", { id });
+        scheduler.reload(root);
+        return { ok: true, id, removed: true };
+      }
+
+      if (req.action !== "upsert") throw new Error(`未知日程操作：${String(req.action)}`);
+      if (!req.kind) throw new Error("upsert 需要指定 kind（at / every / cron / idle）");
+      if (req.kind === "every") {
+        const ms = parseDuration(req.every, 0);
+        if (!ms || ms < MIN_MODEL_EVERY_MS) throw new Error("every 间隔不能小于 1m");
+      }
+      const taskId = req.taskId?.trim() || undefined;
+      if (taskId && !findNote(root, taskId)) throw new Error(`找不到关联任务 ${taskId}`);
+
+      const check = previewSchedule(
+        {
+          id,
+          label: req.label,
+          kind: req.kind,
+          at: req.at,
+          afterMinutes: req.afterMinutes,
+          every: req.every,
+          cron: req.cron,
+          idleWindows: req.idleWindows,
+          window: req.window,
+          startAt: req.startAt,
+          endAt: req.endAt,
+          catchUp: req.catchUp,
+          taskId,
+          wake: req.wake,
+        },
+        clock,
+      );
+      if (!check.valid) throw new Error(check.error ?? "日程配置无效");
+
+      const exists = current.some((s) => s.id === id);
+      if (!exists && current.length >= MAX_MODEL_SCHEDULES) {
+        throw new Error(`日程数量已达上限（${MAX_MODEL_SCHEDULES}），请先清理过期日程`);
+      }
+
+      const base: ScheduleDef = {
+        id,
+        ...(req.label?.trim() ? { label: req.label.trim() } : {}),
+        ...(req.window?.trim() ? { window: req.window.trim() } : {}),
+        ...(req.startAt?.trim() ? { startAt: req.startAt.trim() } : {}),
+        ...(req.endAt?.trim() ? { endAt: req.endAt.trim() } : {}),
+        ...(req.catchUp !== undefined && req.catchUp.trim() !== "" ? { catchUp: req.catchUp.trim() } : {}),
+        ...(taskId ? { taskId } : {}),
+        ...(req.wake !== undefined ? { wake: req.wake } : {}),
+      };
+      const nextDef: ScheduleDef =
+        req.kind === "at"
+          ? { ...base, at: check.resolvedAt ?? req.at?.trim() }
+          : req.kind === "every"
+            ? { ...base, every: req.every?.trim() }
+            : req.kind === "idle"
+              ? { ...base, idle: { windows: (req.idleWindows ?? []).map((w) => w.trim()).filter(Boolean) } }
+              : { ...base, cron: req.cron?.trim() };
+
+      const idx = current.findIndex((s) => s.id === id);
+      const nextList = idx >= 0 ? current.map((s, i) => (i === idx ? nextDef : s)) : [...current, nextDef];
+      const file = saveSchedules(root, nextList);
+      audit.noteSelfWrite(file);
+      audit.add(actor, "schedule.save", { id, kind: req.kind, ...(taskId ? { taskId } : {}) });
+      scheduler.clearCancelled(id);
+      scheduler.reload(root);
+      const info = scheduler.info().find((s) => s.def.id === id);
+      return {
+        ok: true,
+        id,
+        kind: req.kind,
+        nextRun: info?.nextRun,
+        occurrences: check.occurrences.map((o) => o.display),
+      };
     };
 
     kernel = new Kernel({
@@ -140,6 +217,7 @@ export async function bootRuntime(opts: BootOptions): Promise<PipaRuntime> {
       routerRotatePercent: config.routerRotatePercent,
       routerRotateDays: config.routerRotateDays,
       scheduleInfo: () => scheduler?.info(),
+      manageSchedule,
       audit,
       interactive: opts.interactive,
       routerExtensions: opts.routerExtensions,
@@ -148,11 +226,6 @@ export async function bootRuntime(opts: BootOptions): Promise<PipaRuntime> {
     });
 
     await kernel.start();
-
-    reloadConnectors();
-    unwatchConnectors = watchDir(join(root, META_DIR), (name) => {
-      if (name === "connectors.yaml") reloadConnectors();
-    });
 
     const reconcile = () => {
       const backlog = kernel!.reconcileBacklog();
@@ -179,12 +252,10 @@ export async function bootRuntime(opts: BootOptions): Promise<PipaRuntime> {
                 reconcile();
                 return;
               }
-              if (def.intake) {
-                return intakeAll().then(() => {
-                  if (def.wake) kernel!.wake(def.wake + note);
-                });
+              if (def.wake) {
+                const taskHint = def.taskId ? `\n关联父任务：${def.taskId}` : "";
+                kernel!.wake(def.wake + taskHint + note);
               }
-              if (def.wake) kernel!.wake(def.wake + note);
             },
           },
         });
@@ -201,7 +272,6 @@ export async function bootRuntime(opts: BootOptions): Promise<PipaRuntime> {
       if (stopped) return;
       stopped = true;
       scheduler?.stop();
-      unwatchConnectors?.();
       offBus?.();
       detachNotify?.();
       await Promise.race([
@@ -222,9 +292,6 @@ export async function bootRuntime(opts: BootOptions): Promise<PipaRuntime> {
       kernel,
       lock,
       get scheduler() { return scheduler; },
-      connectors: () => ({ list: connectorDefs, error: connectorError }),
-      reloadConnectors,
-      intakeAll,
       saveConfig: (patch) => {
         const next = saveVaultConfig(root, patch, opts.globalHome);
         Object.assign(config, next);
@@ -236,7 +303,6 @@ export async function bootRuntime(opts: BootOptions): Promise<PipaRuntime> {
   } catch (error) {
     offBus?.();
     detachNotify?.();
-    unwatchConnectors?.();
     scheduler?.stop();
     if (kernel) {
       await Promise.race([

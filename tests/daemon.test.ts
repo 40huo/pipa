@@ -9,7 +9,6 @@ import { acquireVaultLock, DaemonAlreadyRunningError, VaultLockError } from "../
 import { encodeFrame, parseClientFrame, parseServerFrame } from "../src/daemon/protocol.ts";
 import samples from "./fixtures/protocol-samples.json";
 import type { ReviewInfo, AuditEvent, ManagementInfo, NotifySettings, TaskArchivePreview } from "../src/contract.ts";
-import { saveConnectors } from "../src/connectors.ts";
 import { createNote, taskPath, ARCHIVE_DIR } from "../src/vault.ts";
 
 const roots: string[] = [];
@@ -154,7 +153,7 @@ describe("NDJSON 协议与后台 Unix Socket Daemon", () => {
     expect(readFileSync(join(second, "90-Meta", "memory.md"), "utf8")).not.toBe(document.content);
   });
 
-  test("角色正文管理保留能力声明，来源编辑撤销旧许可，拒绝过期修订", async () => {
+  test("完整角色管理支持能力配置、本机受信授权与修订冲突检测，tasks.setOptions 读写 allow_worker_done", async () => {
     const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-management-"));
     roots.push(root);
     const vault = join(root, "vault");
@@ -166,34 +165,44 @@ describe("NDJSON 协议与后台 Unix Socket Daemon", () => {
     const opts = { vaultId: d.status().vaultId! };
     const get = () => client.call<ManagementInfo>("management.get", undefined, opts);
     const change = (input: unknown) => client.call("management.change", input, opts);
-    await change({ kind: "role.create", name: "editor", description: "整理笔记", body: "检查格式" });
-    const role = (await get()).roles.find(r => r.name === "editor")!;
+    await change({
+      kind: "role.save",
+      input: { name: "finance", extends: "base", description: "金融数据监控", tools: ["read", "ls", "write", "edit", "bash"], allowDone: true, body: "查询行情并汇报" },
+    });
+    const role = (await get()).roles.find((r) => r.name === "finance")!;
     expect(role.trusted).toBe(false);
-    const file = join(vault, "90-Meta", "roles", "editor.md");
+    expect(role.allowDone).toBe(true);
+    expect(role.effective.tools).toContain("bash");
+    const file = join(vault, "90-Meta", "roles", "finance.md");
     const original = readFileSync(file, "utf8");
-    await change({ kind: "role.edit", name: "editor", revision: role.revision, description: "新说明", body: "新正文" });
-    const updated = (await get()).roles.find(r => r.name === "editor")!;
-    expect(updated.effective.tools).toEqual(role.effective.tools);
+    await change({ kind: "role.trust", name: "finance", trusted: true });
+    const trusted = (await get()).roles.find((r) => r.name === "finance")!;
+    expect(trusted.trusted).toBe(true);
+    expect(d.runtime()!.config.trustedRoles).toContain("finance");
+    await change({
+      kind: "role.save",
+      revision: trusted.revision,
+      input: { name: "finance", extends: "base", description: "金融行情分析", tools: ["read", "ls", "write", "edit", "bash"], allowDone: true, body: "新正文" },
+    });
+    const updated = (await get()).roles.find((r) => r.name === "finance")!;
     expect(updated.body).toBe("新正文");
     expect(readFileSync(file, "utf8")).not.toBe(original);
-    await expect(change({ kind: "role.delete", name: "editor", revision: role.revision })).rejects.toMatchObject({ code: "REVIEW_CONFLICT" });
-    await change({ kind: "role.delete", name: "editor", revision: updated.revision });
+    await expect(change({ kind: "role.delete", name: "finance", revision: role.revision })).rejects.toMatchObject({ code: "REVIEW_CONFLICT" });
+    await change({ kind: "role.delete", name: "finance", revision: updated.revision });
     expect(existsSync(file)).toBe(false);
-    const def = { id: "fixture", run: "fixture-source", map: { id: "id", title: "title" } };
-    saveConnectors(vault, [def]);
-    d.runtime()!.saveConfig({ trustedConnectors: { fixture: def.run } });
-    const before = await get();
-    expect(before.connectors.find(c => c.id === "fixture")?.authorized).toBe(true);
-    await change({ kind: "connector.revoke", id: "fixture", revision: before.connectorRevision });
-    expect((await get()).connectors.find(c => c.id === "fixture")?.authorized).toBe(false);
-    d.runtime()!.saveConfig({ trustedConnectors: { fixture: def.run } });
-    await change({ kind: "connector.save", revision: before.connectorRevision, definition: { ...def, items: "items" } });
-    const after = await get();
-    expect(after.connectors.find(c => c.id === "fixture")?.authorized).toBe(false);
-    expect(d.runtime()!.config.trustedConnectors).toEqual({});
-    await expect(change({ kind: "connector.delete", id: "fixture", revision: before.connectorRevision })).rejects.toMatchObject({ code: "REVIEW_CONFLICT" });
-    await change({ kind: "connector.delete", id: "fixture", revision: after.connectorRevision });
-    expect((await get()).connectors).toEqual([]);
+    expect(d.runtime()!.config.trustedRoles).not.toContain("finance");
+
+    // 父子任务创建与 tasks.setOptions
+    const parent = await client.tasks.create({ title: "BTC 监控父任务", allowWorkerDone: false });
+    const child = await client.tasks.create({ title: "BTC 采样 03:00", parent: parent.id });
+    expect((await client.tasks.get(child.id)).effectiveAllowWorkerDone).toBeUndefined();
+    await client.tasks.setOptions(parent.id, true);
+    const parentDetail = await client.tasks.get(parent.id);
+    expect(parentDetail.meta.allow_worker_done).toBe(true);
+    expect(parentDetail.children?.map((c) => c.id)).toEqual([child.id]);
+    const childDetail = await client.tasks.get(child.id);
+    expect(childDetail.parent?.id).toBe(parent.id);
+    expect(childDetail.effectiveAllowWorkerDone).toBe(true);
   });
 
   test("归档预览只读，确认绑定候选和 Vault，重复回执不重复归档", async () => {

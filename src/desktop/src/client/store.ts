@@ -64,6 +64,7 @@ export const {
   exportTaskArtifact,
   createTask,
   updateTaskStatus,
+  updateTaskOptions,
   dispatchTask,
   abortTask,
   sendWorkerMessage,

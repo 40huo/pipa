@@ -1,8 +1,8 @@
-# 定时与闲时日程。人在这里改，内核监听文件变化后生效。
-# cron 是五段式、按配置时区；every 是固定间隔；catchUp 是补跑宽限（默认 2h）。
+# 定时与闲时日程。可在桌面端、Obsidian 修改，或直接让 Router 通过 schedule 工具维护；内核监听文件变化后生效。
+# cron 是五段式、按配置时区；every 是固定间隔；at 是单次本地墙钟；startAt / endAt 限定绝对起止时间；catchUp 是补跑宽限（默认 2h）。
 schedules:
-  - { id: intake,   cron: "30 7 * * 1-5", intake: true }
-  - { id: digest,   cron: "45 8 * * 1-5", intake: true, wake: "[晨报]" }
+  - { id: intake,   cron: "30 7 * * 1-5", wake: "[采集] 请按 runbook 的「采集与候选」一节，派发具备相应能力的采集角色收集新待办与消息。" }
+  - { id: digest,   cron: "45 8 * * 1-5", wake: "[晨报]" }
   - { id: sweep,    every: 10m, window: "07:00-22:00", reconcile: true }
   - { id: watchdog, cron: "0 14,21 * * 1-5", wake: "[巡检]" }
   - { id: eod,      cron: "30 18 * * 1-5", wake: "[日报]" }

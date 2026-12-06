@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react"
 import { createFileRoute } from "@tanstack/react-router"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { Archive, Check, Plus, RefreshCw, RotateCw, Send, ShieldCheck, ShieldOff, Trash2, X } from "lucide-react"
-import type { ConnectorHealth, MetaTarget } from "@server/web/contract.ts"
+import { Archive, Check, RotateCw, Send, X } from "lucide-react"
+import type { MetaTarget } from "@server/web/contract.ts"
 import { Alert } from "@/components/arc/alert/alert"
 import { AgentRoutines } from "@/components/arc/blocks/agent-routines/agent-routines"
 import { Badge } from "@/components/arc/badge/badge"
@@ -13,9 +13,8 @@ import { Input } from "@/components/arc/input/input"
 import SegmentedControl from "@/components/arc/segmented-control/segmented-control"
 import { Switch } from "@/components/arc/switch/switch"
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/arc/tabs/tabs"
-import { SortableDataTable, type DataColumn } from "@/components/arc/sortable-data-table/sortable-data-table"
 import { toast } from "@/lib/toast.ts"
-import { del, post, put } from "@/lib/api.ts"
+import { post, put } from "@/lib/api.ts"
 import { accentOptions, appearanceModes, setAccent, setAppearanceMode, useAccent, useAppearanceMode } from "@/lib/appearance.ts"
 import { qk, useNotifyConfig, useProposals, useSnapshot } from "@/lib/queries.ts"
 import { PageContainer, PageHeader, PageSkeleton } from "@/components/Page.tsx"
@@ -33,13 +32,6 @@ const notificationLabels = {
 const fmt = (ts?: string) => (ts ? ts.slice(5, 16).replace("T", " ") : "")
 
 type ScheduleAction = { id: string; kind: "run" } | { id: string; kind: "toggle"; enabled: boolean }
-
-interface ConnectorRow extends Record<string, unknown> {
-  id: string
-  run: string
-  authorized: boolean
-  health: ConnectorHealth | undefined
-}
 
 const META_DOC_OPTIONS = [
   { value: "runbook", label: "行为手册 (runbook.md)" },
@@ -62,18 +54,6 @@ function SettingsPage() {
   const [metaTarget, setMetaTarget] = useState<MetaTarget>("runbook")
   const [metaDraft, setMetaDraft] = useState("")
   const [metaDirty, setMetaDirty] = useState(false)
-
-  // 新增连接器表单
-  const [addingConnector, setAddingConnector] = useState(false)
-  const [connId, setConnId] = useState("")
-  const [connRun, setConnRun] = useState("")
-  const [connItems, setConnItems] = useState("items")
-  const [connIf, setConnIf] = useState("")
-  const [connMapId, setConnMapId] = useState("id")
-  const [connMapTitle, setConnMapTitle] = useState("title")
-  const [connMapUrl, setConnMapUrl] = useState("")
-  const [connMapTime, setConnMapTime] = useState("")
-  const [connAuthorize, setConnAuthorize] = useState(true)
 
   // 推送通道表单
   const [webhookEnabled, setWebhookEnabled] = useState(false)
@@ -122,98 +102,11 @@ function SettingsPage() {
     enabled: !disabled,
     wake: def.wake,
     windows: def.idle?.windows ?? (def.window ? [def.window] : []),
-    modes: [def.idle && "闲时", def.intake && "采集", def.reconcile && "对账", def.wake && "唤醒 Router"].filter((m): m is string => Boolean(m)),
+    modes: [def.idle && "闲时", def.reconcile && "对账", def.wake && "唤醒 Router"].filter((m): m is string => Boolean(m)),
   }))
 
   const proposals = proposalsInfo?.proposals ?? []
   const activeProposal = proposals.find((p) => p.name === selectedProposal) ?? proposals[0] ?? null
-
-  const connectorRows: ConnectorRow[] = snap.connectors.map((c) => ({
-    id: c.id,
-    run: c.run,
-    authorized: c.authorized,
-    health: c.health,
-  }))
-  const connectorColumns: DataColumn<ConnectorRow>[] = [
-    {
-      key: "id",
-      label: "来源",
-      sortable: true,
-      render: (_, row) => (
-        <span className="flex items-center gap-2">
-          <span className="font-mono-code text-[length:var(--text-xs)]">{row.id}</span>
-          <Badge size="sm" tone={row.authorized ? "success" : "warning"}>{row.authorized ? "已授权" : "未授权"}</Badge>
-        </span>
-      ),
-    },
-    {
-      key: "run",
-      label: "命令",
-      render: (_, row) => <code className="font-mono-code text-[length:var(--text-xs)] text-[color:var(--text-secondary)]">{row.run}</code>,
-    },
-    {
-      key: "health",
-      label: "健康",
-      sortable: false,
-      render: (_, row) => {
-        const health = row.health
-        if (health?.skipped) return <Badge size="sm" tone="neutral">{health.skipped}</Badge>
-        if (health?.fails) return <Badge size="sm" tone="danger" dot>失败 {health.fails}：{health.lastError}</Badge>
-        if (health?.lastOk) return <Badge size="sm" tone="success" dot>{fmt(health.lastOk)}</Badge>
-        return <span className="text-[length:var(--text-xs)] text-[color:var(--text-muted)]">未运行</span>
-      },
-    },
-    {
-      key: "actions",
-      label: "操作",
-      sortable: false,
-      width: 240,
-      render: (_, row) => (
-        <span className="flex justify-end gap-1">
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={act.isPending}
-            onClick={() =>
-              act.mutate(async () => {
-                await post(`/api/connectors/${encodeURIComponent(row.id)}/authorize`, { authorized: !row.authorized })
-                toast.add({ title: row.authorized ? `已取消 ${row.id} 授权` : `已授权来源 ${row.id}` })
-              })
-            }
-          >
-            {row.authorized ? <ShieldOff size={13} aria-hidden="true" /> : <ShieldCheck size={13} aria-hidden="true" />}
-            {row.authorized ? "撤销授权" : "授权"}
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={act.isPending || !row.authorized}
-            onClick={() =>
-              act.mutate(async () => {
-                await post(`/api/connectors/${encodeURIComponent(row.id)}/run`)
-                toast.add({ title: `已执行采集：${row.id}` })
-              })
-            }
-          >
-            <RefreshCw size={13} aria-hidden="true" />采集
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={act.isPending}
-            onClick={() =>
-              act.mutate(async () => {
-                await del(`/api/connectors/${encodeURIComponent(row.id)}`)
-                toast.add({ title: `已删除来源：${row.id}` })
-              })
-            }
-          >
-            <Trash2 size={13} aria-hidden="true" />
-          </Button>
-        </span>
-      ),
-    },
-  ]
 
   const runningCount = snap.assignments.filter((a) => a.status === "running").length
 
@@ -235,7 +128,6 @@ function SettingsPage() {
           <TabsTrigger value="proposals">
             规则与提案{proposals.length > 0 ? ` (${proposals.length})` : ""}
           </TabsTrigger>
-          <TabsTrigger value="connectors">采集来源</TabsTrigger>
           <TabsTrigger value="notifications">通知与推送</TabsTrigger>
           <TabsTrigger value="schedules">日程</TabsTrigger>
           <TabsTrigger value="appearance">外观</TabsTrigger>
@@ -380,75 +272,6 @@ function SettingsPage() {
                 spellCheck={false}
               />
             </div>
-          </div>
-        </TabsContent>
-
-        <TabsContent value="connectors">
-          <div className={styles.section}>
-            <div className={styles.panelHeader}>
-              <p className={styles.sectionDesc}>管理 90-Meta/connectors.yaml 并在本机一键授权运行，保存后自动热重载。</p>
-              <Button size="sm" variant="secondary" onClick={() => setAddingConnector((v) => !v)}>
-                <Plus size={13} aria-hidden="true" />{addingConnector ? "收起表单" : "新增来源"}
-              </Button>
-            </div>
-            {(act.isError || snap.system.connectorError) && (
-              <div className={styles.feedback}>
-                {act.isError && <Alert tone="danger" title="操作失败">{act.error.message}</Alert>}
-                {snap.system.connectorError && <Alert tone="danger" title="无法读取采集来源">{snap.system.connectorError}</Alert>}
-              </div>
-            )}
-            {addingConnector && (
-              <form
-                className={styles.panelCard}
-                onSubmit={(e) => {
-                  e.preventDefault()
-                  act.mutate(async () => {
-                    await put(`/api/connectors/${encodeURIComponent(connId.trim())}`, {
-                      run: connRun.trim(),
-                      items: connItems.trim() || undefined,
-                      if: connIf.trim() || undefined,
-                      map: {
-                        id: connMapId.trim(),
-                        title: connMapTitle.trim(),
-                        url: connMapUrl.trim() || undefined,
-                        time: connMapTime.trim() || undefined,
-                      },
-                      authorize: connAuthorize,
-                    })
-                    setConnId("")
-                    setConnRun("")
-                    setAddingConnector(false)
-                    toast.add({ title: "已保存采集来源" })
-                  })
-                }}
-              >
-                <div className={styles.formGrid}>
-                  <Input label="来源 ID" placeholder="如 github-issues" value={connId} onChange={(e) => setConnId(e.target.value)} required />
-                  <Input label="前置命令（可选）" placeholder="如 gh / dws" value={connIf} onChange={(e) => setConnIf(e.target.value)} />
-                </div>
-                <Input label="采集命令 (输出 JSON)" placeholder="如 gh issue list --json number,title,url" value={connRun} onChange={(e) => setConnRun(e.target.value)} required />
-                <div className={styles.formGrid}>
-                  <Input label="数组路径（根数组留空）" placeholder="items" value={connItems} onChange={(e) => setConnItems(e.target.value)} />
-                  <Input label="映射 id 字段" value={connMapId} onChange={(e) => setConnMapId(e.target.value)} required />
-                  <Input label="映射 title 字段" value={connMapTitle} onChange={(e) => setConnMapTitle(e.target.value)} required />
-                  <Input label="映射 url 字段（可选）" value={connMapUrl} onChange={(e) => setConnMapUrl(e.target.value)} />
-                  <Input label="映射 time 字段（可选）" value={connMapTime} onChange={(e) => setConnMapTime(e.target.value)} />
-                </div>
-                <Checkbox label="保存并立刻在本机授权该命令" checked={connAuthorize} onCheckedChange={(v) => setConnAuthorize(v === true)} />
-                <div className={styles.actionRow}>
-                  <Button type="submit" size="sm" variant="primary" disabled={act.isPending || !connId.trim() || !connRun.trim()}>
-                    保存来源
-                  </Button>
-                </div>
-              </form>
-            )}
-            <SortableDataTable
-              rows={connectorRows}
-              columns={connectorColumns}
-              rowKey="id"
-              caption="采集来源"
-              emptyMessage="暂无采集来源。"
-            />
           </div>
         </TabsContent>
 
@@ -646,7 +469,6 @@ function SettingsPage() {
                 </dd>
               </div>
               {snap.system.scheduleError && <div><dt>日程告警</dt><dd className={styles.danger}>{snap.system.scheduleError}</dd></div>}
-              {snap.system.connectorError && <div><dt>采集告警</dt><dd className={styles.danger}>{snap.system.connectorError}</dd></div>}
             </dl>
 
             <div className={styles.settingRow}>

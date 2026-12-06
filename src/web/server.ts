@@ -5,8 +5,7 @@ import { streamSSE } from "hono/streaming";
 import type { Audit } from "../audit.ts";
 import type { Bus } from "../bus.ts";
 import type { Clock } from "../clock.ts";
-import { connectorAuthorized, type Config, type NotifyChannelConfig } from "../config.ts";
-import { type ConnectorDef, loadConnectors, normalizeConnectorDef, runConnector, saveConnectors } from "../connectors.ts";
+import type { Config, NotifyChannelConfig } from "../config.ts";
 import type { Kernel } from "../kernel.ts";
 import { notifyChannelView, parseWebhookUrl, sendTestNotification } from "../notify.ts";
 import { containsPath, findPackageRoot, scopedPath } from "../paths.ts";
@@ -26,8 +25,6 @@ export interface ServerDeps {
   /** boot 之前内核还不存在，所以用 getter——闭包捕获的旧 undefined 不会自己更新。 */
   kernel: () => Kernel | undefined;
   scheduler: () => Scheduler | undefined;
-  connectors: () => { list: ConnectorDef[]; error?: string };
-  reloadConnectors?: () => void;
   saveConfig?: (patch: Partial<Config>) => Config;
   /** 测试可注入自定义 fetch，避免碰真实网络。 */
   fetchFn?: typeof fetch;
@@ -59,7 +56,6 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
       store: getStore(),
       kernel: kernel(),
       scheduler: scheduler(),
-      connectors: deps.connectors(),
     });
 
   // 本地访问的防护：令牌 + Host/Origin 校验。只绑定回环地址这件事由 main 保证。
@@ -272,90 +268,11 @@ export function startServer(deps: ServerDeps): ReturnType<typeof Bun.serve> {
     return Response.json({ ok: true });
   }));
 
-  app.post("/api/connectors/:id/run", handler(async (c) => {
-    const def = deps.connectors().list.find((x) => x.id === param(c, "id"));
-    if (!def) throw new Error("没有这个来源");
-    if (!connectorAuthorized(config, def.id, def.run)) throw new Error("这个来源未在本机授权");
-    const audit = getAudit();
-    audit.add("human", "connector.run", { id: def.id });
-    const result = await runConnector(def, { vault: vault(), clock: getClock(), state: getStore(), bus, audit });
-    return Response.json(result);
-  }));
-
   const persistConfig = (patch: Partial<Config>) => {
     if (deps.saveConfig) return deps.saveConfig(patch);
     Object.assign(config, patch);
     return config;
   };
-
-  app.put("/api/connectors/:id", handler(async (c) => {
-    if (!config.vault) throw new Error("尚未指定 vault");
-    const id = param(c, "id");
-    const body = (await c.req.json()) as Partial<ConnectorDef> & { authorize?: boolean };
-    const next = normalizeConnectorDef({
-      id,
-      run: String(body.run ?? ""),
-      items: body.items,
-      if: body.if,
-      timeoutSeconds: body.timeoutSeconds,
-      map: {
-        id: String(body.map?.id ?? ""),
-        title: String(body.map?.title ?? ""),
-        url: body.map?.url,
-        time: body.map?.time,
-      },
-    });
-    const current = loadConnectors(vault()).connectors;
-    const idx = current.findIndex((item) => item.id === id);
-    const updated = idx >= 0 ? current.map((item, i) => (i === idx ? next : item)) : [...current, next];
-    const file = saveConnectors(vault(), updated);
-    const audit = getAudit();
-    audit.noteSelfWrite(file);
-    audit.add("human", "connector.save", { id });
-    if (body.authorize === true) {
-      const grants = { ...(config.trustedConnectors ?? {}), [next.id]: next.run };
-      persistConfig({ trustedConnectors: grants });
-      audit.add("human", "connector.authorize", { id: next.id, authorized: true });
-    }
-    deps.reloadConnectors?.();
-    bus.emit("state", undefined);
-    return Response.json({ ok: true, connector: next });
-  }));
-
-  app.delete("/api/connectors/:id", handler((c) => {
-    if (!config.vault) throw new Error("尚未指定 vault");
-    const id = param(c, "id");
-    const current = loadConnectors(vault()).connectors;
-    const updated = current.filter((item) => item.id !== id);
-    if (updated.length === current.length) throw new Error(`找不到来源 ${id}`);
-    const file = saveConnectors(vault(), updated);
-    const audit = getAudit();
-    audit.noteSelfWrite(file);
-    audit.add("human", "connector.delete", { id });
-    if (config.trustedConnectors && Object.hasOwn(config.trustedConnectors, id)) {
-      const grants = { ...config.trustedConnectors };
-      delete grants[id];
-      persistConfig({ trustedConnectors: grants });
-    }
-    deps.reloadConnectors?.();
-    bus.emit("state", undefined);
-    return Response.json({ ok: true });
-  }));
-
-  app.post("/api/connectors/:id/authorize", handler(async (c) => {
-    const id = param(c, "id");
-    const def = deps.connectors().list.find((x) => x.id === id);
-    if (!def) throw new Error("没有这个来源");
-    const body = (await c.req.json()) as { authorized?: boolean };
-    if (typeof body.authorized !== "boolean") throw new Error("请指定 authorized 布尔值");
-    const grants = { ...(config.trustedConnectors ?? {}) };
-    if (body.authorized) grants[def.id] = def.run;
-    else delete grants[def.id];
-    persistConfig({ trustedConnectors: grants });
-    getAudit().add("human", "connector.authorize", { id: def.id, authorized: body.authorized });
-    bus.emit("state", undefined);
-    return Response.json({ ok: true, authorized: body.authorized });
-  }));
 
   // ---------- 提案与规则/记忆（人经 Web 审阅并原子应用） ----------
 

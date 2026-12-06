@@ -171,4 +171,32 @@ describe("调度纯函数", () => {
     expect(runs.length).toBe(1);
     expect(scheduler.runNow("nope")).toBe(false);
   });
+
+  test("startAt 与 endAt 限定绝对起止时间（如今晚 03:00 到明早 10:00 每小时监控）", () => {
+    const { scheduler, runs } = makeScheduler();
+    const def = {
+      id: "btc-monitor",
+      cron: "0 * * * *",
+      startAt: "2026-12-07T03:00:00",
+      endAt: "2026-12-07T10:00:00",
+      taskId: "T-20261206-01",
+      wake: "[监控] 采集 BTC",
+    };
+    (scheduler as unknown as { defs: typeof def[] }).defs = [def];
+    // 02:59 早于 startAt，不触发
+    scheduler.tick(T("2026-12-07T02:59:00Z"));
+    expect(runs).toEqual([]);
+    // 03:00 整点首次触发
+    scheduler.tick(T("2026-12-07T03:00:00Z"));
+    expect(runs).toHaveLength(1);
+    // 04:00 整点第二次触发
+    scheduler.tick(T("2026-12-07T04:00:00Z"));
+    expect(runs).toHaveLength(2);
+    // 10:00 整点最后一次触发
+    scheduler.tick(T("2026-12-07T10:00:00Z"));
+    expect(runs).toHaveLength(3);
+    // 11:00 晚于 endAt，不再触发
+    scheduler.tick(T("2026-12-07T11:00:00Z"));
+    expect(runs).toHaveLength(3);
+  });
 });

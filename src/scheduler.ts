@@ -179,6 +179,35 @@ export function previewSchedule(input: ScheduleDraftInput, clock: Clock, nowMs: 
   if (input.catchUp !== undefined && input.catchUp !== "0" && parseDuration(input.catchUp, -1) < 0) {
     return { valid: false, kind: input.kind, timezone: tz, occurrences: [], error: "补跑宽限格式应为 2h、30m 或 0" };
   }
+  let startMs: number | undefined;
+  let endMs: number | undefined;
+  if (input.startAt?.trim()) {
+    const resolved = resolveWallClock(input.startAt.trim(), clock);
+    if (!resolved || !resolved.ok || resolved.utcMs === undefined) {
+      return { valid: false, kind: input.kind, timezone: tz, occurrences: [], error: "开始时间（startAt）格式应为 YYYY-MM-DDTHH:mm[:ss]" };
+    }
+    startMs = resolved.utcMs;
+  }
+  if (input.endAt?.trim()) {
+    const resolved = resolveWallClock(input.endAt.trim(), clock);
+    if (!resolved || !resolved.ok || resolved.utcMs === undefined) {
+      return { valid: false, kind: input.kind, timezone: tz, occurrences: [], error: "结束时间（endAt）格式应为 YYYY-MM-DDTHH:mm[:ss]" };
+    }
+    endMs = resolved.utcMs;
+  }
+  if (startMs !== undefined && endMs !== undefined && startMs > endMs) {
+    return { valid: false, kind: input.kind, timezone: tz, occurrences: [], error: "开始时间（startAt）不能晚于结束时间（endAt）" };
+  }
+
+  if (input.kind === "idle") {
+    const windows = (input.idleWindows ?? []).map((w) => w.trim()).filter(Boolean);
+    for (const w of windows) {
+      if (!parseWindow(w)) {
+        return { valid: false, kind: "idle", timezone: tz, occurrences: [], error: `闲时窗口格式应为 HH:MM-HH:MM：${w}` };
+      }
+    }
+    return { valid: true, kind: "idle", timezone: tz, occurrences: [] };
+  }
 
   if (input.kind === "at") {
     let targetStamp = input.at?.trim();
@@ -230,8 +259,13 @@ export function previewSchedule(input: ScheduleDraftInput, clock: Clock, nowMs: 
       return { valid: false, kind: "every", timezone: tz, occurrences: [], error: "间隔格式应为 10m、1h 或 30s" };
     }
     const occurrences: SchedulePreviewSlot[] = [];
-    let cursor = nowMs;
+    let cursor = startMs !== undefined ? Math.max(nowMs, startMs) : nowMs;
+    if (startMs !== undefined && cursor > startMs) {
+      const steps = Math.ceil((cursor - startMs) / everyMs);
+      cursor = startMs + steps * everyMs;
+    }
     for (let i = 0; i < 400 && occurrences.length < 5; i++) {
+      if (endMs !== undefined && cursor > endMs) break;
       if (inWindow(minuteIn(clock, cursor), input.window)) {
         occurrences.push(toPreviewSlot(cursor, clock));
       }
@@ -247,12 +281,13 @@ export function previewSchedule(input: ScheduleDraftInput, clock: Clock, nowMs: 
   try {
     const job = new Cron(expr, { timezone: tz, paused: true });
     const occurrences: SchedulePreviewSlot[] = [];
-    let cursor = new Date(nowMs);
+    let cursor = new Date(startMs !== undefined && startMs > nowMs ? startMs - 1000 : nowMs);
     for (let i = 0; i < 200 && occurrences.length < 5; i++) {
       const next = job.nextRun(cursor);
       if (!next) break;
       const ms = next.getTime();
-      if (inWindow(minuteIn(clock, ms), input.window)) {
+      if (endMs !== undefined && ms > endMs) break;
+      if ((startMs === undefined || ms >= startMs) && inWindow(minuteIn(clock, ms), input.window)) {
         occurrences.push(toPreviewSlot(ms, clock));
       }
       cursor = new Date(ms + 1000);
@@ -312,9 +347,11 @@ export function saveSchedules(vault: string, schedules: ScheduleDef[]): string {
       }
     }
     if (def.window) lines.push(`    window: ${yamlScalar(def.window)}`);
+    if (def.startAt) lines.push(`    startAt: ${yamlScalar(def.startAt)}`);
+    if (def.endAt) lines.push(`    endAt: ${yamlScalar(def.endAt)}`);
     if (def.catchUp !== undefined) lines.push(`    catchUp: ${yamlScalar(def.catchUp)}`);
-    if (def.intake) lines.push("    intake: true");
     if (def.reconcile) lines.push("    reconcile: true");
+    if (def.taskId?.trim()) lines.push(`    taskId: ${yamlScalar(def.taskId.trim())}`);
     if (def.wake !== undefined) lines.push(`    wake: ${yamlScalar(def.wake)}`);
   }
   if (schedules.length === 0) lines[1] = "schedules: []";
@@ -401,47 +438,63 @@ export class Scheduler {
     }
   }
 
-  private atMs(def: ScheduleDef): number | undefined {
-    if (!def.at) return undefined;
-    const res = resolveWallClock(def.at, this.clock);
+  private boundMs(raw: string | undefined): number | undefined {
+    if (!raw?.trim()) return undefined;
+    const res = resolveWallClock(raw.trim(), this.clock);
     if (!res?.ok || res.utcMs === undefined) return undefined;
     return res.utcMs;
   }
 
+  private atMs(def: ScheduleDef): number | undefined {
+    return this.boundMs(def.at);
+  }
+
   /** 上次运行之后（含宽限期）最近的一次触发时刻。 */
   private latestOccurrence(def: ScheduleDef, now: number, last: number | undefined): number | undefined {
+    const startMs = this.boundMs(def.startAt);
+    const endMs = this.boundMs(def.endAt);
+    if (startMs !== undefined && now < startMs) return undefined;
+    const upper = endMs !== undefined ? Math.min(now, endMs) : now;
+    if (startMs !== undefined && upper < startMs) return undefined;
+
     if (def.at) {
       if (last !== undefined) return undefined;
       if (this.state.get().cancelledSchedules?.[def.id]) return undefined;
       const target = this.atMs(def);
-      if (target === undefined || target > now) return undefined;
+      if (target === undefined || target > upper) return undefined;
+      if (startMs !== undefined && target < startMs) return undefined;
       return target;
     }
     if (def.cron) {
       const cron = this.cron(def);
       if (!cron) return undefined;
       // 从没跑过就只看宽限期内，避免一启动就补一大堆。
-      const from = last !== undefined ? last + 1000 : now - this.catchUpMs(def);
+      let from = last !== undefined ? last + 1000 : now - this.catchUpMs(def);
+      if (startMs !== undefined) from = Math.max(from, startMs - 1000);
+      if (from > upper) return undefined;
       const next = cron.nextRun(new Date(from));
-      if (!next || next.getTime() > now) return undefined;
+      if (!next || next.getTime() > upper) return undefined;
       let at = next.getTime();
       // 错过了好几次也只补最近的一次。
       for (let guard = 0; guard < 500; guard++) {
         const again = cron.nextRun(new Date(at + 1000));
-        if (!again || again.getTime() > now) break;
+        if (!again || again.getTime() > upper) break;
         at = again.getTime();
       }
       return at;
     }
     const every = parseDuration(def.every, 0);
     if (!every) return undefined;
-    // 从没跑过就没有锚点：把现在当作第一格。
-    if (last === undefined) return now;
+    // 从没跑过：有 startAt 时以 startAt 为锚点，否则把当前有效上限当作第一格。
+    if (last === undefined) {
+      if (startMs !== undefined) return startMs + Math.floor((upper - startMs) / every) * every;
+      return upper;
+    }
     const next = last + every;
-    if (next > now) return undefined;
-    // 和 cron 一样只补最近的一次：直接跳到不晚于现在的最后一格。
+    if (next > upper) return undefined;
+    // 和 cron 一样只补最近的一次：直接跳到不晚于有效上限的最后一格。
     // 否则休眠回来后每 tick 只前进一格，隔了 48 格就要追 24 分钟、每格写一次账本。
-    return next + Math.floor((now - next) / every) * every;
+    return next + Math.floor((upper - next) / every) * every;
   }
 
   /** 这一刻该怎么处理这条日程。纯函数，便于测试。 */
@@ -559,6 +612,10 @@ export class Scheduler {
   }
 
   private tickIdle(def: ScheduleDef, now: number, last: number | undefined): void {
+    const startMs = this.boundMs(def.startAt);
+    const endMs = this.boundMs(def.endAt);
+    if (startMs !== undefined && now < startMs) return;
+    if (endMs !== undefined && now > endMs) return;
     const windows = def.idle?.windows ?? [];
     const minute = minuteIn(this.clock, now);
     if (windows.length && !windows.some((w) => inWindow(minute, w))) return;
@@ -647,16 +704,31 @@ export class Scheduler {
       const last = state.runs[def.id];
       const missed = state.missed[def.id];
       const cancelledAt = state.cancelledSchedules?.[def.id];
+      const startMs = this.boundMs(def.startAt);
+      const endMs = this.boundMs(def.endAt);
+      const expired = endMs !== undefined && now > endMs;
       let next: Date | undefined;
-      if (!cancelledAt && !state.disabled.includes(def.id)) {
+      if (!cancelledAt && !expired && !state.disabled.includes(def.id)) {
         if (kind === "at") {
           const atMs = this.atMs(def);
-          if (atMs !== undefined && last === undefined && atMs > now) next = new Date(atMs);
+          if (atMs !== undefined && last === undefined && atMs > now && (startMs === undefined || atMs >= startMs) && (endMs === undefined || atMs <= endMs)) next = new Date(atMs);
         } else if (kind === "cron") {
-          next = this.cron(def)?.nextRun(new Date()) ?? undefined;
+          const cursor = startMs !== undefined && startMs > now ? new Date(startMs - 1000) : new Date(now);
+          const candidate = this.cron(def)?.nextRun(cursor) ?? undefined;
+          if (candidate && (endMs === undefined || candidate.getTime() <= endMs)) next = candidate;
         } else if (kind === "every") {
           const every = parseDuration(def.every, 0);
-          if (every > 0) next = new Date(last !== undefined ? Math.max(now, last + every) : now);
+          if (every > 0) {
+            let candidateMs: number;
+            if (last !== undefined) {
+              candidateMs = Math.max(now, last + every);
+            } else if (startMs !== undefined) {
+              candidateMs = startMs >= now ? startMs : startMs + Math.ceil((now - startMs) / every) * every;
+            } else {
+              candidateMs = now;
+            }
+            if (endMs === undefined || candidateMs <= endMs) next = new Date(candidateMs);
+          }
         }
       }
       const recentDeliveries = deliveries.filter((d) => d.scheduleId === def.id).slice(-5).reverse();
@@ -667,6 +739,7 @@ export class Scheduler {
         nextRun: next ? this.clock.stamp(next) : undefined,
         missedAt: missed !== undefined ? this.clock.stamp(new Date(missed)) : undefined,
         ...(cancelledAt ? { cancelledAt } : {}),
+        ...(expired ? { expired: true } : {}),
         disabled: state.disabled.includes(def.id),
         ...(recentDeliveries.length ? { deliveries: recentDeliveries } : {}),
       };

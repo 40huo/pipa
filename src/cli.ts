@@ -191,8 +191,6 @@ export async function runWebMode(opts: { vaultArg?: string; port?: number; envVa
     audit: () => audit,
     kernel: () => runtime?.kernel,
     scheduler: () => runtime?.scheduler,
-    connectors: () => runtime?.connectors() ?? { list: [] },
-    reloadConnectors: () => runtime?.reloadConnectors(),
     saveConfig: (patch) => {
       if (runtime) return runtime.saveConfig(patch);
       if (config.vault) {

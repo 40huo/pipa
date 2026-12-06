@@ -829,6 +829,12 @@ export function createAppStore(initialTransport: PipaTransport) {
     await loadTaskDetail(id);
   }
 
+  async function updateTaskOptions(id: string, allowWorkerDone: boolean): Promise<void> {
+    await activeTransport.tasksSetOptions(id, allowWorkerDone, newRequestId("task-options"));
+    await refreshWorkspace();
+    await loadTaskDetail(id);
+  }
+
   async function dispatchTask(id: string, input: DispatchTaskInput): Promise<void> {
     await activeTransport.tasksDispatch(id, input, newRequestId("dispatch"));
     await refreshWorkspace();
@@ -1036,6 +1042,7 @@ export function createAppStore(initialTransport: PipaTransport) {
     exportTaskArtifact,
     createTask,
     updateTaskStatus,
+    updateTaskOptions,
     dispatchTask,
     abortTask,
     sendWorkerMessage,

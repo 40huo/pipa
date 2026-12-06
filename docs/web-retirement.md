@@ -1,16 +1,20 @@
 # Web 兼容入口退役验收
 
-状态：v0.6.11 源码对照，未决定退役。保留 `pipa web`、`bun start` 和 Web 构建链。本清单不是实际用户迁移验收报告。
+状态：v0.6.12 源码对照，暂保留 `pipa web`、`bun start` 和 Web 构建链作为兼容回滚路径，待真实工作 Vault 试跑与正式 macOS 分发闭环验证完成后再移除。
 
 | 工作路径 | 当前替代 | 验收或取舍 |
 |---|---|---|
-| Router 对话、待决、任务及产物 | Desktop + Daemon；TUI 提供日常终端路径 | 已有客户端回归及部分真实 socket 冒烟。浏览器拖拽看板和对话历史搜索不是等价替换，确认是否需要保留。 |
-| 日程、提案、规则与记忆、审计 | Desktop + Daemon | 已有界面及 RPC 用例；用实际工作 Vault 走一次日常流程。 |
-| 批量归档、Webhook 配置与测试 | Desktop + Daemon | 桌面归档为固定 30 天并先预览。测试使用临时 Vault 和假接收端；正式接收端未验证。 |
-| 高级角色配置 | Web 角色编辑器、Obsidian | Desktop 只能维护普通角色及正文；继承、工具、skills、MCP、模型和 `allow_done` 等配置仍需原有流程。 |
-| 连接器新增授权、手动立即执行 | 现有 Web 界面；本机配置可维护授权 | Desktop 能编辑定义和撤销授权，不提供新增授权或手动执行来源的入口。退役前确认本机操作手册或迁移入口。 |
-| 任务级 Worker 直接完成授权 | Web 工作台、Obsidian | 桌面未提供设置入口。 |
-| Router 手动轮换 | Web 设置页；Daemon 已有 RPC | 桌面尚未提供入口，不必因此复制整个 Web 设置页。 |
-| 浏览器或非 macOS 客户端 | Web；非 macOS 可评估 TUI | 若浏览器仍是正式支持面，先决定是否将 Web 迁成 Daemon 客户端；仍不可与 Daemon 并行占用同一 Vault。 |
+| Router 对话、待决、任务（含父子任务）及产物 | Desktop + Daemon；TUI 提供日常终端路径 | 已补齐父子任务展示与互跳。浏览器拖拽看板和对话历史搜索暂不作为退役阻塞项。 |
+| 日程（含 `startAt`/`endAt` 与关联任务）、提案、规则与记忆、审计 | Desktop + Daemon；Router 可经 `schedule` 维护日程 | 已有界面及 RPC 用例；待用实际工作 Vault 走一次连续日常流程。 |
+| 批量归档、Webhook 配置与测试 | Desktop + Daemon | 桌面归档为固定 30 天并先预览；待用正式 Webhook 接收端实测。 |
+| 完整角色配置与本机受信授权 | Desktop「角色管理」页 | 已支持继承、工具、skills、MCP、模型、时限、`allow_done` 与本机 `trustedRoles` 授权，无需切回 Web 或 Obsidian。 |
+| 外部采集（原连接器） | 已移除代码式连接器，统一改为定时日程 + 角色化 Worker | 彻底 AI-Native，无独立连接器概念。 |
+| 任务级 `allow_worker_done`（含父任务向下继承） | Desktop 任务新建/详情开关 | 已落地并落盘至任务 frontmatter。 |
+| Router 手动轮换 | Desktop 设置页 | 已落地带二次确认的「轮换会话」按钮。 |
+| 首次模型登录与正式 macOS 分发 | 待补齐 | 外部用户分发前需补 App 内模型凭据引导，并完成 Developer ID 签名、公证、干净 Mac 安装与后台授权验收。 |
 
-退役前至少确认：实际使用者和平台、上述独有能力的替代或明确舍弃、正式 macOS 安装与后台授权，以及可回滚的发布步骤。若决定退役，再单独移除入口、兼容导出与前端构建链。
+退役前剩余验收项：
+1. 真实工作 Vault 连续日常试跑（含真实 Webhook、Desktop + TUI 共用同一 Daemon、父子任务定时监控全流程）；
+2. 面向外部用户的 App 内模型登录引导；
+3. 正式 macOS 签名、公证、干净环境启动与后台登录项验收；
+4. 确认以上通过后，单独提交移除 `web/`、`src/web/` 与前端构建链（保留 Daemon 协议与 `src/contract.ts` 供未来 Windows / 手机端复用）。

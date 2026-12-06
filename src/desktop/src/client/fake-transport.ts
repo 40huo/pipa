@@ -72,19 +72,67 @@ export class FakeTransport implements PipaTransport {
     return { archived: plan.ids, count: plan.ids.length };
   }
   private management: ManagementInfo = {
-    roles: [{ name: "generalist", description: "通用角色", body: "整理工作资料", builtin: false, trusted: false, revision: "r1", effective: { tools: ["read", "ls", "write", "edit"], skills: [], mcp: [], maxMinutes: 45, allowDone: false } }],
-    connectors: [{ id: "demo", run: "demo-source", map: { id: "id", title: "title" }, authorized: true }], connectorRevision: "c1",
+    roles: [
+      {
+        name: "generalist",
+        description: "通用角色",
+        extends: "base",
+        body: "整理工作资料",
+        prompt: "append",
+        tools: ["read", "ls", "write", "edit"],
+        skills: [],
+        mcp: [],
+        allowDone: false,
+        builtin: false,
+        trusted: false,
+        revision: "r1",
+        effective: { tools: ["read", "ls", "write", "edit"], skills: [], mcp: [], maxMinutes: 45, allowDone: false },
+      },
+    ],
+    skills: [{ name: "finance-data", description: "金融行情查询", source: "vault" }],
+    tools: ["read", "grep", "find", "ls", "bash", "write", "edit"],
   };
   async managementGet(_vaultId: string): Promise<ManagementInfo> { return JSON.parse(JSON.stringify(this.management)); }
   async managementChange(_vaultId: string, change: ManagementChange): Promise<void> {
     const data = this.management;
-    if (change.kind === "role.create") data.roles.push({ name: change.name, description: change.description, body: change.body, builtin: false, trusted: false, revision: "new", effective: { tools: ["read", "ls", "write", "edit"], skills: [], mcp: [], maxMinutes: 45, allowDone: false } });
-    else if (change.kind === "role.edit") data.roles = data.roles.map(r => r.name === change.name ? { ...r, description: change.description, body: change.body, revision: r.revision + "-next" } : r);
-    else if (change.kind === "role.delete") data.roles = data.roles.filter(r => r.name !== change.name);
-    else if (change.kind === "connector.save") data.connectors = [...data.connectors.filter(c => c.id !== change.definition.id), { ...change.definition, authorized: false }];
-    else if (change.kind === "connector.delete") data.connectors = data.connectors.filter(c => c.id !== change.id);
-    else if (change.kind === "connector.revoke") data.connectors = data.connectors.map(c => c.id === change.id ? { ...c, authorized: false } : c);
-    data.connectorRevision += "-next";
+    if (change.kind === "role.save") {
+      const inp = change.input;
+      const existing = data.roles.find((r) => r.name === inp.name);
+      const trusted = typeof change.trusted === "boolean" ? change.trusted : (existing?.trusted ?? false);
+      const nextTools = inp.tools ?? existing?.tools ?? ["read", "ls", "write", "edit"];
+      const nextSkills = inp.skills ?? existing?.skills ?? [];
+      const nextMcp = inp.mcp ?? existing?.mcp ?? [];
+      const nextRole = {
+        name: inp.name,
+        description: inp.description ?? "",
+        extends: inp.extends,
+        model: inp.model,
+        thinking: inp.thinking,
+        maxMinutes: inp.maxMinutes,
+        prompt: inp.prompt ?? "append",
+        allowDone: inp.allowDone === true,
+        tools: nextTools,
+        skills: nextSkills,
+        mcp: nextMcp,
+        body: inp.body ?? "",
+        builtin: existing?.builtin ?? false,
+        trusted,
+        revision: (existing?.revision ?? "new") + "-next",
+        effective: {
+          tools: nextTools,
+          skills: nextSkills,
+          mcp: nextMcp.map((m) => m.name),
+          model: inp.model,
+          maxMinutes: inp.maxMinutes ?? 45,
+          allowDone: inp.allowDone === true,
+        },
+      };
+      data.roles = existing ? data.roles.map((r) => (r.name === inp.name ? nextRole : r)) : [...data.roles, nextRole];
+    } else if (change.kind === "role.delete") {
+      data.roles = data.roles.filter((r) => r.name !== change.name);
+    } else if (change.kind === "role.trust") {
+      data.roles = data.roles.map((r) => (r.name === change.name ? { ...r, trusted: change.trusted } : r));
+    }
   }
   private review: ReviewInfo = {
     runbook: "# 行为规则\n人工确认后交付。", memory: "# 长期记忆\n偏好简洁摘要。",
@@ -353,7 +401,6 @@ export class FakeTransport implements PipaTransport {
         },
       ],
       schedules: this.schedules.map((s) => ({ ...s, def: { ...s.def } })),
-      connectors: [{ id: "git-log", run: "git log -n 5", map: { id: "id", title: "title" }, authorized: true }],
       system: {
         bun: "1.3.0",
         pi: "1.6.1",
@@ -410,15 +457,29 @@ export class FakeTransport implements PipaTransport {
     const task = this.tasks.find((t) => t.id === id);
     if (!task) throw new RpcClientError({ code: "NOT_FOUND", message: `任务不存在：${id}` });
     const files = Object.keys(this.taskArtifacts[id] ?? {});
+    const parent = task.parent ? this.tasks.find((t) => t.id === task.parent) : undefined;
+    const children = this.tasks.filter((t) => t.parent === id);
+    const effectiveAllowWorkerDone = task.allowWorkerDone === true || parent?.allowWorkerDone === true;
     return {
-      path: `${this.vaultPath}/10-Tasks/${id}.md`,
-      meta: { id: task.id, title: task.title, status: task.status, priority: task.priority, role: task.role },
+      path: `${this.vaultPath}/50-Tasks/${id}.md`,
+      meta: {
+        id: task.id,
+        title: task.title,
+        status: task.status,
+        priority: task.priority,
+        role: task.role,
+        ...(task.parent ? { parent: task.parent } : {}),
+        ...(task.allowWorkerDone ? { allow_worker_done: true } : {}),
+      },
       body: this.taskBodies[id] ?? "",
       assignments: task.status === "running"
         ? [{ id: "asg-1", taskId: id, role: task.role ?? "coder", status: "running", createdAt: "2026-12-05T02:10:00" }]
         : [],
       artifacts: files,
       running: task.status === "running",
+      ...(parent ? { parent: { ...parent } } : {}),
+      ...(children.length ? { children: children.map((c) => ({ ...c })) } : {}),
+      ...(effectiveAllowWorkerDone ? { effectiveAllowWorkerDone: true } : {}),
     };
   }
 
@@ -457,6 +518,9 @@ export class FakeTransport implements PipaTransport {
       title: input.title,
       status: input.dispatch ? "running" : "ready",
       priority: input.priority ?? "P2",
+      ...(input.role ? { role: input.role } : {}),
+      ...(input.parent ? { parent: input.parent } : {}),
+      ...(input.allowWorkerDone ? { allowWorkerDone: true } : {}),
       created: formatLocalIso(new Date()),
       updated: formatLocalIso(new Date()),
     });
@@ -470,6 +534,12 @@ export class FakeTransport implements PipaTransport {
   async tasksSetStatus(id: string, status: string): Promise<void> {
     const task = this.tasks.find((t) => t.id === id);
     if (task) task.status = status;
+    this.emit("state", undefined);
+  }
+
+  async tasksSetOptions(id: string, allowWorkerDone: boolean): Promise<void> {
+    const task = this.tasks.find((t) => t.id === id);
+    if (task) task.allowWorkerDone = allowWorkerDone || undefined;
     this.emit("state", undefined);
   }
 
@@ -498,7 +568,7 @@ export class FakeTransport implements PipaTransport {
       busy: this.routerBusy,
       model: this.currentModel,
       commands: [
-        { name: "intake", description: "拉取外部连接器并归并新任务", source: "skill" },
+        { name: "intake", description: "派发采集角色收集新待办", source: "skill" },
         { name: "review", description: "汇总今日待验收事项", source: "prompt" },
       ],
       contextUsage: { tokens: 12400, contextWindow: 200000, percent: 6.2 },
@@ -674,9 +744,11 @@ export class FakeTransport implements PipaTransport {
         id: input.id,
         label: input.label,
         ...(input.kind === "at" ? { at: input.at } : input.kind === "every" ? { every: input.every } : { cron: input.cron }),
+        ...(input.startAt ? { startAt: input.startAt } : {}),
+        ...(input.endAt ? { endAt: input.endAt } : {}),
+        ...(input.taskId ? { taskId: input.taskId } : {}),
         catchUp: input.catchUp ?? "2h",
         wake: input.wake,
-        intake: input.intake,
       },
       kind: input.kind,
       nextRun: input.at ?? "2026-12-07T09:00:00",

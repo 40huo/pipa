@@ -87,6 +87,7 @@ export interface PipaTransport {
   tasksArtifactExport(id: string, path: string): Promise<ArtifactExportResult>;
   tasksCreate(input: CreateTaskBody, requestId?: string): Promise<{ id: string }>;
   tasksSetStatus(id: string, status: string, requestId?: string): Promise<void>;
+  tasksSetOptions(id: string, allowWorkerDone: boolean, requestId?: string): Promise<void>;
   tasksDispatch(id: string, input?: DispatchTaskInput, requestId?: string): Promise<{ status: string; assignmentId: string }>;
   tasksAbort(id: string, requestId?: string): Promise<void>;
   tasksMessage(id: string, text: string, requestId?: string): Promise<void>;

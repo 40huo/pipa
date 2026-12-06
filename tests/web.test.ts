@@ -7,7 +7,6 @@ import { Audit } from "../src/audit.ts";
 import { Bus } from "../src/bus.ts";
 import { Clock } from "../src/clock.ts";
 import type { Config } from "../src/config.ts";
-import type { ConnectorDef } from "../src/connectors.ts";
 import { Store } from "../src/state.ts";
 import { createNote, taskPath } from "../src/vault.ts";
 import { startServer, type ServerDeps } from "../src/web/server.ts";
@@ -34,7 +33,7 @@ function freePort(): number {
 }
 
 /** 起一个隔离实例。noVault 时模拟首次启动、还没做过 setup；seed 往 vault 里放任务笔记。 */
-function serve(o: { noVault?: boolean; webDist?: string; seed?: (vault: string) => void; connector?: ConnectorDef } = {}): number {
+function serve(o: { noVault?: boolean; webDist?: string; seed?: (vault: string) => void } = {}): number {
   const dir = `/tmp/pipa-web-test-${crypto.randomUUID().slice(0, 8)}`;
   mkdirSync(join(dir, "50-Tasks"), { recursive: true });
   roots.push(dir);
@@ -58,7 +57,6 @@ function serve(o: { noVault?: boolean; webDist?: string; seed?: (vault: string) 
     audit: lastAudit,
     kernel: () => undefined,
     scheduler: () => undefined,
-    connectors: () => ({ list: o.connector ? [o.connector] : [] }),
     onSetup: async () => {},
     webDist: o.webDist,
   };
@@ -156,15 +154,6 @@ describe("Web 边界", () => {
     expect(r.body).not.toContain("not an artifact");
   });
 
-  test("W-11 没有显式授权的连接器不能从 Web 启动", async () => {
-    const port = serve({ connector: { id: "fixture", run: "exit 1", map: { id: "id", title: "title" } } });
-    const base = `http://127.0.0.1:${port}/api`;
-    const headers = { authorization: `Bearer ${TOKEN}` };
-    const state = await (await fetch(`${base}/state`, { headers })).json() as { connectors: { health: { skipped: string } }[] };
-    expect(state.connectors[0].health.skipped).toContain("未在本机授权");
-    expect((await fetch(`${base}/connectors/fixture/run`, { method: "POST", headers })).status).toBe(400);
-  });
-
   test("W-6 未 setup 时 /api/state 给 setup 快照，不炸", async () => {
     const port = serve({ noVault: true });
     const r = await get(port, "/api/state", { authorization: `Bearer ${TOKEN}` });
@@ -251,7 +240,6 @@ describe("Web 边界", () => {
       audit: new Audit(dir, clock),
       kernel: () => undefined,
       scheduler: () => undefined,
-      connectors: () => ({ list: [] }),
       onSetup: async () => {},
     }));
     const r = await get(p2, `/api/tasks/${id}`, { authorization: `Bearer ${TOKEN}` });
@@ -275,7 +263,7 @@ describe("Web 边界", () => {
     expect(await rotRes.text()).toContain("内核还没有就绪");
   });
 
-  test("W-15 提案审阅、规则保存、连接器授权与推送通道配置接口均受令牌保护并正常落盘", async () => {
+  test("W-15 提案审阅、规则保存与推送通道配置接口均受令牌保护并正常落盘", async () => {
     const dir = `/tmp/pipa-web-p3-${crypto.randomUUID().slice(0, 8)}`;
     mkdirSync(join(dir, "50-Tasks"), { recursive: true });
     mkdirSync(join(dir, "90-Meta", "proposals"), { recursive: true });
@@ -285,8 +273,7 @@ describe("Web 边界", () => {
 
     const bus = new Bus();
     const clock = new Clock("UTC");
-    const config: Config = { vault: dir, timezone: "UTC", host: "127.0.0.1", port: freePort(), maxWorkers: 1, token: TOKEN, trustedConnectors: {} };
-    let connectors: ConnectorDef[] = [];
+    const config: Config = { vault: dir, timezone: "UTC", host: "127.0.0.1", port: freePort(), maxWorkers: 1, token: TOKEN };
     const sent: string[] = [];
     const fakeFetch = (async (url: string | URL | Request) => {
       sent.push(String(url));
@@ -301,11 +288,6 @@ describe("Web 边界", () => {
       audit: new Audit(dir, clock),
       kernel: () => undefined,
       scheduler: () => undefined,
-      connectors: () => ({ list: connectors }),
-      reloadConnectors: () => {
-        const { loadConnectors } = require("../src/connectors.ts");
-        connectors = loadConnectors(dir).connectors;
-      },
       saveConfig: (patch) => Object.assign(config, patch),
       fetchFn: fakeFetch,
       onSetup: async () => {},
@@ -327,19 +309,6 @@ describe("Web 边界", () => {
     const afterProp = await (await fetch(`${base}/proposals`, { headers })).json() as { proposals: unknown[]; runbook: string };
     expect(afterProp.proposals).toEqual([]);
     expect(afterProp.runbook).toBe("# 新 runbook\n");
-
-    // 连接器保存、授权与删除
-    const saveConn = await fetch(`${base}/connectors/demo`, {
-      method: "PUT",
-      headers,
-      body: JSON.stringify({ run: "echo '[]'", map: { id: "id", title: "title" }, authorize: true }),
-    });
-    expect(saveConn.status).toBe(200);
-    expect(config.trustedConnectors?.demo).toBe("echo '[]'");
-    const revoke = await fetch(`${base}/connectors/demo/authorize`, { method: "POST", headers, body: JSON.stringify({ authorized: false }) });
-    expect(revoke.status).toBe(200);
-    expect(config.trustedConnectors?.demo).toBeUndefined();
-    expect((await fetch(`${base}/connectors/demo`, { method: "DELETE", headers })).status).toBe(200);
 
     // 推送通道配置与测试（只读视图不回吐密钥路径）
     const saveNotify = await fetch(`${base}/config/notify`, {

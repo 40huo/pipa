@@ -93,7 +93,6 @@ describe("Vault 双层配置隔离", () => {
       tui: { theme: "light" },
       token: "secret-web-token",
       trustedRoles: ["coder"],
-      trustedConnectors: { mail: "python3 ~/unread.py" },
       notify: { enabled: true, webhookUrl: "https://hooks.example.com/abc", levels: ["urgent"] },
     });
 
@@ -103,7 +102,6 @@ describe("Vault 双层配置隔离", () => {
     expect(yamlText).toContain("theme: light");
     expect(yamlText).not.toContain("secret-web-token");
     expect(yamlText).not.toContain("trustedRoles");
-    expect(yamlText).not.toContain("trustedConnectors");
     expect(yamlText).not.toContain("hooks.example.com");
 
     const localPath = localConfigPath(vault);

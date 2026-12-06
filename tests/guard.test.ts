@@ -80,8 +80,8 @@ describe("守卫矩阵 · 能力文件", () => {
     expect(r?.rule).toBe("capability_file");
   });
 
-  test("G-9 Worker 改 connectors.yaml 拦（从产物目录逃逸过去也一样）", () => {
-    const r = worker("edit", { path: "../../../90-Meta/connectors.yaml", oldText: "a", newText: "b" });
+  test("G-9 Worker 改 schedules.yaml 拦（从产物目录逃逸过去也一样）", () => {
+    const r = worker("edit", { path: "../../../90-Meta/schedules.yaml", oldText: "a", newText: "b" });
     expect(blocked(r)).toBe(true);
     expect(r?.reason).toContain("只能由人应用");
     expect(r?.rule).toBe("capability_file");

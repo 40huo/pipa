@@ -1,10 +1,12 @@
 import { Scroll, signal, Text, View } from "nsh";
 import {
+  activeSection,
   newScheduleModalOpen,
   previewSchedule,
   removeSchedule,
   runScheduleNow,
   saveSchedule,
+  selectTask,
   snapshot,
   toggleSchedule,
 } from "../client/store";
@@ -73,6 +75,9 @@ export function SchedulesScreen() {
   const atValue = signal("");
   const everyValue = signal("30m");
   const cronValue = signal("0 9 * * 1-5");
+  const startAtValue = signal("");
+  const endAtValue = signal("");
+  const taskIdValue = signal("");
   const catchUpValue = signal("2h");
   const wakeValue = signal("");
   const preview = signal<SchedulePreview | null>(null);
@@ -126,6 +131,9 @@ export function SchedulesScreen() {
     atValue.set("");
     everyValue.set("30m");
     cronValue.set("0 9 * * 1-5");
+    startAtValue.set("");
+    endAtValue.set("");
+    taskIdValue.set("");
     catchUpValue.set("2h");
     wakeValue.set("");
     preview.set(null);
@@ -140,6 +148,9 @@ export function SchedulesScreen() {
     atValue.set(item.def.at ?? "");
     everyValue.set(item.def.every ?? "30m");
     cronValue.set(item.def.cron ?? "0 9 * * 1-5");
+    startAtValue.set(item.def.startAt ?? "");
+    endAtValue.set(item.def.endAt ?? "");
+    taskIdValue.set(item.def.taskId ?? "");
     catchUpValue.set(item.def.catchUp ?? "2h");
     wakeValue.set(item.def.wake ?? "");
     newScheduleModalOpen.set(true);
@@ -150,6 +161,9 @@ export function SchedulesScreen() {
       at: item.def.at,
       every: item.def.every,
       cron: item.def.cron,
+      startAt: item.def.startAt,
+      endAt: item.def.endAt,
+      taskId: item.def.taskId,
       catchUp: item.def.catchUp,
       wake: item.def.wake,
     });
@@ -179,6 +193,9 @@ export function SchedulesScreen() {
       : kind() === "every"
         ? { every: everyValue().trim() }
         : { cron: cronValue().trim() }),
+    startAt: startAtValue().trim() || undefined,
+    endAt: endAtValue().trim() || undefined,
+    taskId: taskIdValue().trim() || undefined,
     catchUp: catchUpValue().trim() || undefined,
     wake: wakeValue().trim() || undefined,
   });
@@ -209,6 +226,9 @@ export function SchedulesScreen() {
           : k === "every"
             ? { every: everyValue().trim() }
             : { cron: cronValue().trim() }),
+        startAt: startAtValue().trim() || undefined,
+        endAt: endAtValue().trim() || undefined,
+        taskId: taskIdValue().trim() || undefined,
         catchUp: catchUpValue().trim() || undefined,
         wake: wakeValue().trim() || undefined,
       });
@@ -270,6 +290,9 @@ export function SchedulesScreen() {
                         <If when={item().disabled}>
                           <Badge label="已停用" tone="neutral" />
                         </If>
+                        <If when={!!item().expired}>
+                          <Badge label="已结束" tone="neutral" />
+                        </If>
                         <If when={!!item().cancelledAt}>
                           <Badge label="已取消" tone="neutral" />
                         </If>
@@ -288,8 +311,30 @@ export function SchedulesScreen() {
                     <Row first>
                       <View style={{ flex: 1, gap: 4 }}>
                         <Text style={{ fontSize: 13, color: colors.text }}>
-                          {item().def.wake || (item().def.intake ? "拉取外部连接器并同步任务" : "例行触发")}
+                          {item().def.wake || (item().def.reconcile ? "检查待做积压并对账" : "例行触发")}
                         </Text>
+                        <If when={!!item().def.startAt || !!item().def.endAt || !!item().def.taskId}>
+                          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                            <If when={!!item().def.startAt || !!item().def.endAt}>
+                              <Text style={{ fontSize: 11.5, color: colors.muted, fontVariant: ["tabular-nums"] }}>
+                                生效范围：{item().def.startAt ?? "立即"} → {item().def.endAt ?? "不限"}
+                              </Text>
+                            </If>
+                            <If when={!!item().def.taskId}>
+                              <Button
+                                label={`关联任务 ${item().def.taskId}`}
+                                size="small"
+                                variant="secondary"
+                                onPress={() => {
+                                  const tid = item().def.taskId;
+                                  if (!tid) return;
+                                  activeSection.set("tasks");
+                                  void selectTask(tid);
+                                }}
+                              />
+                            </If>
+                          </View>
+                        </If>
                         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
                           <If when={!!item().nextRun}>
                             <Text style={{ fontSize: 12, color: colors.accent, fontVariant: ["tabular-nums"] }}>
@@ -466,9 +511,36 @@ export function SchedulesScreen() {
             </View>
           </If>
 
-          <View style={{ gap: 4 }}>
-            <Text style={{ fontSize: 12, fontWeight: "500", color: colors.muted }}>休眠恢复宽限（catchUp）</Text>
-            <Field value={catchUpValue()} placeholder="2h" onChange={(v) => catchUpValue.set(v)} />
+          <View style={{ flexDirection: "row", gap: 10 }}>
+            <View style={{ flex: 1, gap: 4 }}>
+              <Text style={{ fontSize: 12, fontWeight: "500", color: colors.muted }}>开始时间（可选 startAt）</Text>
+              <Field
+                testID="schedule-start-input"
+                value={startAtValue()}
+                placeholder="2026-12-07T03:00:00"
+                onChange={(v) => startAtValue.set(v)}
+              />
+            </View>
+            <View style={{ flex: 1, gap: 4 }}>
+              <Text style={{ fontSize: 12, fontWeight: "500", color: colors.muted }}>截止时间（可选 endAt）</Text>
+              <Field
+                testID="schedule-end-input"
+                value={endAtValue()}
+                placeholder="2026-12-07T10:00:00"
+                onChange={(v) => endAtValue.set(v)}
+              />
+            </View>
+          </View>
+
+          <View style={{ flexDirection: "row", gap: 10 }}>
+            <View style={{ flex: 1, gap: 4 }}>
+              <Text style={{ fontSize: 12, fontWeight: "500", color: colors.muted }}>关联父任务 ID（可选）</Text>
+              <Field value={taskIdValue()} placeholder="例如 T-20261206-01" onChange={(v) => taskIdValue.set(v)} />
+            </View>
+            <View style={{ flex: 1, gap: 4 }}>
+              <Text style={{ fontSize: 12, fontWeight: "500", color: colors.muted }}>休眠恢复宽限（catchUp）</Text>
+              <Field value={catchUpValue()} placeholder="2h" onChange={(v) => catchUpValue.set(v)} />
+            </View>
           </View>
 
           <View style={{ gap: 4 }}>

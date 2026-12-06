@@ -26,8 +26,8 @@
 
 1. **模型判断，代码胶水。** `src/` 里不允许出现需要理解内容的逻辑（排序、筛选、验收、值不值得做、问什么）；代码只做不看内容也能做的事：计时、读写文件、起会话、计数、校验取值合法、原子写入。判断规则写进 runbook，不写进代码。
 2. **pi 只从 `src/host.ts` 单文件接触。** `@earendil-works/pi-*` 锁精确版本（当前 1.6.1），import 与 `import.meta.resolve` 只许出现在 `src/host.ts`（`SessionManager`、`AgentSession`、`ToolDefinition`、`piVersion` 均经 `host.ts` 转出）。升级 pi 时只允许 `host.ts` 坏。
-3. **模型的全部自定义能力是五个工具，唯一出口是 `makeTools()`。** Router 恒带五个（`status` 仅 Router 有）；Worker 只有 set_task / ask / notify，且 set_task 钉死在自己的任务上（`opts.taskId`）。给模型加任何新能力，必须先改这份清单并补用例。
-4. **任务 frontmatter 只能经 `set_task` 改；守卫必须在真实工具路径生效。** Router 无命令、MCP、skills；默认 Worker 同样无命令，只读自己的任务、产物和本机授权目录。Worker 只能通过文件工具写自己的任务正文和产物。能力文件、runbook、memory 只有人能应用更改。显式授权的宿主命令仍受 `DENY` 约束，但这只是纵深防御，绝不是沙箱。
+3. **模型的全部自定义能力是七个工具，唯一出口是 `makeTools()`。** Router 恒带七个（`create_task`、`set_task`、`dispatch`、`schedule`、`status`、`ask`、`notify`）；Worker 只有 `set_task` / `ask` / `notify`，且 `set_task` 钉死在自己的任务上（`opts.taskId`）并收窄为 `status` / `tags`。给模型加任何新能力，必须先改这份清单并补用例。
+4. **任务 frontmatter 只能经 `create_task` / `set_task` 改；日程变更只能经 `schedule` 校验落盘；守卫必须在真实工具路径生效。** Router 无命令、MCP、skills；默认 Worker 同样无命令，只读自己的任务、产物和本机授权目录。Worker 只能通过文件工具写自己的任务正文和产物，且默认禁止写 `done`（除非本任务、父任务或角色由人显式授权）。能力文件、runbook、memory 只有人能应用更改。显式授权的宿主命令仍受 `DENY` 约束，但这只是纵深防御，绝不是沙箱。
 5. **vault 是事实。** 任务状态每次从文件读，不另存任务账本；派工与筛选仅保存预期修订用于冲突判断。`state.json` 只放内核运行事实；`<VAULT>/.pipa/outbox/` 保存未确认的 Worker 终态，Router 成功处理后才删。
 6. **写入原子、局部。** frontmatter 局部更新走 `writeMeta`，落盘走 `atomicWrite`（临时文件 + rename）；不许整文件重写任务正文。正文追加走 `appendUnderHeading`。
 7. **本地边界。** 服务只绑回环；每个 `/api` 请求过 token + Host/Origin 校验；产物与静态文件校验真实目标、禁止符号链接，产物仅以附件下载。
@@ -64,7 +64,7 @@
 | `src/daemon/` | 本机后台服务、NDJSON 协议、客户端、启动与 OS 锁 |
 | `src/contract.ts` | 人类客户端共享纯数据契约，不依赖宿主运行时；桌面不另写 DTO |
 | `src/desktop/` | NSH macOS App 与 Rust 原生桥接 |
-| `src/boot.ts` | 无头启动：加载 Vault 双层配置、Store、Audit、Kernel、Scheduler 与 Connectors |
+| `src/boot.ts` | 无头启动：加载 Vault 双层配置、Store、Audit、Kernel 与 Scheduler |
 | `src/main.ts` | `bun start`/`bun dev` Web 兼容入口 |
 | `src/logger.ts` | TUI 模式下接管 `console.*` 脱敏并重定向到 `.pipa/pipa.log` |
 | `src/config.ts` | Vault 双层配置（`90-Meta/pipa.yaml` + `.pipa/local.json`）、寻址与迁移 |
@@ -77,18 +77,17 @@
 | `src/roles.ts` | 角色读取与继承编译（工具只能收窄） |
 | `src/host.ts` | pi SDK 与 pi-tui 的唯一引入点：LayeredCredentialStore、ModelRuntime、建会话、原语转出 |
 | `src/tui/` | 原生 pi InteractiveMode 附着、首启引导与控制室扩展 |
-| `src/tools.ts` | 五个工具，模型看到的全部自定义能力 |
+| `src/tools.ts` | 七个工具，模型看到的全部自定义能力 |
 | `src/guard.ts` | 纯守卫规则、`DENY`、frontmatter 校验与 Router/Worker 工具收窄 |
 | `src/transcript.ts` | 会话消息转录与用量投影 |
 | `src/decisions.ts` | 非阻塞问人、triage 冲突校验、墙钟到期与重启恢复 |
 | `src/proposals.ts` | `90-Meta/proposals/` 审阅归档与 `runbook.md`/`memory.md` 原子写入 |
 | `src/notify.ts` | 可选外部 Webhook 推送通道与测试发送 |
 | `src/kernel.ts` | 编排：Router 生命周期/轮换、派工池、Outbox 投递、恢复与阻塞解除 |
-| `src/scheduler.ts` | 墙钟调度、补跑、闲时闸门 |
-| `src/connectors.ts` | 执行连接器命令、去重、熔断退避、YAML 保存 |
+| `src/scheduler.ts` | 墙钟调度、起止边界、补跑、闲时闸门 |
 | `src/web/server.ts` | Hono：接口、SSE、静态托管、令牌 |
 | `src/web/contract.ts` | Web 兼容转出共享契约（Web 功能冻结） |
-| `template/meta/` | 首次启动落盘的 vault 骨架：runbook、角色、日程、连接器 |
+| `template/meta/` | 首次启动落盘的 vault 骨架：runbook、角色、日程 |
 | `web/` | 前端独立包（TanStack Start SPA + UIArc 组件体系） |
 | `tests/` | bun test；守卫矩阵与各不变量的落点 |
 

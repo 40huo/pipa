@@ -138,7 +138,7 @@ function App() {
           { label: "定时日程", shortcut: "mod+4", onSelect: () => activeSection.set("schedules") },
           { label: "设置", shortcut: "mod+5", onSelect: () => activeSection.set("settings") },
           { label: "规则与审计", shortcut: "mod+6", onSelect: () => activeSection.set("review") },
-          { label: "角色与来源", shortcut: "mod+7", onSelect: () => activeSection.set("management") },
+          { label: "角色管理", shortcut: "mod+7", onSelect: () => activeSection.set("management") },
         ],
       },
       {

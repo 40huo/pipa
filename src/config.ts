@@ -31,7 +31,6 @@ export interface LocalConfig {
   port?: number;
   token: string;
   trustedRoles: string[];
-  trustedConnectors: Record<string, string>;
   notify?: NotifyChannelConfig;
 }
 
@@ -43,9 +42,8 @@ export interface Config {
   port: number;
   maxWorkers: number;
   token: string;
-  /** 角色和连接器中的宿主能力须从机器本地配置显式启用。 */
+  /** 角色中的宿主能力须从机器本地配置显式启用。 */
   trustedRoles?: string[];
-  trustedConnectors?: Record<string, string>;
   workerReadRoots?: string[];
   /** Router 会话上下文占用超过该百分比时自动交接轮换（默认 65；0 表示禁用）。 */
   routerRotatePercent?: number;
@@ -108,7 +106,6 @@ export function defaultConfig(): Config {
     maxWorkers: 3,
     token: crypto.randomUUID().replaceAll("-", ""),
     trustedRoles: [],
-    trustedConnectors: {},
     routerRotatePercent: 65,
     routerRotateDays: 14,
     tui: { theme: "dark" },
@@ -117,13 +114,6 @@ export function defaultConfig(): Config {
 
 function cleanStringArray(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-}
-
-function cleanTrustedConnectors(value: unknown): Record<string, string> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-  return Object.fromEntries(
-    Object.entries(value as Record<string, unknown>).filter(([, command]) => typeof command === "string"),
-  ) as Record<string, string>;
 }
 
 function cleanNotify(value: unknown): NotifyChannelConfig | undefined {
@@ -178,7 +168,6 @@ function parseLocalConfig(raw: unknown, fallbackToken: string): LocalConfig {
     ...(port !== undefined ? { port } : {}),
     token: typeof obj.token === "string" && obj.token.trim() ? obj.token.trim() : fallbackToken,
     trustedRoles: cleanStringArray(obj.trustedRoles),
-    trustedConnectors: cleanTrustedConnectors(obj.trustedConnectors),
     ...(cleanNotify(obj.notify) ? { notify: cleanNotify(obj.notify) } : {}),
   };
 }
@@ -456,7 +445,7 @@ export function loadVaultConfig(vault: string, globalHome = PIPA_HOME, legacyHom
 }
 
 const SYNC_KEYS = new Set<keyof Config>(["timezone", "maxWorkers", "workerReadRoots", "routerRotatePercent", "routerRotateDays", "tui"]);
-const LOCAL_KEYS = new Set<keyof Config>(["port", "token", "trustedRoles", "trustedConnectors", "notify"]);
+const LOCAL_KEYS = new Set<keyof Config>(["port", "token", "trustedRoles", "notify"]);
 
 /** 按字段归属分别原子写回 90-Meta/pipa.yaml 与 .pipa/local.json。 */
 export function saveVaultConfig(vault: string, patch: Partial<Config>, globalHome = PIPA_HOME): Config {
@@ -488,7 +477,6 @@ export function saveVaultConfig(vault: string, patch: Partial<Config>, globalHom
       ...(merged.port !== undefined ? { port: merged.port } : {}),
       token: merged.token,
       trustedRoles: merged.trustedRoles ?? [],
-      trustedConnectors: merged.trustedConnectors ?? {},
       ...(merged.notify ? { notify: merged.notify } : {}),
     };
     atomicWrite(localConfigPath(resolvedVault), `${JSON.stringify(localCfg, null, 1)}\n`);
@@ -509,18 +497,12 @@ export function loadConfig(): Config {
       ...(parsed as Partial<Config>),
       host: defaults.host,
       trustedRoles: cleanStringArray(parsed.trustedRoles),
-      trustedConnectors: cleanTrustedConnectors(parsed.trustedConnectors),
       workerReadRoots: cleanStringArray(parsed.workerReadRoots),
       ...(notify ? { notify } : {}),
     };
   } catch {
     return defaultConfig();
   }
-}
-
-export function connectorAuthorized(config: Config, id: string, command: string): boolean {
-  const grants = config.trustedConnectors;
-  return !!grants && Object.hasOwn(grants, id) && grants[id] === command;
 }
 
 /** 兼容保留：写入全局 config.json。 */

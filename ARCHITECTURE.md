@@ -2,7 +2,7 @@
 
 > **基于 pi 的个人 Agent：定时采集 → 晨报筛选 → 看板派发 → 角色化执行 → 知识落库 → 日报反思**
 >
-> 版本 v0.6.11 · 状态：开发中 · [变更历史](CHANGELOG.md)
+> 版本 v0.6.12 · 状态：开发中 · [变更历史](CHANGELOG.md)
 
 **标注约定**：✅ 已在本机实测；⏳ 尚未验证。日期和证据见附录 C。
 
@@ -12,7 +12,7 @@
 
 pipa 的内核、pi SDK 会话和日程由本机 Bun daemon 持有；macOS App 通过 Unix socket 连接，原生 pi TUI 附着同一个后台 Router。Web 是独立运行的兼容入口，与 daemon 互斥使用同一 Vault。知识层是一个 Obsidian vault，规则、记忆、任务、日记都是 Markdown。
 
-分工只有一句话：**模型负责判断，代码负责胶水和边界。** 模型看到的一切就是五个工具、几句唤醒消息，和 vault 里的 runbook。改行为的方式是改 runbook，不是改代码。
+分工只有一句话：**模型负责判断，代码负责胶水和边界。** 模型看到的一切就是七个工具、几句唤醒消息，和 vault 里的 runbook。改行为的方式是改 runbook，不是改代码。
 
 ```mermaid
 flowchart TB
@@ -23,9 +23,9 @@ flowchart TB
     subgraph K["pipa daemon · Bun"]
       RPC["Unix socket · NDJSON"]
       SCH["定时器"]
-      KER["内核<br/>五个工具 · 待决项 · 并发与超时"]
+      KER["内核<br/>七个工具 · 待决项 · 并发与超时"]
       AH["pi SDK 会话"]
-      R["Router<br/>read · grep · find · write · edit + 五个工具"]
+      R["Router<br/>read · grep · find · write · edit + 七个工具"]
       W["Worker ×N<br/>角色决定工具 · skills · MCP"]
       V[("Vault<br/>Markdown · frontmatter")]
     end
@@ -260,30 +260,13 @@ max_minutes: 45
 
 ---
 
-## 8. 采集：连接器即命令
+## 8. 采集：AI-Native 定时派工
 
-`90-Meta/connectors.yaml` 里一条就是一个来源，值是一条输出 JSON 的命令：
+pipa 不再维护独立的代码式连接器（`connectors.yaml` / `trustedConnectors` 已移除）。外部待办、审批、邮件、金融行情等采集均统一走**定时日程 + 角色化 Worker** 机制：
 
-```yaml
-connectors:
-  - id: mail
-    run: python3 ~/bin/unread.py
-    items: "items"
-    map: { id: "id", title: "subject", url: "link", time: "date" }
-  - id: dingtalk-todo          # 可选：装了 dws 才启用
-    if: dws
-    run: dws todo task list --status false --format json
-    items: "items"
-    map: { id: "id", title: "subject", time: "deadline" }
-```
-
-内核执行命令、取出数组、按映射取字段，然后：
-
-1. 按 `source` 加 `source_id` 对照现有任务笔记去重。
-2. 新条目写成 `status: candidate` 的任务笔记，标题取自 `title`，原始 JSON 放进正文的数据块。
-3. 连续失败 3 次才发一条通知，然后指数退避，最长 6 小时。
-
-没有专门的适配器类，dws 只是一项可选前提。新接一个来源，增加 YAML 声明，并在机器本地配置 `trustedConnectors` 授权确切的命令文本（附录 A）。
+1. 在日程（`90-Meta/schedules.yaml`，可由人或在对话中让 Router 通过 `schedule` 工具维护）配置触发时间与可选的 `startAt` / `endAt` 绝对起止边界和关联 `taskId`；
+2. 到点唤醒 Router，Router 调用 `create_task`（可指定 `parent` 与具备相应 skills/MCP/工具的角色 `role`）并 `dispatch` 给 Worker；
+3. Worker 完成后，Router 读子任务结果，按 `(source, source_id)` 幂等去重创建 `candidate` 或将结果汇总到父任务笔记。
 
 ---
 
@@ -486,11 +469,13 @@ TUI 底栏和 App 设置页显示 daemon PID。`pipa daemon` 输出 PID、Vault 
 
 设置页可启停 Webhook、选择级别、替换或清除本机地址，以及手动发送固定测试消息。地址仅落在 `.pipa/local.json`，读取只返回主机名和不透明修订；完整 URL 不进回执或日志。只向已配置地址发送，不跟随重定向，不读取响应正文。归档、通知设置与测试发送均绑定 Vault，写请求携带 requestId，回执丢失时只查询，不重放。
 
-### 桌面角色与来源
+### 桌面角色管理与父子任务
 
-侧栏「角色与来源」（Cmd+7）提供角色列表、配置能力查看、普通角色新建/说明及正文编辑/删除；新建角色使用默认受限工具面，编辑保留原有能力声明，内置和受信角色以及它们依赖的父角色不在此入口编辑。采集来源支持定义编辑、新建、删除、查看健康状态和撤销本机授权，保存定义时先撤销该来源的旧授权，不自动执行采集。新增高权限授权及角色能力配置仍沿用既有本机管理流程，本页面不提供授权升级。撤销不会中断已经开始的采集。
+侧栏「角色管理」（Cmd+7）支持在 App 内完成完整角色配置：新建/编辑/删除角色、设置继承（`extends`）、工具白名单、skills、MCP JSON、覆盖模型、思考深度、时限、提示词合并模式、角色级直接完成授权（`allow_done`），以及在本机 `.pipa/local.json` 中显式授予或撤销 `trustedRoles`（带二次确认，立即生效于内核）。
 
-`management.get` 与 `management.change` 绑定 Vault，写入携带 requestId，与 Vault 切换串行裁决；已有角色及来源配置以内容修订检查冲突。桌面在切换 Vault 时清除编辑上下文，断线禁止保存。保存及授权撤销跨文件操作不是事务，异常时应刷新核对。
+任务页支持展示与互跳父子任务（子任务汇总计数、列表和返回父任务入口），并在新建任务弹窗与任务详情中提供 `allow_worker_done` 开关（落盘至任务笔记 frontmatter；开启于父任务时子任务自动继承直接完成授权，默认仍为关闭需人工验收）。日程页支持设置和展示 `startAt` / `endAt` 绝对起止时间、已结束标记及关联父任务跳转；设置页提供低频维护操作「手动轮换 Router 会话」。
+
+`management.get` 与 `management.change` 绑定 Vault，写入携带 requestId，与 Vault 切换串行裁决；已有角色以内容修订检查冲突。桌面在切换 Vault 时清除编辑上下文，断线禁止保存。
 
 ### 桌面规则与审计
 
@@ -546,7 +531,7 @@ pipa/
 ├── package.json  tsconfig.json
 ├── src/
 │   ├── cli.ts           # CLI 入口：默认进 TUI，支持 web / init
-│   ├── boot.ts          # 无头启动：加载 Vault 双层配置、Store、Audit、Kernel、Scheduler 与 Connectors
+│   ├── boot.ts          # 无头启动：加载 Vault 双层配置、Store、Audit、Kernel 与 Scheduler
 │   ├── main.ts          # Web 兼容入口（bun start / bun dev）
 │   ├── logger.ts        # TUI 模式下接管 console.* 脱敏并写入 .pipa/pipa.log
 │   ├── config.ts        # Vault 双层配置（90-Meta/pipa.yaml + .pipa/local.json）、寻址与迁移

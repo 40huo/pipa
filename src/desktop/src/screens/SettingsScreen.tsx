@@ -12,6 +12,8 @@ import {
   launchAtLoginState,
   modelsInfo,
   refreshBackgroundInfo,
+  rotateRouter,
+  routerBusy,
   routerName,
   selectVault,
   setAppearance,
@@ -25,6 +27,7 @@ import {
   Button,
   Card,
   colors,
+  confirmAlert,
   Field,
   Row,
   scrollbarTheme,
@@ -46,6 +49,7 @@ const THEME_OPTIONS: { value: AppearancePref; label: string }[] = [
 export function SettingsScreen() {
   const notifPerm = signal<string>("default");
   const busy = signal(false);
+  const rotating = signal(false);
 
   const loadNotifPerm = async () => {
     try {
@@ -97,6 +101,28 @@ export function SettingsScreen() {
         title: "系统通知未授予或当前为未签名构建",
         description: `当前权限状态：${perm}`,
       });
+    }
+  };
+
+  const handleRotateRouter = async () => {
+    if (rotating() || connStatus() !== "connected") return;
+    const confirmed = await confirmAlert({
+      title: "轮换 Router 会话？",
+      description: "将请当前 Router 写出简明交接摘要到今日日记，随后开启全新会话以释放上下文占用。",
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "confirm", label: "确认轮换", role: "default" },
+      ],
+    });
+    if (confirmed.action !== "confirm") return;
+    rotating.set(true);
+    try {
+      await rotateRouter();
+      void toast({ kind: "success", title: "已完成 Router 会话轮换" });
+    } catch (err) {
+      void toast({ kind: "error", title: "轮换失败", description: err instanceof Error ? err.message : String(err) });
+    } finally {
+      rotating.set(false);
     }
   };
 
@@ -235,6 +261,24 @@ export function SettingsScreen() {
                 />
               </If>
             </View>
+          </Row>
+          <Row>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={{ fontSize: 13, color: colors.text }}>手动轮换 Router 会话</Text>
+              <Text style={{ fontSize: 12, color: colors.muted }}>
+                低频维护操作：在 Router 空闲时归档当前长会话并开启新会话，保留今日交接摘要
+              </Text>
+            </View>
+            <Button
+              testID="settings-rotate-router-btn"
+              label="轮换会话"
+              icon="refresh"
+              variant="secondary"
+              size="small"
+              busy={rotating()}
+              disabled={connStatus() !== "connected" || routerBusy()}
+              onPress={() => void handleRotateRouter()}
+            />
           </Row>
           <Row>
             <View style={{ flex: 1, gap: 2 }}>

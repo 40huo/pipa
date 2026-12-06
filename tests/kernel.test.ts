@@ -771,9 +771,9 @@ describe("审计日志", () => {
     kernel = new Kernel({ vault, home, clock, state: store, bus, audit, maxWorkers: 1 });
     task(A);
     await exec(makeTools(kernel).find((t) => t.name === "set_task")!, { id: A, status: "blocked" });
-    await exec(makeTools(kernel, { taskId: A }).find((t) => t.name === "set_task")!, { id: A, priority: "low" });
+    await exec(makeTools(kernel, { taskId: A }).find((t) => t.name === "set_task")!, { id: A, tags: ["btc"] });
     expect(actions("task.status").map((e) => e.actor)).toEqual(["router"]);
-    expect(actions("task.update").map((e) => [e.actor, e.keys])).toEqual([["worker", ["priority"]]]);
+    expect(actions("task.update").map((e) => [e.actor, e.keys])).toEqual([["worker", ["tags"]]]);
   });
 
   test("A-3 派工记派给了谁；派工指令是 prompt，不进日志", async () => {
@@ -1168,5 +1168,62 @@ describe("非阻塞 ask、Worker done 授权与 Router 自动轮换", () => {
     await start();
     expect(store.get().decisions.find((d) => d.id === "D-orphan")?.status).toBe("cancelled");
     expect(store.get().decisions.find((d) => d.id === "D-blocked")?.status).toBe("pending");
+  });
+});
+
+describe("AI-Native 父子任务、自动去重与状态驱动中止", () => {
+  test("Router createTaskForModel 支持父子任务、指定角色与 (source, source_id) 幂等去重", async () => {
+    writeFileSync(join(vault, "90-Meta", "roles", "finance.md"), "---\nname: finance\nextends: base\ndescription: 金融数据监控\n---\n查询行情\n");
+    await start();
+    const parent = await kernel!.createTaskForModel({ title: "BTC 价格小时监控", status: "ready" });
+    expect(parent.created).toBe(true);
+    const child1 = await kernel!.createTaskForModel({
+      title: "BTC 采样 03:00",
+      status: "ready",
+      parent: parent.id,
+      role: "finance",
+      source: "btc-monitor",
+      sourceId: "2026-12-07T03:00",
+    });
+    expect(child1.created).toBe(true);
+    const dup = await kernel!.createTaskForModel({
+      title: "BTC 采样 03:00 重复",
+      status: "ready",
+      parent: parent.id,
+      role: "finance",
+      source: "btc-monitor",
+      sourceId: "2026-12-07T03:00",
+    });
+    expect(dup).toEqual({ id: child1.id, status: "ready", created: false });
+    const note = findNote(vault, child1.id)!;
+    expect(note.meta.parent).toBe(parent.id);
+    expect(note.meta.role).toBe("finance");
+    const st = await kernel!.status() as { openTasks: { id: string; subtasks?: { total: number } }[] };
+    expect(st.openTasks.find((t) => t.id === parent.id)?.subtasks?.total).toBe(1);
+  });
+
+  test("子任务默认禁止 Worker 直接标 done；父任务经人开启 allow_worker_done 后子任务自动继承授权", async () => {
+    await start();
+    const parent = await kernel!.createTask({ title: "BTC 监控父任务", allowWorkerDone: false }, "human");
+    const parentId = String(parent.meta.id);
+    const child = await kernel!.createTaskForModel({ title: "BTC 采样 03:00", status: "ready", parent: parentId });
+    await expect(kernel!.setTask(child.id, { status: "done" }, "worker")).rejects.toThrow("默认禁止 Worker 直接将任务置为 done");
+    await kernel!.setTask(parentId, { allow_worker_done: true }, "human");
+    const next = await kernel!.setTask(child.id, { status: "done" }, "worker");
+    expect(next.status).toBe("done");
+  });
+
+  test("Router 把运行中任务置为 blocked 会自动中止活跃 Worker 并保留 blocked 状态", async () => {
+    const id = "T-20261125-01";
+    task(id);
+    const fake = await start({ workerLastText: "半途而废" });
+    await kernel!.dispatch(id, { instructions: "监控中" });
+    await until(() => !!fake.workers[0]);
+    await kernel!.setTask(id, { status: "blocked" }, "router");
+    fake.workers[0].release();
+    await until(() => store.get().assignments.some((a) => a.taskId === id && a.status === "failed"));
+    // 任务状态保持 blocked，不被 Worker 终态投影覆盖为 failed。
+    expect(findNote(vault, id)?.meta.status).toBe("blocked");
+    expect(store.get().assignments.find((a) => a.taskId === id)?.failureReason).toBe("aborted");
   });
 });

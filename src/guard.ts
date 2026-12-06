@@ -20,8 +20,8 @@ export const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 export const RESTRICTED_TOOLS = new Set(["read", "ls", "write", "edit"]);
 /** Router 允许的原生工具：含受 vault 边界包裹的安全 grep / find，但无 bash / MCP / skills。 */
 export const ROUTER_TOOLS = new Set(["read", "grep", "find", "ls", "write", "edit"]);
-/** 五个自定义工具：它们做的事由内核方法自己记账（带上了是谁做的），守卫这边不重复记。 */
-export const KERNEL_TOOLS = new Set(["set_task", "dispatch", "ask", "notify", "status"]);
+/** 七个自定义工具：它们做的事由内核方法自己记账（带上了是谁做的），守卫这边不重复记。 */
+export const KERNEL_TOOLS = new Set(["create_task", "set_task", "dispatch", "schedule", "status", "ask", "notify"]);
 /** 内核的记账字段：它们的事实已经记在派工与 Worker 结束的事件里，不再各记一行。 */
 export const BOOKKEEPING_FIELDS = new Set(["updated", "tokens", "failure_reason", "terminal_run", "terminal_revision"]);
 
@@ -136,7 +136,7 @@ export function runGuard(
   }
   const lc = rel.toLowerCase();
   const metaDir = META_DIR.toLowerCase();
-  if (lc === metaDir || ["roles", "skills", "prompts", "pipa.yaml", "connectors.yaml", "schedules.yaml", "mcp.json", "runbook.md", "memory.md"].some((name) => lc === `${metaDir}/${name}` || lc.startsWith(`${metaDir}/${name}/`))) {
+  if (lc === metaDir || ["roles", "skills", "prompts", "pipa.yaml", "schedules.yaml", "mcp.json", "runbook.md", "memory.md"].some((name) => lc === `${metaDir}/${name}` || lc.startsWith(`${metaDir}/${name}/`))) {
     return block("capability_file", "配置、行为手册和长期记忆只能由人应用；请另写提案或 diff。");
   }
 

@@ -2,8 +2,8 @@ import { readFileSync } from "node:fs";
 import type { Bus } from "./bus.ts";
 import { atomicWrite } from "./vault.ts";
 
-import type { FailureReason, Decision, TokenUsage, Assignment, ConnectorHealth, ScheduleDelivery } from "./contract.ts";
-export type { FailureReason, Decision, TokenUsage, Assignment, ConnectorHealth, ScheduleDelivery } from "./contract.ts";
+import type { FailureReason, Decision, TokenUsage, Assignment, ScheduleDelivery } from "./contract.ts";
+export type { FailureReason, Decision, TokenUsage, Assignment, ScheduleDelivery } from "./contract.ts";
 
 /** 内核离开它就无法工作的事实。任务状态在 vault 里，不在这里。 */
 export interface State {
@@ -22,7 +22,6 @@ export interface State {
   cancelledSchedules?: Record<string, string>;
   /** 日程两阶段投递状态记录（崩溃前落盘 planned，送达后更新为 delivered）。 */
   scheduleDeliveries?: ScheduleDelivery[];
-  connectors: Record<string, ConnectorHealth>;
   /** 打不开的会话文件（毒会话名单）：续会话时跳过，不再反复报错。 */
   poisonedSessions: string[];
 }
@@ -37,7 +36,6 @@ function empty(): State {
     disabled: [],
     cancelledSchedules: {},
     scheduleDeliveries: [],
-    connectors: {},
     poisonedSessions: [],
   };
 }

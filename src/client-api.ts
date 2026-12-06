@@ -64,6 +64,7 @@ export interface PipaClientApi {
     artifactExport?(id: string, path: string): Promise<ArtifactExportResult>;
     create(input: CreateTaskBody, opts?: RequestOptions): Promise<{ id: string }>;
     setStatus(id: string, status: string, opts?: RequestOptions): Promise<void>;
+    setOptions?(id: string, allowWorkerDone: boolean, opts?: RequestOptions): Promise<void>;
     dispatch(id: string, input?: DispatchTaskInput, opts?: RequestOptions): Promise<{ status: string; assignmentId: string }>;
     abort(id: string, opts?: RequestOptions): Promise<void>;
     message(id: string, text: string, opts?: RequestOptions): Promise<void>;
@@ -94,6 +95,7 @@ export type PipaFullClientApi = PipaClientApi & {
   };
   tasks: PipaClientApi["tasks"] & {
     artifactExport(id: string, path: string): Promise<ArtifactExportResult>;
+    setOptions(id: string, allowWorkerDone: boolean, opts?: RequestOptions): Promise<void>;
   };
   router: NonNullable<PipaClientApi["router"]>;
   schedules: NonNullable<PipaClientApi["schedules"]>;
@@ -114,12 +116,15 @@ function buildScheduleDef(input: ScheduleSaveInput, rt: PipaRuntime): ScheduleDe
     id,
     ...(input.label?.trim() ? { label: input.label.trim() } : {}),
     ...(input.window?.trim() ? { window: input.window.trim() } : {}),
+    ...(input.startAt?.trim() ? { startAt: input.startAt.trim() } : {}),
+    ...(input.endAt?.trim() ? { endAt: input.endAt.trim() } : {}),
     ...(input.catchUp !== undefined && input.catchUp.trim() !== "" ? { catchUp: input.catchUp.trim() } : {}),
-    ...(input.intake ? { intake: true } : {}),
+    ...(input.taskId?.trim() ? { taskId: input.taskId.trim() } : {}),
     ...(input.wake !== undefined ? { wake: input.wake } : {}),
   };
   if (input.kind === "at") return { ...base, at: check.resolvedAt ?? input.at?.trim() };
   if (input.kind === "every") return { ...base, every: input.every?.trim() };
+  if (input.kind === "idle") return { ...base, idle: { windows: (input.idleWindows ?? []).map((w) => w.trim()).filter(Boolean) } };
   return { ...base, cron: input.cron?.trim() };
 }
 
@@ -140,7 +145,6 @@ export function createLocalClientApi(deps: LocalClientApiDeps): PipaFullClientAp
         store: rt.store,
         kernel: rt.kernel,
         scheduler: rt.scheduler,
-        connectors: rt.connectors(),
       });
     },
 
@@ -206,6 +210,8 @@ export function createLocalClientApi(deps: LocalClientApiDeps): PipaFullClientAp
           title,
           instructions: input.instructions,
           priority: input.priority,
+          role: input.role,
+          parent: input.parent,
           body: input.body,
           allowWorkerDone: input.allowWorkerDone === true,
         });
@@ -213,7 +219,7 @@ export function createLocalClientApi(deps: LocalClientApiDeps): PipaFullClientAp
         if (input.dispatch) {
           await rt.kernel.dispatch(
             id,
-            { instructions: input.instructions?.trim() || "请先读任务笔记，完成它。", fresh: true },
+            { instructions: input.instructions?.trim() || "请先读任务笔记，完成它。", role: input.role, fresh: true },
             "human",
           );
         }
@@ -223,6 +229,11 @@ export function createLocalClientApi(deps: LocalClientApiDeps): PipaFullClientAp
       async setStatus(id: string, status: string): Promise<void> {
         const rt = requireRuntime();
         await rt.kernel.setTask(id, { status }, "human");
+      },
+
+      async setOptions(id: string, allowWorkerDone: boolean): Promise<void> {
+        const rt = requireRuntime();
+        await rt.kernel.setTask(id, { allow_worker_done: allowWorkerDone ? true : null }, "human");
       },
 
       async dispatch(id: string, input?: DispatchTaskInput): Promise<{ status: string; assignmentId: string }> {

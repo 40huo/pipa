@@ -348,6 +348,9 @@ export class PipaDaemonClient implements PipaFullClientApi {
     setStatus: async (id: string, status: string, opts?: RequestOptions) => {
       await this.call("tasks.setStatus", { id, status }, opts);
     },
+    setOptions: async (id: string, allowWorkerDone: boolean, opts?: RequestOptions) => {
+      await this.call("tasks.setOptions", { id, allowWorkerDone }, opts);
+    },
     dispatch: (id: string, input?: DispatchTaskInput, opts?: RequestOptions) =>
       this.call<{ status: string; assignmentId: string }>("tasks.dispatch", { id, ...input }, opts),
     abort: async (id: string, opts?: RequestOptions) => {

@@ -1,4 +1,4 @@
-import { Scroll, signal, Text, View } from "nsh";
+import { effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { PipaPlatform } from "pipa-native";
 import {
   abortTask,
@@ -14,6 +14,7 @@ import {
   snapshot,
   taskDetail,
   taskTranscript,
+  updateTaskOptions,
   updateTaskStatus,
   workerLive,
 } from "../client/store";
@@ -91,9 +92,12 @@ export function TasksScreen() {
 
   const newTitle = signal("");
   const newPriority = signal("P2");
+  const newRole = signal("");
   const newInstructions = signal("");
   const newDispatchNow = signal(true);
+  const newAllowWorkerDone = signal(false);
   const creating = signal(false);
+  const updatingOptions = signal(false);
 
   const dispatchOpen = signal(false);
   const dispatchRole = signal("coder");
@@ -120,6 +124,16 @@ export function TasksScreen() {
     return filteredTasks()[0] ?? list[0] ?? null;
   };
 
+  effect(() => {
+    const t = currentTask();
+    const sel = selectedTaskId();
+    if (t && sel !== t.id) {
+      untracked(() => {
+        void selectTask(t.id);
+      });
+    }
+  });
+
   const statusOptions: SelectOption[] = STATUSES.map((s) => ({
     value: s,
     label: `${STATUS_LABEL[s] ?? s} (${s})`,
@@ -144,11 +158,15 @@ export function TasksScreen() {
       await createTask({
         title,
         priority: newPriority(),
+        role: newRole() || undefined,
         instructions: newInstructions().trim() || undefined,
         dispatch: newDispatchNow(),
+        allowWorkerDone: newAllowWorkerDone(),
       });
       newTitle.set("");
+      newRole.set("");
       newInstructions.set("");
+      newAllowWorkerDone.set(false);
       newTaskModalOpen.set(false);
       void toast({ kind: "success", title: "已创建任务", description: title });
     } catch (err) {
@@ -180,6 +198,23 @@ export function TasksScreen() {
       void toast({ kind: "error", title: "派工失败", description: err instanceof Error ? err.message : String(err) });
     } finally {
       dispatching.set(false);
+    }
+  };
+
+  const toggleAllowWorkerDone = async (id: string, nextValue: boolean) => {
+    if (updatingOptions()) return;
+    updatingOptions.set(true);
+    try {
+      await updateTaskOptions(id, nextValue);
+      void toast({
+        kind: "success",
+        title: nextValue ? "已授权 Worker 直接完成" : "已恢复为默认待验收",
+        description: nextValue ? "该任务及其子任务的 Worker 可直接将状态设为 done。" : "Worker 完成后将进入待验收（review），由人工确认。",
+      });
+    } catch (err) {
+      void toast({ kind: "error", title: "更新授权失败", description: err instanceof Error ? err.message : String(err) });
+    } finally {
+      updatingOptions.set(false);
     }
   };
 
@@ -267,12 +302,26 @@ export function TasksScreen() {
                         <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text, numberOfLines: 2 }}>
                           {item().title}
                         </Text>
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                           <If when={item().priority}>
                             <Badge label={item().priority!} tone="neutral" />
                           </If>
                           <If when={item().role}>
                             <Text style={{ fontSize: 11, color: colors.muted }}>{item().role}</Text>
+                          </If>
+                          <If when={item().parent}>
+                            <Badge label={`子任务 · ${item().parent}`} tone="info" />
+                          </If>
+                          <If when={item().subtasks}>
+                            {(sub) => (
+                              <Badge
+                                label={`子任务 ${sub().done}/${sub().total}${sub().running > 0 ? ` · ${sub().running} 运行中` : ""}`}
+                                tone={sub().running > 0 ? "accent" : sub().failed > 0 ? "danger" : "neutral"}
+                              />
+                            )}
+                          </If>
+                          <If when={item().allowWorkerDone}>
+                            <Badge label="可自完成" tone="up" />
                           </If>
                         </View>
                       </Press>
@@ -297,6 +346,32 @@ export function TasksScreen() {
                     subtitle={`${t().id} · ${taskDetail()?.path ?? ""}`}
                     right={<Badge label={STATUS_LABEL[t().status] ?? t().status} tone={statusTone(t().status)} />}
                   >
+                    <If when={taskDetail()?.parent}>
+                      {(p) => (
+                        <Press
+                          testID="task-parent-link"
+                          onPress={() => void selectTask(p().id)}
+                          style={{
+                            paddingHorizontal: 10,
+                            paddingVertical: 7,
+                            borderRadius: radius.inset,
+                            borderWidth: 1,
+                            borderColor: colors.line,
+                            backgroundColor: colors.inset,
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                          }}
+                        >
+                          <Text style={{ fontSize: 12, color: colors.accent }}>
+                            ↑ 所属父任务：{p().id} · {p().title}
+                          </Text>
+                          <Badge label={STATUS_LABEL[p().status] ?? p().status} tone={statusTone(p().status)} />
+                        </Press>
+                      )}
+                    </If>
+
                     <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                         <Select
@@ -313,7 +388,9 @@ export function TasksScreen() {
                           variant="secondary"
                           onPress={() => {
                             const roles = roleOptions();
-                            if (roles.length > 0 && !roles.some((r) => r.value === dispatchRole())) {
+                            if (t().role && roles.some((r) => r.value === t().role)) {
+                              dispatchRole.set(t().role!);
+                            } else if (roles.length > 0 && !roles.some((r) => r.value === dispatchRole())) {
                               dispatchRole.set(roles[0].value);
                             }
                             dispatchOpen.set(true);
@@ -349,7 +426,94 @@ export function TasksScreen() {
                         onChange={(tab) => detailTab.set(tab)}
                       />
                     </View>
+
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        paddingTop: 8,
+                        borderTopWidth: 1,
+                        borderTopColor: colors.line,
+                      }}
+                    >
+                      <View style={{ flex: 1, gap: 2 }}>
+                        <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.text }}>
+                          允许 Worker 直接完成（done）
+                        </Text>
+                        <Text style={{ fontSize: 11.5, color: colors.muted }}>
+                          {(taskDetail()?.meta.id === t().id ? taskDetail()?.meta.allow_worker_done === true : t().allowWorkerDone === true)
+                            ? "已在本任务开启（存入笔记 frontmatter，子任务自动继承）。"
+                            : taskDetail()?.meta.id === t().id && taskDetail()?.effectiveAllowWorkerDone
+                              ? "当前已继承父任务的直接完成授权；也可在此单独设置本任务开关。"
+                              : "默认关闭：Worker 完成后进入待验收（review），由人手动确认完成。"}
+                        </Text>
+                      </View>
+                      <Toggle
+                        testID="task-allow-done-toggle"
+                        value={taskDetail()?.meta.id === t().id ? taskDetail()?.meta.allow_worker_done === true : t().allowWorkerDone === true}
+                        disabled={updatingOptions()}
+                        label="允许 Worker 直接完成"
+                        onChange={(v) => void toggleAllowWorkerDone(t().id, v)}
+                      />
+                    </View>
                   </Card>
+
+                  <If when={(taskDetail()?.children?.length ?? 0) > 0}>
+                    <Card
+                      title={`子任务 (${taskDetail()?.children?.length ?? 0})`}
+                      subtitle="每轮子任务结果保存在各自笔记中；Router 汇总结果记录在本父任务笔记里"
+                      right={
+                        <View style={{ flexDirection: "row", gap: 6 }}>
+                          <Badge
+                            label={`运行 ${(taskDetail()?.children ?? []).filter((c) => c.status === "running").length}`}
+                            tone="accent"
+                          />
+                          <Badge
+                            label={`完成 ${(taskDetail()?.children ?? []).filter((c) => c.status === "done").length}`}
+                            tone="up"
+                          />
+                          <Badge
+                            label={`待验收 ${(taskDetail()?.children ?? []).filter((c) => c.status === "review").length}`}
+                            tone="info"
+                          />
+                        </View>
+                      }
+                    >
+                      <View style={{ gap: 6 }}>
+                        <Each of={taskDetail()?.children ?? []}>
+                          {(child) => (
+                            <Press
+                              testID={`subtask-row-${child().id}`}
+                              onPress={() => void selectTask(child().id)}
+                              style={{
+                                padding: 10,
+                                borderRadius: radius.inset,
+                                borderWidth: 1,
+                                borderColor: colors.line,
+                                backgroundColor: colors.inset,
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                              }}
+                            >
+                              <View style={{ flex: 1, gap: 2 }}>
+                                <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>
+                                  {child().title}
+                                </Text>
+                                <Text style={{ fontSize: 11.5, color: colors.muted }}>
+                                  {child().id}{child().role ? ` · ${child().role}` : ""}{child().updated ? ` · ${child().updated}` : ""}
+                                </Text>
+                              </View>
+                              <Badge label={STATUS_LABEL[child().status] ?? child().status} tone={statusTone(child().status)} />
+                            </Press>
+                          )}
+                        </Each>
+                      </View>
+                    </Card>
+                  </If>
 
                   <If when={detailTab() === "exec"}>
                     <Card title="执行记录与实时流" subtitle="向运行中的 Worker 补充指示或检视最新输出">
@@ -528,6 +692,14 @@ export function TasksScreen() {
             />
           </View>
           <View style={{ gap: 4 }}>
+            <Text style={{ fontSize: 12, fontWeight: "500", color: colors.muted }}>执行角色（可选）</Text>
+            <Select
+              options={[{ value: "", label: "默认（由 Router 分配或 generalist）" }, ...roleOptions()]}
+              value={newRole()}
+              onChange={(v) => newRole.set(v)}
+            />
+          </View>
+          <View style={{ gap: 4 }}>
             <Text style={{ fontSize: 12, fontWeight: "500", color: colors.muted }}>附加说明 / 执行要求</Text>
             <Field
               value={newInstructions()}
@@ -540,6 +712,13 @@ export function TasksScreen() {
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
             <Text style={{ fontSize: 13, color: colors.text }}>创建后立即自动派工</Text>
             <Toggle testID="new-task-dispatch-toggle" value={newDispatchNow()} onChange={(v) => newDispatchNow.set(v)} label="创建后立即自动派工" />
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <View style={{ flex: 1 }}>
+              <Text style={{ fontSize: 13, color: colors.text }}>允许 Worker 直接完成（done）</Text>
+              <Text style={{ fontSize: 11.5, color: colors.muted }}>关闭时需人工验收；开启后其子任务也自动继承</Text>
+            </View>
+            <Toggle testID="new-task-allow-done-toggle" value={newAllowWorkerDone()} onChange={(v) => newAllowWorkerDone.set(v)} label="允许 Worker 直接完成" />
           </View>
         </View>
       </Dialog>

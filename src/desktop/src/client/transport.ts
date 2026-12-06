@@ -474,6 +474,9 @@ export class RealTransport implements PipaTransport {
   async tasksSetStatus(id: string, status: string, requestId?: string) {
     await this.call("tasks.setStatus", { id, status }, requestId ?? newRequestId("task-st"));
   }
+  async tasksSetOptions(id: string, allowWorkerDone: boolean, requestId?: string) {
+    await this.call("tasks.setOptions", { id, allowWorkerDone }, requestId ?? newRequestId("task-opt"));
+  }
   tasksDispatch(id: string, input?: DispatchTaskInput, requestId?: string) {
     return this.call<{ status: string; assignmentId: string }>(
       "tasks.dispatch",

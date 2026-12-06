@@ -177,9 +177,9 @@ describe("默认 pi InteractiveMode 底座与扩展挂载", () => {
       expect(runtimeHost).toBeDefined();
       expect(sidebarCtrl).toBeDefined();
 
-      // 1. Router 工具面严格锁定为 5 个 pipa 工具 + 5 个安全文件工具（绝无 bash，扩展不注入新工具），且未污染 ~/.pi/agent。
+      // 1. Router 工具面严格锁定为 7 个 pipa 工具 + 5 个安全文件工具（绝无 bash，扩展不注入新工具），且未污染 ~/.pi/agent。
       const activeTools = runtimeHost!.session.getActiveToolNames().sort();
-      expect(activeTools).toEqual(["ask", "dispatch", "edit", "find", "grep", "notify", "read", "set_task", "status", "write"]);
+      expect(activeTools).toEqual(["ask", "create_task", "dispatch", "edit", "find", "grep", "notify", "read", "schedule", "set_task", "status", "write"]);
       expect(readdirSync(fakeUserPi)).toEqual([]);
 
       // 2. 挂载真实的原生 pi InteractiveMode 并完成 init()，挂上宽屏侧边栏分栏，不抛错且 footer 与侧边栏同时渲染。
@@ -385,7 +385,6 @@ function makeSnapshot(overrides: Partial<StateSnapshot> = {}): StateSnapshot {
     decisions: [],
     assignments: [],
     schedules: [],
-    connectors: [],
     system: {
       bun: "1.3.0",
       pi: "1.6.1",
