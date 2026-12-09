@@ -6,7 +6,7 @@
 
 - **daemon 纯无头化，移除 GNU Screen 与 `InteractiveMode` 依赖**：移除 `src/daemon/launch.ts` 的 GNU Screen 拉起/附着逻辑、删除 `src/tui/daemon-view.ts` 与 `terminal.open` / `terminalSession` 协议字段，改为直接以 detached 子进程启动纯无头 daemon；清理 `src/host.ts` 中针对 `InteractiveMode` 私有字段的 monkey-patch 与外部主题 JSON 复制步骤，改为纯内存 `pi-tui` 主题构造器。
 - **NDJSON 协议升级至 v2 并明确升级兼容边界**：因移除 `terminal.open` 与 `terminalSession`，`PROTOCOL_VERSION` 升至 `2`；新后台与新客户端（TUI / 启动器 / 桌面端）遇到 v1/v2 混用时在 `hello` 握手阶段即返回 `UNSUPPORTED_VERSION` 与带 PID 的可操作升级/重启提示，不自动停止正在运行的后台；未知协议方法改为携带原请求 `id` 立即返回 `UNKNOWN_METHOD`。
-- **`pipa tui` 改造为纯 Unix socket 客户端并统一 Vault 切换收敛**：新增 `src/tui/ui-host.ts`（纯 `pi-tui` 扩展 UI 宿主）、`src/tui/chat-pane.ts`（Router 流式对话与编辑器面板）与 `src/tui/app.ts`（宽屏真左右分栏、窄屏抽屉、鼠标焦点切换、内建 `/model` `/rotate` `/abort` `/vault` `/quit` `/shutdown` 与动态 Router 命令补全），复用全部 `src/tui/extensions/*` 控制室扩展；将 `/vault` 回执、`vaultChanged` 广播与重连汇入同一去重切换函数，确保每端只初始化一次、清理旧侧栏详情并拦截旧 Vault 延迟响应，退出 TUI 仅断开 socket 而不影响后台 daemon。
+- **`pipa tui` 改造为纯 Unix socket 客户端并统一 Vault 切换收敛**：新增 `src/tui/ui-host.ts`（纯 `pi-tui` 扩展 UI 宿主）、`src/tui/chat-pane.ts`（Router 流式对话与编辑器面板）与 `src/tui/app.ts`（宽屏真左右分栏、窄屏抽屉、鼠标焦点切换、内建 `/model` `/rotate` `/abort` `/vault` `/quit` `/shutdown` 与动态 Router 命令补全），复用全部 `src/tui/extensions/*` 控制室扩展；将 `/vault` 回执、`vaultChanged` 广播与重连汇入同一去重切换函数，确保每端只初始化一次、清理旧侧栏详情并拦截旧 Vault 延迟响应，同时按 Vault 切换代次与提交序号保护输入框草稿不被过期发送失败回执覆盖，退出 TUI 仅断开 socket 而不影响后台 daemon。
 - **测试覆盖升级**：重写 `tests/tui.test.ts` 与 `tests/daemon-terminal.test.ts` 并扩展 `tests/daemon.test.ts` 与桌面客户端测试，覆盖无 GNU Screen 真 PTY 后台拉起、v1/v2 双向升级兼容、双客户端 Vault 切换乱序去重与旧响应隔离、跨客户端实时任务同步、`/rotate` 会话轮换与 `/quit` 断连保活。
 
 ## v0.6.13

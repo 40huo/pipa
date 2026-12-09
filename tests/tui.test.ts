@@ -644,6 +644,149 @@ describe("Socket 客户端 TUI 底座与扩展挂载", () => {
       }
     }
   });
+
+  test("旧 Vault 发送失败回执不覆盖新 Vault 草稿，同 Vault 仅在无新草稿且同一次提交时恢复原文", async () => {
+    const bus = new Bus();
+    const statusA: DaemonStatusInfo = {
+      instanceId: "inst-draft",
+      setup: false,
+      vault: "/tmp/vault-a",
+      vaultId: "vault-a",
+      pid: 9002,
+      startedAt: "2026-12-09 09:00:00",
+      socketPath: "/tmp/draft.sock",
+    };
+    const statusB: DaemonStatusInfo = {
+      ...statusA,
+      vault: "/tmp/vault-b",
+      vaultId: "vault-b",
+    };
+    let current = statusA;
+    const pendingMessages = new Map<string, ReturnType<typeof deferred<void>>>();
+
+    const client: SocketTuiClient = {
+      systemStatus: async () => current,
+      selectVault: async () => {
+        current = statusB;
+        bus.emit("state", { vaultChanged: true, vault: statusB.vault, vaultId: statusB.vaultId });
+        return statusB;
+      },
+      snapshot: async () => makeSnapshot({ vault: current.vault }),
+      on<K extends ClientEventKey>(type: K, handler: ClientEventHandler<K>) {
+        return bus.on((ev) => {
+          if (ev.type !== type) return;
+          handler(ev.data as never, { seq: ev.seq, t: ev.t });
+        });
+      },
+      onAny(handler) {
+        return bus.on((ev) => handler({ seq: ev.seq, type: ev.type, data: ev.data, t: ev.t }));
+      },
+      decisions: {
+        listPending: async () => [],
+        get: async () => { throw new Error("not found"); },
+        answer: async () => { throw new Error("not found"); },
+      },
+      tasks: {
+        get: async () => { throw new Error("not found"); },
+        transcript: async () => [],
+        artifact: async (_id, path) => ({ kind: "text", path, size: 0, text: "" }),
+        artifactExport: async (_id, path) => ({ path, name: path, mime: "text/plain", size: 0, bytesBase64: "" }),
+        create: async () => ({ id: "T-1" }),
+        setStatus: async () => {},
+        setOptions: async () => {},
+        dispatch: async () => ({ status: "running", assignmentId: "A-1" }),
+        abort: async () => {},
+        message: async () => {},
+      },
+      router: {
+        info: async () => ({ busy: false, transcript: [] }),
+        message: (text) => {
+          const d = deferred<void>();
+          pendingMessages.set(text, d);
+          return d.promise;
+        },
+        abort: async () => {},
+        rotate: async () => {},
+        models: async () => ({ models: [] }),
+        setModel: async () => {},
+      },
+      schedules: {
+        list: async () => [],
+        preview: async () => ({ kind: "at", valid: true, timezone: "Asia/Shanghai", occurrences: [] }),
+        upsert: async () => [],
+        remove: async () => [],
+        toggle: async () => {},
+        runNow: async () => {},
+      },
+    };
+
+    const term = new FakeTerminal();
+    term.columns = 128;
+    const switchDir = mkdtempSync(join(realpathSync(tmpdir()), "pipa-draft-vault-b-"));
+    roots.push(switchDir);
+
+    let handle: SocketTuiHandle | undefined;
+    try {
+      handle = await startSocketTui({ client, terminal: term, initialStatus: statusA });
+      await Bun.sleep(30);
+
+      // 1. 在 Vault A 提交消息并挂起回执，切换到 Vault B 后输入新草稿 draft-in-B，再让 A 失败：绝不覆盖 B 草稿。
+      term.onInput?.("draft-from-A");
+      term.onInput?.("\r");
+      await flushMicrotasks();
+      expect(pendingMessages.has("draft-from-A")).toBe(true);
+
+      term.onInput?.(`/vault ${switchDir}`);
+      term.onInput?.("\r");
+      await Bun.sleep(60);
+
+      term.onInput?.("draft-in-B");
+      await flushMicrotasks();
+      expect(handle.chatPane.editor.getText()).toBe("draft-in-B");
+
+      pendingMessages.get("draft-from-A")!.reject(new Error("Vault A 网络超时"));
+      await flushMicrotasks();
+      await Bun.sleep(20);
+      expect(handle.chatPane.editor.getText()).toBe("draft-in-B");
+
+      // 清空草稿，验证同 Vault 场景。
+      handle.chatPane.editor.setText("");
+
+      // 2. 同 Vault 内提交 msg-1 挂起期间输入新草稿，msg-1 失败不得覆盖新草稿。
+      term.onInput?.("msg-1");
+      term.onInput?.("\r");
+      await flushMicrotasks();
+      term.onInput?.("typing-next");
+      await flushMicrotasks();
+      pendingMessages.get("msg-1")!.reject(new Error("临时失败"));
+      await flushMicrotasks();
+      expect(handle.chatPane.editor.getText()).toBe("typing-next");
+      handle.chatPane.editor.setText("");
+
+      // 3. 同 Vault 内连续提交 msg-2 与 msg-3，较早的 msg-2 失败不得覆盖输入框或清掉 msg-3 的发送态。
+      term.onInput?.("msg-2");
+      term.onInput?.("\r");
+      await flushMicrotasks();
+      term.onInput?.("msg-3");
+      term.onInput?.("\r");
+      await flushMicrotasks();
+      pendingMessages.get("msg-2")!.reject(new Error("旧提交失败"));
+      await flushMicrotasks();
+      expect(handle.chatPane.editor.getText()).toBe("");
+      pendingMessages.get("msg-3")!.resolve();
+      await flushMicrotasks();
+
+      // 4. 同 Vault 内最后一次提交失败且输入框为空时，正常恢复原文以便重发。
+      term.onInput?.("msg-4");
+      term.onInput?.("\r");
+      await flushMicrotasks();
+      pendingMessages.get("msg-4")!.reject(new Error("服务端忙"));
+      await flushMicrotasks();
+      expect(handle.chatPane.editor.getText()).toBe("msg-4");
+    } finally {
+      await handle?.stop();
+    }
+  });
 });
 
 function makeFakeTheme(): Theme {

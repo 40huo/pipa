@@ -96,6 +96,7 @@ export async function startSocketTui(opts: SocketTuiOptions): Promise<SocketTuiH
   let dockedOpen = true;
   let stopped = false;
   let routerReadGen = 0;
+  let submitSeq = 0;
   let lastCtrlCAt = 0;
 
   let resolveExit!: () => void;
@@ -393,12 +394,19 @@ export async function startSocketTui(opts: SocketTuiOptions): Promise<SocketTuiH
       // 其余命令（如 Vault 模板 /pipa:today 等）原样发给后台 Router 由 pi SDK 展开。
     }
 
+    const vaultGen = switchResolveGen;
+    const submitId = ++submitSeq;
     chatPane.setOptimisticUserMessage(text);
     try {
       await opts.client.router.message(text, "auto");
     } catch (error) {
-      chatPane.setOptimisticUserMessage(undefined);
-      chatPane.editor.setText(text);
+      if (stopped || vaultGen !== switchResolveGen) return;
+      if (submitId === submitSeq) {
+        chatPane.setOptimisticUserMessage(undefined);
+        if (!chatPane.editor.getText()) {
+          chatPane.editor.setText(text);
+        }
+      }
       uiHost.showToast(`发送失败：${error instanceof Error ? error.message : String(error)}`, "error");
     }
   };

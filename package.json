@@ -1,6 +1,6 @@
 {
   "name": "@pipaio/pipa",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "type": "module",
   "description": "pipa：基于 pi 的个人 agent，原生 TUI 与 macOS App 共用本机后台服务。",
   "repository": {
