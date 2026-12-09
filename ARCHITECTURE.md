@@ -2,7 +2,7 @@
 
 > **基于 pi 的个人 Agent：定时采集 → 晨报筛选 → 看板派发 → 角色化执行 → 知识落库 → 日报反思**
 >
-> 版本 v0.6.14 · 状态：开发中 · [变更历史](CHANGELOG.md)
+> 版本 v0.6.15 · 状态：开发中 · [变更历史](CHANGELOG.md)
 
 **标注约定**：✅ 已在本机实测；⏳ 尚未验证。日期和证据见附录 C。
 
@@ -10,7 +10,7 @@
 
 ## 0. TL;DR
 
-pipa 的内核、pi SDK 会话和日程由本机无头 Bun daemon 持有；macOS App 与 `pipa tui` 均作为独立客户端通过同一个 Unix socket 连接后台。Web 是独立运行的兼容入口，与 daemon 互斥使用同一 Vault。知识层是一个 Obsidian vault，规则、记忆、任务、日记都是 Markdown。
+pipa 的内核、pi SDK 会话和日程由本机无头 Bun daemon 持有；**macOS App（`src/desktop/`）是当前聚焦的主客户端**，通过 Unix socket 连接后台，并保留 NSH `--target tui` 终端适配作为未来可选入口。Web 与旧 `pi-tui`（`src/tui/`）均已冻结为兼容回滚入口，按退役清单逐步移除。知识层是一个 Obsidian vault，规则、记忆、任务、日记都是 Markdown。
 
 分工只有一句话：**模型负责判断，代码负责胶水和边界。** 模型看到的一切就是七个工具、几句唤醒消息，和 vault 里的 runbook。改行为的方式是改 runbook，不是改代码。
 
@@ -57,7 +57,7 @@ flowchart TB
 | **日报与反思**：写日报、要反馈、写反思、提出规则与记忆的修改 | 到点唤醒；人审阅、应用提案 |
 | **闲时整理**：归档、补链、整理索引 | 空闲时唤醒 |
 | **问什么、什么时候问**：一条消息只问一件事，只在需要人行动时开口 | 登记问题、送到浏览器、把回答送回模型 |
-| **采集后的语义**：这条待办值不值得做 | 执行连接器声明的命令，按 `source_id` 去重，把原始数据写成候选笔记 |
+| **采集后的语义**：这条待办值不值得做 | 按日程定时唤醒并派角色化 Worker 抓取，经 `create_task` 按 `(source, source_id)` 去重落盘 |
 | **记忆**：Router 阅读 `memory.md`、提出候选更新 | 只允许人应用更新 |
 
 **分界线**：需要理解内容才能做的，交给模型；不看内容也能做的（计时、读写文件、起会话、计数），交给代码。
@@ -368,7 +368,7 @@ Router 对话页按 `AGENTS.md` 规则区分内核唤醒（带时间戳头的 `[
 - **失败结构化。** 置 `failed` 一律写 `failure_reason`（事实代码，不判断内容）；含义与处置写在 runbook。
 - **任务之间的阻塞。** `blocked_by` 记录一个任务在等哪些任务。内核只认事实：等的任务都到了 done / dropped，就唤醒 Router 一声 `[解除]`，然后把字段清掉——所以只会叫一次。failed 不算结束，找不到笔记的更不算（一个手写错的 ID 不会让任务悄悄放开）。`set_task`、文件监听（人在 Obsidian 里改）、启动扫描三条路都通向同一个判断。接不接着做由 Router 决定，内核不拦派工。
 - **用量记账。** 模型每回复一条，内核就把 pi 上报的用量累加进这次 Worker 尝试（派工账本里的 `usage`），结束时与任务笔记里已有的 `tokens` 相加；崩溃后补送的终态也带着用量。Router 自己的用量不属于任何任务，只在 `status()` 里汇报（本次内核启动以来）。内核被打断的尝试没有用量记录。
-- **审计日志。** 谁在何时做了什么，追加进 `<VAULT>/.pipa/audit/YYYY-MM.jsonl`（一月一文件，权限 0600，坏行跳过、断电留下的半截行下次写入时自愈）：改任务记前后状态（其余字段只记名字）、派工记派给谁、守卫每次裁决记规则码、Worker 的 bash 记脱敏后的命令、问人与回答只留脱敏短片段。正文、完整 prompt、密钥与绝对路径从不进日志；写不进去不挡正事但会报错。人在 Obsidian 里的改动按「不是内核/连接器/agent 刚写过的」归因——自己人的写入窗口内不记，宁可漏一条，不把 agent 的写入记到人头上。`status()` 汇总今天撞了几次守卫（`guardBlocks`），设置页有只读面板（`GET /api/audit`）。
+- **审计日志。** 谁在何时做了什么，追加进 `<VAULT>/.pipa/audit/YYYY-MM.jsonl`（一月一文件，权限 0600，坏行跳过、断电留下的半截行下次写入时自愈）：改任务记前后状态（其余字段只记名字）、派工记派给谁、守卫每次裁决记规则码、Worker 的 bash 记脱敏后的命令、问人与回答只留脱敏短片段。正文、完整 prompt、密钥与绝对路径从不进日志；写不进去不挡正事但会报错。人在 Obsidian 里的改动按「不是内核/agent 刚写过的」归因——自己人的写入窗口内不记，宁可漏一条，不把 agent 的写入记到人头上。`status()` 汇总今天撞了几次守卫（`guardBlocks`），设置页有只读面板（`GET /api/audit`）。
 - **Router 忙时排队，闲时才启动新一轮。** 内核用 `followUp` 与 `prompt` 区分。
 - **vault 是事实。** 内核与页面每次从文件读任务状态；Web 断线重连后重新拉快照。
 - **人的决定优先。** 排队与运行保存预期任务修订；比较任务 frontmatter 中的业务属性，不比较正文与记账字段。人工取消、改期等改动使旧派工或筛选失效；旧终态保留产物和用量，只报告事实。运行中重复派工返回现有 ID。重启时先对账，再标记被打断的派工；任务已改动则保留其现状。
@@ -463,11 +463,11 @@ daemon 纯无头运行，拥有 Kernel、Scheduler 和 Router，不再依赖 GNU
 
 关闭窗口保留 App（含菜单栏和通知）及后台；Cmd+Q 退出 App 后后台继续，但 App 不再发送系统通知。登录项启动的是 App，而非独立的后台登录服务；桌面设置和菜单栏共用停止确认。
 
-TUI 底栏和 App 设置页显示 daemon PID。`pipa daemon` 输出 PID、Vault 和 socket，前台新启动的 daemon 可用 Ctrl+C 停止；连接已有实例时仅输出状态。
+TUI 底栏和 App 设置页显示 daemon PID。`pipa daemon` 输出 PID、Vault 和 socket，前台新启动的 daemon 可用 Ctrl+C 停止；连接已有实例时仅输出状态。排查运行环境与 Vault 异常可使用只读命令 `pipa doctor [vaultPath] [--json]`（零写入、零密钥与正文泄露，覆盖版本/协议探测、锁 PID 存活、配置权限、outbox 积压、孤儿待决、活跃派工与 Router 毒会话行）。CI 与发布工作流统一锁定 Bun `1.4.5`。
 
 桌面端直接复用 `src/contract.ts` 的纯数据类型、状态标签及 `src/daemon/protocol.ts` 的帧定义和版本号，不维护 DTO 副本。内核模块原有类型导入路径保留兼容转出。`createAppStore(transport)` 独立持有每个实例的工作区、读取代次、实时缓冲和离线队列；`store.ts` 只装配 App 使用的实例，外观与草稿偏好由 `preferences.ts` 管理。释放实例时取消订阅、断开传输并清理工作区及刷新定时器。Router 结束时，正式转录读取失败不会立即抹掉临时回复；成功读取且仍属同一轮时才完成交接。
 
-桌面测试：`bun run check:desktop` 检查 NSH 项目及实际 TS/TSX 源码，`bun run test:desktop` 运行 Rust、客户端状态与水位回归和无头 UI 测试，`bun run test:desktop:smoke` 在 AppKit 上走真实 Rust Unix socket、daemon 和临时 Vault，使用假模型覆盖流式断线恢复、另一客户端切换 Vault、写入回执丢失及无法确认的分支。后者不是安装包验证。
+桌面测试：`bun run check:desktop` 检查 NSH 项目及实际 TS/TSX 源码，`bun run test:desktop` 运行 Rust、客户端状态与水位回归和无头 UI 测试，`bun run test:desktop:tui` 在 NSH 真实终端宿主（`--target tui`）下验证终端模式布局与对话框文本路径回退（交互体验用 `bun run dev:desktop:tui`），`bun run test:desktop:smoke` 在 AppKit 上走真实 Rust Unix socket、daemon 和临时 Vault，使用假模型覆盖流式断线恢复、另一客户端切换 Vault、写入回执丢失及无法确认的分支。后者不是安装包验证。
 
 ### 桌面归档与 Webhook 设置
 
@@ -533,10 +533,12 @@ pipa 控制室扩展命令统一以 `/pipa:` 开头，不保留无前缀的别�
 
 ```
 pipa/
+├── README.md
 ├── ARCHITECTURE.md
 ├── package.json  tsconfig.json
 ├── src/
-│   ├── cli.ts           # CLI 入口：默认进 TUI，支持 web / init
+│   ├── cli.ts           # CLI 入口：默认进 TUI，支持 daemon / doctor / web / init
+│   ├── doctor.ts        # 只读环境与 Vault 健康体检（版本/协议、锁、权限、outbox、待决、毒会话）
 │   ├── boot.ts          # 无头启动：加载 Vault 双层配置、Store、Audit、Kernel 与 Scheduler
 │   ├── main.ts          # Web 兼容入口（bun start / bun dev）
 │   ├── logger.ts        # TUI 模式下接管 console.* 脱敏并写入 .pipa/pipa.log
@@ -556,7 +558,8 @@ pipa/
 │   ├── notify.ts        # 可选外部 Webhook 推送通道与测试发送
 │   ├── scheduler.ts     # 墙钟检查、一次性 at 与两段式投递、起止边界、DST 预览、统一日程变更服务、补跑、闲时闸门
 │   ├── tools.ts         # 七个工具
-│   ├── kernel.ts        # 编排：Router 生命周期/轮换、Worker 派工池、Outbox 投递、阻塞解除
+│   ├── kernel.ts        # 编排：Router 生命周期/轮换、Worker 派工池、恢复与阻塞解除
+│   ├── kernel/          # 内核子模块：task-graph.ts / guard-audit.ts / session-events.ts / outbox-delivery.ts
 │   ├── contract.ts      # 跨前端/TUI/桌面端共享契约与协议 DTO（src/web/contract.ts 兼容转出）
 │   ├── daemon/
 │   │   ├── server.ts   # 后台服务、订阅水位、实体队列与请求回执
@@ -588,7 +591,7 @@ pipa/
 │                          stream / router-stream（增量合并与 Markdown 分块）、audit-text（审计事件读成一句话）
 ├── web-dist/            # Vite 构建产物（_shell.html + assets），Hono 托管
 ├── template/            # 首次启动落盘的 vault 骨架，runbook 在这里
-└── tests/               # 守卫矩阵、工具面、内核编排、Web 边界、连接器、提案与归档、推送通道、vault、audit、web-lib
+└── tests/               # 守卫矩阵、工具面、内核编排、daemon、doctor、桌面冒烟、Web 边界、提案与归档、推送通道、vault、audit、web-lib
 ```
 
 
@@ -604,7 +607,7 @@ pipa/
 
 ## 17. 发布前验收
 
-- 桌面端日常路径与契约一致性；Web 只做兼容维护。退役前按 [Web 迁移验收清单](docs/web-retirement.md) 逐项确认替代路径。
+- **当前重心聚焦 macOS App 日常路径、App 内首次模型登录与正式分发**；Web 与旧 `pi-tui`（`src/tui/`）均已功能冻结，只做兼容维护，退役前按 [Web 与旧 TUI 退役验收清单](docs/web-retirement.md) 逐项确认替代路径。
 - 无头 daemon 的长时运行与休眠恢复、日程投递故障语义与跨客户端同步。
 - 干净 Mac 上的签名、公证、安装与后台授权。
 
@@ -669,6 +672,6 @@ tui:
 - Router 的派工指令要求 Worker 另存一份到产物目录外，守卫用 `not_own_note` 拒绝。经页面确认只保留产物目录内的文件后，清单交付，Router 验收并将 `review` 改为 `done`。本次 Worker 在收尾前也曾将状态写为 `done`，内核收尾时将其置回 `review`；这是后续应避免的状态跳变。
 - 手动运行 `eod` 后，Router 在同一日记追加日报和 Router／Worker 用量。页面回答日报反馈后，Router 在 `90-Meta/proposals/` 写出待人审阅的交付路径提案；原 `runbook.md`、`memory.md` 未改动。
 
-**⏳ 尚未验证**：真实连接器来源；`noSkills` 与 `additionalSkillPaths` 的组合；按角色注册 MCP server；休眠后的定时器行为；浏览器通知在本机 Chrome 与 Safari 上的表现；PWA 安装与登录启动；真实模型会话损坏或权限收紧时的恢复门控（已有假宿主与真实 `SessionManager` 用例）。
+**⏳ 尚未验证**：真实采集角色来源；`noSkills` 与 `additionalSkillPaths` 的组合；按角色注册 MCP server；休眠后的定时器行为；浏览器通知在本机 Chrome 与 Safari 上的表现；PWA 安装与登录启动；真实模型会话损坏或权限收紧时的恢复门控（已有假宿主与真实 `SessionManager` 用例）。
 
 **📄 依据**：pi 1.6.1 随包文档（`sdk.md`、`extensions.md`、`skills.md`、`mcp.md`）与 `dist/bun/`；`dsh-superagent-prototype` 的 docs 000、001、003；`dsh-sun-space` 的 ARCHITECTURE 与 HANDOFF。

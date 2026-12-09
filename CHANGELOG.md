@@ -2,6 +2,13 @@
 
 > 架构演进版本独立于 npm 包版本，历史记录中的路径和章节编号以当时为准。
 
+## v0.6.15
+
+- **聚焦 macOS App，将旧 `pi-tui`（`src/tui/`）与 Web 一并纳入冻结与退役计划**：更新 [docs/web-retirement.md](docs/web-retirement.md)、[ARCHITECTURE.md](ARCHITECTURE.md) 与 [AGENTS.md](AGENTS.md)，明确产品重心转向 macOS App（含 App 内首次模型登录引导、连续工作日试跑与签名公证分发），旧 `pi-tui` 与 Web 均保持功能冻结直至满足退役条件后移除。
+- **保留 NSH 终端适配作为未来可选入口**：为 `src/desktop/` 增加 `platform.idiom === "terminal"` 适配（跳过 macOS `<Window>`/`Tray`/菜单栏与红绿灯留白、收窄侧栏与任务筛选条），为选 Vault 与产物导出补齐文本路径对话框回退；`pipa-native` 的 `write_export_file` 支持 `~/` 展开与自动建父目录，`ensure_daemon_running` 增加同目录 `pipa-daemon` 与 `PATH` 中 `pipa daemon --ensure` 回退；新增 `bun run dev:desktop:tui` 与 `bun run test:desktop:tui`。
+- **新增只读健康体检命令 `pipa doctor`**：新增 `src/doctor.ts` 与 `tests/doctor.test.ts`，支持 `pipa doctor [vaultPath] [--json]` 严格只读排查版本与协议兼容、运行目录与锁 PID 存活、Vault 双层配置与权限（`0600`）、`.pipa/outbox/` 积压或损坏文件、孤儿/超时待决、过期活跃派工及 Router 会话 JSONL 损坏行，不创建或修改任何文件且不泄露密钥或笔记正文。
+- **内核模块拆分与工程基线收口**：从 `src/kernel.ts` 拆出 `src/kernel/task-graph.ts`、`src/kernel/guard-audit.ts`、`src/kernel/session-events.ts` 与 `src/kernel/outbox-delivery.ts`（保持 `@earendil-works/pi-*` 仅经 `src/host.ts` 引入与既有公开接口不变）；CI（`.github/workflows/ci.yml`）与发布工作流（`.github/workflows/publish.yml`）统一锁定 Bun `1.4.5`；补齐根目录 [README.md](README.md)（含快速上手、健康体检、Vault 结构与 npm/架构双轨版本说明）并清理 `ARCHITECTURE.md` 残留连接器描述。
+
 ## v0.6.14
 
 - **daemon 纯无头化，移除 GNU Screen 与 `InteractiveMode` 依赖**：移除 `src/daemon/launch.ts` 的 GNU Screen 拉起/附着逻辑、删除 `src/tui/daemon-view.ts` 与 `terminal.open` / `terminalSession` 协议字段，改为直接以 detached 子进程启动纯无头 daemon；清理 `src/host.ts` 中针对 `InteractiveMode` 私有字段的 monkey-patch 与外部主题 JSON 复制步骤，改为纯内存 `pi-tui` 主题构造器。

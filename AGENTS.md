@@ -12,9 +12,11 @@
 | `bun dev` | 开发运行（`--hot`）；前端另开 `bun run dev:web`（HMR，`/api` 代理到 7420） |
 | `bun start` | 生产方式启动（Hono 托管 `web-dist/` 静态产物，单进程） |
 | `bun tui` | 连接或拉起本机无头 daemon，进入 Unix socket TUI 控制室 |
+| `bun src/cli.ts doctor [vault] [--json]` | 只读体检：检查版本/协议兼容、锁、配置权限、outbox、孤儿待决与毒会话 |
 | `bun check` | `tsc --noEmit` + 前端 typecheck |
 | `bun test` | 跑 `tests/`；不碰真实网络、key 与用户目录 |
 | `bun run check:desktop` / `bun run test:desktop` | NSH 与桌面 TS/TSX 类型检查 / Rust、客户端状态与无头 UI 测试 |
+| `bun run dev:desktop:tui` / `bun run test:desktop:tui` | NSH 终端模式运行 / 真实终端宿主适配与对话框路径回退测试（未来可选终端入口） |
 | `bun run test:desktop:smoke` | macOS AppKit + 真实 daemon 冒烟测试；仅临时 Vault 与假模型 |
 | `bun run build:web` | Vite 构建前端到 `web-dist/` |
 | `bun run build:cli` | 打包 CLI 产物到 `dist/cli.js`（外部依赖保留在 `node_modules`） |
@@ -60,7 +62,8 @@
 
 | 文件 | 职责 |
 |---|---|
-| `src/cli.ts` | CLI 入口：解析参数，分发 TUI / daemon / Web / init |
+| `src/cli.ts` | CLI 入口：解析参数，分发 TUI / daemon / doctor / Web / init |
+| `src/doctor.ts` | 只读健康体检：版本/协议兼容、锁、配置权限、outbox、待决、毒会话 |
 | `src/daemon/` | 本机后台服务、NDJSON 协议、客户端、启动与 OS 锁 |
 | `src/contract.ts` | 人类客户端共享纯数据契约，不依赖宿主运行时；桌面不另写 DTO |
 | `src/desktop/` | NSH macOS App 与 Rust 原生桥接 |
@@ -76,14 +79,15 @@
 | `src/vault.ts` | frontmatter 解析、局部原子写入、目录监听 |
 | `src/roles.ts` | 角色读取与继承编译（工具只能收窄） |
 | `src/host.ts` | pi SDK 与 pi-tui 的唯一引入点：LayeredCredentialStore、ModelRuntime、建会话、原语转出 |
-| `src/tui/` | 基于 `pi-tui` 的 Unix socket TUI 客户端、首启引导与控制室扩展 |
+| `src/tui/` | 基于 `pi-tui` 的 Unix socket TUI 兼容客户端（功能冻结，纳入退役计划） |
 | `src/tools.ts` | 七个工具，模型看到的全部自定义能力 |
 | `src/guard.ts` | 纯守卫规则、`DENY`、frontmatter 校验与 Router/Worker 工具收窄 |
 | `src/transcript.ts` | 会话消息转录与用量投影 |
 | `src/decisions.ts` | 非阻塞问人、triage 冲突校验、墙钟到期与重启恢复 |
 | `src/proposals.ts` | `90-Meta/proposals/` 审阅归档与 `runbook.md`/`memory.md` 原子写入 |
 | `src/notify.ts` | 可选外部 Webhook 推送通道与测试发送 |
-| `src/kernel.ts` | 编排：Router 生命周期/轮换、派工池、Outbox 投递、恢复与阻塞解除 |
+| `src/kernel.ts` | 编排：Router 生命周期/轮换、派工池、恢复与阻塞解除 |
+| `src/kernel/` | 内核内部模块：`task-graph`、`guard-audit`、`session-events`、`outbox-delivery` |
 | `src/scheduler.ts` | 墙钟调度、起止边界、补跑、闲时闸门 |
 | `src/web/server.ts` | Hono：接口、SSE、静态托管、令牌 |
 | `src/web/contract.ts` | Web 兼容转出共享契约（Web 功能冻结） |
