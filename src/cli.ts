@@ -9,6 +9,7 @@ import { defaultConfig, discoverVault, expandHome, loadVaultConfig, migrateLegac
 import { connectOrStartDaemon } from "./daemon/launch.ts";
 import { DaemonAlreadyRunningError, ensurePrivateRunDir } from "./daemon/lock.ts";
 import { startDaemon } from "./daemon/server.ts";
+import { formatDoctorReport, runDoctor } from "./doctor.ts";
 import { findPackageRoot } from "./paths.ts";
 import { Store } from "./state.ts";
 import { ensureVault } from "./template.ts";
@@ -20,6 +21,7 @@ export type CliCommand =
   | { mode: "tui"; vaultArg?: string }
   | { mode: "web"; port?: number; vaultArg?: string }
   | { mode: "daemon"; vaultArg?: string; socketPath?: string; ensure?: boolean }
+  | { mode: "doctor"; vaultArg?: string; json?: boolean }
   | { mode: "init"; dir?: string }
   | { mode: "help" }
   | { mode: "version" };
@@ -27,9 +29,10 @@ export type CliCommand =
 const HELP_TEXT = `pipa — 基于 pi 的个人 Agent 控制室
 
 用法：
-  pipa [tui] [vaultPath]              进入终端 TUI 控制室（默认）
+  pipa [tui] [vaultPath]              进入终端 TUI 控制室（兼容入口，默认）
   pipa daemon [--vault dir] [--socket path] 启动后台 Unix socket 服务
-  pipa web [--port 7420] [dir]        启动浏览器 Web 服务
+  pipa doctor [vaultPath] [--json]    只读环境与 Vault 健康体检
+  pipa web [--port 7420] [dir]        启动浏览器 Web 服务（兼容入口）
   pipa init [dir]                     初始化一个新 Vault 目录骨架
   pipa -h, --help                     显示帮助
   pipa -v, --version                  显示版本号
@@ -58,6 +61,19 @@ export function parseCliArgs(argv: string[]): CliCommand {
       dir = arg;
     }
     return { mode: "init", dir };
+  }
+
+  if (first === "doctor") {
+    let vaultArg: string | undefined;
+    let json = false;
+    for (const arg of rest) {
+      if (arg === "-h" || arg === "--help") return { mode: "help" };
+      if (arg === "--json") { json = true; continue; }
+      if (arg.startsWith("-")) throw new Error(`doctor 不支持选项：${arg}`);
+      if (vaultArg !== undefined) throw new Error(`doctor 只接受一个 Vault 路径，多余参数：${arg}`);
+      vaultArg = arg;
+    }
+    return { mode: "doctor", ...(json ? { json } : {}), ...(vaultArg ? { vaultArg } : {}) };
   }
 
   if (first === "daemon") {
@@ -284,6 +300,17 @@ async function main(): Promise<void> {
   }
   if (cmd.mode === "init") {
     await runInitMode(cmd.dir, PIPA_HOME);
+    return;
+  }
+  if (cmd.mode === "doctor") {
+    const report = await runDoctor({
+      vaultArg: cmd.vaultArg,
+      envVault: process.env.PIPA_VAULT,
+      globalHome: PIPA_HOME,
+      cwd: process.cwd(),
+    });
+    console.log(cmd.json ? JSON.stringify(report, null, 2) : formatDoctorReport(report));
+    if (!report.ok) process.exit(1);
     return;
   }
   if (cmd.mode === "daemon") {
