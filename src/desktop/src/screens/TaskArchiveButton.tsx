@@ -1,7 +1,7 @@
 import { cleanup, effect, signal, Text, untracked, View } from "nsh";
 import { connStatus, daemonStatus, getTransport, refreshWorkspace } from "../client/store";
 import type { TaskArchivePreview } from "../client/types";
-import { Button, colors, Dialog, toast } from "../ui";
+import { Button, colors, Dialog, isTerminal, toast } from "../ui";
 
 export function TaskArchiveButton() {
   const plan = signal<TaskArchivePreview | null>(null);
@@ -51,7 +51,7 @@ export function TaskArchiveButton() {
   }
   const close = () => { if (!busy()) open.set(false); };
   return <>
-    <Button testID="tasks-archive-btn" label="归档" variant="secondary" disabled={!online() || busy()} onPress={() => void run("preview")} />
+    <Button testID="tasks-archive-btn" label="归档" variant="secondary" size={isTerminal ? "small" : "regular"} disabled={!online() || busy()} onPress={() => void run("preview")} />
     <Dialog open={open()} onClose={close} title="归档已结束任务" description="预览 30 天前结束的已完成／已取消任务。运行中或排队的派工不动；只移动笔记，不删除产物。"
       footer={<>
         <Button label="关闭" variant="secondary" disabled={busy()} onPress={close} />

@@ -85,6 +85,8 @@ export { CheckboxRow, ChoiceCard, RadioGroup, RadioRow } from "./Choice";
 export { Markdown } from "./Markdown";
 export { dismissToast, toast, Toaster, type ToastContent, type ToastKind } from "./Toast";
 
+export const isTerminal = platform.idiom === "terminal";
+
 export type ButtonVariant = "primary" | "secondary" | "accent" | "ghost" | "danger";
 
 export function Press(props: {
@@ -1023,6 +1025,7 @@ export function EmptyState(props: {
 }
 
 export function WindowTitleBar(props: { style?: ViewStyle; children?: JSX.Element }) {
+  if (isTerminal) return <View style={props.style}>{props.children}</View>;
   return <BaseTitleBar style={props.style}>{props.children}</BaseTitleBar>;
 }
 

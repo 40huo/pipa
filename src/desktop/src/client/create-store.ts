@@ -799,10 +799,11 @@ export function createAppStore(initialTransport: PipaTransport) {
   async function exportTaskArtifact(
     taskId: string,
     path: string,
+    destPath?: string,
   ): Promise<{ savedPath?: string; cancelled: boolean }> {
     const generation = workspaceGeneration;
     const name = path.split("/").pop() || "artifact.txt";
-    const dest = await PipaPlatform.pickExportPath(name);
+    const dest = destPath !== undefined ? destPath.trim() : await PipaPlatform.pickExportPath(name);
     if (!dest || generation !== workspaceGeneration) return { cancelled: true };
     const payload = await activeTransport.tasksArtifactExport(taskId, path);
     if (generation !== workspaceGeneration) return { cancelled: true };
@@ -810,7 +811,7 @@ export function createAppStore(initialTransport: PipaTransport) {
     void toast({
       kind: "success",
       title: "产物已导出",
-      description: `${name} (${bytes} 字节)`,
+      description: destPath !== undefined ? `${dest} (${bytes} 字节)` : `${name} (${bytes} 字节)`,
     });
     return { savedPath: dest, cancelled: false };
   }

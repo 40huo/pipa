@@ -115,6 +115,16 @@ fn detect_embedded_daemon() -> Option<PathBuf> {
     }
 }
 
+fn detect_sibling_daemon() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let candidate = exe.parent()?.join("pipa-daemon");
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 fn detect_dev_repo_root() -> Option<PathBuf> {
     let mut dir = std::env::current_dir().ok()?;
     for _ in 0..5 {
@@ -175,13 +185,20 @@ impl PipaPlatform {
         Ok(picked.map(|p| p.to_string_lossy().to_string()))
     }
 
-    /// 将 Base64 编码的产物字节原子写入用户通过保存对话框选定的位置。
+    /// 将 Base64 编码的产物字节原子写入指定路径（支持 `~/` 前缀，供终端文本路径回退复用）。
     pub async fn write_export_file(path: String, bytes_base64: String) -> Result<u32, String> {
         blocking(move || -> Result<u32, String> {
-            let target = PathBuf::from(&path);
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                return Err("请输入导出目标路径".to_string());
+            }
+            let target = expand_home_path(trimmed);
             let parent = target
                 .parent()
                 .ok_or_else(|| "导出目标路径缺少父目录".to_string())?;
+            if !parent.exists() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建导出目录失败: {}", e))?;
+            }
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(bytes_base64.as_bytes())
                 .map_err(|e| format!("解码产物内容失败: {}", e))?;
@@ -276,6 +293,10 @@ impl PipaPlatform {
                 let mut c = Command::new(bin);
                 c.arg("daemon");
                 (c, "embedded".to_string())
+            } else if let Some(bin) = detect_sibling_daemon() {
+                let mut c = Command::new(bin);
+                c.arg("daemon");
+                (c, "sibling".to_string())
             } else if let Some(repo) = detect_dev_repo_root() {
                 let bun = find_bun_binary().ok_or_else(|| "未找到 bun 可执行文件".to_string())?;
                 let mut c = Command::new(bun);
@@ -284,7 +305,9 @@ impl PipaPlatform {
                 c.arg("daemon");
                 (c, "dev-bun".to_string())
             } else {
-                return Err("未找到内嵌的 pipa-daemon，也不在仓库开发目录内".to_string());
+                let mut c = Command::new("pipa");
+                c.arg("daemon");
+                (c, "path-cli".to_string())
             };
 
             if let Some(ref sock) = explicit_sock {

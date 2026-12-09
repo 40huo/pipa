@@ -11,7 +11,7 @@ import {
   snapshot,
   toggleSidebar,
 } from "../client/store";
-import { Button, colors, Kbd, Status, ToolButton, type Tone, WindowTitleBar } from "../ui";
+import { Button, colors, isTerminal, Kbd, Status, ToolButton, type Tone, WindowTitleBar } from "../ui";
 
 const SECTION_TITLE: Record<AppSection, string> = {
   chat: "对话",
@@ -41,8 +41,8 @@ function connectionIndicator(): { label: string; tone: Tone } {
 }
 
 export function TitleBar(props: { action?: JSX.Element; hideSidebarToggle?: boolean; hideWorkspaceActions?: boolean }) {
-  const barHeight = () => (hasWindow ? titleBar().height || 44 : 44);
-  const leftPad = () => (props.hideSidebarToggle || !sidebarOpen() ? Math.max(14, (hasWindow ? titleBar().left : 0) + 12) : 14);
+  const barHeight = () => (isTerminal ? 32 : hasWindow ? titleBar().height || 44 : 44);
+  const leftPad = () => (isTerminal ? 10 : props.hideSidebarToggle || !sidebarOpen() ? Math.max(14, (hasWindow ? titleBar().left : 0) + 12) : 14);
   const conn = () => connectionIndicator();
   const cmdHint = keymap.label("mod+k");
   const vaultName = () => {
@@ -67,9 +67,9 @@ export function TitleBar(props: { action?: JSX.Element; hideSidebarToggle?: bool
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: 10,
+          gap: isTerminal ? 8 : 10,
           paddingLeft: leftPad(),
-          paddingRight: 14,
+          paddingRight: isTerminal ? 10 : 14,
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>

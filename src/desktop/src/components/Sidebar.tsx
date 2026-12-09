@@ -25,6 +25,7 @@ import {
   focusRing,
   Icon,
   type IconName,
+  isTerminal,
   Logo,
   PopupTrigger,
   Press,
@@ -33,7 +34,7 @@ import {
   WindowTitleBar,
 } from "../ui";
 
-export const SIDEBAR_WIDTH = 232;
+export const SIDEBAR_WIDTH = isTerminal ? 196 : 232;
 
 interface NavEntry {
   id: AppSection;
@@ -66,8 +67,8 @@ const NAV_ITEMS: NavEntry[] = [
 ];
 
 export function Sidebar() {
-  const barHeight = () => (hasWindow ? titleBar().height || 44 : 44);
-  const leftClearance = () => Math.max(14, (hasWindow ? titleBar().left : 0) + 6);
+  const barHeight = () => (isTerminal ? 32 : hasWindow ? titleBar().height || 44 : 44);
+  const leftClearance = () => (isTerminal ? 10 : Math.max(14, (hasWindow ? titleBar().left : 0) + 6));
   const activeWorkers = () => (snapshot()?.assignments ?? []).filter((a) => a.status === "running");
   const vaultPath = () => snapshot()?.vault ?? "";
   const vaultShort = () => {
@@ -78,22 +79,26 @@ export function Sidebar() {
   };
 
   const quickMenu = (): ActionMenuItem[] => [
-    {
-      id: "finder",
-      label: "在 Finder 中显示 Vault",
-      icon: "folder",
-      disabled: !vaultPath(),
-      onSelect: () => {
-        const v = vaultPath();
-        if (v) void PipaPlatform.revealInFinder(v);
-      },
-    },
+    ...(isTerminal
+      ? []
+      : [
+          {
+            id: "finder",
+            label: "在 Finder 中显示 Vault",
+            icon: "folder" as const,
+            disabled: !vaultPath(),
+            onSelect: () => {
+              const v = vaultPath();
+              if (v) void PipaPlatform.revealInFinder(v);
+            },
+          },
+        ]),
     {
       id: "theme-system",
       label: "外观：跟随系统",
       icon: "monitor",
       checked: appearance() === "system",
-      separatorBefore: true,
+      separatorBefore: !isTerminal,
       onSelect: () => setAppearance("system" satisfies AppearancePref),
     },
     {
@@ -139,7 +144,7 @@ export function Sidebar() {
             paddingRight: 12,
             flexDirection: "row",
             alignItems: "center",
-            justifyContent: "flex-end",
+            justifyContent: isTerminal ? "flex-start" : "flex-end",
             gap: 8,
             borderBottomWidth: 1,
             borderBottomColor: colors.line,
@@ -260,7 +265,17 @@ export function Sidebar() {
           items={quickMenu()}
           placement="top"
           align="end"
-          trigger={<PopupTrigger testID="sidebar-quick-menu" icon="chevron-up" label="" accessibilityLabel="工作区操作菜单" variant="ghost" iconSize={24} />}
+          trigger={
+            <PopupTrigger
+              testID="sidebar-quick-menu"
+              icon="chevron-up"
+              label={isTerminal ? "菜单" : ""}
+              accessibilityLabel="工作区操作菜单"
+              variant="ghost"
+              size={isTerminal ? "small" : undefined}
+              iconSize={isTerminal ? undefined : 24}
+            />
+          }
         />
       </View>
     </View>

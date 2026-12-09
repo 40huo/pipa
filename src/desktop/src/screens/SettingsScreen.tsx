@@ -28,7 +28,9 @@ import {
   Card,
   colors,
   confirmAlert,
+  Dialog,
   Field,
+  isTerminal,
   Row,
   scrollbarTheme,
   Segmented,
@@ -50,8 +52,11 @@ export function SettingsScreen() {
   const notifPerm = signal<string>("default");
   const busy = signal(false);
   const rotating = signal(false);
+  const switchVaultOpen = signal(false);
+  const vaultPathInput = signal("");
 
   const loadNotifPerm = async () => {
+    if (isTerminal) return;
     try {
       notifPerm.set(await Notifications.permission());
     } catch {
@@ -60,18 +65,33 @@ export function SettingsScreen() {
   };
   void loadNotifPerm();
 
-  const switchVaultFolder = async () => {
-    const picked = await PipaPlatform.pickVaultFolder(snapshot()?.vault ?? null);
-    if (!picked) return;
+  const applyVaultPath = async (target: string) => {
+    const clean = target.trim();
+    if (!clean) {
+      void toast({ kind: "warning", title: "请输入 Vault 目录路径" });
+      return;
+    }
     busy.set(true);
     try {
-      await selectVault(picked);
-      void toast({ kind: "success", title: "已切换 Vault", description: picked });
+      await selectVault(clean);
+      switchVaultOpen.set(false);
+      void toast({ kind: "success", title: "已切换 Vault", description: clean });
     } catch (err) {
       void toast({ kind: "error", title: "切换失败", description: err instanceof Error ? err.message : String(err) });
     } finally {
       busy.set(false);
     }
+  };
+
+  const switchVaultFolder = async () => {
+    if (isTerminal) {
+      vaultPathInput.set(snapshot()?.vault ?? daemonStatus()?.vault ?? "");
+      switchVaultOpen.set(true);
+      return;
+    }
+    const picked = await PipaPlatform.pickVaultFolder(snapshot()?.vault ?? null);
+    if (!picked) return;
+    await applyVaultPath(picked);
   };
 
   const reconnectDaemon = async () => {
@@ -139,16 +159,18 @@ export function SettingsScreen() {
               <Text style={{ fontSize: 12, color: colors.muted, numberOfLines: 1 }}>{vault() || "未绑定"}</Text>
             </View>
             <View style={{ flexDirection: "row", gap: 8 }}>
-              <Button
-                label="在 Finder 中显示"
-                icon="folder"
-                variant="secondary"
-                size="small"
-                disabled={!vault()}
-                onPress={() => {
-                  if (vault()) void PipaPlatform.revealInFinder(vault());
-                }}
-              />
+              <If when={!isTerminal}>
+                <Button
+                  label="在 Finder 中显示"
+                  icon="folder"
+                  variant="secondary"
+                  size="small"
+                  disabled={!vault()}
+                  onPress={() => {
+                    if (vault()) void PipaPlatform.revealInFinder(vault());
+                  }}
+                />
+              </If>
               <Button
                 testID="settings-switch-vault-btn"
                 label="切换 Vault"
@@ -172,15 +194,29 @@ export function SettingsScreen() {
           }
         >
           <Well padding={12} gap={4}>
-            <Text style={{ fontSize: 12.5, color: colors.text }}>
-              • 关闭窗口（Cmd+W / 红点）：仅隐藏主窗口，托盘、通知与后台日程继续运行。
-            </Text>
-            <Text style={{ fontSize: 12.5, color: colors.text }}>
-              • 退出前台（Cmd+Q）：后台日程继续运行，但菜单栏入口与 App 系统通知停止。重新打开 App 可查看待决。
-            </Text>
-            <Text style={{ fontSize: 12.5, color: colors.text }}>
-              • 停止后台服务：关闭本地 `pipa daemon` 并释放 Vault 独占锁，所有定时日程暂停。
-            </Text>
+            <If
+              when={!isTerminal}
+              else={
+                <>
+                  <Text style={{ fontSize: 12.5, color: colors.text }}>
+                    • 退出终端（Ctrl+C）：仅断开当前 TUI 连接，后台 `pipa daemon` 与定时日程继续运行。
+                  </Text>
+                  <Text style={{ fontSize: 12.5, color: colors.text }}>
+                    • 停止后台服务：关闭本地 `pipa daemon` 并释放 Vault 独占锁，所有定时日程暂停。
+                  </Text>
+                </>
+              }
+            >
+              <Text style={{ fontSize: 12.5, color: colors.text }}>
+                • 关闭窗口（Cmd+W / 红点）：仅隐藏主窗口，托盘、通知与后台日程继续运行。
+              </Text>
+              <Text style={{ fontSize: 12.5, color: colors.text }}>
+                • 退出前台（Cmd+Q）：后台日程继续运行，但菜单栏入口与 App 系统通知停止。重新打开 App 可查看待决。
+              </Text>
+              <Text style={{ fontSize: 12.5, color: colors.text }}>
+                • 停止后台服务：关闭本地 `pipa daemon` 并释放 Vault 独占锁，所有定时日程暂停。
+              </Text>
+            </If>
           </Well>
 
           <Row first>
@@ -212,20 +248,22 @@ export function SettingsScreen() {
             </View>
           </Row>
 
-          <Row>
-            <View style={{ flex: 1, gap: 2 }}>
-              <Text style={{ fontSize: 13, color: colors.text }}>登录时打开 pipa App</Text>
-              <Text style={{ fontSize: 12, color: colors.muted }}>
-                此开关启动前台 App，由 App 连接或拉起后台；不会单独注册后台服务。授权以系统「通用 → 登录项」为准。
-              </Text>
-            </View>
-            <Toggle
-              testID="settings-launch-login-toggle"
-              value={launchAtLoginState()}
-              label="登录时打开 pipa App"
-              onChange={(v) => void toggleLaunchAtLogin(v)}
-            />
-          </Row>
+          <If when={!isTerminal}>
+            <Row>
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text style={{ fontSize: 13, color: colors.text }}>登录时打开 pipa App</Text>
+                <Text style={{ fontSize: 12, color: colors.muted }}>
+                  此开关启动前台 App，由 App 连接或拉起后台；不会单独注册后台服务。授权以系统「通用 → 登录项」为准。
+                </Text>
+              </View>
+              <Toggle
+                testID="settings-launch-login-toggle"
+                value={launchAtLoginState()}
+                label="登录时打开 pipa App"
+                onChange={(v) => void toggleLaunchAtLogin(v)}
+              />
+            </Row>
+          </If>
         </Card>
 
         <If when={modelsInfo()?.models.length === 0}>
@@ -280,16 +318,18 @@ export function SettingsScreen() {
               onPress={() => void handleRotateRouter()}
             />
           </Row>
-          <Row>
-            <View style={{ flex: 1, gap: 2 }}>
-              <Text style={{ fontSize: 13, color: colors.text }}>系统通知权限</Text>
-              <Text style={{ fontSize: 12, color: colors.muted }}>当前状态：{notifPerm()}</Text>
-            </View>
-            <View style={{ flexDirection: "row", gap: 8 }}>
-              <Badge label={notifPerm()} tone={notifPerm() === "granted" ? "up" : "neutral"} />
-              <Button label="发送测试通知" icon="bell" variant="secondary" size="small" onPress={() => void sendTestNotification()} />
-            </View>
-          </Row>
+          <If when={!isTerminal}>
+            <Row>
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text style={{ fontSize: 13, color: colors.text }}>系统通知权限</Text>
+                <Text style={{ fontSize: 12, color: colors.muted }}>当前状态：{notifPerm()}</Text>
+              </View>
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <Badge label={notifPerm()} tone={notifPerm() === "granted" ? "up" : "neutral"} />
+                <Button label="发送测试通知" icon="bell" variant="secondary" size="small" onPress={() => void sendTestNotification()} />
+              </View>
+            </Row>
+          </If>
           <Row>
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={{ fontSize: 13, color: colors.text }}>外观主题</Text>
@@ -305,6 +345,35 @@ export function SettingsScreen() {
           </Row>
         </Card>
       </View>
+
+      <Dialog
+        testID="settings-switch-vault-dialog"
+        open={switchVaultOpen()}
+        onClose={() => switchVaultOpen.set(false)}
+        title="切换 Vault 目录"
+        description="输入目标 Vault 路径（支持 ~/ 前缀）；已有目录将直接切换，空白目录自动补全 90-Meta 骨架。"
+        footer={
+          <>
+            <Button label="取消" variant="secondary" onPress={() => switchVaultOpen.set(false)} />
+            <Button
+              testID="settings-switch-vault-confirm"
+              label="确认切换"
+              variant="primary"
+              busy={busy()}
+              onPress={() => void applyVaultPath(vaultPathInput())}
+            />
+          </>
+        }
+      >
+        <Field
+          testID="settings-switch-vault-input"
+          value={vaultPathInput()}
+          placeholder="~/my-pipa-vault"
+          accessibilityLabel="目标 Vault 路径"
+          onChange={(v) => vaultPathInput.set(v)}
+          onSubmit={() => void applyVaultPath(vaultPathInput())}
+        />
+      </Dialog>
     </Scroll>
   );
 }

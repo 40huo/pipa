@@ -30,6 +30,7 @@ import {
   EmptyState,
   Field,
   Icon,
+  isTerminal,
   Markdown,
   Press,
   radius,
@@ -50,14 +51,23 @@ import { TaskArchiveButton } from "./TaskArchiveButton";
 type TaskFilter = "all" | "running" | "review" | "waiting" | "ready" | "done";
 type DetailTab = "exec" | "note" | "artifacts";
 
-const FILTER_OPTIONS: { value: TaskFilter; label: string }[] = [
-  { value: "all", label: "全部" },
-  { value: "running", label: "进行中" },
-  { value: "review", label: "待验收" },
-  { value: "waiting", label: "等回答" },
-  { value: "ready", label: "待做" },
-  { value: "done", label: "已完成" },
-];
+const FILTER_OPTIONS: { value: TaskFilter; label: string }[] = isTerminal
+  ? [
+      { value: "all", label: "全部" },
+      { value: "running", label: "进行" },
+      { value: "review", label: "待审" },
+      { value: "waiting", label: "等待" },
+      { value: "ready", label: "待做" },
+      { value: "done", label: "完成" },
+    ]
+  : [
+      { value: "all", label: "全部" },
+      { value: "running", label: "进行中" },
+      { value: "review", label: "待验收" },
+      { value: "waiting", label: "等回答" },
+      { value: "ready", label: "待做" },
+      { value: "done", label: "已完成" },
+    ];
 
 const DETAIL_TABS: { value: DetailTab; label: string }[] = [
   { value: "exec", label: "执行与转录" },
@@ -103,6 +113,41 @@ export function TasksScreen() {
   const dispatchRole = signal("coder");
   const dispatchInstructions = signal("");
   const dispatching = signal(false);
+
+  const exportTarget = signal<{ taskId: string; path: string } | null>(null);
+  const exportPathInput = signal("");
+  const exporting = signal(false);
+
+  const requestExportArtifact = (taskId: string, artPath: string) => {
+    if (isTerminal) {
+      const name = artPath.split("/").pop() || "artifact.txt";
+      exportPathInput.set(`~/Downloads/${name}`);
+      exportTarget.set({ taskId, path: artPath });
+      return;
+    }
+    void exportTaskArtifact(taskId, artPath).then((res) => {
+      if (res.savedPath) void PipaPlatform.revealInFinder(res.savedPath);
+    });
+  };
+
+  const confirmTerminalExport = async () => {
+    const target = exportTarget();
+    const dest = exportPathInput().trim();
+    if (!target || exporting()) return;
+    if (!dest) {
+      void toast({ kind: "warning", title: "请输入导出目标路径" });
+      return;
+    }
+    exporting.set(true);
+    try {
+      await exportTaskArtifact(target.taskId, target.path, dest);
+      exportTarget.set(null);
+    } catch (err) {
+      void toast({ kind: "error", title: "导出失败", description: err instanceof Error ? err.message : String(err) });
+    } finally {
+      exporting.set(false);
+    }
+  };
 
   const filteredTasks = (): TaskView[] => {
     const q = search().trim().toLowerCase();
@@ -238,24 +283,24 @@ export function TasksScreen() {
     <View style={{ flex: 1, backgroundColor: colors.background }}>
       <View
         style={{
-          paddingHorizontal: 18,
-          paddingVertical: 10,
+          paddingHorizontal: isTerminal ? 10 : 18,
+          paddingVertical: isTerminal ? 6 : 10,
           borderBottomWidth: 1,
           borderBottomColor: colors.line,
           backgroundColor: colors.inset,
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: 12,
+          gap: isTerminal ? 8 : 12,
         }}
       >
         <Segmented options={FILTER_OPTIONS} value={filter()} onChange={(v) => filter.set(v)} size="small" />
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <View style={{ width: 200 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: isTerminal ? 6 : 8 }}>
+          <View style={{ width: isTerminal ? 140 : 200 }}>
             <Field
               testID="tasks-search-input"
               value={search()}
-              placeholder="搜索任务 ID / 标题…"
+              placeholder={isTerminal ? "搜索任务…" : "搜索任务 ID / 标题…"}
               leading={<Icon name="search" size={14} tint={colors.muted} />}
               onChange={(v) => search.set(v)}
             />
@@ -263,16 +308,17 @@ export function TasksScreen() {
           <TaskArchiveButton />
           <Button
             testID="tasks-new-btn"
-            label="新建任务"
+            label={isTerminal ? "新建" : "新建任务"}
             icon="plus"
             variant="primary"
+            size={isTerminal ? "small" : "regular"}
             onPress={() => newTaskModalOpen.set(true)}
           />
         </View>
       </View>
 
       <View style={{ flex: 1, flexDirection: "row" }}>
-        <View style={{ width: 310, borderRightWidth: 1, borderRightColor: colors.line, backgroundColor: colors.inset }}>
+        <View style={{ width: isTerminal ? 236 : 310, borderRightWidth: 1, borderRightColor: colors.line, backgroundColor: colors.inset }}>
           <Scroll style={{ flex: 1 }} scrollbar={scrollbarTheme}>
             <View style={{ padding: 10, gap: 6 }}>
               <If
@@ -334,7 +380,7 @@ export function TasksScreen() {
         </View>
 
         <Scroll style={{ flex: 1 }} scrollbar={scrollbarTheme}>
-          <View style={{ padding: 22, gap: 16 }}>
+          <View style={{ padding: isTerminal ? 12 : 22, gap: isTerminal ? 12 : 16 }}>
             <If
               when={currentTask()}
               else={<EmptyState icon="tasks" title="选择一个任务" description="从左侧列表中选择任务以查看执行转录、笔记或交付产物。" />}
@@ -579,7 +625,14 @@ export function TasksScreen() {
                   </If>
 
                   <If when={detailTab() === "artifacts"}>
-                    <Card title="交付产物" subtitle="仅允许内核校验后的安全文本预览，并通过原生保存面板导出到本机">
+                    <Card
+                      title="交付产物"
+                      subtitle={
+                        isTerminal
+                          ? "仅允许内核校验后的安全文本预览，并可按指定路径原子导出到本机"
+                          : "仅允许内核校验后的安全文本预览，并通过原生保存面板导出到本机"
+                      }
+                    >
                       <If
                         when={(taskDetail()?.artifacts.length ?? 0) > 0}
                         else={<Text style={{ fontSize: 13, color: colors.muted }}>该任务尚无交付产物。</Text>}
@@ -618,11 +671,7 @@ export function TasksScreen() {
                                     icon="download"
                                     variant="primary"
                                     size="small"
-                                    onPress={() =>
-                                      void exportTaskArtifact(t().id, artPath()).then((res) => {
-                                        if (res.savedPath) void PipaPlatform.revealInFinder(res.savedPath);
-                                      })
-                                    }
+                                    onPress={() => requestExportArtifact(t().id, artPath())}
                                   />
                                 </View>
                               </View>
@@ -751,6 +800,35 @@ export function TasksScreen() {
             />
           </View>
         </View>
+      </Dialog>
+
+      <Dialog
+        testID="artifact-export-dialog"
+        open={exportTarget() !== null}
+        onClose={() => exportTarget.set(null)}
+        title="导出交付产物"
+        description={exportTarget() ? `将 ${exportTarget()!.path} 原子写入指定本地路径（支持 ~/ 前缀）。` : undefined}
+        footer={
+          <>
+            <Button label="取消" variant="secondary" onPress={() => exportTarget.set(null)} />
+            <Button
+              testID="artifact-export-confirm"
+              label="确认导出"
+              variant="primary"
+              busy={exporting()}
+              onPress={() => void confirmTerminalExport()}
+            />
+          </>
+        }
+      >
+        <Field
+          testID="artifact-export-path-input"
+          value={exportPathInput()}
+          placeholder="~/Downloads/artifact.txt"
+          accessibilityLabel="导出目标路径"
+          onChange={(v) => exportPathInput.set(v)}
+          onSubmit={() => void confirmTerminalExport()}
+        />
       </Dialog>
     </View>
   );

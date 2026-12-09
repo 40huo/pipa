@@ -15,6 +15,7 @@ import {
   Card,
   colors,
   Field,
+  isTerminal,
   Logo,
   Row,
   scrollbarTheme,
@@ -71,7 +72,7 @@ export function SetupScreen() {
               <View style={{ flex: 1, gap: 4 }}>
                 <Text style={{ fontSize: 22, fontWeight: "700", color: colors.text }}>欢迎使用 pipa</Text>
                 <Text style={{ fontSize: 13, color: colors.muted }}>
-                  选择你的任务笔记 Vault 目录，桌面端将连接本机后台服务并接管日常任务与定时日程。
+                  选择或输入你的任务笔记 Vault 目录，连接本机后台服务并接管日常任务与定时日程。
                 </Text>
               </View>
             </View>
@@ -94,13 +95,15 @@ export function SetupScreen() {
                     onSubmit={() => void submit()}
                   />
                 </View>
-                <Button
-                  testID="setup-pick-folder-btn"
-                  label="浏览文件夹"
-                  icon="folder"
-                  variant="secondary"
-                  onPress={() => void pickFolder()}
-                />
+                <If when={!isTerminal}>
+                  <Button
+                    testID="setup-pick-folder-btn"
+                    label="浏览文件夹"
+                    icon="folder"
+                    variant="secondary"
+                    onPress={() => void pickFolder()}
+                  />
+                </If>
               </View>
 
               <If when={error() ?? connError()}>
@@ -155,18 +158,20 @@ export function SetupScreen() {
                 </View>
                 <Badge label={bg()?.packaged ? "App Bundle" : "Dev Mode"} tone="neutral" />
               </Row>
-              <Row>
-                <View style={{ flex: 1, gap: 2 }}>
-                  <Text style={{ fontSize: 13, color: colors.text }}>登录时打开 pipa App</Text>
-                  <Text style={{ fontSize: 12, color: colors.muted }}>
-                    关闭窗口不影响后台；可在「设置」中选择登录时打开 App，不会单独注册后台服务。
-                  </Text>
-                </View>
-                <Status
-                  label={launchAtLoginState() ? "已允许" : "未启用"}
-                  tone={launchAtLoginState() ? "up" : "neutral"}
-                />
-              </Row>
+              <If when={!isTerminal}>
+                <Row>
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <Text style={{ fontSize: 13, color: colors.text }}>登录时打开 pipa App</Text>
+                    <Text style={{ fontSize: 12, color: colors.muted }}>
+                      关闭窗口不影响后台；可在「设置」中选择登录时打开 App，不会单独注册后台服务。
+                    </Text>
+                  </View>
+                  <Status
+                    label={launchAtLoginState() ? "已允许" : "未启用"}
+                    tone={launchAtLoginState() ? "up" : "neutral"}
+                  />
+                </Row>
+              </If>
             </Card>
           </Appear>
         </View>

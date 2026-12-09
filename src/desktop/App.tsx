@@ -1,4 +1,4 @@
-import { effect, mount, Notifications } from "nsh";
+import { effect, mount, Notifications, platform } from "nsh";
 import { Application, isAvailable as desktopAvailable, Menu, Tray, Window, type WindowRef } from "nsh/desktop";
 import trayIcon from "./assets/tray.svg";
 import { PipaDesktopShell } from "./src/AppShell";
@@ -19,6 +19,10 @@ import {
 import { colors } from "./src/ui";
 
 function App() {
+  if (platform.idiom === "terminal") {
+    return <PipaDesktopShell />;
+  }
+
   let mainWindow: WindowRef | null = null;
   let restoredPlacement = false;
 
