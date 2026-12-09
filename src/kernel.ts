@@ -23,10 +23,8 @@ import {
   sessionContextUsage,
   type AgentSession,
   type AgentSessionEvent,
-  type AgentSessionRuntime,
   type ContextUsageView,
   type GuardEvent,
-  type InlineExtension,
   type SessionSpec,
 } from "./host.ts";
 import { containsPath, scopedPath } from "./paths.ts";
@@ -85,7 +83,7 @@ interface WorkerRun {
 }
 
 /** Kernel 对宿主的依赖面。生产实现是 host.ts 的 Host；测试注入假实现，不碰真实的 pi 目录与网络。 */
-export type HostApi = Pick<Host, "open" | "resolveModel" | "modelLabel" | "modelRuntime"> & Partial<Pick<Host, "openRuntime">>;
+export type HostApi = Pick<Host, "open" | "resolveModel" | "modelLabel" | "modelRuntime">;
 
 export interface KernelOptions {
   vault: string;
@@ -98,6 +96,8 @@ export interface KernelOptions {
   scheduleInfo?: () => unknown;
   /** 日程变更入口，由 boot 注入，供 Router schedule 工具维护 schedules.yaml。 */
   manageSchedule?: (req: ScheduleToolRequest, actor: Actor) => Promise<Record<string, unknown>>;
+  /** 任务进入 done / dropped 终态时的清理回调（由 boot 注入，用于停用绑定到该任务的日程）。 */
+  onTaskResolved?: (taskId: string, status: "done" | "dropped", actor: Actor) => void;
   /** 审计日志，由 main 注入。 */
   audit: Audit;
   /** 测试注入假宿主用；省略时建真实的 Host。 */
@@ -109,12 +109,6 @@ export interface KernelOptions {
   routerRotatePercent?: number;
   /** Router 会话自动轮换阈值（会话天数，默认 14；0 禁用）。 */
   routerRotateDays?: number;
-  /** 以原生 pi InteractiveMode 宿主方式启动 Router（通过 AgentSessionRuntime 共享会话所有权）。 */
-  interactive?: boolean;
-  /** 显式注入给 Router 会话的内联 pi 扩展（例如 TUI 扩展）。 */
-  routerExtensions?: InlineExtension[];
-  /** 延迟启动恢复扫描、Outbox 补送与轮询定时器，待 InteractiveMode 完成订阅后再由 activateBackground() 启动。 */
-  deferBackground?: boolean;
 }
 
 const taskIdOf = (note: Note) => note.name.replace(/\.md$/, "");
@@ -156,8 +150,6 @@ export class Kernel implements KernelApi {
   private host!: HostApi;
   private roles!: Roles;
   private router?: AgentSession;
-  private routerRuntime?: AgentSessionRuntime;
-  private pendingRotationReason?: string;
   private backgroundActive = false;
   private routerStale = false;
   private reopening = false;
@@ -209,9 +201,7 @@ export class Kernel implements KernelApi {
     this.host = this.o.host ?? (await Host.create(this.o.home));
     await this.openRouter();
     this.watchVault();
-    if (!this.o.deferBackground) {
-      this.activateBackground();
-    }
+    this.activateBackground();
   }
 
   /** 启动恢复扫描、阻塞解除检查、Outbox 补送与后台巡检定时器（幂等）。 */
@@ -228,11 +218,6 @@ export class Kernel implements KernelApi {
       void this.maybeRotateRouter();
     }, 30_000);
     this.decisionSweepTimer.unref();
-  }
-
-  /** 返回供原生 pi InteractiveMode 挂载的 Router 会话运行时（仅 interactive 模式存在）。 */
-  routerRuntimeHost(): AgentSessionRuntime | undefined {
-    return this.routerRuntime;
   }
 
   async stop(opts: { skipRouterDispose?: boolean } = {}): Promise<void> {
@@ -261,7 +246,7 @@ export class Kernel implements KernelApi {
 
   private buildRouterSpec(
     sessionManager: SessionManager,
-    opts: { lostContext?: boolean; rotatedFrom?: string; interactive?: boolean } = {},
+    opts: { lostContext?: boolean; rotatedFrom?: string } = {},
   ): SessionSpec {
     const { vault } = this.o;
     const role = routerRole(this.roles.compile("router", this.defaults()));
@@ -288,8 +273,9 @@ export class Kernel implements KernelApi {
       cwd: vault,
       extraSystem,
       ...(existsSync(promptsDir) ? { promptTemplatePaths: [promptsDir] } : {}),
-      ...(this.o.routerExtensions?.length ? { extensions: this.o.routerExtensions } : {}),
-      ...(opts.interactive ? { allowMissingModel: true, persistSettings: true } : {}),
+      // 无模型凭据的新 Vault 也允许无头启动，等用户后续配置模型或登录。
+      allowMissingModel: true,
+      persistSettings: true,
       tools: makeTools(this),
       guard: this.auditedGuard("router", undefined, vault),
       files: this.filePolicy("router", undefined, vault),
@@ -337,26 +323,6 @@ export class Kernel implements KernelApi {
       sessionManager = SessionManager.create(vault, dir, { id: opts.forceNew ? freshId() : "router" });
     }
 
-    if (this.o.interactive && this.host.openRuntime) {
-      let initialLost = lostContext;
-      this.routerRuntime = await this.host.openRuntime(
-        vault,
-        sessionManager,
-        ({ sessionManager: nextSm }) => {
-          const rotatedFrom = this.pendingRotationReason ?? opts.rotatedFrom;
-          this.pendingRotationReason = undefined;
-          const spec = this.buildRouterSpec(nextSm, { lostContext: initialLost, rotatedFrom, interactive: true });
-          initialLost = false;
-          return spec;
-        },
-        (session, reason) => {
-          const resetCreated = reason === "new" || opts.forceNew === true || lostContext;
-          this.recordRouterSession(session, resetCreated);
-        },
-      );
-      return;
-    }
-
     const session = await this.host.open(this.buildRouterSpec(sessionManager, { lostContext, rotatedFrom: opts.rotatedFrom }));
     this.recordRouterSession(session, opts.forceNew === true || lostContext);
   }
@@ -366,13 +332,9 @@ export class Kernel implements KernelApi {
     if (!this.routerStale || this.stopped || this.reopening || this.rotating || this.delivering || !this.router || this.router.isStreaming) return;
     this.reopening = true;
     try {
-      if (this.routerRuntime && this.router.sessionFile && existsSync(this.router.sessionFile)) {
-        await this.routerRuntime.switchSession(this.router.sessionFile);
-      } else {
-        this.router?.dispose();
-        this.router = undefined;
-        await this.openRouter();
-      }
+      this.router?.dispose();
+      this.router = undefined;
+      await this.openRouter();
     } catch (error) {
       console.error("[kernel] 重开 Router 失败", error);
     } finally {
@@ -420,7 +382,7 @@ export class Kernel implements KernelApi {
     this.rotating = true;
     const today = this.o.clock.date();
     try {
-      // 交接摘要失败不阻塞轮换：上下文已满时旧会话可能无法完成最后一轮，直接切新会话更安全。
+      // 交接摘要失败不阻塞轮换：无模型或上下文已满时旧会话可能无法完成最后一轮，直接切新会话更安全。
       try {
         await router.prompt(
           this.stamped(
@@ -431,14 +393,9 @@ export class Kernel implements KernelApi {
         console.warn("[kernel] Router 轮换交接摘要未完成，继续切换新会话：", snippet(error instanceof Error ? error.message : error, 200));
       }
       if (this.stopped) return false;
-      if (this.routerRuntime) {
-        this.pendingRotationReason = reason;
-        await this.routerRuntime.newSession();
-      } else {
-        router.dispose();
-        this.router = undefined;
-        await this.openRouter({ forceNew: true, rotatedFrom: reason });
-      }
+      router.dispose();
+      this.router = undefined;
+      await this.openRouter({ forceNew: true, rotatedFrom: reason });
       this.lastRotatedAt = Date.now();
       this.o.audit.add("kernel", "router.rotate", { reason, ...(meta.percent !== undefined ? { percent: meta.percent } : {}), ...(meta.ageDays !== undefined ? { ageDays: meta.ageDays } : {}) });
       this.o.bus.emit("notification", {
@@ -519,6 +476,21 @@ export class Kernel implements KernelApi {
     return false;
   }
 
+  /** 判断 childId 是否位于 ancestorId 的子任务树下（防环）。 */
+  private isDescendantOf(childId: string, ancestorId: string): boolean {
+    if (childId === ancestorId) return false;
+    const visited = new Set<string>([childId]);
+    let current = safeFindNote(this.o.vault, childId);
+    while (current) {
+      const parent = typeof current.meta.parent === "string" && current.meta.parent.trim() ? current.meta.parent.trim() : undefined;
+      if (!parent || visited.has(parent)) return false;
+      if (parent === ancestorId) return true;
+      visited.add(parent);
+      current = safeFindNote(this.o.vault, parent);
+    }
+    return false;
+  }
+
   /** actor 是谁改的：模型经工具、人在页面，还是内核自己的事实性改动（默认）。 */
   async setTask(id: string, patch: TaskPatch, actor: Actor = "kernel", opts: { workerAllowDone?: boolean } = {}): Promise<Record<string, unknown>> {
     if (patch.status !== undefined && !STATUSES.includes(patch.status as Status)) {
@@ -555,22 +527,39 @@ export class Kernel implements KernelApi {
       const stopReason = patch.status === "blocked"
         ? (actor === "router" ? "任务已置为受阻，中止执行" : "人将任务置为受阻")
         : (actor === "router" ? "任务已取消，中止执行" : "人取消了任务");
+      const childStopReason = `父任务 ${id} 已取消，中止执行`;
       this.o.state.update((s) => {
         for (const a of s.assignments) {
-          if (a.taskId === id && a.status === "queued") {
+          if (a.status !== "queued") continue;
+          if (a.taskId === id) {
             a.status = "aborted";
             a.endedAt = this.o.clock.stamp();
             a.reason = stopReason;
+          } else if (patch.status === "dropped" && this.isDescendantOf(a.taskId, id)) {
+            a.status = "aborted";
+            a.endedAt = this.o.clock.stamp();
+            a.reason = childStopReason;
           }
         }
       });
-      const run = [...this.workers.values()].find((w) => w.assignment.taskId === id);
-      if (run && !run.abortReason) {
-        run.abortReason = stopReason;
-        run.failureReason = "aborted";
-        this.o.audit.add(actor, "worker.abort", { taskId: id, assignmentId: run.assignment.id, viaStatus: patch.status });
-        run.session?.abort().catch(() => {});
+      for (const run of [...this.workers.values()]) {
+        if (run.abortReason) continue;
+        if (run.assignment.taskId === id) {
+          run.abortReason = stopReason;
+          run.failureReason = "aborted";
+          this.o.audit.add(actor, "worker.abort", { taskId: id, assignmentId: run.assignment.id, viaStatus: patch.status });
+          run.session?.abort().catch(() => {});
+        } else if (patch.status === "dropped" && this.isDescendantOf(run.assignment.taskId, id)) {
+          run.abortReason = childStopReason;
+          run.failureReason = "aborted";
+          this.o.audit.add(actor, "worker.abort", { taskId: run.assignment.taskId, assignmentId: run.assignment.id, viaParentStatus: "dropped", parentId: id });
+          run.session?.abort().catch(() => {});
+        }
       }
+    }
+    // 父任务进入 done / dropped 终态时，自动停用绑定到该任务的定时日程，避免监控日程继续空转唤醒。
+    if (actor !== "worker" && actor !== "kernel" && (patch.status === "done" || patch.status === "dropped")) {
+      this.o.onTaskResolved?.(id, patch.status, actor);
     }
     // 等它的任务只关心这个任务的状态；它自己只关心状态和在等谁。其余改动不必扫一遍任务目录。
     if (patch.status !== undefined || patch.blocked_by !== undefined) this.notesChanged(id);
@@ -619,7 +608,13 @@ export class Kernel implements KernelApi {
     const status = input.status ?? "ready";
     if (!STATUSES.includes(status as Status)) throw new Error(`status 只能是：${STATUSES.join(" / ")}`);
     const parent = input.parent?.trim() || undefined;
-    if (parent && !safeFindNote(vault, parent)) throw new Error(`找不到父任务 ${parent}`);
+    if (parent) {
+      const parentNote = safeFindNote(vault, parent);
+      if (!parentNote) throw new Error(`找不到父任务 ${parent}`);
+      if (actor === "router" && RESOLVED.has(String(parentNote.meta.status ?? ""))) {
+        throw new Error(`父任务 ${parent} 已结束（${String(parentNote.meta.status)}），不能再挂载新子任务`);
+      }
+    }
     const role = input.role?.trim() || undefined;
     if (role) {
       if (role === "router" || role === "base" || !this.roles.has(role)) throw new Error(`角色「${role}」不可用于任务`);
@@ -1415,6 +1410,7 @@ export class Kernel implements KernelApi {
       if (live) {
         const provider = (live as unknown as { provider?: { id?: string } | string }).provider;
         const providerId = typeof provider === "string" ? provider : (provider?.id ?? "unknown");
+        if (!live.id || (providerId === "unknown" && live.id === "unknown")) return undefined;
         return `${providerId}/${live.id}`;
       }
       return await this.host.modelLabel(this.roles.compile("router", this.defaults()).model);

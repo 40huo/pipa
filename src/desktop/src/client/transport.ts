@@ -20,7 +20,7 @@ import type {
   TranscriptItem,
 } from "./types";
 
-import { PROTOCOL_VERSION } from "./types";
+import { formatProtocolMismatchMessage, parseServerProtocolVersion, PROTOCOL_VERSION } from "./types";
 export { PROTOCOL_VERSION } from "./types";
 
 import { RpcClientError, UnacknowledgedRpcError, WriteOutcomeUnknown, newRequestId, type ConnStatus, type EventFrame, type PipaTransport, type TrackedWrite, type RequestReceipt } from "./transport-api";
@@ -274,8 +274,10 @@ export class RealTransport implements PipaTransport {
 
     try {
       let targetSocket = this.socketPathOverride || PipaPlatform.defaultSocketInfo().socketPath;
+      let daemonPid: number | undefined;
       if (opts?.autoLaunchDaemon !== false) {
         const status = PipaPlatform.backgroundServiceStatus(targetSocket);
+        daemonPid = status.daemonPid ?? undefined;
         if (!status.daemonRunning) {
           const launch = await PipaPlatform.ensureDaemonRunning(opts?.vaultHint ?? null, this.socketPathOverride ?? null);
           targetSocket = launch.socketPath;
@@ -291,20 +293,50 @@ export class RealTransport implements PipaTransport {
       this.offClose = client.onClose((reason) => this.connectionLost(generation, reason));
       await client.connect(5000);
       this.checkGeneration(generation);
-      const hello = (await this.sendRaw({
-        type: "hello",
-        protocolVersion: PROTOCOL_VERSION,
-        client: { name: "pipa-desktop", version: "0.1.0" },
-      })) as Extract<ServerFrame, { type: "hello_ok" }>;
+      let hello: Extract<ServerFrame, { type: "hello_ok" }>;
+      try {
+        hello = (await this.sendRaw({
+          type: "hello",
+          protocolVersion: PROTOCOL_VERSION,
+          client: { name: "pipa-desktop", version: "0.1.0" },
+        })) as Extract<ServerFrame, { type: "hello_ok" }>;
+      } catch (err) {
+        if (err instanceof RpcClientError && err.code === "UNSUPPORTED_VERSION") {
+          const serverProtocolVersion = parseServerProtocolVersion(err);
+          const details = err.details && typeof err.details === "object"
+            ? (err.details as Record<string, unknown>)
+            : undefined;
+          const pid = typeof details?.pid === "number" ? details.pid : daemonPid;
+          throw new RpcClientError({
+            code: err.code,
+            message: formatProtocolMismatchMessage({
+              serverProtocolVersion,
+              clientProtocolVersion: PROTOCOL_VERSION,
+              daemonPid: pid,
+              rawMessage: err.message,
+            }),
+            details: err.details,
+          });
+        }
+        throw err;
+      }
       this.checkGeneration(generation);
       if (hello.type !== "hello_ok" || hello.protocolVersion !== PROTOCOL_VERSION) {
-        throw new Error("后台协议版本不兼容");
+        throw new RpcClientError({
+          code: "UNSUPPORTED_VERSION",
+          message: formatProtocolMismatchMessage({
+            serverProtocolVersion: hello.type === "hello_ok" ? hello.protocolVersion : undefined,
+            clientProtocolVersion: PROTOCOL_VERSION,
+            daemonPid,
+          }),
+        });
       }
       await this.sync(generation);
     } catch (err) {
       if (generation === this.generation) {
+        const incompatible = err instanceof RpcClientError && err.code === "UNSUPPORTED_VERSION";
         this.resetConnection(this.errorMessage(err));
-        if (retry) this.scheduleReconnect(this.errorMessage(err));
+        if (retry && !incompatible) this.scheduleReconnect(this.errorMessage(err));
         else this.setStatus("error", this.errorMessage(err));
       }
       throw err;

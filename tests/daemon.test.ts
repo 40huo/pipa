@@ -1,12 +1,14 @@
 import { chmodSync, existsSync, readFileSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createConnection, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { startDaemon, type PipaDaemon } from "../src/daemon/server.ts";
 import { DaemonClientError, PipaDaemonClient } from "../src/daemon/client.ts";
+import { connectOrStartDaemon } from "../src/daemon/launch.ts";
 import { makeFakeHost } from "./fixtures/fake-daemon-host.ts";
-import { acquireVaultLock, DaemonAlreadyRunningError, VaultLockError } from "../src/daemon/lock.ts";
-import { encodeFrame, parseClientFrame, parseServerFrame } from "../src/daemon/protocol.ts";
+import { acquireVaultLock, DaemonAlreadyRunningError, ensurePrivateRunDir, resolveSocketPath, VaultLockError } from "../src/daemon/lock.ts";
+import { encodeFrame, parseClientFrame, parseServerFrame, PROTOCOL_VERSION } from "../src/daemon/protocol.ts";
 import samples from "./fixtures/protocol-samples.json";
 import type { ReviewInfo, AuditEvent, ManagementInfo, NotifySettings, TaskArchivePreview } from "../src/contract.ts";
 import { createNote, taskPath, ARCHIVE_DIR } from "../src/vault.ts";
@@ -452,5 +454,171 @@ describe("NDJSON 协议与后台 Unix Socket Daemon", () => {
     // 重启后重复请求同一个 requestId 仍命中持久化去重日志
     const t3 = await c3.tasks.create({ title: "幂等任务" }, { requestId: reqId });
     expect(t3.id).toBe(t1.id);
+  });
+
+  test("升级兼容：旧 v1 客户端连新 v2 后台在握手阶段被拒且不伤后台，未知方法按原 id 返回 UNKNOWN_METHOD", async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-compat-old-client-"));
+    roots.push(root);
+    const vault = join(root, "vault");
+    mkdirSync(vault);
+    const daemon = await startDaemon({
+      vault,
+      globalHome: join(root, "home"),
+      host: makeFakeHost(),
+      startScheduler: false,
+    });
+    daemons.push(daemon);
+
+    const sendRawFrames = (frames: Record<string, unknown>[], expectCount: number): Promise<Record<string, unknown>[]> =>
+      new Promise((resolve, reject) => {
+        const sock = createConnection(daemon.socketPath);
+        const received: Record<string, unknown>[] = [];
+        let buf = "";
+        const timer = setTimeout(() => {
+          sock.destroy();
+          reject(new Error(`等待响应超时（已收 ${received.length}/${expectCount}）`));
+        }, 3_000);
+        sock.setEncoding("utf8");
+        sock.on("connect", () => {
+          for (const frame of frames) sock.write(`${JSON.stringify(frame)}\n`);
+        });
+        sock.on("data", (chunk: string) => {
+          buf += chunk;
+          let idx: number;
+          while ((idx = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, idx).trim();
+            buf = buf.slice(idx + 1);
+            if (!line) continue;
+            received.push(JSON.parse(line) as Record<string, unknown>);
+            if (received.length >= expectCount) {
+              clearTimeout(timer);
+              sock.destroy();
+              resolve(received);
+              return;
+            }
+          }
+        });
+        sock.on("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+      });
+
+    // 1. 模拟旧版 v1 TUI 握手：在 hello 阶段直接返回 UNSUPPORTED_VERSION 与可操作升级提示，不等到调用 terminal.open。
+    const [mismatch] = await sendRawFrames([
+      { type: "hello", id: "legacy-hello", protocolVersion: 1, client: { name: "pipa-tui", version: "0.1.4" } },
+    ], 1);
+    expect(mismatch).toMatchObject({
+      type: "res",
+      id: "legacy-hello",
+      ok: false,
+      error: {
+        code: "UNSUPPORTED_VERSION",
+        details: { serverProtocolVersion: PROTOCOL_VERSION, clientProtocolVersion: 1, pid: process.pid },
+      },
+    });
+    expect(String((mismatch.error as { message: string }).message)).toContain("请升级客户端");
+    expect(String((mismatch.error as { message: string }).message)).toContain(`PID ${process.pid}`);
+
+    // 2. 握手通过后若仍发送已删除方法（如 terminal.open），应带原请求 id 立刻返回 UNKNOWN_METHOD，不让调用方干等超时。
+    const [, unknownRes] = await sendRawFrames([
+      { type: "hello", id: "v2-hello", protocolVersion: PROTOCOL_VERSION, client: { name: "test", version: "0.1.5" } },
+      { type: "req", id: "legacy-term-open", method: "terminal.open" },
+    ], 2);
+    expect(unknownRes).toMatchObject({
+      type: "res",
+      id: "legacy-term-open",
+      ok: false,
+      error: { code: "UNKNOWN_METHOD" },
+    });
+
+    // 3. 新版 v2 后台保持正常运行，未受不兼容客户端影响。
+    const healthy = new PipaDaemonClient({ socketPath: daemon.socketPath, autoReconnect: false });
+    clients.push(healthy);
+    await healthy.connect();
+    expect((await healthy.systemStatus()).instanceId).toBe(daemon.instanceId);
+  });
+
+  test("升级兼容：新 v2 客户端与启动器连旧 v1 后台给出带 PID 的重启提示，绝不自动停止旧后台", async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-compat-old-daemon-"));
+    roots.push(root);
+    const globalHome = join(root, "home");
+    const runDir = ensurePrivateRunDir(globalHome);
+    const socketPath = resolveSocketPath("pipa", globalHome);
+    const fakeOldPid = 54321;
+    let handshakes = 0;
+
+    // 模拟旧版 v0.1.4 daemon：仅接受 protocolVersion === 1，拒绝 v2 时只返回旧格式错误文本（无 details）。
+    const legacyServer: Server = createServer((socket) => {
+      let buf = "";
+      socket.setEncoding("utf8");
+      socket.on("data", (chunk: string) => {
+        buf += chunk;
+        let idx: number;
+        while ((idx = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const frame = JSON.parse(line) as { type: string; id: string; protocolVersion?: number };
+          if (frame.type === "hello") {
+            handshakes++;
+            socket.write(`${JSON.stringify({
+              type: "res",
+              id: frame.id,
+              ok: false,
+              error: {
+                code: "UNSUPPORTED_VERSION",
+                message: `协议版本不匹配：期望 v1，收到 v${frame.protocolVersion}`,
+              },
+              watermark: 0,
+            })}\n`);
+            socket.end();
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      legacyServer.once("error", reject);
+      legacyServer.listen(socketPath, () => resolve());
+    });
+    writeFileSync(
+      join(runDir, "daemon.json"),
+      JSON.stringify({ socketPath, pid: fakeOldPid, protocolVersion: 1, instanceId: "legacy-inst", setup: false }),
+      { mode: 0o600 },
+    );
+
+    try {
+      // 1. PipaDaemonClient 直连旧 v1 后台：返回可操作的中文提示。
+      const direct = new PipaDaemonClient({ socketPath, autoReconnect: false });
+      clients.push(direct);
+      let directErr: unknown;
+      try {
+        await direct.connect(1_000, false);
+      } catch (error) {
+        directErr = error;
+      }
+      expect(directErr).toBeInstanceOf(DaemonClientError);
+      expect((directErr as DaemonClientError).code).toBe("UNSUPPORTED_VERSION");
+      expect((directErr as DaemonClientError).message).toContain("协议版本较旧（v1）");
+      expect((directErr as DaemonClientError).message).toContain(`需要 v${PROTOCOL_VERSION}`);
+      expect((directErr as DaemonClientError).message).toContain("未自动停止后台");
+
+      // 2. connectOrStartDaemon 连旧 v1 后台：从 daemon.json 补齐旧后台 PID，不覆盖 socket、不强杀也不拉起第二个后台。
+      let launchErr: unknown;
+      try {
+        await connectOrStartDaemon({ globalHome });
+      } catch (error) {
+        launchErr = error;
+      }
+      expect(launchErr).toBeInstanceOf(DaemonClientError);
+      expect((launchErr as DaemonClientError).code).toBe("UNSUPPORTED_VERSION");
+      expect((launchErr as DaemonClientError).message).toContain(`PID ${fakeOldPid}`);
+      expect((launchErr as DaemonClientError).message).toContain("未自动停止后台");
+      expect(handshakes).toBe(2);
+      expect(legacyServer.listening).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => legacyServer.close(() => resolve()));
+    }
   });
 });

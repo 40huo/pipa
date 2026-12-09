@@ -11,9 +11,7 @@ import {
   type PipaClientApi,
 } from "../src/client-api.ts";
 import {
-  attachInteractiveSidebar,
   Host,
-  InteractiveMode,
   Key,
   stripTerminalSequences,
   type ExtensionAPI,
@@ -27,6 +25,11 @@ import {
   type TuiMouseEvent,
   visibleWidth,
 } from "../src/host.ts";
+import { startSocketTui, type SocketTuiClient, type SocketTuiHandle } from "../src/tui/app.ts";
+import { PipaDaemonClient } from "../src/daemon/client.ts";
+import { startDaemon, type PipaDaemon } from "../src/daemon/server.ts";
+import { makeFakeHost } from "./fixtures/fake-daemon-host.ts";
+import type { DaemonStatusInfo, RouterInfo } from "../src/contract.ts";
 import { createPipaExtensions } from "../src/tui/extensions/index.ts";
 import { AskModalComponent, pipaAskExtension, type AskExtensionBridge } from "../src/tui/extensions/pipa-ask.ts";
 import { formatPipaStatus, pipaStatusExtension } from "../src/tui/extensions/pipa-status.ts";
@@ -95,7 +98,7 @@ class FakeTerminal implements Terminal {
   }
 }
 
-describe("默认 pi InteractiveMode 底座与扩展挂载", () => {
+describe("Socket 客户端 TUI 底座与扩展挂载", () => {
   test("runVaultOnboarding 支持确认创建目录与 Esc 取消", async () => {
     const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-onboard-"));
     roots.push(root);
@@ -115,7 +118,7 @@ describe("默认 pi InteractiveMode 底座与扩展挂载", () => {
     expect(existsSync(join(root, "cancelled-vault"))).toBe(false);
   });
 
-  test("原生 InteractiveMode 底座：零凭证可进入 /login、严守工具面与 ~/.pi 零污染、支持 /new 与扩展挂载及退出钩子", async () => {
+  test("Socket 客户端 TUI 底座：严守工具面与 ~/.pi 零污染、宽屏分栏与鼠标切换、浮层焦点隔离、查看器与 /quit 干净断开", async () => {
     const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-pi-base-"));
     roots.push(root);
     const vault = join(root, "vault");
@@ -125,76 +128,46 @@ describe("默认 pi InteractiveMode 底座与扩展挂载", () => {
     mkdirSync(fakeUserPi, { recursive: true });
 
     const prevOffline = process.env.PI_OFFLINE;
-    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
     process.env.PI_OFFLINE = "1";
-    process.env.PI_CODING_AGENT_DIR = join(vault, ".pipa", "pi-agent");
 
-    let quitCalls = 0;
-    let extraCmdRegistered = false;
-    let mode: InteractiveMode | undefined;
+    let runtime: PipaRuntime | undefined;
+    let tuiHandle: SocketTuiHandle | undefined;
 
     try {
       const host = await Host.create(join(vault, ".pipa"), fakeUserPi);
       const bus = new Bus();
-      let runtime: PipaRuntime | undefined;
-      const client = createLocalClientApi({ bus, getRuntime: () => runtime });
-      const extraExtension: InlineExtension = {
-        name: "test-pipa-ui",
-        factory: (pi) => {
-          pi.registerCommand("pipa-ping", {
-            description: "测试扩展命令",
-            handler: async () => {},
-          });
-          extraCmdRegistered = true;
-        },
-      };
-
-      let sidebarCtrl: PipaSidebarController | undefined;
       runtime = await bootRuntime({
         vault,
         globalHome,
         bus,
         host,
-        interactive: true,
-        deferBackground: true,
         startScheduler: false,
-        routerExtensions: [
-          ...createPipaExtensions({
-            client,
-            onQuit: async () => {
-              quitCalls++;
-              await runtime?.stop({ skipRouterDispose: true });
-            },
-            onSidebarReady: (ctrl) => {
-              sidebarCtrl = ctrl;
-            },
-          }),
-          extraExtension,
-        ],
+      });
+      const localClient = createLocalClientApi({ bus, getRuntime: () => runtime });
+      const socketClient = Object.assign(localClient, {
+        systemStatus: async () => ({
+          instanceId: "inst-test",
+          setup: false,
+          vault: runtime!.vault,
+          pid: 42424,
+          startedAt: runtime!.clock.stamp(),
+          socketPath: join(root, "pipa.sock"),
+        }),
       });
 
-      const runtimeHost = runtime.kernel.routerRuntimeHost();
-      expect(runtimeHost).toBeDefined();
-      expect(sidebarCtrl).toBeDefined();
-
-      // 1. Router 工具面严格锁定为 7 个 pipa 工具 + 5 个安全文件工具（绝无 bash，扩展不注入新工具），且未污染 ~/.pi/agent。
-      const activeTools = runtimeHost!.session.getActiveToolNames().sort();
-      expect(activeTools).toEqual(["ask", "create_task", "dispatch", "edit", "find", "grep", "notify", "read", "schedule", "set_task", "status", "write"]);
+      // 1. 严守工具面：Vault 模板命令带 pipa: 前缀，~/.pi/agent 零污染。
       expect(readdirSync(fakeUserPi)).toEqual([]);
+      const promptNames = runtime.kernel.routerCommands().filter((c) => c.source === "prompt").map((c) => c.name);
+      expect(promptNames).toEqual(expect.arrayContaining(["pipa:today", "pipa:yesterday", "pipa:status", "pipa:task"]));
+      expect(promptNames.every((name) => name.startsWith("pipa:"))).toBe(true);
 
-      // 2. 挂载真实的原生 pi InteractiveMode 并完成 init()，挂上宽屏侧边栏分栏，不抛错且 footer 与侧边栏同时渲染。
+      // 2. 启动纯 pi-tui Socket 客户端（宽屏 128 列），右侧常驻分栏与底部状态栏同时渲染。
       const term = new FakeTerminal();
       term.columns = 128;
-      mode = new InteractiveMode(runtimeHost!, { terminal: term, tuiMode: "fullscreen" });
-      await mode.init();
-      const sidebarBridge = attachInteractiveSidebar(mode, sidebarCtrl!.component, {
-        dividerChar: (focused) => sidebarCtrl!.dividerChar(focused),
-      });
-      sidebarCtrl!.bindBridge(sidebarBridge);
-      runtime.startBackground();
-      await Bun.sleep(80);
+      tuiHandle = await startSocketTui({ client: socketClient, terminal: term });
+      await Bun.sleep(60);
 
-      expect(extraCmdRegistered).toBe(true);
+      const { sidebarBridge, sidebar } = tuiHandle;
       expect(sidebarBridge.canDock()).toBe(true);
       expect(sidebarBridge.isDockedVisible()).toBe(true);
       expect(term.writes.length).toBeGreaterThan(0);
@@ -203,8 +176,9 @@ describe("默认 pi InteractiveMode 底座与扩展挂载", () => {
       expect(rendered).toContain("Workers 0/");
       expect(rendered).toContain("1:总览");
       expect(rendered).toContain("2:任务");
+      expect(rendered).toContain("42424");
 
-      // 用真实终端鼠标序列点击两栏空白处，标签点击仍交给原生组件。
+      // 用真实终端鼠标序列点击两栏空白处，焦点在左右栏间切换；输入文本进入主编辑器。
       term.click(127, 15);
       expect(sidebarBridge.isSidebarFocused()).toBe(true);
       term.click(0, 15);
@@ -214,8 +188,8 @@ describe("默认 pi InteractiveMode 底座与扩展挂载", () => {
       expect(stripTerminalSequences(term.writes.join(""))).toContain("chat focus");
       term.click(99, 0);
       expect(sidebarBridge.isSidebarFocused()).toBe(true);
-      expect(sidebarCtrl!.component.getActiveTabId()).toBe("tasks");
-      term.click(70, 29);
+      expect(sidebar.component.getActiveTabId()).toBe("tasks");
+      term.click(20, 15);
       expect(sidebarBridge.isSidebarFocused()).toBe(false);
 
       // 聚焦切换与窄屏自动收起校验
@@ -237,40 +211,30 @@ describe("默认 pi InteractiveMode 底座与扩展挂载", () => {
       await Bun.sleep(35);
       term.click(95, 15);
       expect(sidebarBridge.isSidebarFocused()).toBe(false);
-      term.click(102, 15);
+      term.click(110, 15);
       expect(sidebarBridge.isSidebarFocused()).toBe(true);
-      term.click(95, 15);
+      term.click(40, 15);
       expect(sidebarBridge.isSidebarFocused()).toBe(false);
 
-      // 3. 验证通过扩展注册的命令（pipa-ask / pipa-sidebar / 测试命令）均已绑定到会话扩展运行器。
-      const extCommands = runtimeHost!.session.extensionRunner.getRegisteredCommands();
-      expect(extCommands.some((c) => c.name === "pipa:ask")).toBe(true);
-      expect(extCommands.some((c) => c.name === "pipa:panel")).toBe(true);
-      expect(extCommands.some((c) => c.name === "pipa:tasks")).toBe(true);
-      expect(extCommands.some((c) => c.name === "pipa:workers")).toBe(true);
-      expect(extCommands.some((c) => ["ask", "panel", "tasks", "workers"].includes(c.name))).toBe(false);
-      expect(extCommands.some((c) => c.name === "pipa-ping")).toBe(true);
-      const promptNames = runtimeHost!.session.promptTemplates.map((prompt) => prompt.name);
-      expect(promptNames).toEqual(expect.arrayContaining(["pipa:today", "pipa:yesterday", "pipa:status", "pipa:task"]));
-      expect(promptNames.every((name) => name.startsWith("pipa:"))).toBe(true);
-      expect(runtime.kernel.routerCommands().filter((command) => command.source === "prompt").every((command) => command.name.startsWith("pipa:"))).toBe(true);
-
-      // 3.5 验证薄接口 PipaClientApi 对真实内核可用（含 tasks.create / get / setStatus）。
-      const snap = await client.snapshot();
+      // 3. 验证薄接口任务读写 + 实时 Router 流渲染。
+      const snap = await socketClient.snapshot();
       expect(snap.setup).toBe(false);
       expect(snap.system.maxWorkers).toBeGreaterThan(0);
-      expect(await client.decisions.listPending()).toEqual([]);
-      const created = await client.tasks.create({ title: "侧边栏集成测试任务" });
-      const detail = await client.tasks.get(created.id);
-      expect(detail.meta.title).toBe("侧边栏集成测试任务");
-      await client.tasks.setStatus(created.id, "ready");
-      expect((await client.tasks.get(created.id)).meta.status).toBe("ready");
-      await expect(client.decisions.answer("not-exist", "ok")).rejects.toThrow();
+      const created = await socketClient.tasks.create({ title: "侧边栏集成测试任务" });
+      await socketClient.tasks.setStatus(created.id, "ready");
+      expect((await socketClient.tasks.get(created.id)).meta.status).toBe("ready");
 
-      // 浮层打开时点侧栏也应保留作答焦点，关闭浮层后恢复分栏点击。
+      bus.emit("router", { busy: true });
+      bus.emit("router_delta", { delta: "正在流式回复客户端" });
+      await Bun.sleep(35);
+      expect(stripTerminalSequences(term.writes.join(""))).toContain("正在流式回复客户端");
+      bus.emit("router", { busy: false });
+      await Bun.sleep(35);
+
+      // 4. 浮层打开时点侧栏保留作答焦点，关闭浮层后恢复分栏点击。
       await runtime.kernel.ask({ question: "焦点测试提问", options: ["确认"], timeoutMinutes: 0 });
       term.onInput?.("\x1ba");
-      await Bun.sleep(35);
+      await Bun.sleep(45);
       expect(stripTerminalSequences(term.writes.join(""))).toContain("[1] 确认");
       term.click(139, 15);
       expect(sidebarBridge.isSidebarFocused()).toBe(false);
@@ -280,40 +244,404 @@ describe("默认 pi InteractiveMode 底座与扩展挂载", () => {
       expect(sidebarBridge.isSidebarFocused()).toBe(true);
       term.click(0, 15);
 
-      // 查看器必须能在真实 InteractiveMode 浮层中打开/关闭，且不改变任务状态。
-      sidebarCtrl!.component.setActiveTab("tasks");
-      const taskTab = sidebarCtrl!.component.getActiveTab() as TasksTab;
+      // 5. 只读查看器可在浮层中打开/关闭，且不改变任务状态。
+      sidebar.component.setActiveTab("tasks");
+      const taskTab = sidebar.component.getActiveTab() as TasksTab;
       taskTab.openTask(created.id);
-      await Bun.sleep(20);
-      sidebarCtrl!.component.handleInput("v");
-      await Bun.sleep(35);
+      await Bun.sleep(30);
+      sidebar.component.handleInput("v");
+      await Bun.sleep(45);
       expect(stripTerminalSequences(term.writes.join(""))).toContain("任务全文 · 只读");
       term.onInput?.("\x1b");
-      await Bun.sleep(20);
-      expect((await client.tasks.get(created.id)).meta.status).toBe("ready");
+      await Bun.sleep(25);
+      expect((await socketClient.tasks.get(created.id)).meta.status).toBe("ready");
 
-      // 4. 会话切换（/new）会重建带守卫与工具面的 Router 会话并更新 state.json，且绝不误触发 quit 停机。
-      const prevSessionFile = runtimeHost!.session.sessionFile;
-      const newRes = await runtimeHost!.newSession();
-      expect(newRes.cancelled).toBe(false);
-      expect(quitCalls).toBe(0);
-      expect(runtimeHost!.session.sessionFile).not.toBe(prevSessionFile);
-      expect(runtimeHost!.session.getActiveToolNames().sort()).toEqual(activeTools);
-      expect(runtimeHost!.session.extensionRunner.getRegisteredCommands().some((c) => c.name === "pipa:ask")).toBe(true);
-      const stateJson = JSON.parse(readFileSync(join(vault, ".pipa", "state.json"), "utf8")) as { router?: { sessionFile?: string } };
-      expect(stateJson.router?.sessionFile).toBe(runtimeHost!.session.sessionFile);
-
-      // 5. 真正退出（runtimeHost.dispose()）触发 session_shutdown(reason="quit")，干净停掉后台运行时。
-      mode.stop();
-      await runtimeHost!.dispose();
-      expect(quitCalls).toBe(1);
+      // 6. 输入 /quit 干净断开 TUI，后台运行时未被停机且 ~/.pi/agent 零污染。
+      tuiHandle.chatPane.editor.setText("");
+      term.onInput?.("/quit");
+      term.onInput?.("\r");
+      await tuiHandle.exited;
+      expect((await socketClient.tasks.get(created.id)).meta.status).toBe("ready");
       expect(readdirSync(fakeUserPi)).toEqual([]);
     } finally {
-      mode?.stop();
+      await tuiHandle?.stop();
+      await runtime?.stop();
       if (prevOffline === undefined) delete process.env.PI_OFFLINE;
       else process.env.PI_OFFLINE = prevOffline;
-      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    }
+  });
+
+  test("双客户端共用无头 daemon 切换 Vault：发起端与跟随端各只初始化一次且界面同步切换", async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), "pipa-tui-vault-sync-"));
+    roots.push(root);
+    const vaultA = join(root, "vault-alpha");
+    const vaultB = join(root, "vault-beta");
+    mkdirSync(vaultA, { recursive: true });
+    mkdirSync(vaultB, { recursive: true });
+
+    let daemon: PipaDaemon | undefined;
+    let c1: PipaDaemonClient | undefined;
+    let c2: PipaDaemonClient | undefined;
+    let tui1: SocketTuiHandle | undefined;
+    let tui2: SocketTuiHandle | undefined;
+
+    const waitUntil = async (fn: () => boolean, ms = 5_000) => {
+      const deadline = Date.now() + ms;
+      while (!fn()) {
+        if (Date.now() > deadline) throw new Error("等待双端 Vault 同步超时");
+        await Bun.sleep(15);
+      }
+    };
+
+    try {
+      daemon = await startDaemon({
+        vault: vaultB,
+        globalHome: join(root, "home"),
+        host: makeFakeHost(),
+        startScheduler: false,
+      });
+
+      c1 = new PipaDaemonClient({ socketPath: daemon.socketPath, clientName: "tui-1", autoReconnect: false });
+      c2 = new PipaDaemonClient({ socketPath: daemon.socketPath, clientName: "tui-2", autoReconnect: false });
+      await c1.connect();
+      await c2.connect();
+
+      await c1.tasks.create({ title: "Beta专属任务" });
+      await c1.selectVault(vaultA);
+      await c1.tasks.create({ title: "Alpha专属任务" });
+
+      const wrapCounter = (client: PipaDaemonClient) => {
+        const counts = { routerInfo: 0, snapshot: 0, reset: 0 };
+        const wrapped: SocketTuiClient = {
+          systemStatus: () => client.systemStatus(),
+          selectVault: (v) => client.selectVault(v),
+          shutdownDaemon: () => client.shutdownDaemon(),
+          snapshot: async () => {
+            counts.snapshot++;
+            return client.snapshot();
+          },
+          on: (type, handler) => client.on(type, handler),
+          onAny: (handler) => client.onAny(handler),
+          decisions: client.decisions,
+          tasks: client.tasks,
+          schedules: client.schedules,
+          router: {
+            ...client.router,
+            info: async () => {
+              counts.routerInfo++;
+              return client.router.info();
+            },
+          },
+        };
+        return { wrapped, counts };
+      };
+
+      const w1 = wrapCounter(c1);
+      const w2 = wrapCounter(c2);
+      const term1 = new FakeTerminal();
+      const term2 = new FakeTerminal();
+      term1.columns = 128;
+      term2.columns = 128;
+
+      tui1 = await startSocketTui({ client: w1.wrapped, terminal: term1, initialStatus: await c1.systemStatus() });
+      tui2 = await startSocketTui({ client: w2.wrapped, terminal: term2, initialStatus: await c2.systemStatus() });
+
+      const spyReset = (handle: SocketTuiHandle, counts: { reset: number }) => {
+        const orig = handle.chatPane.resetForVaultChange.bind(handle.chatPane);
+        handle.chatPane.resetForVaultChange = () => {
+          counts.reset++;
+          orig();
+        };
+      };
+      spyReset(tui1, w1.counts);
+      spyReset(tui2, w2.counts);
+
+      tui1.sidebar.component.setActiveTab("tasks");
+      tui2.sidebar.component.setActiveTab("tasks");
+      await waitUntil(() =>
+        stripTerminalSequences(term1.writes.join("")).includes("Alpha专属任务") &&
+        stripTerminalSequences(term2.writes.join("")).includes("Alpha专属任务"),
+      );
+
+      // 重置计数与屏幕缓冲，由客户端 1 发起 /vault 切换到 vault-beta。
+      w1.counts.routerInfo = 0;
+      w1.counts.snapshot = 0;
+      w1.counts.reset = 0;
+      w2.counts.routerInfo = 0;
+      w2.counts.snapshot = 0;
+      w2.counts.reset = 0;
+      term1.writes.length = 0;
+      term2.writes.length = 0;
+
+      term1.onInput?.(`/vault ${vaultB}`);
+      term1.onInput?.("\r");
+      await waitUntil(() =>
+        stripTerminalSequences(term1.writes.join("")).includes("Beta专属任务") &&
+        stripTerminalSequences(term2.writes.join("")).includes("Beta专属任务") &&
+        stripTerminalSequences(term1.writes.join("")).includes("vault-beta") &&
+        stripTerminalSequences(term2.writes.join("")).includes("vault-beta"),
+      );
+      await Bun.sleep(80);
+
+      // 无论广播与 RPC 回执谁先到，发起端与跟随端都只执行一次切换初始化。
+      expect(w1.counts.reset).toBe(1);
+      expect(w1.counts.routerInfo).toBe(1);
+      expect(w2.counts.reset).toBe(1);
+      expect(w2.counts.routerInfo).toBe(1);
+
+      // 反方向由客户端 2 切回 vault-alpha，同样各自只初始化一次。
+      w1.counts.routerInfo = 0;
+      w1.counts.reset = 0;
+      w2.counts.routerInfo = 0;
+      w2.counts.reset = 0;
+      term1.writes.length = 0;
+      term2.writes.length = 0;
+
+      term2.onInput?.(`/vault ${vaultA}`);
+      term2.onInput?.("\r");
+      await waitUntil(() =>
+        stripTerminalSequences(term1.writes.join("")).includes("Alpha专属任务") &&
+        stripTerminalSequences(term2.writes.join("")).includes("Alpha专属任务"),
+      );
+      await Bun.sleep(80);
+
+      expect(w1.counts.reset).toBe(1);
+      expect(w1.counts.routerInfo).toBe(1);
+      expect(w2.counts.reset).toBe(1);
+      expect(w2.counts.routerInfo).toBe(1);
+    } finally {
+      await tui1?.stop();
+      await tui2?.stop();
+      c1?.disconnect();
+      c2?.disconnect();
+      await daemon?.stop();
+    }
+  }, 15_000);
+
+  test("Vault 切换乱序去重（广播先到 / RPC 回执先到）且旧 Vault 延迟响应不覆盖新界面", async () => {
+    const makeControlledClient = (order: "broadcast-first" | "rpc-first") => {
+      const bus = new Bus();
+      const statusA: DaemonStatusInfo = {
+        instanceId: "inst-order",
+        setup: false,
+        vault: "/tmp/vault-one",
+        vaultId: "vault-id-1",
+        pid: 9001,
+        startedAt: "2026-12-09 09:00:00",
+        socketPath: "/tmp/test.sock",
+      };
+      const statusB: DaemonStatusInfo = {
+        ...statusA,
+        vault: "/tmp/vault-two",
+        vaultId: "vault-id-2",
+      };
+      let current = statusA;
+      const counts = { routerInfo: 0, snapshot: 0, systemStatus: 0 };
+      let delayedOldRouter: ReturnType<typeof deferred<RouterInfo>> | undefined;
+      let delayedOldSnapshot: ReturnType<typeof deferred<StateSnapshot>> | undefined;
+      let delayedOldTaskDetail: ReturnType<typeof deferred<TaskDetail>> | undefined;
+
+      const snapshotFor = (st: DaemonStatusInfo): StateSnapshot => makeSnapshot({
+        vault: st.vault,
+        tasks: st === statusA
+          ? [{ id: "T-A1", title: "旧Vault任务", status: "ready" }]
+          : [{ id: "T-B1", title: "新Vault任务", status: "ready" }],
+      });
+      const routerInfoFor = (st: DaemonStatusInfo): RouterInfo => ({
+        busy: false,
+        model: st === statusA ? "mock/alpha" : "mock/beta",
+        transcript: [{ role: "assistant", text: st === statusA ? "旧Vault历史消息" : "新Vault干净消息" }],
+      });
+
+      const client: SocketTuiClient = {
+        systemStatus: async () => {
+          counts.systemStatus++;
+          return current;
+        },
+        selectVault: async () => {
+          current = statusB;
+          if (order === "broadcast-first") {
+            // 模拟广播先于 RPC 回执到达（且广播不含 vault 字段，需走 systemStatus 解析）。
+            bus.emit("state", { vaultChanged: true });
+            await Bun.sleep(20);
+            return statusB;
+          }
+          // 模拟 RPC 回执先到达，广播稍后才到达。
+          setTimeout(() => {
+            bus.emit("state", { vaultChanged: true, vault: statusB.vault, vaultId: statusB.vaultId });
+          }, 15);
+          return statusB;
+        },
+        snapshot: async () => {
+          counts.snapshot++;
+          if (current === statusA && delayedOldSnapshot) {
+            const d = delayedOldSnapshot;
+            delayedOldSnapshot = undefined;
+            return d.promise;
+          }
+          return snapshotFor(current);
+        },
+        on<K extends ClientEventKey>(type: K, handler: ClientEventHandler<K>) {
+          return bus.on((ev) => {
+            if (ev.type !== type) return;
+            handler(ev.data as never, { seq: ev.seq, t: ev.t });
+          });
+        },
+        onAny(handler) {
+          return bus.on((ev) => handler({ seq: ev.seq, type: ev.type, data: ev.data, t: ev.t }));
+        },
+        decisions: {
+          listPending: async () => [],
+          get: async () => { throw new Error("not found"); },
+          answer: async () => { throw new Error("not found"); },
+        },
+        tasks: {
+          get: async (id) => {
+            if (current === statusA && delayedOldTaskDetail) {
+              const d = delayedOldTaskDetail;
+              delayedOldTaskDetail = undefined;
+              return d.promise;
+            }
+            return {
+              path: `${current.vault}/50-Tasks/${id}.md`,
+              meta: { id, title: id === "T-A1" ? "旧Vault任务" : "新Vault任务", status: "ready" },
+              body: id === "T-A1" ? "旧Vault详情正文" : "新Vault详情正文",
+              assignments: [],
+              artifacts: [],
+              running: false,
+            };
+          },
+          transcript: async () => [],
+          artifact: async (_id, path) => ({ kind: "text", path, size: 0, text: "" }),
+          artifactExport: async (_id, path) => ({ path, name: path, mime: "text/plain", size: 0, bytesBase64: "" }),
+          create: async () => ({ id: "T-NEW" }),
+          setStatus: async () => {},
+          setOptions: async () => {},
+          dispatch: async () => ({ status: "running", assignmentId: "A-1" }),
+          abort: async () => {},
+          message: async () => {},
+        },
+        router: {
+          info: async () => {
+            counts.routerInfo++;
+            if (current === statusA && delayedOldRouter) {
+              const d = delayedOldRouter;
+              delayedOldRouter = undefined;
+              return d.promise;
+            }
+            return routerInfoFor(current);
+          },
+          message: async () => {},
+          abort: async () => {},
+          rotate: async () => {},
+          models: async () => ({ models: [] }),
+          setModel: async () => {},
+        },
+        schedules: {
+          list: async () => [],
+          preview: async () => ({ kind: "at", valid: true, timezone: "Asia/Shanghai", occurrences: [] }),
+          upsert: async () => [],
+          remove: async () => [],
+          toggle: async () => {},
+          runNow: async () => {},
+        },
+      };
+
+      return {
+        bus,
+        client,
+        statusA,
+        statusB,
+        counts,
+        armDelayedOldReads() {
+          delayedOldRouter = deferred<RouterInfo>();
+          delayedOldSnapshot = deferred<StateSnapshot>();
+          delayedOldTaskDetail = deferred<TaskDetail>();
+          return {
+            router: delayedOldRouter,
+            snapshot: delayedOldSnapshot,
+            detail: delayedOldTaskDetail,
+          };
+        },
+      };
+    };
+
+    for (const order of ["broadcast-first", "rpc-first"] as const) {
+      const mock = makeControlledClient(order);
+      const term = new FakeTerminal();
+      term.columns = 128;
+      let handle: SocketTuiHandle | undefined;
+      try {
+        handle = await startSocketTui({ client: mock.client, terminal: term, initialStatus: mock.statusA });
+        await Bun.sleep(40);
+        let resetCount = 0;
+        const origReset = handle.chatPane.resetForVaultChange.bind(handle.chatPane);
+        handle.chatPane.resetForVaultChange = () => {
+          resetCount++;
+          origReset();
+        };
+
+        // 在旧 Vault 发起在途的 router.info / snapshot / tasks.get 读取并挂起。
+        handle.sidebar.component.setActiveTab("tasks");
+        const taskTab = handle.sidebar.component.getActiveTab() as TasksTab;
+        const delayed = mock.armDelayedOldReads();
+        mock.bus.emit("router", { busy: false });
+        mock.bus.emit("tasks", undefined);
+        taskTab.openTask("T-A1");
+        await Bun.sleep(70);
+
+        mock.counts.routerInfo = 0;
+        mock.counts.snapshot = 0;
+        term.writes.length = 0;
+
+        // 发起 /vault 切换（目标路径使用已存在的临时目录，避免在 /tmp 下新建多余目录）。
+        const switchDir = mkdtempSync(join(realpathSync(tmpdir()), "pipa-vault-dir-"));
+        roots.push(switchDir);
+        term.onInput?.(`/vault ${switchDir}`);
+        term.onInput?.("\r");
+        await Bun.sleep(120);
+
+        // 无论广播与 RPC 回执谁先到，都只初始化一次。
+        expect(resetCount).toBe(1);
+        expect(mock.counts.routerInfo).toBe(1);
+        expect(mock.counts.snapshot).toBe(1);
+
+        // 现在放行旧 Vault 的延迟响应：绝不能覆盖新 Vault 的对话流、任务列表或详情页。
+        delayed.router.resolve({
+          busy: false,
+          model: "mock/alpha",
+          transcript: [{ role: "assistant", text: "旧Vault延迟污染消息" }],
+        });
+        delayed.snapshot.resolve(makeSnapshot({
+          vault: mock.statusA.vault,
+          tasks: [{ id: "T-A1", title: "旧Vault延迟污染任务", status: "ready" }],
+        }));
+        delayed.detail.resolve({
+          path: "/tmp/vault-one/50-Tasks/T-A1.md",
+          meta: { id: "T-A1", title: "旧Vault延迟污染详情", status: "ready" },
+          body: "旧Vault延迟污染正文",
+          assignments: [],
+          artifacts: [],
+          running: false,
+        });
+        await flushMicrotasks();
+        await Bun.sleep(60);
+
+        // 强制全量重绘一次，断言最终屏幕只含新 Vault 内容，无任何旧 Vault 污染。
+        term.writes.length = 0;
+        handle.tui.requestRender(true);
+        await Bun.sleep(40);
+        const finalScreen = stripTerminalSequences(term.writes.join(""));
+        expect(finalScreen).toContain("vault-two");
+        expect(finalScreen).toContain("新Vault干净消息");
+        expect(finalScreen).toContain("新Vault任务");
+        expect(finalScreen).not.toContain("旧Vault延迟污染消息");
+        expect(finalScreen).not.toContain("旧Vault延迟污染任务");
+        expect(finalScreen).not.toContain("旧Vault延迟污染详情");
+        expect(finalScreen).not.toContain("旧Vault延迟污染正文");
+      } finally {
+        await handle?.stop();
+      }
     }
   });
 });

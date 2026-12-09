@@ -16,9 +16,9 @@ import type { SidebarTabContext, SidebarTabId } from "./types.ts";
 import { WorkersTab } from "./workers-tab.ts";
 
 export interface PipaSidebarController {
-  /** 传给 host.attachInteractiveSidebar(mode, sidebar.component) 的分栏根组件。 */
+  /** 由 TUI 宿主装配分栏根组件时注入的侧边栏主体。 */
   readonly component: SidebarShell;
-  /** 由 InteractiveMode.init() 完成后注入，连接宽屏真分栏与焦点切换。 */
+  /** 由 TUI 宿主初始化完成后注入，连接宽屏真分栏与焦点切换。 */
   bindBridge(bridge: InteractiveSidebarBridge): void;
   /** 供 Divider 按当前主题着色的帮助方法。 */
   dividerChar(focused: boolean): string;
@@ -251,6 +251,12 @@ export function createPipaSidebar(client: PipaClientApi, askBridge?: AskExtensio
 
       pi.on("session_shutdown", (event) => {
         teardown();
+        if ((event.reason as string) === "switch") {
+          latestSnapshot = undefined;
+          snapshotError = undefined;
+          tasksTab.resetForVaultSwitch();
+          workersTab.resetForVaultSwitch();
+        }
         // /new、/resume 或轮换会复用同一个 SidebarShell 实例，仅真正退出时释放内部 Tab 订阅。
         if (event.reason === "quit") shell.dispose();
       });

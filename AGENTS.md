@@ -11,7 +11,7 @@
 |---|---|
 | `bun dev` | 开发运行（`--hot`）；前端另开 `bun run dev:web`（HMR，`/api` 代理到 7420） |
 | `bun start` | 生产方式启动（Hono 托管 `web-dist/` 静态产物，单进程） |
-| `bun tui` | 连接或拉起本机 daemon，进入原生 pi TUI 控制室 |
+| `bun tui` | 连接或拉起本机无头 daemon，进入 Unix socket TUI 控制室 |
 | `bun check` | `tsc --noEmit` + 前端 typecheck |
 | `bun test` | 跑 `tests/`；不碰真实网络、key 与用户目录 |
 | `bun run check:desktop` / `bun run test:desktop` | NSH 与桌面 TS/TSX 类型检查 / Rust、客户端状态与无头 UI 测试 |
@@ -76,7 +76,7 @@
 | `src/vault.ts` | frontmatter 解析、局部原子写入、目录监听 |
 | `src/roles.ts` | 角色读取与继承编译（工具只能收窄） |
 | `src/host.ts` | pi SDK 与 pi-tui 的唯一引入点：LayeredCredentialStore、ModelRuntime、建会话、原语转出 |
-| `src/tui/` | 原生 pi InteractiveMode 附着、首启引导与控制室扩展 |
+| `src/tui/` | 基于 `pi-tui` 的 Unix socket TUI 客户端、首启引导与控制室扩展 |
 | `src/tools.ts` | 七个工具，模型看到的全部自定义能力 |
 | `src/guard.ts` | 纯守卫规则、`DENY`、frontmatter 校验与 Router/Worker 工具收窄 |
 | `src/transcript.ts` | 会话消息转录与用量投影 |

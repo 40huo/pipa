@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { PipaDaemonClient } from "../src/daemon/client.ts";
@@ -11,15 +11,20 @@ async function until(check: () => boolean, ms = 8_000) {
 }
 
 const bundledDaemon = process.env.PIPA_TEST_BUNDLED_DAEMON;
-const screenAvailable = process.platform === "darwin" ? existsSync("/usr/bin/screen") : !!Bun.which("screen");
+
+// 无 GNU Screen 依赖：任何平台下 App（daemon --ensure）与 Socket TUI 共用同一无头后台服务。
 for (const first of ["app", "tui"] as const) {
-  test.skipIf(!screenAvailable)(`真实终端：${first} 先启动，/quit 后重连同一后台`, async () => {
+  test(`真实终端（Socket TUI）：${first} 先启动，/quit 断开后重连同一无头后台`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "pipa-pty-"));
     const vault = join(realpathSync(dir), "vault");
     mkdirSync(vault);
     const env = {
-      HOME: dir, PATH: process.env.PATH, TERM: "xterm-256color", LANG: "en_US.UTF-8",
-      PIPA_HOME: join(dir, "config"), PI_OFFLINE: "1",
+      HOME: dir,
+      PATH: process.env.PATH,
+      TERM: "xterm-256color",
+      LANG: "en_US.UTF-8",
+      PIPA_HOME: join(dir, "config"),
+      PI_OFFLINE: "1",
     };
     const cli = [process.execPath, resolve("src/cli.ts")];
     const meta = join(env.PIPA_HOME, "run", "daemon.json");
@@ -35,7 +40,15 @@ for (const first of ["app", "tui"] as const) {
     const attach = () => {
       frame = "";
       return Bun.spawn([...cli, "tui", vault], {
-        cwd: dir, env, terminal: { cols: 145, rows: 40, data(_term, data) { frame += Buffer.from(data).toString(); } },
+        cwd: dir,
+        env,
+        terminal: {
+          cols: 145,
+          rows: 40,
+          data(_term, data) {
+            frame += Buffer.from(data).toString();
+          },
+        },
       });
     };
     let tui: ReturnType<typeof attach> | undefined;
@@ -53,41 +66,41 @@ for (const first of ["app", "tui"] as const) {
       await client.connect();
       const original = await client.systemStatus();
       if (first === "tui") expect((await app()).started).toBe(false);
+
       await until(() => frame.includes("1:总览") || tui?.exitCode != null);
       expect(frame).toContain("Workers");
       expect(frame).toContain("1:总览");
       expect(frame).toContain(String(original.pid));
-      if (first === "app") {
-        const term = tui.terminal!;
-        term.write("/login\r");
-        await until(() => frame.includes("Sign in with an API key"));
-        term.write("\x03");
-        await Bun.sleep(150);
-        term.write("/new\r");
-        await until(() => frame.includes("New session started"));
 
-        // 用可恢复的本地会话检验 /resume 在 App 的同一 Router 生效，全程不请求模型。
-        const timestamp = "2025-01-01T10:00:00.000Z";
-        const saved = join(vault, ".pipa", "sessions", "terminal-fixture.jsonl");
-        writeFileSync(saved, [
-          { type: "session", version: 3, id: "terminal-fixture", cwd: vault, timestamp },
-          { type: "message", id: "msg1", parentId: null, timestamp, message: { role: "user", content: "shared resume fixture", timestamp: Date.parse(timestamp) } },
-        ].map(entry => JSON.stringify(entry)).join("\n") + "\n");
-        term.write("/resume\r");
-        await until(() => frame.includes("Resume Session"));
-        term.write("shared resume fixture");
-        await until(() => frame.includes("shared resume fixture"));
-        term.write("\r");
-        await until(() => frame.includes("Resumed session"));
-        expect(JSON.stringify((await client.router.info()).transcript)).toContain("shared resume fixture");
+      if (first === "app") {
+        // 通过另一客户端创建任务，验证 Socket TUI 实时收到事件刷新状态栏，并在切到任务页后展示该任务。
+        const created = await client.tasks.create({ title: "SyncTask" });
+        expect(created.id).toBeTruthy();
+        await until(() => frame.includes("任务 1"));
+        tui.terminal!.write("/pipa:tasks\r");
+        await until(() => frame.includes(created.id) || frame.includes("SyncTask"));
+        tui.terminal!.write("\x1b");
+        await Bun.sleep(50);
+
+        // 通过 /rotate 轮换后台 Router 会话，验证会生成新会话文件并保持同一 daemon。
+        const prevSession = (JSON.parse(readFileSync(join(vault, ".pipa", "state.json"), "utf8")) as { router?: { sessionFile?: string } }).router?.sessionFile;
+        tui.terminal!.write("/rotate\r");
+        await until(() => {
+          const cur = (JSON.parse(readFileSync(join(vault, ".pipa", "state.json"), "utf8")) as { router?: { sessionFile?: string } }).router?.sessionFile;
+          return !!cur && cur !== prevSession;
+        });
       }
+
+      // /quit 仅断开 TUI，后台 daemon 保持存活且 instanceId / pid 不变。
       tui.terminal!.write("/quit\r");
       await until(() => tui?.exitCode != null);
       expect(tui.exitCode).toBe(0);
       tui.terminal!.close();
       expect((await client.systemStatus()).instanceId).toBe(original.instanceId);
+
+      // 再次启动 pipa tui 重连到同一个后台 daemon。
       tui = attach();
-      await until(() => frame.includes(String(original.pid)));
+      await until(() => frame.includes(String(original.pid)) && frame.includes("1:总览"));
       expect((await client.systemStatus()).pid).toBe(original.pid);
       tui.terminal!.write("/quit\r");
       await until(() => tui?.exitCode != null);
@@ -99,7 +112,11 @@ for (const first of ["app", "tui"] as const) {
         await client.connect();
       }
       if (client) {
-        try { await client.shutdownDaemon(); } finally { client.disconnect(); }
+        try {
+          await client.shutdownDaemon();
+        } finally {
+          client.disconnect();
+        }
         await until(() => !existsSync(meta));
       }
       rmSync(dir, { recursive: true, force: true });

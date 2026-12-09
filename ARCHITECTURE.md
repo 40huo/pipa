@@ -2,7 +2,7 @@
 
 > **基于 pi 的个人 Agent：定时采集 → 晨报筛选 → 看板派发 → 角色化执行 → 知识落库 → 日报反思**
 >
-> 版本 v0.6.12 · 状态：开发中 · [变更历史](CHANGELOG.md)
+> 版本 v0.6.14 · 状态：开发中 · [变更历史](CHANGELOG.md)
 
 **标注约定**：✅ 已在本机实测；⏳ 尚未验证。日期和证据见附录 C。
 
@@ -10,14 +10,14 @@
 
 ## 0. TL;DR
 
-pipa 的内核、pi SDK 会话和日程由本机 Bun daemon 持有；macOS App 通过 Unix socket 连接，原生 pi TUI 附着同一个后台 Router。Web 是独立运行的兼容入口，与 daemon 互斥使用同一 Vault。知识层是一个 Obsidian vault，规则、记忆、任务、日记都是 Markdown。
+pipa 的内核、pi SDK 会话和日程由本机无头 Bun daemon 持有；macOS App 与 `pipa tui` 均作为独立客户端通过同一个 Unix socket 连接后台。Web 是独立运行的兼容入口，与 daemon 互斥使用同一 Vault。知识层是一个 Obsidian vault，规则、记忆、任务、日记都是 Markdown。
 
 分工只有一句话：**模型负责判断，代码负责胶水和边界。** 模型看到的一切就是七个工具、几句唤醒消息，和 vault 里的 runbook。改行为的方式是改 runbook，不是改代码。
 
 ```mermaid
 flowchart TB
     APP["macOS App"]
-    TUI["原生 pi TUI"]
+    TUI["pipa TUI · pi-tui"]
     OB["Obsidian<br/>看板 · 日记 · runbook · 角色"]
 
     subgraph K["pipa daemon · Bun"]
@@ -31,8 +31,8 @@ flowchart TB
     end
 
     APP <--> RPC
+    TUI <--> RPC
     RPC --> KER
-    TUI <--> R
     SCH -->|"唤醒消息"| R
     KER --> AH
     AH --> R
@@ -66,7 +66,7 @@ flowchart TB
 
 ## 2. 运行时与进程
 
-- **TUI 和 App 共用 daemon。** 两个入口连接同一用户的 Unix socket，后台持有 Kernel、Scheduler 与 Connectors，原生 pi TUI 通过持久伪终端附着到同一个 Router（§15）。`pipa web [--port 7420]` 单独启动 Hono 服务，托管 `web-dist/` 与 SSE。
+- **TUI 和 App 共用同一个无头 daemon。** 两个入口均作为客户端连接同一用户的 Unix socket，后台纯无头持有 Kernel 与 Scheduler，不依赖 GNU Screen 或伪终端（§15）。`pipa web [--port 7420]` 单独启动 Hono 服务，托管 `web-dist/` 与 SSE。
 - **前端是 TanStack Start（SPA 模式）**：React + Tailwind v4（仅作布局工具类）+ UIArc 官方组件体系（`web/src/components/arc/`，foundation 令牌 + CSS Modules，Pro 的 Kanban Board 与 AI Chat 经源码接入）+ TanStack Router/Query，Lucide 图标，Motion 动效。开发用 `bun dev:web` 起 Vite dev server（HMR，`/api` 代理到 7420）；生产 `bun run build:web` 用 Vite 构建成静态产物（`web-dist/`），仍由 Hono 在同一进程托管——生产不需要第二个进程。改后端用 `bun dev`（--hot）；改前端用 `dev:web` 或重新构建。`bun start` 在源码目录存在且产物缺失或过期时自动重建。
 - **pi 精确锁定在 1.6.1**，全部 `@earendil-works/pi-*`（含 `pi-tui`）仅从 `src/host.ts` 引入与转出。会话与模型缓存写在 `<VAULT>/.pipa/pi-agent/`，凭证经 `LayeredCredentialStore` 优先读写 `<VAULT>/.pipa/pi-agent/auth.json`，未命中时严格只读回退 `~/.pi/agent/auth.json` 与 `models.json`，对用户 `~/.pi/agent/` 零写入 ✅。
 - **pi 官方支持 Bun** 📄：SDK 文档写明可以嵌在 "Node.js or Bun process" 里。pi 给 Bun 准备的两步（注册 Bun 的 OAuth 流、挂上 Bedrock 的懒加载模块）pipa 照做 ✅。
@@ -102,11 +102,10 @@ flowchart TB
     ├── memory.md             # 关于人的长期事实，Router 只读
     ├── roles/                # router.md  base.md  与自定义角色
     ├── schedules.yaml        # 定时与闲时
-    ├── connectors.yaml       # 采集来源：一条输出 JSON 的命令
     ├── reflections/  proposals/  handoff/
     └── bases/                # Obsidian 视图
 └── .pipa/                    # 【本机隐藏目录】自动写入 .gitignore（若使用 iCloud/Dropbox 请注意排除本目录）
-    ├── local.json            # (0600) 本机安全边界：trustedRoles、trustedConnectors、web token、notify
+    ├── local.json            # (0600) 本机安全边界：trustedRoles、web token、notify
     ├── state.json            # 内核运行账本、日程锚点、待决项
     ├── outbox/  sessions/  audit/  pi-agent/  pipa.log
 ```
@@ -158,15 +157,17 @@ tokens:                       # 各次 Worker 尝试的用量之和，内核在 
 
 ## 5. 模型看到的全部接口
 
-### 5.1 五个工具
+### 5.1 七个工具
 
 | 工具 | 谁用 | 作用 |
 |---|---|---|
-| `set_task(id, status?, title?, priority?, planned?, role?, tags?, blocked_by?)` | Router；Worker 只能改自己那个任务 | 改任务笔记的 frontmatter。`blocked_by` 是在等哪些任务先完成，传 `[]` 取消 |
+| `create_task(title, status?, priority?, planned?, role?, tags?, parent?, blocked_by?, body?, source?, source_id?)` | Router | 新建任务笔记（初始状态限 `candidate`/`ready`/`blocked`）；支持父子任务（禁止挂载到已结束父任务）、指定角色与 `(source, source_id)` 幂等去重 |
+| `set_task(id, status?, title?, priority?, planned?, role?, tags?, blocked_by?)` | Router；Worker 仅限自己任务且收窄为 `status`/`tags` | 改任务笔记的 frontmatter。`blocked_by` 是在等哪些任务先完成，传 `[]` 取消；置 `blocked`/`dropped` 自动中止活跃 Worker，父任务置终态自动停用绑定日程（`dropped` 同步中止活跃子任务） |
 | `dispatch(id, instructions, role?, fresh?)` | Router | 为任务起一个 Worker 会话。不等待；Worker 结束后内核会带着结果再来找你 |
+| `schedule(action, id, ...)` | Router | 维护由 Router 创建的定时/周期/一次性/闲时日程（`managedBy: router`），支持 `start_at`/`end_at` 与 `task_id` 绑定；受最小 1m 间隔、五段标准 cron 与上限 50 条约束，禁止修改/启停/删除人工或系统内置日程 |
 | `ask(question, options?, multi?, kind?, task_id?, timeout_minutes?)` | Router、Worker | 向人提问，登记待决后立即返回 decisionId |
-| `notify(text, title?, level?, task_id?)` | Router、Worker | 弹一条浏览器通知，不需要回答 |
-| `status()` | Router | 运行事实：各状态任务数、在跑的 Worker 与最近活动、未回答的问题、日程与来源的健康、任务在等谁（`blockedBy`）、今天的用量（`usage`） |
+| `notify(text, title?, level?, task_id?)` | Router、Worker | 发送系统/桌面通知（按配置转发 Webhook），不需要回答 |
+| `status()` | Router | 运行事实：各状态任务数、未结束任务（含父子进度）、在跑的 Worker 与最近活动、未回答的问题、日程、任务在等谁（`blockedBy`）、今日守卫拦截与用量（`usage`） |
 
 除此之外，Router 有 pi 原生的 `read`、`grep`、`find`、`write`、`edit`，工作目录就是 vault 根。Worker 的工具由角色决定。
 
@@ -199,8 +200,12 @@ sequenceDiagram
     participant V as Vault
 
     Note over S,V: 工作日 07:30 采集
-    S->>K: 采集
-    K->>V: 执行连接器，新条目写成候选笔记
+    S->>R: [采集]
+    R->>K: create_task + dispatch（采集角色 Worker）
+    K->>W: 拉取外部数据写入笔记/产物
+    W-->>K: 结束
+    K->>R: [完成]
+    R->>V: create_task（按 source/source_id 去重落为 candidate）
     Note over S,V: 08:45 晨报
     S->>R: [晨报]
     R->>V: 读候选，写日记的晨报
@@ -251,7 +256,7 @@ max_minutes: 45
 
 `compileRole` 把它变成 `createAgentSession()` 的参数。这一步保证的性质，都由代码保证：
 
-- Router 的工具里没有 `bash`，并且永远带着五个工具。
+- Router 的工具里没有 `bash`，并且永远带着七个工具。
 - Worker 的工具只能比父角色少；没有 `dispatch`，所以派生深度恒为 1。
 - skill 只来自角色的清单（pi 会自动发现 `~/.agents/skills/` ✅，所以必须显式过滤）。
 - 默认和受信角色的差异见 §12；角色声明不能自行获得额外能力。
@@ -383,12 +388,13 @@ Router 对话页按 `AGENTS.md` 规则区分内核唤醒（带时间戳头的 `[
 | Router | 无 bash、MCP 和 skills；可用 `read`/`grep`/`find`/`ls`/`write`/`edit` 在 vault 范围访问非隐藏普通文件（`grep`/`find` 在 `host.ts` 按 vault 边界包裹，跳过隐藏路径、符号链接与硬链接） |
 | 默认 Worker | 无 bash、MCP 和 skills；读取自己的任务、产物及本机授权资料；只写自己的任务正文和产物 |
 | Worker 不能再派生 | `makeTools` 只给 set_task / ask / notify |
-| Worker 默认禁写终态 | `set_task` 对 Worker 禁止写 `dropped`，且默认禁止写 `done`；仅当角色 `allow_done: true` 或任务 `allow_worker_done: true`（均仅人可改，不进模型工具参数）时放行 `done` |
-| 任务 frontmatter 只能经 `set_task` 改 | 预检归一化后的 `edits[]`，写入前再检查实际目标与结果；拒绝符号链接和硬链接 |
-| 只有人应用配置与规则 | 拦角色、skills、prompts（`90-Meta/prompts/` 命令模板）、`pipa.yaml`、schedules、connectors、mcp、runbook、memory；`.pipa/` 隐藏目录对 Router 和 Worker 均不可读写 |
-| 显式授权 | `trustedRoles` 才能启用角色声明的额外能力；`trustedConnectors` 绑定来源 ID 与命令文本，默认均为空 |
+| Worker 默认禁写终态 | `set_task` 对 Worker 禁止写 `dropped`，且默认禁止写 `done`；仅当角色 `allow_done: true` 或本任务/未结束父任务 `allow_worker_done: true`（均仅人可改，不进模型工具参数）时放行 `done`；`create_task` 禁止将新子任务挂到已 `done`/`dropped` 的父任务下 |
+| 任务 frontmatter 只能经 `create_task` / `set_task` 改 | 预检归一化后的 `edits[]`，写入前再检查实际目标与结果；拒绝符号链接和硬链接 |
+| 日程变更护栏 | 直接写 `schedules.yaml` 由 `capability_file` 拦截；Router 仅能经 `schedule` 工具维护自己创建的日程（`managedBy: router`），禁止修改/启停/删除人工或系统内置日程，且受五段标准 cron、最小 1m 间隔和 50 条上限约束 |
+| 只有人应用配置与规则 | 拦角色、skills、prompts（`90-Meta/prompts/` 命令模板）、`pipa.yaml`、`schedules.yaml`、mcp、runbook、memory；`.pipa/` 隐藏目录对 Router 和 Worker 均不可读写 |
+| 显式授权 | 仅本机 `trustedRoles` 才能启用角色声明的额外能力（bash / MCP / skills），默认为空 |
 
-**不是 OS 沙箱。** 显式授权的角色和连接器仍以当前 OS 用户运行。`DENY` 只是纵深防御，不是动作级审批；生产化前仍需文件、进程与网络隔离。读到的数据可能发给配置的模型服务商；审计脱敏不等于转录脱敏。守卫回归由 `tests/guard.test.ts` 与 `tests/host.test.ts` 覆盖：
+**不是 OS 沙箱。** 显式授权的角色仍以当前 OS 用户运行。`DENY` 只是纵深防御，不是动作级审批；生产化前仍需文件、进程与网络隔离。读到的数据可能发给配置的模型服务商；审计脱敏不等于转录脱敏。守卫回归由 `tests/guard.test.ts` 与 `tests/host.test.ts` 覆盖：
 
 | rule | 拦的是什么 |
 |---|---|
@@ -397,7 +403,7 @@ Router 对话页按 `AGENTS.md` 规则区分内核唤醒（带时间戳头的 `[
 | `read_scope` | 文件读取、列表超出授权范围或目标无效 |
 | `deny_bash` | 受信 Worker 的 bash 命中 DENY 清单 |
 | `router_outside_vault` | Router 写 / 改 vault 之外的文件 |
-| `capability_file` | 改角色、prompts 命令模板、`pipa.yaml`、connectors.yaml、mcp.json |
+| `capability_file` | 改角色、prompts 命令模板、`pipa.yaml`、`schedules.yaml`、mcp.json、runbook、memory |
 | `not_own_note` | Worker 改别的任务的笔记 |
 | `frontmatter` | 绕过 set_task 改任务 frontmatter |
 | `worker_scope` | Worker 写产物目录与自己笔记之外的地方 |
@@ -449,7 +455,7 @@ Router 对话页按 `AGENTS.md` 规则区分内核唤醒（带时间戳头的 `[
 
 运行目录统一为 `$PIPA_HOME/run`、`$XDG_CONFIG_HOME/pipa/run` 或 `~/.config/pipa/run`（按优先级）。默认目录与长路径回退目录归当前用户且权限为 0700；socket 权限为 0600。自定义 `--socket` 的父目录须已经存在、不是符号链接且归当前用户、权限 0700。macOS 在接入时必须验证对端 UID，无法取得凭据即拒绝；Linux 兼容模式依赖私有文件系统权限，不声称已经校验对端 UID。升级前先停止旧进程，特别是使用过旧 Caches 默认锁目录的调用方。
 
-daemon 拥有 Kernel、Scheduler 和 Router。App 使用 Unix socket 请求和事件。后台进程运行在 GNU Screen 提供的持久伪终端中（macOS 自带 `/usr/bin/screen`，Linux 需要安装 GNU Screen）。在第一次终端连接时挂载 pi 的 `InteractiveMode`、已有扩展与侧栏。`/login`、`/new`、`/resume` 由原生 pi 处理；终端重连继续原会话，第二个终端接手显示。关闭终端或输入 `/quit` 只断开显示。切换 Vault 会断开旧 Vault 的终端，再次运行 `pipa` 可进入新 Vault。
+daemon 纯无头运行，拥有 Kernel、Scheduler 和 Router，不再依赖 GNU Screen、伪终端或 `InteractiveMode`。App 和 `pipa tui` 均通过 NDJSON v2 Unix socket 请求与事件订阅连接到同一个后台，支持多终端并发连接与实时同步；升级混用 v1/v2 时在 `hello` 握手阶段直接以 `UNSUPPORTED_VERSION` 拒绝并给出可操作的升级或重启提示（不自动强杀正在工作的后台），已移除的旧方法（如 `terminal.open`）按原请求 `id` 返回 `UNKNOWN_METHOD`。关闭终端、按 `Ctrl+D` 或输入 `/quit` 只断开当前 socket 客户端，后台 daemon 保持存活，如需停止后台使用 `/shutdown`。TUI 进程内用纯 `pi-tui` 原语（`TuiAltScreen`、`HStack`、`VStack`、`ScrollView`、`Editor`）实现 Router 对话面板、扩展 UI 宿主与右侧控制室分栏；`/vault` 回执、`vaultChanged` 广播与断线重连汇入同一去重切换入口，无论广播与回执谁先到每端只初始化一次，并在切换时清理旧任务详情与 Worker 视图、作废旧 Vault 的延迟读响应。
 
 每个 Vault 运行态有独立的事件总线；daemon 只转发当前 Vault 的事件，并在切换时通知已连接的桌面端重新订阅。订阅快照附带同一 Vault 的后台状态；桌面先应用快照和水位，再消费后续事件。连接或 Vault 变更后忽略旧读响应，断线期间保留最后一次工作区视图，切换 Vault 时清除旧详情和未发送队列。首次连接未拿到快照前单独显示连接状态，不进入空工作台。
 
@@ -483,7 +489,7 @@ TUI 底栏和 App 设置页显示 daemon PID。`pipa daemon` 输出 PID、Vault 
 
 ### TUI 命令
 
-pipa 命令统一以 `/pipa:` 开头，不保留无前缀的别名，避免与 pi 原生或其他扩展混淆。pi 的 `/login`、`/new` 等原生命令不变。
+pipa 控制室扩展命令统一以 `/pipa:` 开头，不保留无前缀的别名。TUI 自身内置 `/model`、`/rotate`（别名 `/new`）、`/abort`、`/vault`、`/quit`（别名 `/exit`）、`/shutdown` 等会话与连接控制命令。
 
 | 命令 | 行为 |
 |---|---|
@@ -548,22 +554,21 @@ pipa/
 │   ├── decisions.ts     # 非阻塞问人、triage 冲突校验、墙钟到期与重启恢复
 │   ├── proposals.ts     # 90-Meta/proposals 审阅归档与 runbook/memory 原子写入
 │   ├── notify.ts        # 可选外部 Webhook 推送通道与测试发送
-│   ├── scheduler.ts     # 墙钟检查、一次性 at 与两段式投递、DST 预览、补跑、闲时闸门
-│   ├── connectors.ts    # 执行命令、去重、熔断、YAML 保存
-│   ├── tools.ts         # 五个工具
+│   ├── scheduler.ts     # 墙钟检查、一次性 at 与两段式投递、起止边界、DST 预览、统一日程变更服务、补跑、闲时闸门
+│   ├── tools.ts         # 七个工具
 │   ├── kernel.ts        # 编排：Router 生命周期/轮换、Worker 派工池、Outbox 投递、阻塞解除
 │   ├── contract.ts      # 跨前端/TUI/桌面端共享契约与协议 DTO（src/web/contract.ts 兼容转出）
 │   ├── daemon/
 │   │   ├── server.ts   # 后台服务、订阅水位、实体队列与请求回执
 │   │   ├── client.ts   # Bun/Node Unix socket 客户端
-│   │   ├── protocol.ts # NDJSON v1 帧与方法清单
+│   │   ├── protocol.ts # NDJSON v2 帧与方法清单
 │   │   ├── lock.ts     # flock、运行目录、安全边界
 │   │   ├── management.ts # 人类客户端角色与来源配置管理
-│   │   └── launch.ts   # 后台启动、Screen 附着与分离
+│   │   └── launch.ts   # 无头后台拉起与就绪探测（脱离父进程组）
 │   ├── artifacts.ts     # 人类客户端只读产物预览与安全导出：路径/独立文件守卫与有界 UTF-8 读取
 │   ├── snapshot.ts      # Web、TUI 与桌面端轻客户端共用的 StateSnapshot / TaskDetail 投影
 │   ├── client-api.ts    # TUI 扩展与轻客户端共用的异步业务薄接口（复用 contract.ts，预创建 Bus 消除首启竞态）
-│   ├── tui/             # 原生 pi InteractiveMode 底座（index.ts / onboarding.ts / extensions/{index,snapshot-feed,viewer,pipa-status,pipa-ask,sidebar/*}.ts）
+│   ├── tui/             # 纯 Unix socket TUI 客户端（index.ts / app.ts / chat-pane.ts / ui-host.ts / onboarding.ts / extensions/{index,snapshot-feed,viewer,pipa-status,pipa-ask,sidebar/*}.ts）
 │   ├── web/server.ts    # Hono：接口、SSE、静态资源（SPA 回退）、令牌
 │   └── desktop/         # NSH v0.8.1 macOS 原生桌面端（独立 nsh / TypeScript 工程）
 │       ├── App.tsx      # macOS Window / Tray / ApplicationMenu / Notifications 生命周期入口
@@ -600,8 +605,8 @@ pipa/
 ## 17. 发布前验收
 
 - 桌面端日常路径与契约一致性；Web 只做兼容维护。退役前按 [Web 迁移验收清单](docs/web-retirement.md) 逐项确认替代路径。
-- 后台无交互终端的生命周期、真实连接器与休眠恢复、日程投递故障语义。
-- 干净 Mac 上的签名、公证、安装与后台授权。保留现有 TUI，不以重写终端为前置条件。
+- 无头 daemon 的长时运行与休眠恢复、日程投递故障语义与跨客户端同步。
+- 干净 Mac 上的签名、公证、安装与后台授权。
 
 ---
 
@@ -620,10 +625,10 @@ tui:
 机器本地隔离配置 `<VAULT>/.pipa/local.json`（权限 `0600`，`.pipa/.gitignore` 忽略全部内容）：
 
 ```json
-{ "port": 7420, "token": "…", "trustedRoles": [], "trustedConnectors": {} }
+{ "port": 7420, "token": "…", "trustedRoles": [] }
 ```
 
-用户全局 `~/.config/pipa/last-vault`（支持 `$XDG_CONFIG_HOME/pipa`）仅存上次打开的 Vault 路径指针；首次打开仍在使用旧 `~/.config/pipa/config.json` 或 `~/.pipa/config.json` 的 Vault 时会自动无损复制迁移。升级不覆写已有 Vault。若要恢复一个经过审查的连接器，在 `trustedConnectors` 配置该条目的 ID 与 `run` 原文并重启。`workerReadRoots` 接收 Vault 下的相对目录，只授权确实需要的资料；`trustedRoles` 只用于用户完全信任、愿意承担宿主权限风险的自定义角色。旧高权限 Worker 的转录不会续接到降权会话。
+用户全局 `~/.config/pipa/last-vault`（支持 `$XDG_CONFIG_HOME/pipa`）仅存上次打开的 Vault 路径指针；首次打开仍在使用旧 `~/.config/pipa/config.json` 或 `~/.pipa/config.json` 的 Vault 时会自动无损复制迁移。升级不覆写已有 Vault。`workerReadRoots` 接收 Vault 下的相对目录，只授权确实需要的资料；`trustedRoles` 只用于用户完全信任、愿意承担宿主权限风险的自定义角色。旧高权限 Worker 的转录不会续接到降权会话。
 
 ## 附录 B：runbook 的章节
 

@@ -16,7 +16,7 @@ import {
 
 /**
  * 首次启动且未发现任何 Vault 时，用最小 pi-tui 表单引导用户指定或创建知识库目录。
- * 选完即关闭临时终端实例，将终端完整交还给后续启动的原生 pi InteractiveMode。
+ * 选完即关闭临时终端实例，将终端完整交还给后续启动的 Socket TUI 控制室。
  * 用户按 Esc / Ctrl+C 取消时返回 undefined。
  */
 export function runVaultOnboarding(

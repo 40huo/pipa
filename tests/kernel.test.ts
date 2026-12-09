@@ -164,6 +164,7 @@ async function start(o: {
   routerContextUsage?: () => { tokens: number | null; contextWindow: number; percent: number | null } | undefined;
   routerRotatePercent?: number;
   routerRotateDays?: number;
+  onTaskResolved?: (taskId: string, status: "done" | "dropped", actor: string) => void;
 } = {}): Promise<FakeHost> {
   const fake = makeFakeHost(o);
   lastFake = fake;
@@ -179,6 +180,7 @@ async function start(o: {
     trustedRoles: o.trustedRoles,
     routerRotatePercent: o.routerRotatePercent,
     routerRotateDays: o.routerRotateDays,
+    onTaskResolved: o.onTaskResolved,
   });
   await kernel.start(); // 生产里 main 也是 await 完 start 才派工；不 await 会与 recover 竞态
   return fake;
@@ -1225,5 +1227,45 @@ describe("AI-Native 父子任务、自动去重与状态驱动中止", () => {
     // 任务状态保持 blocked，不被 Worker 终态投影覆盖为 failed。
     expect(findNote(vault, id)?.meta.status).toBe("blocked");
     expect(store.get().assignments.find((a) => a.taskId === id)?.failureReason).toBe("aborted");
+  });
+
+  test("Router 禁止将新子任务挂到已结束的父任务下（防止借旧父任务继承 allow_worker_done）", async () => {
+    await start();
+    const parent = await kernel!.createTask({ title: "已完成父任务", status: "done", allowWorkerDone: true }, "human");
+    const parentId = String(parent.meta.id);
+    await expect(
+      kernel!.createTaskForModel({ title: "试图挂靠的新任务", status: "ready", parent: parentId }),
+    ).rejects.toThrow("已结束");
+
+    const droppedParent = await kernel!.createTask({ title: "已放弃父任务", status: "dropped" }, "human");
+    await expect(
+      kernel!.createTaskForModel({ title: "挂靠到放弃任务", status: "ready", parent: String(droppedParent.meta.id) }),
+    ).rejects.toThrow("已结束");
+  });
+
+  test("父任务置为 dropped 会联动中止运行中的子任务 Worker，并触发 onTaskResolved 回调；done 也会触发回调", async () => {
+    const resolvedCalls: { taskId: string; status: string; actor: string }[] = [];
+    const fake = await start({
+      workerLastText: "运行中",
+      onTaskResolved: (taskId, status, actor) => {
+        resolvedCalls.push({ taskId, status, actor });
+      },
+    });
+    const parent = await kernel!.createTask({ title: "BTC 周期监控", status: "ready" }, "human");
+    const parentId = String(parent.meta.id);
+    const child = await kernel!.createTaskForModel({ title: "BTC 采样 03:00", status: "ready", parent: parentId });
+    await kernel!.dispatch(child.id, { instructions: "采样中" });
+    await until(() => !!fake.workers[0]);
+
+    await kernel!.setTask(parentId, { status: "dropped" }, "human");
+    fake.workers[0].release();
+    await until(() => store.get().assignments.some((a) => a.taskId === child.id && a.status === "failed"));
+    expect(store.get().assignments.find((a) => a.taskId === child.id)?.failureReason).toBe("aborted");
+    expect(resolvedCalls).toEqual([{ taskId: parentId, status: "dropped", actor: "human" }]);
+
+    const parent2 = await kernel!.createTask({ title: "另一个父任务", status: "ready" }, "human");
+    const parent2Id = String(parent2.meta.id);
+    await kernel!.setTask(parent2Id, { status: "done" }, "router");
+    expect(resolvedCalls).toContainEqual({ taskId: parent2Id, status: "done", actor: "router" });
   });
 });

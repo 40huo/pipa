@@ -28,6 +28,11 @@ export class SnapshotFeed {
     if (!this.off) {
       this.off = this.client.onAny((event) => {
         if (!["task", "tasks", "assignment", "decision", "schedules", "roles", "router", "state"].includes(event.type)) return;
+        if (event.type === "state") {
+          const data = event.data as { vaultChanged?: boolean; vault?: string } | undefined;
+          // 已借 RPC 回执完成切换并拿到目标 Vault 快照时，迟到的同名 vaultChanged 广播不再重复扫描。
+          if (data?.vaultChanged && data.vault && this.state.snapshot?.vault === data.vault) return;
+        }
         this.revision++;
         if (this.request) return;
         if (this.timer) {

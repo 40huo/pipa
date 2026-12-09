@@ -31,16 +31,12 @@ fi
 RESOURCES_DIR="${APP_BUNDLE}/Contents/Resources"
 mkdir -p "${RESOURCES_DIR}"
 
-echo "[3/4] 嵌入 pipa-daemon、Vault 模板与原生 TUI 资源到 ${RESOURCES_DIR}..."
+echo "[3/4] 嵌入 pipa-daemon 与 Vault 模板到 ${RESOURCES_DIR}..."
 cp "${OUT_DIR}/pipa-daemon" "${RESOURCES_DIR}/pipa-daemon"
 chmod +x "${RESOURCES_DIR}/pipa-daemon"
 rm -rf "${RESOURCES_DIR}/template"
 cp -R "${ROOT_DIR}/template" "${RESOURCES_DIR}/template"
 cp "${ROOT_DIR}/package.json" "${RESOURCES_DIR}/package.json"
-(
-  cd "${ROOT_DIR}"
-  bun -e 'import { copyPiTerminalAssets } from "./src/host.ts"; copyPiTerminalAssets(process.argv[1]);' "${RESOURCES_DIR}"
-)
 
 echo "[4/4] 代码签名与严格校验 (${IDENTITY})..."
 if [[ "${IDENTITY}" == "-" ]]; then

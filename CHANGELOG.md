@@ -2,6 +2,19 @@
 
 > 架构演进版本独立于 npm 包版本，历史记录中的路径和章节编号以当时为准。
 
+## v0.6.14
+
+- **daemon 纯无头化，移除 GNU Screen 与 `InteractiveMode` 依赖**：移除 `src/daemon/launch.ts` 的 GNU Screen 拉起/附着逻辑、删除 `src/tui/daemon-view.ts` 与 `terminal.open` / `terminalSession` 协议字段，改为直接以 detached 子进程启动纯无头 daemon；清理 `src/host.ts` 中针对 `InteractiveMode` 私有字段的 monkey-patch 与外部主题 JSON 复制步骤，改为纯内存 `pi-tui` 主题构造器。
+- **NDJSON 协议升级至 v2 并明确升级兼容边界**：因移除 `terminal.open` 与 `terminalSession`，`PROTOCOL_VERSION` 升至 `2`；新后台与新客户端（TUI / 启动器 / 桌面端）遇到 v1/v2 混用时在 `hello` 握手阶段即返回 `UNSUPPORTED_VERSION` 与带 PID 的可操作升级/重启提示，不自动停止正在运行的后台；未知协议方法改为携带原请求 `id` 立即返回 `UNKNOWN_METHOD`。
+- **`pipa tui` 改造为纯 Unix socket 客户端并统一 Vault 切换收敛**：新增 `src/tui/ui-host.ts`（纯 `pi-tui` 扩展 UI 宿主）、`src/tui/chat-pane.ts`（Router 流式对话与编辑器面板）与 `src/tui/app.ts`（宽屏真左右分栏、窄屏抽屉、鼠标焦点切换、内建 `/model` `/rotate` `/abort` `/vault` `/quit` `/shutdown` 与动态 Router 命令补全），复用全部 `src/tui/extensions/*` 控制室扩展；将 `/vault` 回执、`vaultChanged` 广播与重连汇入同一去重切换函数，确保每端只初始化一次、清理旧侧栏详情并拦截旧 Vault 延迟响应，退出 TUI 仅断开 socket 而不影响后台 daemon。
+- **测试覆盖升级**：重写 `tests/tui.test.ts` 与 `tests/daemon-terminal.test.ts` 并扩展 `tests/daemon.test.ts` 与桌面客户端测试，覆盖无 GNU Screen 真 PTY 后台拉起、v1/v2 双向升级兼容、双客户端 Vault 切换乱序去重与旧响应隔离、跨客户端实时任务同步、`/rotate` 会话轮换与 `/quit` 断连保活。
+
+## v0.6.13
+
+- **统一日程变更服务与 Router 护栏收紧**：将 `boot.ts` 与 `client-api.ts` 重复的日程校验/落盘路径合并为 `src/scheduler.ts` 的 `mutateSchedule()`；Router 经 `schedule` 工具创建的日程打标 `managedBy: router`，禁止 Router 修改、启停或删除人工及系统内置日程，并禁止绑定已结束任务或使用秒级 6 段 cron。
+- **父子任务生命周期与授权收口**：`create_task` 禁止 Router 将新子任务挂载到已 `done` / `dropped` 的父任务下，防止借旧父任务继承 `allow_worker_done`；父任务置为 `done` 或 `dropped` 时自动停用绑定到该 `taskId` 的定时日程，置为 `dropped` 时同步中止其运行中或排队中的子任务 Worker。
+- **Daemon 队列修复与文档清理**：将 `tasks.setOptions` 纳入 `task:<id>` 同实体串行队列；清理 `ARCHITECTURE.md` 与桌面设置页残留的旧连接器及五工具描述。
+
 ## v0.6.12
 
 - **AI-Native 工具面与采集重构**：移除独立连接器子系统（`src/connectors.ts`、`connectors.yaml`、`trustedConnectors`、日程 `intake`），统一改为定时日程 + 角色化 Worker 采集；Router 工具面扩展为七个（新增 `create_task` 与 `schedule`），Worker `set_task` 收窄为 `status` / `tags`；`set_task` 置 `blocked` / `dropped` 自动中止活跃 Worker 并保留目标状态。

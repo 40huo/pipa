@@ -1,7 +1,7 @@
 import { mount, signal, Text } from "nsh";
 import { createAppStore } from "./client/create-store";
 import { FakeTransport } from "./client/fake-transport";
-import { RealTransport, type SocketClient } from "./client/transport";
+import { PROTOCOL_VERSION, RealTransport, type SocketClient } from "./client/transport";
 import type { RouterInfo, TaskDetail, ServerFrame } from "./client/types";
 
 function check(value: unknown, message: string): void {
@@ -91,7 +91,7 @@ async function transportCases() {
     close() { connected = false; }, dispose() {},
     async sendLine(raw) {
       const req = JSON.parse(raw);
-      if (req.type === "hello") send({ type: "hello_ok", id: req.id, protocolVersion: 1, instanceId: status.instanceId, setup: false, serverVersion: "test", watermark: 10 });
+      if (req.type === "hello") send({ type: "hello_ok", id: req.id, protocolVersion: PROTOCOL_VERSION, instanceId: status.instanceId, setup: false, serverVersion: "test", watermark: 10 });
       else if (req.type === "subscribe") {
         subscriptions++;
         const watermark = subscriptions === 1 ? 10 : 14;
@@ -114,6 +114,48 @@ async function transportCases() {
     for (let i = 0; i < 100 && subscriptions < 3; i++) await pause(20);
     check(subscriptions === 3, "reconnect did not resubscribe");
   } finally { transport.disconnect(); }
+
+  // 旧版 v1 daemon 拒绝握手：桌面端直接呈现可操作的版本提示并停止无效重连。
+  let mismatchLine: ((s: string) => void) | undefined;
+  let mismatchConnected = false;
+  let mismatchHelloCalls = 0;
+  const mismatchSocket: SocketClient = {
+    async connect() { mismatchConnected = true; },
+    isConnected: () => mismatchConnected,
+    onLine(cb) { mismatchLine = cb; return () => { mismatchLine = undefined; }; },
+    onClose() { return () => {}; },
+    close() { mismatchConnected = false; },
+    dispose() {},
+    async sendLine(raw) {
+      const req = JSON.parse(raw);
+      if (req.type === "hello") {
+        mismatchHelloCalls += 1;
+        mismatchLine?.(JSON.stringify({
+          type: "res",
+          id: req.id,
+          ok: false,
+          error: { code: "UNSUPPORTED_VERSION", message: `协议版本不匹配：期望 v1，收到 v${PROTOCOL_VERSION}` },
+          watermark: 0,
+        }));
+      }
+    },
+  };
+  const mismatchTransport = new RealTransport("/unused", () => mismatchSocket);
+  const mismatchStates: { status: string; error?: string }[] = [];
+  mismatchTransport.onConnectionChange((st, err) => mismatchStates.push({ status: st, error: err }));
+  try {
+    let caught: Error | undefined;
+    try {
+      await mismatchTransport.connect({ autoLaunchDaemon: false });
+    } catch (error) {
+      caught = error as Error;
+    }
+    check(caught && caught.message.includes("协议版本较旧（v1）") && caught.message.includes("未自动停止后台"), "desktop mismatch error missing actionable guidance");
+    const lastState = mismatchStates.at(-1);
+    check(lastState?.status === "error" && lastState.error?.includes("协议版本较旧（v1）"), "desktop mismatch did not settle in error state");
+    await pause(50);
+    check(mismatchHelloCalls === 1, "desktop mismatch kept retrying handshake");
+  } finally { mismatchTransport.disconnect(); }
 }
 
 const result = signal("running");

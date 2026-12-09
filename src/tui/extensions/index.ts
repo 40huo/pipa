@@ -11,12 +11,12 @@ export interface PipaExtensionHost {
   /** 仅给隐藏的 pipa-core 生命周期扩展使用。 */
   onQuit?: () => Promise<void>;
   daemonPid?: number;
-  /** 可选：接收侧边栏控制器，供 InteractiveMode.init() 完成后挂载真左右分栏。 */
+  /** 可选：接收侧边栏控制器，供 TUI 宿主装配宽屏真左右分栏。 */
   onSidebarReady?: (sidebar: PipaSidebarController) => void;
 }
 
 /**
- * 构建挂载到原生 pi InteractiveMode 的 pipa 内联扩展列表。
+ * 构建挂载到 Socket TUI 宿主的 pipa 内联扩展列表。
  *
  * - `pipa-core`：隐藏生命周期扩展，在原生退出（session_shutdown: quit）时安全停掉后台运行时；
  * - `pipa-status`：footer 状态摘要 + 非提问类通知转发；

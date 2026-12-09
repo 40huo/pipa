@@ -2,10 +2,11 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
+import { Audit } from "../src/audit.ts";
 import { Bus } from "../src/bus.ts";
 import { Clock } from "../src/clock.ts";
-import { META_DIR } from "../src/vault.ts";
-import { previewSchedule, saveSchedules, Scheduler, type ScheduleDef } from "../src/scheduler.ts";
+import { createNote, META_DIR, TASKS_DIR } from "../src/vault.ts";
+import { mutateSchedule, previewSchedule, saveSchedules, Scheduler, type ScheduleDef } from "../src/scheduler.ts";
 import { Store } from "../src/state.ts";
 
 const roots: string[] = [];
@@ -161,5 +162,56 @@ describe("Scheduler v2（一次性 at、预览、DST 与两阶段投递）", () 
     expect(list.find((x) => x.def.id === "interval")?.kind).toBe("every");
     expect(list.find((x) => x.def.id === "interval")?.nextRun).toBeTruthy();
     expect(list.find((x) => x.def.id === "workdays")?.kind).toBe("cron");
+  });
+
+  test("mutateSchedule：Router 仅可维护自己创建的日程，禁止修改/启停/删除人工或内置日程及使用 6 段秒级 cron", () => {
+    const { root, clock, bus, state } = setup("Asia/Shanghai");
+    mkdirSync(join(root, TASKS_DIR), { recursive: true });
+    createNote(join(root, TASKS_DIR, "T-20261206-01.md"), { type: "task", id: "T-20261206-01", title: "活跃父任务", status: "ready" }, "");
+    createNote(join(root, TASKS_DIR, "T-20261206-02.md"), { type: "task", id: "T-20261206-02", title: "已完成任务", status: "done" }, "");
+    const audit = new Audit(join(root, ".pipa"), clock);
+    saveSchedules(root, [
+      { id: "digest", cron: "45 8 * * 1-5", wake: "[晨报]" },
+      { id: "sweep", every: "10m", reconcile: true },
+    ]);
+    const sched = new Scheduler({ clock, state, bus, hooks: { isIdle: () => true, run: () => {} } });
+    sched.reload(root);
+    const deps = { vault: root, clock, scheduler: sched, audit };
+
+    // 禁止 Router 动人工或内置日程
+    expect(() => mutateSchedule(deps, { action: "remove", id: "digest" }, "router")).toThrow("属于人工或系统内置日程");
+    expect(() => mutateSchedule(deps, { action: "toggle", id: "digest", disabled: true }, "router")).toThrow("属于人工或系统内置日程");
+    expect(() => mutateSchedule(deps, { action: "upsert", id: "sweep", kind: "every", every: "5m", wake: "hijack" }, "router")).toThrow("属于人工或系统内置日程");
+
+    // 禁止秒级 6 段 cron、小于 1m 的 every、以及绑定到已结束任务
+    expect(() => mutateSchedule(deps, { action: "upsert", id: "fast-cron", kind: "cron", cron: "* * * * * *", wake: "spam" }, "router")).toThrow("五段标准 cron");
+    expect(() => mutateSchedule(deps, { action: "upsert", id: "fast-every", kind: "every", every: "30s", wake: "spam" }, "router")).toThrow("不能小于 1m");
+    expect(() => mutateSchedule(deps, { action: "upsert", id: "dead-bind", kind: "cron", cron: "0 * * * *", taskId: "T-20261206-02", wake: "ping" }, "router")).toThrow("已结束");
+
+    // Router 正常创建自己的日程（自动打标 managedBy: "router"），并可更新、启停、删除
+    const created = mutateSchedule(
+      deps,
+      { action: "upsert", id: "btc-monitor", kind: "cron", cron: "0 * * * *", taskId: "T-20261206-01", wake: "[监控]" },
+      "router",
+    );
+    expect(created.schedules.find((s) => s.def.id === "btc-monitor")?.def.managedBy).toBe("router");
+    mutateSchedule(deps, { action: "toggle", id: "btc-monitor", disabled: true }, "router");
+    expect(sched.info().find((s) => s.def.id === "btc-monitor")?.disabled).toBe(true);
+    mutateSchedule(deps, { action: "toggle", id: "btc-monitor", disabled: false }, "router");
+    expect(sched.info().find((s) => s.def.id === "btc-monitor")?.disabled).toBe(false);
+
+    // 人工可以维护全部日程，且对 reconcile 内置日程更新时保留 reconcile 标记
+    mutateSchedule(deps, { action: "upsert", id: "sweep", kind: "every", every: "15m" }, "human");
+    expect(sched.definitions().find((s) => s.id === "sweep")?.reconcile).toBe(true);
+
+    // 按父任务 ID 批量停用绑定日程，不影响其他日程
+    const disabledIds = sched.disableTaskSchedules("T-20261206-01");
+    expect(disabledIds).toEqual(["btc-monitor"]);
+    expect(sched.info().find((s) => s.def.id === "btc-monitor")?.disabled).toBe(true);
+    expect(sched.info().find((s) => s.def.id === "digest")?.disabled).toBe(false);
+
+    // Router 可删除自己的日程
+    mutateSchedule(deps, { action: "remove", id: "btc-monitor" }, "router");
+    expect(sched.definitions().some((s) => s.id === "btc-monitor")).toBe(false);
   });
 });

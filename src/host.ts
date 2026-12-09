@@ -1,13 +1,11 @@
 import { spawn } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  AgentSessionRuntime,
   copyToClipboard,
   createAgentSession,
-  createAgentSessionRuntime,
   createEditToolDefinition,
   createFindToolDefinition,
   createGrepToolDefinition,
@@ -15,19 +13,16 @@ import {
   createWriteToolDefinition,
   DEFAULT_MAX_BYTES,
   DefaultResourceLoader,
-  getPackageDir,
   highlightCode,
-  initTheme,
-  InteractiveMode,
   ModelRuntime,
   SessionManager,
   SettingsManager,
+  Theme,
   truncateHead,
   truncateLine,
   type AgentSession,
   type AgentSessionEvent,
   type AgentSessionServices,
-  type CreateAgentSessionRuntimeFactory,
   type CreateAgentSessionRuntimeResult,
   type ExtensionAPI,
   type ExtensionContext,
@@ -35,10 +30,8 @@ import {
   type ExtensionUIContext,
   type GrepToolInput,
   type InlineExtension,
-  type InteractiveModeOptions,
   type McpServerConfig,
   type SessionStartEvent,
-  type Theme,
   type ToolCallEventResult,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
@@ -154,7 +147,6 @@ export function openExternalUrl(url: string): boolean {
 
 /** 统一从 host.ts 导出 pi SDK 与 pi-tui 类型及原语，保证其余业务文件不直接依赖 @earendil-works/pi-*。 */
 export {
-  AgentSessionRuntime,
   backgroundAnsi,
   Box,
   CancellableLoader,
@@ -162,7 +154,6 @@ export {
   CombinedAutocompleteProvider,
   Container,
   copyToClipboard,
-  createAgentSessionRuntime,
   CURSOR_MARKER,
   Editor,
   foregroundAnsi,
@@ -173,9 +164,7 @@ export {
   highlightCode,
   HStack,
   hyperlink,
-  initTheme,
   Input,
-  InteractiveMode,
   isKeyRelease,
   Key,
   Loader,
@@ -197,6 +186,7 @@ export {
   stripTerminalSequences,
   styleText,
   Text,
+  Theme,
   TruncatedText,
   truncateToWidth,
   TuiAltScreen,
@@ -212,7 +202,6 @@ export {
   type AutocompleteSuggestions,
   type Color,
   type Component,
-  type CreateAgentSessionRuntimeFactory,
   type CreateAgentSessionRuntimeResult,
   type DefaultTextStyle,
   type EditorOptions,
@@ -223,7 +212,6 @@ export {
   type ExtensionUIContext,
   type Focusable,
   type InlineExtension,
-  type InteractiveModeOptions,
   type KeyId,
   type MarkdownOptions,
   type MarkdownTheme,
@@ -243,7 +231,6 @@ export {
   type TerminalColorMode,
   type TerminalColors,
   type TerminalColorScheme,
-  type Theme,
   type ToolDefinition,
   type TUI,
   type TuiAltScreenOptions,
@@ -290,208 +277,179 @@ export interface AttachSidebarOptions {
   dividerChar?: (focused: boolean) => string;
 }
 
-/** pi 的编译版从可执行文件旁读取主题、导出模板和交互资源。 */
-export function copyPiTerminalAssets(target: string): void {
-  const pkg = getPackageDir();
-  const dist = join(pkg, "dist");
-  for (const [source, name] of [
-    ["modes/interactive/theme", "theme"],
-    ["modes/interactive/assets", "assets"],
-    ["core/export-html", "export-html"],
-  ]) {
-    cpSync(join(dist, source), join(target, name), {
-      recursive: true,
-      // 编译产物自带实现，App 资源只需要运行时读取的主题、图片和导出模板。
-      filter: (path) => !path.endsWith(".d.ts") && !path.endsWith(".map"),
-    });
-  }
-}
-
-/** pi 默认在 /quit、Ctrl+D 后退出进程。daemon 托管时仅断开前台终端，信号由 daemon 入口接管。 */
-export function createDaemonInteractiveMode(runtime: AgentSessionRuntime, detach: () => void, options?: InteractiveModeOptions): InteractiveMode {
-  const mode = new InteractiveMode(runtime, options);
-  const lifecycle = mode as unknown as {
-    shutdownRequested: boolean;
-    registerSignalHandlers(): void;
-    shutdown(): Promise<void>;
-    handleCtrlZ(): void;
-  };
-  lifecycle.registerSignalHandlers = () => {};
-  lifecycle.shutdown = async () => {
-    lifecycle.shutdownRequested = false;
-    detach();
-  };
-  lifecycle.handleCtrlZ = detach;
-  return mode;
-}
-
-interface InteractiveModeInternals {
-  renderer?: TUI & {
-    mode?: string;
-    terminal?: { columns?: number; rows?: number };
-    setLayoutRoot?: (component: Component | undefined) => void;
-    getFocusedComponent?: () => Component | null;
-    setFocus?: (component: Component | null) => void;
-    requestRender?: (force?: boolean) => void;
-  };
-  fullscreenLayoutRoot?: Component;
-  editor?: Component;
-}
-
-interface FullscreenLayoutBox {
-  component: Component;
-  rect: { x: number; y: number; width: number; height: number };
-}
-
-interface FullscreenMouseInternals {
-  currentLayout?: { root: FullscreenLayoutBox & { children: FullscreenLayoutBox[] } };
-  handleMouseEvent(event: { x: number; y: number; button: number; release: boolean }): void;
-}
-
-/** 竖直分隔线组件：在 HStack 中占 1 列，填满当前视口高度。 */
-class VerticalDivider implements Component {
-  private readonly getHeight: () => number;
-  private readonly renderChar: () => string;
-
-  constructor(getHeight: () => number, renderChar: () => string) {
-    this.getHeight = getHeight;
-    this.renderChar = renderChar;
-  }
-
-  invalidate(): void {}
-
-  render(_width: number): readonly string[] {
-    const rows = Math.max(1, this.getHeight());
-    const ch = this.renderChar();
-    return Array.from({ length: rows }, () => ch);
-  }
-}
-
-/**
- * 为已初始化的原生 pi InteractiveMode 挂载真左右分栏侧边栏（全仓库唯一触碰 InteractiveMode 布局根的适配点）。
- *
- * - 仅在 fullscreen（TuiAltScreen）模式下将布局根包为 HStack([聊天视口, 分隔线, 侧边栏])；
- * - 替换 mode.fullscreenLayoutRoot，使 pi 内部切换/重挂载全屏布局时自动保留侧边栏；
- * - 终端宽度低于 minSplitWidth 或用户关闭时，HStack 自动把 100% 宽度归还给主聊天视口，并安全释放侧边栏焦点。
- */
-export function attachInteractiveSidebar(
-  mode: InteractiveMode,
-  sidebar: Component,
-  options: AttachSidebarOptions = {},
-): InteractiveSidebarBridge {
-  const internal = mode as unknown as InteractiveModeInternals;
-  const minSplitWidth = options.minSplitWidth ?? SIDEBAR_SPLIT_MIN_WIDTH;
-  const basis = options.width ?? 38;
-  const minWidth = options.minWidth ?? 32;
-  const maxWidth = options.maxWidth ?? 46;
-  let dockedOpen = options.initialOpen ?? true;
-
-  const getRenderer = () => internal.renderer;
-  const getTermWidth = () => getRenderer()?.terminal?.columns ?? 0;
-  const getTermHeight = () => getRenderer()?.terminal?.rows ?? 24;
-  const isFullscreen = () => getRenderer()?.mode === "fullscreen";
-  const canDock = () => isFullscreen() && getTermWidth() >= minSplitWidth;
-  const isDockedVisible = () => dockedOpen && canDock();
-  const isSidebarFocused = () => getRenderer()?.getFocusedComponent?.() === sidebar;
-
-  const focusEditor = () => {
-    const r = getRenderer();
-    if (!r || !internal.editor) return;
-    r.setFocus?.(internal.editor);
-    r.requestRender?.();
-  };
-
-  const focusSidebar = () => {
-    const r = getRenderer();
-    if (!r || !isDockedVisible()) return;
-    r.setFocus?.(sidebar);
-    r.requestRender?.();
-  };
-
-  const requestRender = () => {
-    getRenderer()?.requestRender?.();
-  };
-
-  const originalRoot = internal.fullscreenLayoutRoot;
-  if (originalRoot) {
-    let mouseRenderer: TUI | undefined;
-    const bindMouseFocus = () => {
-      const renderer = getRenderer();
-      if (renderer?.mode !== "fullscreen" || renderer === mouseRenderer) return;
-      mouseRenderer = renderer;
-      const mouse = renderer as unknown as FullscreenMouseInternals;
-      const handleMouseEvent = mouse.handleMouseEvent.bind(mouse);
-      // 滚动条会先于组件收到事件。先按实际分栏边界聚焦，再交还原生分发处理点击和拖选。
-      mouse.handleMouseEvent = (event) => {
-        const editor = internal.editor;
-        const layout = mouse.currentLayout?.root;
-        if (event.button === 0 && !event.release && editor && layout?.component === splitRoot &&
-            isDockedVisible() && !renderer.hasOverlay()) {
-          const focused = renderer.getFocusedComponent?.();
-          const [chat, , panel] = layout.children;
-          const destination = focused === sidebar ? chat : focused === editor ? panel : undefined;
-          if (panel && destination) {
-            const { x, y, width, height } = destination.rect;
-            if (event.x >= x && event.x < x + width && event.y >= y && event.y < y + height) {
-              renderer.setFocus(focused === sidebar ? editor : sidebar);
-              renderer.requestRender();
-            }
-          }
-        }
-        handleMouseEvent(event);
-      };
-    };
-
-    const showSplit = (viewport: { width: number }) => {
-      const visible = dockedOpen && viewport.width >= minSplitWidth;
-      // 切换全屏模式会重建渲染器，布局挂载时需为当前实例绑定鼠标焦点。
-      if (visible) bindMouseFocus();
-      // 终端变窄导致常驻侧边栏隐藏时，自动把焦点还给主输入框，防止按键打空。
-      if (!visible && isSidebarFocused() && internal.editor) {
-        getRenderer()?.setFocus?.(internal.editor);
-      }
-      return visible;
-    };
-
-    const divider = new VerticalDivider(
-      getTermHeight,
-      () => options.dividerChar?.(isSidebarFocused()) ?? "│",
+/** 构造纯内存 pi Theme（不依赖外部主题 JSON 文件，单文件编译产物同样可用）。 */
+export function createTuiTheme(appearance: "dark" | "light" = "dark"): Theme {
+  const mode = getTerminalColorMode();
+  if (appearance === "light") {
+    return new Theme(
+      {
+        accent: "#5b4fe0",
+        border: "#5c6bc0",
+        borderAccent: "#5b4fe0",
+        borderMuted: "#9aa0b2",
+        success: "#1b7f4b",
+        error: "#c62828",
+        warning: "#a86400",
+        muted: "#5e6472",
+        dim: "#7c8394",
+        text: "#1c1f26",
+        thinkingText: "#636a7a",
+        scrollbarTrack: "#d8dce6",
+        scrollbarThumb: "#8b92a6",
+        searchMatchText: "#1c1f26",
+        userMessageText: "#1c1f26",
+        customMessageText: "#4c5261",
+        customMessageLabel: "#5b4fe0",
+        toolTitle: "#1c1f26",
+        toolOutput: "#5e6472",
+        mdHeading: "#8a5200",
+        mdLink: "#2563eb",
+        mdLinkUrl: "#5e6472",
+        mdCode: "#5b4fe0",
+        mdCodeBlock: "#1b7f4b",
+        mdCodeBlockBorder: "#9aa0b2",
+        mdQuote: "#5e6472",
+        mdQuoteBorder: "#9aa0b2",
+        mdHr: "#9aa0b2",
+        mdListBullet: "#5b4fe0",
+        toolDiffAdded: "#1b7f4b",
+        toolDiffRemoved: "#c62828",
+        toolDiffContext: "#5e6472",
+        syntaxComment: "#7c8394",
+        syntaxKeyword: "#5b4fe0",
+        syntaxFunction: "#2563eb",
+        syntaxVariable: "#1c1f26",
+        syntaxString: "#1b7f4b",
+        syntaxNumber: "#a86400",
+        syntaxType: "#0f766e",
+        syntaxOperator: "#5e6472",
+        syntaxPunctuation: "#5e6472",
+        thinkingOff: "#9aa0b2",
+        thinkingMinimal: "#7c8394",
+        thinkingLow: "#2563eb",
+        thinkingMedium: "#5b4fe0",
+        thinkingHigh: "#a86400",
+        thinkingXhigh: "#c62828",
+        thinkingMax: "#c62828",
+        bashMode: "#1b7f4b",
+      },
+      {
+        selectedBg: "#e3e8ff",
+        searchMatchBg: "#fff0b3",
+        userMessageBg: "#eef2ff",
+        customMessageBg: "#f3eefe",
+        toolPendingBg: "#f2f4f8",
+        toolSuccessBg: "#e8f6ee",
+        toolErrorBg: "#fdecec",
+      },
+      mode,
+      { name: "pipa-light", appearance: "light", dim: ["dim"] },
     );
-
-    const splitRoot = new HStack(
-      [
-        { component: originalRoot, basis: 0, grow: 1, shrink: 1, minSize: 52 },
-        { component: divider, basis: 1, grow: 0, shrink: 0, minSize: 1, maxSize: 1, visible: showSplit },
-        { component: sidebar, basis, grow: 0, shrink: 1, minSize: minWidth, maxSize: maxWidth, visible: showSplit },
-      ],
-      { align: "stretch" },
-    );
-
-    internal.fullscreenLayoutRoot = splitRoot;
-    const renderer = getRenderer();
-    if (renderer?.mode === "fullscreen" && typeof renderer.setLayoutRoot === "function") {
-      renderer.setLayoutRoot(splitRoot);
-      renderer.requestRender?.(true);
-    }
   }
-
-  return {
-    canDock,
-    isDockedVisible,
-    isDockedOpen: () => dockedOpen,
-    setDockedOpen(open: boolean) {
-      dockedOpen = open;
-      if (!open && isSidebarFocused()) focusEditor();
-      requestRender();
+  return new Theme(
+    {
+      accent: "#a98cf5",
+      border: "#6f86d6",
+      borderAccent: "#a98cf5",
+      borderMuted: "#6c7388",
+      success: "#5fd39c",
+      error: "#f07178",
+      warning: "#e5c07b",
+      muted: "#9ca3b5",
+      dim: "#777e91",
+      text: "#e3e5eb",
+      thinkingText: "#97a0b6",
+      scrollbarTrack: "#434857",
+      scrollbarThumb: "#8f96ab",
+      searchMatchText: "#e3e5eb",
+      userMessageText: "#e3e5eb",
+      customMessageText: "#9ca3b5",
+      customMessageLabel: "#a98cf5",
+      toolTitle: "#e3e5eb",
+      toolOutput: "#9ca3b5",
+      mdHeading: "#e5c07b",
+      mdLink: "#7aa2f7",
+      mdLinkUrl: "#9ca3b5",
+      mdCode: "#a98cf5",
+      mdCodeBlock: "#5fd39c",
+      mdCodeBlockBorder: "#6c7388",
+      mdQuote: "#9ca3b5",
+      mdQuoteBorder: "#6c7388",
+      mdHr: "#6c7388",
+      mdListBullet: "#a98cf5",
+      toolDiffAdded: "#5fd39c",
+      toolDiffRemoved: "#f07178",
+      toolDiffContext: "#9ca3b5",
+      syntaxComment: "#777e91",
+      syntaxKeyword: "#a98cf5",
+      syntaxFunction: "#7aa2f7",
+      syntaxVariable: "#e3e5eb",
+      syntaxString: "#5fd39c",
+      syntaxNumber: "#e5c07b",
+      syntaxType: "#56b6c2",
+      syntaxOperator: "#9ca3b5",
+      syntaxPunctuation: "#9ca3b5",
+      thinkingOff: "#6c7388",
+      thinkingMinimal: "#777e91",
+      thinkingLow: "#7aa2f7",
+      thinkingMedium: "#a98cf5",
+      thinkingHigh: "#e5c07b",
+      thinkingXhigh: "#f07178",
+      thinkingMax: "#f07178",
+      bashMode: "#5fd39c",
     },
-    focusSidebar,
-    focusEditor,
-    isSidebarFocused,
-    requestRender,
+    {
+      selectedBg: "#2b3252",
+      searchMatchBg: "#524921",
+      userMessageBg: "#252c47",
+      customMessageBg: "#33264d",
+      toolPendingBg: "#282c37",
+      toolSuccessBg: "#1f3d33",
+      toolErrorBg: "#452328",
+    },
+    mode,
+    { name: "pipa-dark", appearance: "dark", dim: ["dim"] },
+  );
+}
+
+export function buildSelectListTheme(theme: Theme): SelectListTheme {
+  return {
+    selectedPrefix: (s) => theme.fg("accent", s),
+    selectedText: (s) => theme.bold(theme.fg("accent", s)),
+    description: (s) => theme.fg("muted", s),
+    scrollInfo: (s) => theme.fg("dim", s),
+    noMatch: (s) => theme.fg("dim", s),
   };
 }
 
-/** 返回当前锁定的 pi SDK 版本号，供 Web 系统信息展示。 */
+export function buildEditorTheme(theme: Theme): EditorTheme {
+  return {
+    borderColor: (s) => theme.fg("borderMuted", s),
+    selectList: buildSelectListTheme(theme),
+  };
+}
+
+export function buildMarkdownTheme(theme: Theme): MarkdownTheme {
+  return {
+    heading: (s) => theme.bold(theme.fg("mdHeading", s)),
+    link: (s) => theme.fg("mdLink", s),
+    linkUrl: (s) => theme.fg("mdLinkUrl", s),
+    code: (s) => theme.fg("mdCode", s),
+    codeBlock: (s) => theme.fg("mdCodeBlock", s),
+    codeBlockBorder: (s) => theme.fg("mdCodeBlockBorder", s),
+    quote: (s) => theme.fg("mdQuote", s),
+    quoteBorder: (s) => theme.fg("mdQuoteBorder", s),
+    hr: (s) => theme.fg("mdHr", s),
+    listBullet: (s) => theme.fg("mdListBullet", s),
+    bold: (s) => theme.bold(s),
+    italic: (s) => theme.italic(s),
+    strikethrough: (s) => theme.strikethrough(s),
+    underline: (s) => theme.underline(s),
+    highlightCode: (code, lang) => highlightCode(code, lang),
+  };
+}
+
+/** 返回当前锁定的 pi SDK 版本号，供系统信息展示。 */
 export function piVersion(): string {
   try {
     const resolved = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
@@ -1040,29 +998,6 @@ export class Host {
   async open(spec: SessionSpec): Promise<AgentSession> {
     const result = await this.buildSession(spec, { skipBindExtensions: false });
     return result.session;
-  }
-
-  /**
-   * 为原生 pi InteractiveMode 创建可替换会话的 AgentSessionRuntime。
-   * 每次 /new、/resume、/fork 或 Kernel 轮换都会复用同一工厂重建带守卫与最新 runbook 的 Router 会话。
-   */
-  async openRuntime(
-    cwd: string,
-    sessionManager: SessionManager,
-    createSpec: (opts: { sessionManager: SessionManager; sessionStartEvent?: SessionStartEvent }) => SessionSpec,
-    onSessionReady?: (session: AgentSession, reason?: SessionStartEvent["reason"]) => void,
-  ): Promise<AgentSessionRuntime> {
-    const factory: CreateAgentSessionRuntimeFactory = async ({ sessionManager: nextSm, sessionStartEvent }) => {
-      const spec = createSpec({ sessionManager: nextSm, sessionStartEvent });
-      const result = await this.buildSession({ ...spec, sessionStartEvent }, { skipBindExtensions: true });
-      onSessionReady?.(result.session, sessionStartEvent?.reason);
-      return result;
-    };
-    return createAgentSessionRuntime(factory, {
-      cwd,
-      agentDir: this.agentDir,
-      sessionManager,
-    });
   }
 
   /** "provider/model"，给界面显示。 */

@@ -103,6 +103,8 @@ export interface ScheduleDef {
   reconcile?: boolean;
   /** 可选关联的父任务 ID（例如周期监控日程绑定其父任务）。 */
   taskId?: string;
+  /** 由 Router 经 schedule 工具创建的日程标记；人工/系统内置日程不含此标记，受写保护。 */
+  managedBy?: "router";
   /** 触发后给 Router 的唤醒消息；省略则只做事（例如只对账）。 */
   wake?: string;
 }
@@ -403,7 +405,6 @@ export interface DaemonStatusInfo {
   pid: number;
   startedAt: string;
   socketPath: string;
-  terminalSession?: string;
 }
 
 /** GET /api/state 或 state.snapshot */

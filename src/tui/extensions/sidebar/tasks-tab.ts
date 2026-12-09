@@ -140,6 +140,16 @@ export class TasksTab implements SidebarTabView {
     this.detailLoading = false;
   }
 
+  /** 切换 Vault 时清理旧工作区的选中项与详情缓存，避免旧任务残留在新界面。 */
+  resetForVaultSwitch(): void {
+    this.suspend();
+    this.detailTaskId = undefined;
+    this.detail = undefined;
+    this.detailError = undefined;
+    this.selectedId = undefined;
+    this.listRows = [];
+  }
+
   resume(): void {
     this.suspended = false;
   }

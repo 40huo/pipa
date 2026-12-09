@@ -288,6 +288,19 @@ export class WorkersTab implements SidebarTabView {
     this.busyAction = false;
   }
 
+  /** 切换 Vault 时清空旧工作区选中的 Worker、草稿与转录缓存。 */
+  resetForVaultSwitch(): void {
+    this.suspend();
+    this.activeTaskId = undefined;
+    this.draftTaskId = undefined;
+    this.composingMessage = false;
+    this.messageInput.focused = false;
+    this.messageInput.setValue("");
+    this.transcripts.clear();
+    this.liveByTask.clear();
+    this.errors.clear();
+  }
+
   resume(): void {
     this.suspended = false;
     // Router 换会话期间 Worker 仍可能继续执行，重新拉取，不把暂停前缓存当最新事实。

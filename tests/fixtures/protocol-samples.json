@@ -1,10 +1,10 @@
 {
-  "protocolVersion": 1,
+  "protocolVersion": 2,
   "clientFrames": [
     {
       "type": "hello",
       "id": "f-1",
-      "protocolVersion": 1,
+      "protocolVersion": 2,
       "client": { "name": "pipa-macos", "version": "0.1.0" }
     },
     {
@@ -28,7 +28,7 @@
     {
       "type": "hello_ok",
       "id": "f-1",
-      "protocolVersion": 1,
+      "protocolVersion": 2,
       "instanceId": "inst-001",
       "vault": "/tmp/vault",
       "vaultId": "0123456789abcdef",

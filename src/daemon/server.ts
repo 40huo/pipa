@@ -2,8 +2,7 @@ import { chmodSync, existsSync, lstatSync, readFileSync, unlinkSync } from "node
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import type { PipaRuntime } from "../boot.ts";
-import { bootDaemonVault, type DaemonRuntime, type DaemonTerminal } from "../tui/daemon-view.ts";
+import { bootRuntime, type PipaRuntime } from "../boot.ts";
 import { Bus, type OutEvent } from "../bus.ts";
 import { createLocalClientApi, type PipaFullClientApi } from "../client-api.ts";
 import { Clock } from "../clock.ts";
@@ -24,6 +23,8 @@ import {
 import { findPackageRoot } from "../paths.ts";
 import {
   encodeFrame,
+  formatProtocolMismatchMessage,
+  FrameParseError,
   parseClientFrame,
   PROTOCOL_VERSION,
   WRITE_METHODS,
@@ -152,7 +153,7 @@ function entityKeyFor(method: ProtocolMethod, params: unknown): string {
   if (method.startsWith("router.")) return "router";
   if (method.startsWith("schedules.")) return "schedules";
   if (method === "decisions.answer" && typeof obj.id === "string") return `decision:${obj.id}`;
-  if ((method === "tasks.setStatus" || method === "tasks.dispatch" || method === "tasks.abort" || method === "tasks.message") && typeof obj.id === "string") {
+  if ((method === "tasks.setStatus" || method === "tasks.setOptions" || method === "tasks.dispatch" || method === "tasks.abort" || method === "tasks.message") && typeof obj.id === "string") {
     return `task:${obj.id}`;
   }
   if (method === "tasks.create") return "tasks";
@@ -164,7 +165,6 @@ export interface DaemonOptions {
   socketPath?: string;
   globalHome?: string;
   host?: HostApi;
-  terminal?: DaemonTerminal;
   startScheduler?: boolean;
   /** 测试可关闭自动发现 last-vault，显式测试未选 vault（setup）态。 */
   discoverLastVault?: boolean;
@@ -227,7 +227,7 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
   }
 
   const bus = new Bus();
-  let runtime: DaemonRuntime | undefined;
+  let runtime: PipaRuntime | undefined;
   let journal = new RequestJournal();
 
   const makeRuntimeBus = () => {
@@ -239,7 +239,7 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
     return runtimeBus;
   };
 
-  const attachRuntime = (rt: DaemonRuntime) => {
+  const attachRuntime = (rt: PipaRuntime) => {
     runtime = rt;
     journal = new RequestJournal(join(rt.runtimeDir, "requests.json"));
   };
@@ -254,14 +254,14 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
   }
 
   if (initialVault) {
-    const rt = await bootDaemonVault({
+    const rt = await bootRuntime({
       vault: initialVault,
       globalHome,
       bus: makeRuntimeBus(),
       host: opts.host,
       startScheduler: opts.startScheduler,
       mode: "daemon",
-    }, opts.terminal);
+    });
     attachRuntime(rt);
   }
 
@@ -284,7 +284,6 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
     setup: !runtime,
     ...(runtime ? { vault: runtime.vault, vaultId: vaultIdOf(runtime.vault) } : {}),
     pid: process.pid,
-    ...(opts.terminal ? { terminalSession: opts.terminal.session } : {}),
     startedAt,
     socketPath,
   });
@@ -341,12 +340,6 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
 
   const executeMethod = async (method: ProtocolMethod, params: unknown): Promise<unknown> => {
     switch (method) {
-      case "terminal.open": {
-        const rt = runtime;
-        if (!rt?.openTerminal) throw new DaemonRpcError("SETUP_REQUIRED", "当前后台未提供原生终端，请先选择 Vault");
-        await rt.openTerminal();
-        return statusInfo();
-      }
       case "system.status":
         return statusInfo();
       case "state.snapshot":
@@ -368,7 +361,7 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
         const newLock: VaultLock = acquireVaultLock(canonical, { globalHome, mode: "daemon", socketPath, instanceId });
         const prev = runtime;
         try {
-          const nextRt = await bootDaemonVault({
+          const nextRt = await bootRuntime({
             vault: canonical,
             globalHome,
             bus: makeRuntimeBus(),
@@ -376,10 +369,10 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
             startScheduler: opts.startScheduler,
             lock: newLock,
             mode: "daemon",
-          }, opts.terminal);
+          });
           attachRuntime(nextRt);
           writeDaemonMeta();
-          bus.emit("state", { vaultChanged: true });
+          bus.emit("state", { vaultChanged: true, vault: nextRt.vault, vaultId: vaultIdOf(nextRt.vault) });
           if (prev) {
             await prev.stop();
             prev.lock.release();
@@ -656,8 +649,7 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
       return outcome;
     };
 
-    const task = frame.method === "terminal.open" ? serializeEntity("vault", run)
-      : isWrite ? serializeEntity(entityKeyFor(frame.method, frame.params), run) : run();
+    const task = isWrite ? serializeEntity(entityKeyFor(frame.method, frame.params), run) : run();
     if (!reqId) return task;
     requestJournal.inFlight.set(reqId, { method: frame.method, outcome: task });
     try {
@@ -697,11 +689,12 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
       try {
         frame = parseClientFrame(line);
       } catch (error) {
+        const parseErr = error instanceof FrameParseError ? error : undefined;
         send({
           type: "res",
-          id: "0",
+          id: parseErr?.frameId ?? "0",
           ok: false,
-          error: { code: "BAD_FRAME", message: (error as Error).message },
+          error: { code: parseErr?.code ?? "BAD_FRAME", message: (error as Error).message },
           watermark: bus.currentSeq(),
         });
         return;
@@ -720,7 +713,18 @@ async function startLockedDaemon(opts: DaemonOptions, globalHome: string, runDir
             ok: false,
             error: {
               code: "UNSUPPORTED_VERSION",
-              message: `协议版本不匹配：期望 v${PROTOCOL_VERSION}，收到 v${frame.protocolVersion}`,
+              message: formatProtocolMismatchMessage({
+                serverProtocolVersion: PROTOCOL_VERSION,
+                clientProtocolVersion: frame.protocolVersion,
+                serverVersion,
+                daemonPid: process.pid,
+              }),
+              details: {
+                serverProtocolVersion: PROTOCOL_VERSION,
+                clientProtocolVersion: frame.protocolVersion,
+                serverVersion,
+                pid: process.pid,
+              },
             },
             watermark: bus.currentSeq(),
           });

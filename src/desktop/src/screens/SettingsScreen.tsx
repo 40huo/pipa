@@ -132,7 +132,7 @@ export function SettingsScreen() {
   return (
     <Scroll style={{ flex: 1, backgroundColor: colors.background }} scrollbar={scrollbarTheme}>
       <View style={{ padding: 24, gap: 18, maxWidth: 820 }}>
-        <Card title="Vault 与工作区" subtitle="所有任务笔记、日程与连接器定义均保存在本地 Vault 目录中">
+        <Card title="Vault 与工作区" subtitle="所有任务笔记、日程与角色定义均保存在本地 Vault 目录中">
           <Row first>
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>当前 Vault 路径</Text>

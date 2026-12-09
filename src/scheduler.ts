@@ -1,10 +1,12 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Cron } from "croner";
+import type { Actor, Audit } from "./audit.ts";
 import type { Bus } from "./bus.ts";
 import type { Clock } from "./clock.ts";
 import type { ScheduleDelivery, Store } from "./state.ts";
-import { atomicWrite, META_DIR, watchDir } from "./vault.ts";
+import type { ScheduleToolRequest } from "./tools.ts";
+import { atomicWrite, findNote, META_DIR, watchDir } from "./vault.ts";
 
 import type { ScheduleDef, ScheduleKind, ScheduleInfo, ScheduleDraftInput, SchedulePreviewSlot, ScheduleDstCandidate, SchedulePreview } from "./contract.ts";
 export type { ScheduleDef, ScheduleKind, ScheduleInfo, ScheduleDraftInput, SchedulePreviewSlot, ScheduleDstCandidate, SchedulePreview } from "./contract.ts";
@@ -20,6 +22,9 @@ export type Due = { kind: "fire"; at: number; lateMs: number } | { kind: "skip";
 const TICK_MS = 30_000;
 const DEFAULT_CATCHUP_MS = 2 * 3_600_000;
 const IDLE_SPACING_MS = 30 * 60_000;
+export const MAX_MODEL_SCHEDULES = 50;
+export const MIN_MODEL_EVERY_MS = 60_000;
+const RESOLVED_TASK_STATUSES = new Set(["done", "dropped"]);
 
 const WEEKDAY_ZH: Record<string, string> = {
   Sun: "周日",
@@ -352,6 +357,7 @@ export function saveSchedules(vault: string, schedules: ScheduleDef[]): string {
     if (def.catchUp !== undefined) lines.push(`    catchUp: ${yamlScalar(def.catchUp)}`);
     if (def.reconcile) lines.push("    reconcile: true");
     if (def.taskId?.trim()) lines.push(`    taskId: ${yamlScalar(def.taskId.trim())}`);
+    if (def.managedBy === "router") lines.push("    managedBy: router");
     if (def.wake !== undefined) lines.push(`    wake: ${yamlScalar(def.wake)}`);
   }
   if (schedules.length === 0) lines[1] = "schedules: []";
@@ -370,6 +376,153 @@ export function loadSchedules(vault: string): { schedules: ScheduleDef[]; error?
   } catch (error) {
     return { schedules: [], error: String((error as Error).message ?? error) };
   }
+}
+
+export interface ScheduleMutationDeps {
+  vault: string;
+  clock: Clock;
+  scheduler: Scheduler | undefined;
+  audit: Audit;
+}
+
+export interface ScheduleMutationResult {
+  ok: true;
+  id: string;
+  kind?: ScheduleKind;
+  disabled?: boolean;
+  removed?: boolean;
+  nextRun?: string;
+  occurrences?: string[];
+  schedules: ScheduleInfo[];
+}
+
+function assertRouterCanMutate(existing: ScheduleDef, id: string): void {
+  if (existing.reconcile || existing.managedBy !== "router") {
+    throw new Error(`日程「${id}」属于人工或系统内置日程，Router 不能修改、启停或删除；请由人在桌面端或 Obsidian 中维护`);
+  }
+}
+
+/**
+ * 统一的日程变更入口：同时服务 Router 的 schedule 工具与人类客户端（Desktop / TUI）。
+ * Router 仅能修改/启停/删除自己创建的日程（managedBy: "router"），不能动人工或内置日程。
+ */
+export function mutateSchedule(deps: ScheduleMutationDeps, req: ScheduleToolRequest, actor: Actor): ScheduleMutationResult {
+  const { vault, clock, scheduler, audit } = deps;
+  if (!scheduler) throw new Error("调度器未启动");
+  const id = req.id?.trim();
+  if (!id) throw new Error("请填写日程 ID");
+  const current = scheduler.definitions();
+  const existing = current.find((s) => s.id === id);
+
+  if (req.action === "toggle") {
+    if (!existing) throw new Error(`没有这个日程 ${id}`);
+    if (actor === "router") assertRouterCanMutate(existing, id);
+    if (typeof req.disabled !== "boolean") throw new Error("toggle 需要提供 disabled 布尔值");
+    scheduler.setDisabled(id, req.disabled);
+    audit.add(actor, "schedule.toggle", { id, disabled: req.disabled });
+    return { ok: true, id, disabled: req.disabled, schedules: scheduler.info() };
+  }
+
+  if (req.action === "remove") {
+    if (!existing) throw new Error(`没有这个日程 ${id}`);
+    if (actor === "router") assertRouterCanMutate(existing, id);
+    if (existing.at) scheduler.cancelSchedule(id);
+    const nextList = current.filter((s) => s.id !== id);
+    const file = saveSchedules(vault, nextList);
+    audit.noteSelfWrite(file);
+    audit.add(actor, "schedule.delete", { id });
+    scheduler.reload(vault);
+    return { ok: true, id, removed: true, schedules: scheduler.info() };
+  }
+
+  if (req.action !== "upsert") throw new Error(`未知日程操作：${String(req.action)}`);
+  if (actor === "router" && existing) assertRouterCanMutate(existing, id);
+  if (!req.kind) throw new Error("upsert 需要指定 kind（at / every / cron / idle）");
+
+  if (actor === "router") {
+    if (req.kind === "every") {
+      const ms = parseDuration(req.every, 0);
+      if (!ms || ms < MIN_MODEL_EVERY_MS) throw new Error("every 间隔不能小于 1m");
+    }
+    if (req.kind === "cron") {
+      const fields = (req.cron?.trim() ?? "").split(/\s+/).filter(Boolean);
+      if (fields.length !== 5) throw new Error("Router 只能使用五段标准 cron 表达式（不支持秒级 6 段 cron）");
+    }
+  }
+
+  const taskId = req.taskId?.trim() || undefined;
+  if (taskId) {
+    const taskNote = findNote(vault, taskId);
+    if (!taskNote) throw new Error(`找不到关联任务 ${taskId}`);
+    if (actor === "router" && RESOLVED_TASK_STATUSES.has(String(taskNote.meta.status ?? ""))) {
+      throw new Error(`关联任务 ${taskId} 已结束，不能再绑定新日程`);
+    }
+  }
+
+  const check = previewSchedule(
+    {
+      id,
+      label: req.label,
+      kind: req.kind,
+      at: req.at,
+      afterMinutes: req.afterMinutes,
+      every: req.every,
+      cron: req.cron,
+      idleWindows: req.idleWindows,
+      window: req.window,
+      startAt: req.startAt,
+      endAt: req.endAt,
+      catchUp: req.catchUp,
+      taskId,
+      wake: req.wake,
+    },
+    clock,
+  );
+  if (!check.valid) throw new Error(check.error ?? "日程配置无效");
+
+  if (actor === "router" && !existing && current.length >= MAX_MODEL_SCHEDULES) {
+    throw new Error(`日程数量已达上限（${MAX_MODEL_SCHEDULES}），请先清理过期日程`);
+  }
+
+  const managedBy = actor === "router" ? "router" : existing?.managedBy;
+  const base: ScheduleDef = {
+    id,
+    ...(req.label?.trim() ? { label: req.label.trim() } : {}),
+    ...(req.window?.trim() ? { window: req.window.trim() } : {}),
+    ...(req.startAt?.trim() ? { startAt: req.startAt.trim() } : {}),
+    ...(req.endAt?.trim() ? { endAt: req.endAt.trim() } : {}),
+    ...(req.catchUp !== undefined && req.catchUp.trim() !== "" ? { catchUp: req.catchUp.trim() } : {}),
+    ...(existing?.reconcile && actor !== "router" ? { reconcile: true } : {}),
+    ...(taskId ? { taskId } : {}),
+    ...(managedBy === "router" ? { managedBy: "router" } : {}),
+    ...(req.wake !== undefined ? { wake: req.wake } : {}),
+  };
+  const nextDef: ScheduleDef =
+    req.kind === "at"
+      ? { ...base, at: check.resolvedAt ?? req.at?.trim() }
+      : req.kind === "every"
+        ? { ...base, every: req.every?.trim() }
+        : req.kind === "idle"
+          ? { ...base, idle: { windows: (req.idleWindows ?? []).map((w) => w.trim()).filter(Boolean) } }
+          : { ...base, cron: req.cron?.trim() };
+
+  const idx = current.findIndex((s) => s.id === id);
+  const nextList = idx >= 0 ? current.map((s, i) => (i === idx ? nextDef : s)) : [...current, nextDef];
+  const file = saveSchedules(vault, nextList);
+  audit.noteSelfWrite(file);
+  audit.add(actor, "schedule.save", { id, kind: req.kind, ...(taskId ? { taskId } : {}) });
+  scheduler.clearCancelled(id);
+  scheduler.reload(vault);
+  const schedules = scheduler.info();
+  const info = schedules.find((s) => s.def.id === id);
+  return {
+    ok: true,
+    id,
+    kind: req.kind,
+    nextRun: info?.nextRun,
+    occurrences: check.occurrences.map((o) => o.display),
+    schedules,
+  };
 }
 
 /** 某个时刻（配置时区的当天第几分钟）。 */
@@ -671,6 +824,20 @@ export class Scheduler {
     this.state.update((s) => {
       s.disabled = disabled ? [...new Set([...s.disabled, id])] : s.disabled.filter((x) => x !== id);
     });
+  }
+
+  /** 停用所有绑定到目标任务（taskId）的启用中日程，返回被停用的日程 ID 列表。 */
+  disableTaskSchedules(taskId: string): string[] {
+    const state = this.state.get();
+    const targets = this.defs
+      .filter((def) => def.taskId === taskId && !state.disabled.includes(def.id))
+      .map((def) => def.id);
+    if (!targets.length) return [];
+    this.state.update((s) => {
+      s.disabled = [...new Set([...s.disabled, ...targets])];
+    });
+    this.bus.emit("schedules", undefined);
+    return targets;
   }
 
   cancelSchedule(id: string): void {

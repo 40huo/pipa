@@ -20,7 +20,9 @@ import type {
 } from "../contract.ts";
 import {
   encodeFrame,
+  formatProtocolMismatchMessage,
   parseServerFrame,
+  parseServerProtocolVersion,
   PROTOCOL_VERSION,
   WRITE_METHODS,
   type ProtocolError,
@@ -136,6 +138,27 @@ export class PipaDaemonClient implements PipaFullClientApi {
       client: { name: this.opts.clientName ?? "pipa-ts-client", version: this.opts.clientVersion ?? "0.1.0" },
     });
     if (helloRes.type === "res" && !helloRes.ok) {
+      if (helloRes.error.code === "UNSUPPORTED_VERSION") {
+        const serverProtocolVersion = parseServerProtocolVersion(helloRes.error);
+        const details = helloRes.error.details && typeof helloRes.error.details === "object"
+          ? (helloRes.error.details as Record<string, unknown>)
+          : undefined;
+        const daemonPid = typeof details?.pid === "number" ? details.pid : undefined;
+        throw new DaemonClientError({
+          ...helloRes.error,
+          message: formatProtocolMismatchMessage({
+            serverProtocolVersion,
+            clientProtocolVersion: PROTOCOL_VERSION,
+            daemonPid,
+            rawMessage: helloRes.error.message,
+          }),
+          details: {
+            ...details,
+            ...(serverProtocolVersion !== undefined ? { serverProtocolVersion } : {}),
+            clientProtocolVersion: PROTOCOL_VERSION,
+          },
+        });
+      }
       throw new DaemonClientError(helloRes.error);
     }
     if (helloRes.type !== "hello_ok") {
@@ -188,7 +211,11 @@ export class PipaDaemonClient implements PipaFullClientApi {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
       if (this.closedByUser) return;
-      void this.connect().catch(() => {
+      void this.connect().catch((error) => {
+        if (error instanceof DaemonClientError && error.code === "UNSUPPORTED_VERSION") {
+          this.opts.onStatusChange?.("disconnected");
+          return;
+        }
         if (!this.closedByUser) this.scheduleReconnect();
       });
     }, delay);
@@ -245,15 +272,25 @@ export class PipaDaemonClient implements PipaFullClientApi {
 
   private async resubscribe(): Promise<void> {
     try {
+      const prevVault = this.latestSnapshot?.vault;
       const subRes = await this.sendAndWait({ type: "subscribe", id: this.genId(), includeSnapshot: true });
       if (subRes.type === "subscribed") {
         this.instanceId = subRes.instanceId;
         this.lastSeq = subRes.watermark;
+        const nextVault = subRes.status?.vault ?? subRes.snapshot?.vault;
+        const vaultChanged = prevVault !== undefined && nextVault !== undefined && prevVault !== nextVault;
         if (subRes.snapshot) {
           this.latestSnapshot = subRes.snapshot;
           this.opts.onResync?.(subRes.snapshot);
         }
-        this.dispatchEvent({ seq: subRes.watermark, type: "state", data: undefined, t: new Date().toISOString() });
+        this.dispatchEvent({
+          seq: subRes.watermark,
+          type: "state",
+          data: vaultChanged
+            ? { vaultChanged: true, vault: nextVault, ...(subRes.status?.vaultId ? { vaultId: subRes.status.vaultId } : {}) }
+            : undefined,
+          t: new Date().toISOString(),
+        });
       }
     } catch {
       // 交由断线重连处理

@@ -31,7 +31,7 @@ mod tests {
             .join("protocol-samples.json");
         let raw = std::fs::read_to_string(&path).expect("read protocol-samples.json");
         let doc: Value = serde_json::from_str(&raw).expect("valid JSON");
-        assert_eq!(doc["protocolVersion"], 1);
+        assert_eq!(doc["protocolVersion"], 2);
         assert!(!doc["clientFrames"].as_array().unwrap().is_empty());
         assert!(!doc["serverFrames"].as_array().unwrap().is_empty());
         for frame in doc["serverFrames"].as_array().unwrap() {

@@ -269,7 +269,7 @@ export function makeTools(api: KernelApi, opts: { taskId?: string; setTask?: (id
         name: "schedule",
         label: "管日程",
         description:
-          "创建、更新、启停或删除定时/周期/一次性/闲时日程。临时监控任务请设置 start_at 与 end_at，并可绑定 task_id 指向父任务。",
+          "创建、更新、启停或删除由 Router 管理的定时/周期/一次性/闲时日程（人工或系统内置日程受保护，不能由 Router 修改或删除）。临时监控任务请设置 start_at 与 end_at，并可绑定 task_id 指向父任务。",
         parameters: ScheduleParams,
         execute: async (_callId, p: ScheduleInput) =>
           run(() =>

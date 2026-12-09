@@ -1,10 +1,9 @@
 import type { DaemonStatusInfo, StateSnapshot } from "../contract.ts";
 
-export const PROTOCOL_VERSION = 1 as const;
+export const PROTOCOL_VERSION = 2 as const;
 
 export const PROTOCOL_METHODS = [
   "system.status",
-  "terminal.open",
   "vault.select",
   "daemon.shutdown",
   "state.snapshot",
@@ -92,6 +91,56 @@ export interface ProtocolError {
   code: ProtocolErrorCode | string;
   message: string;
   details?: unknown;
+}
+
+export class FrameParseError extends Error {
+  readonly code: ProtocolErrorCode;
+  readonly frameId?: string;
+
+  constructor(code: ProtocolErrorCode, message: string, frameId?: string) {
+    super(message);
+    this.name = "FrameParseError";
+    this.code = code;
+    this.frameId = frameId;
+  }
+}
+
+export interface ProtocolMismatchInfo {
+  serverProtocolVersion?: number;
+  clientProtocolVersion: number;
+  serverVersion?: string;
+  daemonPid?: number;
+  rawMessage?: string;
+}
+
+/** 从服务端 UNSUPPORTED_VERSION 错误中提取服务端协议版本（兼容未携带 details 的旧版 v1 daemon）。 */
+export function parseServerProtocolVersion(error: Pick<ProtocolError, "message" | "details">): number | undefined {
+  const details = error.details && typeof error.details === "object" ? (error.details as Record<string, unknown>) : undefined;
+  if (typeof details?.serverProtocolVersion === "number") return details.serverProtocolVersion;
+  const match = /期望\s*v(\d+)/.exec(error.message);
+  return match ? Number(match[1]) : undefined;
+}
+
+/**
+ * 生成面向人的协议版本不兼容提示：绝不自动强杀正在工作的后台，由人确认空闲后决定何时升级或重启。
+ */
+export function formatProtocolMismatchMessage(info: ProtocolMismatchInfo): string {
+  const { serverProtocolVersion, clientProtocolVersion, daemonPid } = info;
+  const pidLabel = typeof daemonPid === "number" ? `（PID ${daemonPid}）` : "";
+  if (typeof serverProtocolVersion === "number") {
+    if (serverProtocolVersion < clientProtocolVersion) {
+      const stopHint = typeof daemonPid === "number"
+        ? `使用旧版客户端停止后台（或手动结束进程 PID ${daemonPid}）`
+        : "使用旧版客户端停止后台或手动结束旧后台进程";
+      return `运行中的后台服务${pidLabel}协议版本较旧（v${serverProtocolVersion}），当前客户端需要 v${clientProtocolVersion}。为避免中断正在执行的任务，未自动停止后台；请在确认任务空闲后${stopHint}，再重新启动。`;
+    }
+    if (serverProtocolVersion > clientProtocolVersion) {
+      return `运行中的后台服务${pidLabel}协议版本较新（v${serverProtocolVersion}），当前客户端为 v${clientProtocolVersion}。请升级客户端后再连接；如确需回退旧版，请在确认任务空闲后停止当前后台并重启。`;
+    }
+  }
+  return info.rawMessage
+    ? `${info.rawMessage}。请升级客户端，或在确认当前任务空闲后停止后台服务并重新启动。`
+    : `客户端（v${clientProtocolVersion}）与运行中的后台服务${pidLabel}协议版本不兼容。请升级客户端，或在确认当前任务空闲后停止后台服务并重新启动。`;
 }
 
 export interface ClientHelloFrame {
@@ -226,9 +275,9 @@ export function parseClientFrame(line: string): ClientFrame {
     };
   }
   if (type === "req") {
-    if (typeof obj.id !== "string" || !obj.id) throw new Error("req 缺少 id");
+    if (typeof obj.id !== "string" || !obj.id) throw new FrameParseError("BAD_FRAME", "req 缺少 id");
     if (typeof obj.method !== "string" || !METHOD_SET.has(obj.method)) {
-      throw new Error(`未知协议方法：${String(obj.method ?? "")}`);
+      throw new FrameParseError("UNKNOWN_METHOD", `未知协议方法：${String(obj.method ?? "")}`, obj.id);
     }
     return {
       type: "req",

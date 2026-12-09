@@ -3,9 +3,8 @@ import { readArtifactExport, readArtifactPreview, type ArtifactExportResult, typ
 export type { ArtifactExportResult, ArtifactPreview } from "./artifacts.ts";
 import type { Bus } from "./bus.ts";
 import {
+  mutateSchedule,
   previewSchedule,
-  saveSchedules,
-  type ScheduleDef,
   type ScheduleDraftInput,
   type ScheduleInfo,
   type SchedulePreview,
@@ -105,27 +104,6 @@ export interface LocalClientApiDeps {
   /** 允许在 bootRuntime() 前提前创建并传入，消除扩展首启订阅竞态。 */
   bus: Bus;
   getRuntime: () => PipaRuntime | undefined;
-}
-
-function buildScheduleDef(input: ScheduleSaveInput, rt: PipaRuntime): ScheduleDef {
-  const id = input.id?.trim();
-  if (!id) throw new Error("请填写日程 ID");
-  const check = previewSchedule(input, rt.clock);
-  if (!check.valid) throw new Error(check.error ?? "日程配置无效");
-  const base: ScheduleDef = {
-    id,
-    ...(input.label?.trim() ? { label: input.label.trim() } : {}),
-    ...(input.window?.trim() ? { window: input.window.trim() } : {}),
-    ...(input.startAt?.trim() ? { startAt: input.startAt.trim() } : {}),
-    ...(input.endAt?.trim() ? { endAt: input.endAt.trim() } : {}),
-    ...(input.catchUp !== undefined && input.catchUp.trim() !== "" ? { catchUp: input.catchUp.trim() } : {}),
-    ...(input.taskId?.trim() ? { taskId: input.taskId.trim() } : {}),
-    ...(input.wake !== undefined ? { wake: input.wake } : {}),
-  };
-  if (input.kind === "at") return { ...base, at: check.resolvedAt ?? input.at?.trim() };
-  if (input.kind === "every") return { ...base, every: input.every?.trim() };
-  if (input.kind === "idle") return { ...base, idle: { windows: (input.idleWindows ?? []).map((w) => w.trim()).filter(Boolean) } };
-  return { ...base, cron: input.cron?.trim() };
 }
 
 /** 进程内直连实现：扩展在 bootRuntime 前即可安全订阅 Bus，业务调用在运行时就绪后直达内核。 */
@@ -318,39 +296,29 @@ export function createLocalClientApi(deps: LocalClientApiDeps): PipaFullClientAp
 
       async upsert(input: ScheduleSaveInput): Promise<ScheduleInfo[]> {
         const rt = requireRuntime();
-        if (!rt.scheduler) throw new Error("调度器未启动");
-        const nextDef = buildScheduleDef(input, rt);
-        const current = rt.scheduler.definitions();
-        const idx = current.findIndex((s) => s.id === nextDef.id);
-        const nextList = idx >= 0 ? current.map((s, i) => (i === idx ? nextDef : s)) : [...current, nextDef];
-        const file = saveSchedules(rt.vault, nextList);
-        rt.audit.noteSelfWrite(file);
-        rt.audit.add("human", "schedule.save", { id: nextDef.id, kind: input.kind });
-        rt.scheduler.clearCancelled(nextDef.id);
-        rt.scheduler.reload(rt.vault);
-        return rt.scheduler.info();
+        return mutateSchedule(
+          { vault: rt.vault, clock: rt.clock, scheduler: rt.scheduler, audit: rt.audit },
+          { ...input, action: "upsert" },
+          "human",
+        ).schedules;
       },
 
       async remove(id: string): Promise<ScheduleInfo[]> {
         const rt = requireRuntime();
-        if (!rt.scheduler) throw new Error("调度器未启动");
-        const current = rt.scheduler.definitions();
-        const target = current.find((s) => s.id === id);
-        if (!target) throw new Error(`没有这个日程 ${id}`);
-        if (target.at) rt.scheduler.cancelSchedule(id);
-        const nextList = current.filter((s) => s.id !== id);
-        const file = saveSchedules(rt.vault, nextList);
-        rt.audit.noteSelfWrite(file);
-        rt.audit.add("human", "schedule.delete", { id });
-        rt.scheduler.reload(rt.vault);
-        return rt.scheduler.info();
+        return mutateSchedule(
+          { vault: rt.vault, clock: rt.clock, scheduler: rt.scheduler, audit: rt.audit },
+          { action: "remove", id },
+          "human",
+        ).schedules;
       },
 
       async toggle(id: string, disabled: boolean): Promise<void> {
         const rt = requireRuntime();
-        if (!rt.scheduler) throw new Error("调度器未启动");
-        rt.scheduler.setDisabled(id, disabled);
-        rt.audit.add("human", "schedule.toggle", { id, disabled });
+        mutateSchedule(
+          { vault: rt.vault, clock: rt.clock, scheduler: rt.scheduler, audit: rt.audit },
+          { action: "toggle", id, disabled },
+          "human",
+        );
       },
 
       async runNow(id: string): Promise<void> {

@@ -6,7 +6,7 @@ import { bootRuntime, type PipaRuntime } from "./boot.ts";
 import { Bus } from "./bus.ts";
 import { Clock } from "./clock.ts";
 import { defaultConfig, discoverVault, expandHome, loadVaultConfig, migrateLegacyIfNeeded, PIPA_HOME, saveVaultConfig, writeLastVault, type Config } from "./config.ts";
-import { connectOrStartDaemon, detachScreen } from "./daemon/launch.ts";
+import { connectOrStartDaemon } from "./daemon/launch.ts";
 import { DaemonAlreadyRunningError, ensurePrivateRunDir } from "./daemon/lock.ts";
 import { startDaemon } from "./daemon/server.ts";
 import { findPackageRoot } from "./paths.ts";
@@ -237,13 +237,12 @@ export async function runWebMode(opts: { vaultArg?: string; port?: number; envVa
   process.on("SIGTERM", () => void shutdown());
 }
 
-async function runDaemonHost(cmd: Extract<CliCommand, { mode: "daemon" }>, session: string): Promise<void> {
+async function runDaemonHost(cmd: Extract<CliCommand, { mode: "daemon" }>): Promise<void> {
   process.title = "pipa-daemon";
   const daemon = await startDaemon({
     vault: cmd.vaultArg,
     socketPath: cmd.socketPath,
     globalHome: PIPA_HOME,
-    terminal: { session, detach: () => detachScreen(PIPA_HOME, session) },
     onShutdown: () => process.exit(0),
   });
 
@@ -262,12 +261,11 @@ async function main(): Promise<void> {
   const [first, ...rest] = process.argv.slice(2);
   if (first === "daemon-host") {
     const id = process.env.PIPA_LAUNCH_ID;
-    const session = process.env.STY;
-    if (!id || !/^pipa-[0-9a-f]{12}$/.test(id) || !session?.endsWith("." + id)) throw new Error("后台宿主需要由 pipa daemon 启动");
+    if (!id || !/^pipa-[0-9a-f]{12}$/.test(id)) throw new Error("后台宿主需要由 pipa daemon 启动");
     const cmd = parseCliArgs(["daemon", ...rest]);
     if (cmd.mode !== "daemon") throw new Error("后台宿主参数错误");
     try {
-      await runDaemonHost(cmd, session);
+      await runDaemonHost(cmd);
     } catch (error) {
       if (error instanceof DaemonAlreadyRunningError) return;
       writeFileSync(join(ensurePrivateRunDir(PIPA_HOME), id + ".error"), error instanceof Error ? error.message : String(error), { mode: 0o600 });
@@ -290,19 +288,19 @@ async function main(): Promise<void> {
   }
   if (cmd.mode === "daemon") {
     const discovered = discoverVault({ cliArg: cmd.vaultArg, envVault: process.env.PIPA_VAULT, globalHome: PIPA_HOME });
-    const { client, started, screen } = await connectOrStartDaemon({ vault: discovered?.vault, socketPath: cmd.socketPath, globalHome: PIPA_HOME });
+    const { client, started, child } = await connectOrStartDaemon({ vault: discovered?.vault, socketPath: cmd.socketPath, globalHome: PIPA_HOME });
     const status = await client.systemStatus();
     if (cmd.ensure) {
       console.log(JSON.stringify({ started, socketPath: status.socketPath }));
     } else {
       console.log(`pipa daemon · PID ${status.pid} · ${status.vault ?? "等待选择 Vault"} · ${status.socketPath}`);
     }
-    if (started && !cmd.ensure && screen) {
+    if (started && !cmd.ensure && child) {
       const stop = () => { void client.shutdownDaemon().catch(() => client.disconnect()); };
       process.once("SIGINT", stop);
       process.once("SIGTERM", stop);
-      screen.ref();
-      await screen.exited;
+      child.ref();
+      await child.exited;
     }
     client.disconnect();
     return;

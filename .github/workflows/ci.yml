@@ -67,10 +67,8 @@ jobs:
       - name: Run Rust and headless UI tests
         run: bun run test:desktop
 
-      - name: Exercise shared daemon and native TUI
-        run: |
-          test -x /usr/bin/screen
-          bun test tests/daemon-terminal.test.ts
+      - name: Exercise shared daemon and socket TUI
+        run: bun test tests/daemon-terminal.test.ts
 
       - name: Smoke test AppKit with real daemon
         run: bun run test:desktop:smoke
