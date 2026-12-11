@@ -47,6 +47,7 @@ function rowToGate(r: GateRow): ActionGate {
 export interface ActionGateServiceOptions {
   now?: () => number;
   onPush?: (msg: PushNotification) => Promise<void> | void;
+  onCreated?: (gate: ActionGate) => Promise<void> | void;
   onResolved?: (gate: ActionGate, payload: unknown, event: DomainEvent) => Promise<void> | void;
 }
 
@@ -109,6 +110,7 @@ export class ActionGateService {
     ]);
 
     const gate = (await this.get(id))!;
+    await this.opts.onCreated?.(gate);
     await this.opts.onPush?.({
       title: `需要确认：${gate.title}`,
       body: gate.preview.slice(0, 140),

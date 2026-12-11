@@ -20,6 +20,12 @@ export type ScriptedModelStep = (
   callIndex: number,
 ) => {
   text?: string;
+  /** 可选多段流式文本分片，用于确定性测试 text_delta 增量推送 */
+  textChunks?: string[];
+  /** 可选思考过程分片，用于确定性测试 thinking_delta */
+  thinkingChunks?: string[];
+  /** 每片之间的微延迟（ms），用于触发 pi-durable 节流进度提交 */
+  chunkDelayMs?: number;
   toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
   stopReason?: "stop" | "toolUse";
 };
@@ -74,27 +80,16 @@ export function createScriptedTestModels(handler: ScriptedModelStep): Models {
   const runStream = (_model: Model<"openai-completions">, context: TranscriptContext) => {
     const idx = callIndex++;
     const s = createAssistantMessageEventStream();
-    queueMicrotask(() => {
+    void (async () => {
+      await Promise.resolve();
       const plan = handler(
         { messages: context.messages, systemText: extractSystemText(context.messages) },
         idx,
       );
-      const content: AssistantMessage["content"] = [];
-      if (plan.text) {
-        content.push({ type: "text", text: plan.text });
-      }
-      for (const tc of plan.toolCalls ?? []) {
-        content.push({
-          type: "toolCall",
-          id: tc.id,
-          name: tc.name,
-          arguments: tc.arguments as JsonObject,
-        });
-      }
       const stopReason =
         plan.stopReason ?? ((plan.toolCalls?.length ?? 0) > 0 ? "toolUse" : "stop");
 
-      const msg: AssistantMessage = {
+      const makeMsg = (content: AssistantMessage["content"]): AssistantMessage => ({
         role: "assistant",
         content,
         api: "openai-completions",
@@ -110,14 +105,101 @@ export function createScriptedTestModels(handler: ScriptedModelStep): Models {
         },
         stopReason,
         timestamp: Date.now(),
-      };
+      });
+
+      const hasStreaming = (plan.textChunks?.length ?? 0) > 0 || (plan.thinkingChunks?.length ?? 0) > 0;
+      const delayMs = plan.chunkDelayMs ?? 0;
+
+      if (hasStreaming) {
+        const liveContent: AssistantMessage["content"] = [];
+        s.push({ type: "start", partial: makeMsg([]) });
+
+        if (plan.thinkingChunks && plan.thinkingChunks.length > 0) {
+          const thinkIdx = liveContent.length;
+          let accThink = "";
+          liveContent.push({ type: "thinking", thinking: "" });
+          s.push({ type: "thinking_start", contentIndex: thinkIdx, partial: makeMsg([...liveContent]) });
+          for (const chunk of plan.thinkingChunks) {
+            if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+            accThink += chunk;
+            liveContent[thinkIdx] = { type: "thinking", thinking: accThink };
+            s.push({
+              type: "thinking_delta",
+              contentIndex: thinkIdx,
+              delta: chunk,
+              partial: makeMsg([...liveContent]),
+            });
+          }
+          s.push({
+            type: "thinking_end",
+            contentIndex: thinkIdx,
+            content: accThink,
+            partial: makeMsg([...liveContent]),
+          });
+        }
+
+        const textChunks = plan.textChunks ?? (plan.text ? [plan.text] : []);
+        if (textChunks.length > 0) {
+          const textIdx = liveContent.length;
+          let accText = "";
+          liveContent.push({ type: "text", text: "" });
+          s.push({ type: "text_start", contentIndex: textIdx, partial: makeMsg([...liveContent]) });
+          for (const chunk of textChunks) {
+            if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+            accText += chunk;
+            liveContent[textIdx] = { type: "text", text: accText };
+            s.push({
+              type: "text_delta",
+              contentIndex: textIdx,
+              delta: chunk,
+              partial: makeMsg([...liveContent]),
+            });
+          }
+          s.push({
+            type: "text_end",
+            contentIndex: textIdx,
+            content: accText,
+            partial: makeMsg([...liveContent]),
+          });
+        }
+
+        for (const tc of plan.toolCalls ?? []) {
+          liveContent.push({
+            type: "toolCall",
+            id: tc.id,
+            name: tc.name,
+            arguments: tc.arguments as JsonObject,
+          });
+        }
+
+        s.push({
+          type: "done",
+          reason: stopReason,
+          message: makeMsg(liveContent),
+        });
+        return;
+      }
+
+      const content: AssistantMessage["content"] = [];
+      if (plan.text) {
+        content.push({ type: "text", text: plan.text });
+      }
+      for (const tc of plan.toolCalls ?? []) {
+        content.push({
+          type: "toolCall",
+          id: tc.id,
+          name: tc.name,
+          arguments: tc.arguments as JsonObject,
+        });
+      }
+      const msg = makeMsg(content);
       s.push({ type: "start", partial: msg });
       s.push({
         type: "done",
         reason: stopReason,
         message: msg,
       });
-    });
+    })();
     return s;
   };
 

@@ -88,3 +88,18 @@ export interface LiveSessionState {
   sandboxId: string;
   mode: string;
 }
+
+export type FocusStreamChunkItem =
+  | { kind: "text_delta"; text: string }
+  | { kind: "thinking_delta"; text: string }
+  | { kind: "tool_start"; callId: string; tool: string; summary: string }
+  | { kind: "tool_end"; callId: string; ok: boolean; spillUri?: string }
+  | { kind: "state"; state: "running" | "waiting_gate" | "idle" | "done" | "aborted" };
+
+export interface ServerSettingsInfo {
+  runtime: string;
+  version: string;
+  defaultModel: string;
+  hasRealModel: boolean;
+  onlineEdgeNodes: string[];
+}

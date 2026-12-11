@@ -323,4 +323,124 @@ describe("@pipa/runtime（基于 pi-durable 的 Focus 运行时）", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("watchFocus 实时输出 text_delta / thinking_delta / tool_start / tool_end 与状态迁移", async () => {
+    const db = new BunSqliteDB(":memory:");
+    await applyCoreMigrations(db);
+    const blobs = new MemoryBlobStore();
+    const bb = new UnifiedBlackboard(db);
+    const workspace = new WorkspaceService(db, bb);
+    await workspace.createProject({ id: "stream-demo", slug: "stream-demo", title: "流式测试" });
+
+    const schedules = new AlarmMultiplexer({
+      target: "project:stream-demo",
+      db,
+      alarmHost: new MemoryAlarmHost(),
+      onFire: async () => {},
+    });
+    const gates = new ActionGateService(db);
+
+    const models = createScriptedTestModels((ctx) => {
+      const last = ctx.messages[ctx.messages.length - 1];
+      if (last?.role === "user") {
+        return {
+          thinkingChunks: ["分析需求中...", "准备写入黑板"],
+          textChunks: ["正在帮你记录", "到统一黑板。"],
+          chunkDelayMs: 15,
+          toolCalls: [
+            {
+              id: "call-bb-stream",
+              name: "bb_write",
+              arguments: {
+                uri: "bb://knowledge/stream-note.md",
+                body: "# 流式笔记\n\n已记录。",
+              },
+            },
+          ],
+        };
+      }
+      return {
+        textChunks: ["第一段结论：", "黑板已写入成功。"],
+        chunkDelayMs: 15,
+      };
+    });
+
+    const rt = await PipaFocusRuntime.open({
+      projectId: "stream-demo",
+      target: "project:stream-demo",
+      storage: new MemoryStorage(),
+      models,
+      defaultModel: FAKE_MODEL_REF,
+      bb,
+      workspace,
+      schedules,
+      gates,
+      blobs,
+      sandbox: {
+        async runScript() {
+          return { ok: true, output: {} };
+        },
+        async execContainer() {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      },
+      messaging: {
+        async dispatchToTarget() {},
+        async pushNotify() {},
+      },
+    });
+
+    await rt.ensureRootFocus({
+      kind: "project_lead",
+      projectId: "stream-demo",
+      objective: "流式验证",
+      mountUris: [],
+      allowedTools: [],
+      maxCostUsd: 2,
+    });
+
+    const chunks: Array<import("@pipa/protocol").FocusStreamChunk> = [];
+    const stopWatch = await rt.watchFocus(undefined, (chunk) => {
+      chunks.push(chunk);
+    });
+
+    const res = await rt.enqueue({
+      idempotencyKey: "stream-1",
+      text: "请帮我写一条流式笔记",
+      wait: true,
+    });
+    expect(res.status).toBe("done");
+    // 等待 watch 微任务刷新完末帧
+    await Bun.sleep(40);
+    await stopWatch();
+
+    const fullText = chunks
+      .filter((c): c is Extract<typeof c, { kind: "text_delta" }> => c.kind === "text_delta")
+      .map((c) => c.text)
+      .join("");
+    const fullThinking = chunks
+      .filter((c): c is Extract<typeof c, { kind: "thinking_delta" }> => c.kind === "thinking_delta")
+      .map((c) => c.text)
+      .join("");
+    const toolStarts = chunks.filter(
+      (c): c is Extract<typeof c, { kind: "tool_start" }> => c.kind === "tool_start",
+    );
+    const toolEnds = chunks.filter(
+      (c): c is Extract<typeof c, { kind: "tool_end" }> => c.kind === "tool_end",
+    );
+    const states = chunks
+      .filter((c): c is Extract<typeof c, { kind: "state" }> => c.kind === "state")
+      .map((c) => c.state);
+
+    expect(fullText).toContain("正在帮你记录到统一黑板。");
+    expect(fullText).toContain("第一段结论：黑板已写入成功。");
+    expect(fullThinking).toContain("分析需求中...准备写入黑板");
+    expect(toolStarts.some((t) => t.tool === "bb_write")).toBe(true);
+    expect(toolEnds.some((t) => t.ok)).toBe(true);
+    expect(states).toContain("running");
+    expect(states).toContain("done");
+
+    await rt.close();
+    db.close();
+  });
 });

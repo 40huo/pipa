@@ -47,6 +47,13 @@ test("desktop: Now 审批 Action Gate -> 项目直连对话 -> 定时日程 -> �
   await app.waitFor("text:旁观模式");
   await app.press("id:nav-blackboard");
   await app.waitFor("id:bb-hit-bb://skills/demo-skill.md");
+
+  // 6. 打开连接与节点设置弹窗，检查在线 Edge 节点与后端预设切换
+  await app.press("id:open-settings-btn");
+  await app.waitFor("text:连接与节点设置");
+  await app.waitFor("text:/mac-local/");
+  await app.press("id:preset-cf-btn");
+  await app.press("id:settings-close-btn");
 });
 
 test("mobile (iOS): 响应式底部导航 + 移动端一键审批与五视图切换", async () => {

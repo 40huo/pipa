@@ -1,5 +1,11 @@
 // 单机自托管 Bun 编排器：与 Cloudflare Serverless 100% 共享核心包，支持单文件 SQLite WAL 与多项目跨黑板联动
-import type { DomainEvent, PushNotification, ScheduleFireMeta } from "@pipa/protocol";
+import type {
+  ActionGate,
+  BbEntrySummary,
+  DomainEvent,
+  PushNotification,
+  ScheduleFireMeta,
+} from "@pipa/protocol";
 import type { BlobStore, EdgeHost, SandboxHost, SecretProxy } from "@pipa/platform";
 import { BunSqliteDB, MemoryAlarmHost, MemoryBlobStore } from "@pipa/platform/bun";
 import {
@@ -37,6 +43,9 @@ export interface LocalOrchestratorOptions {
   defaultModel?: RuntimeModelRef;
   onPush?: (msg: PushNotification) => Promise<void> | void;
   onScheduleFired?: (projectId: string, meta: ScheduleFireMeta) => Promise<void> | void;
+  onBbWritten?: (entry: BbEntrySummary, event: DomainEvent) => Promise<void> | void;
+  onGateCreated?: (gate: ActionGate) => Promise<void> | void;
+  onGateResolved?: (gate: ActionGate) => Promise<void> | void;
   executeExternalAction?: (payload: {
     action: string;
     params: Record<string, unknown>;
@@ -54,6 +63,10 @@ export class PipaLocalOrchestrator {
   private readonly opts: LocalOrchestratorOptions;
   private readonly now: () => number;
   private readonly units = new Map<string, ProjectUnit>();
+  private edgeHost: EdgeHost | undefined;
+  private readonly bbListeners = new Set<(entry: BbEntrySummary, event: DomainEvent) => Promise<void> | void>();
+  private readonly gateCreatedListeners = new Set<(gate: ActionGate) => Promise<void> | void>();
+  private readonly gateResolvedListeners = new Set<(gate: ActionGate) => Promise<void> | void>();
   readonly db: BunSqliteDB;
   readonly blobs: BlobStore;
   readonly bb: UnifiedBlackboard;
@@ -64,12 +77,38 @@ export class PipaLocalOrchestrator {
   private constructor(opts: LocalOrchestratorOptions, db: BunSqliteDB) {
     this.opts = opts;
     this.now = opts.now ?? (() => Date.now());
+    this.edgeHost = opts.edge;
     this.db = db;
     this.blobs = opts.blobs ?? new MemoryBlobStore();
+    if (opts.onBbWritten) this.bbListeners.add(opts.onBbWritten);
+    if (opts.onGateCreated) this.gateCreatedListeners.add(opts.onGateCreated);
+    if (opts.onGateResolved) this.gateResolvedListeners.add(opts.onGateResolved);
 
     this.bb = new UnifiedBlackboard(this.db, {
       now: this.now,
       onEvent: async (event, matched) => {
+        if (event.type === "bb.written") {
+          const payload = event.payload as {
+            uri: string;
+            title: string;
+            rev: number;
+            bbSeq: number;
+            tags: string[];
+            updatedBy: string;
+          };
+          const summary: BbEntrySummary = {
+            uri: payload.uri,
+            title: payload.title,
+            tags: payload.tags,
+            rev: payload.rev,
+            bbSeq: payload.bbSeq,
+            updatedBy: payload.updatedBy,
+            updatedAt: event.createdAt,
+          };
+          for (const listener of this.bbListeners) {
+            await listener(summary, event);
+          }
+        }
         // 跨项目黑板变更自动扇出唤醒所有订阅的项目主管
         for (const sub of matched) {
           if (!sub.target.startsWith("project:")) continue;
@@ -88,11 +127,19 @@ export class PipaLocalOrchestrator {
     this.workspace = new WorkspaceService(this.db, this.bb, this.now);
     this.gates = new ActionGateService(this.db, {
       now: this.now,
+      onCreated: async (gate) => {
+        for (const listener of this.gateCreatedListeners) {
+          await listener(gate);
+        }
+      },
       onPush: async (msg) => {
         this.pushedNotifications.push(msg);
         await this.opts.onPush?.(msg);
       },
       onResolved: async (gate, verifiedPayload) => {
+        for (const listener of this.gateResolvedListeners) {
+          await listener(gate);
+        }
         if (!gate.taskId) return;
         const unit = await this.getOrOpenProject(gate.projectId);
         await unit.runtime.signalGate(gate.taskId, gate.id, {
@@ -102,6 +149,39 @@ export class PipaLocalOrchestrator {
         });
       },
     });
+  }
+
+  /** 注册实时事件监听器（供 WebSocket Hub 在打开编排器后挂接） */
+  subscribeRealtime(listeners: {
+    onBbWritten?: (entry: BbEntrySummary, event: DomainEvent) => Promise<void> | void;
+    onGateCreated?: (gate: ActionGate) => Promise<void> | void;
+    onGateResolved?: (gate: ActionGate) => Promise<void> | void;
+  }): void {
+    if (listeners.onBbWritten) this.bbListeners.add(listeners.onBbWritten);
+    if (listeners.onGateCreated) this.gateCreatedListeners.add(listeners.onGateCreated);
+    if (listeners.onGateResolved) this.gateResolvedListeners.add(listeners.onGateResolved);
+  }
+
+  /** 挂接实时 EdgeHost（确保后续或动态创建的 ProjectUnit 可调用在线 pipa-edge 节点） */
+  setEdgeHost(edge: EdgeHost): void {
+    this.edgeHost = edge;
+  }
+
+  async listOnlineEdgeNodes(): Promise<string[]> {
+    return (await this.edgeHost?.listOnlineNodes()) ?? [];
+  }
+
+  /** 当离线的 pipa-edge 节点恢复上线时，自动向等待中的项目主管投递 edge.online 唤醒事件 */
+  async notifyEdgeOnline(nodeId: string, waitingProjects: string[]): Promise<void> {
+    for (const projectId of waitingProjects) {
+      const unit = await this.getOrOpenProject(projectId);
+      await unit.runtime.enqueue({
+        idempotencyKey: `edge.online:${nodeId}:${projectId}:${this.now()}`,
+        text: `本地节点 "${nodeId}" 已恢复上线，你可以继续执行此前因离线挂起的本地操作。`,
+        triggerHeader: `edge.online node=${nodeId}`,
+        wait: false,
+      });
+    }
   }
 
   static async open(opts: LocalOrchestratorOptions): Promise<PipaLocalOrchestrator> {
@@ -171,7 +251,19 @@ export class PipaLocalOrchestrator {
           return { exitCode: 0, stdout: "", stderr: "" };
         },
       },
-      edge: this.opts.edge,
+      edge: {
+        invoke: async (nodeId, pid, method, params, timeoutMs) => {
+          if (!this.edgeHost) {
+            return {
+              ok: false,
+              offline: true,
+              error: `当前未启用本地 Edge 桥接，节点 "${nodeId}" 不可达。`,
+            };
+          }
+          return this.edgeHost.invoke(nodeId, pid, method, params, timeoutMs);
+        },
+        listOnlineNodes: async () => (await this.edgeHost?.listOnlineNodes()) ?? [],
+      },
       secrets: this.opts.secrets,
       fetchImpl: this.opts.fetchImpl,
       messaging: {

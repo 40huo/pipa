@@ -4,10 +4,12 @@ import type {
   BbEntryItem,
   BbSearchHitItem,
   ChatMessageItem,
+  FocusStreamChunkItem,
   LiveSessionState,
   NowSnapshot,
   ProjectItem,
   ScheduleItem,
+  ServerSettingsInfo,
   TaskItem,
 } from "./types";
 
@@ -18,9 +20,17 @@ export interface QueuedMutation {
   createdAt: number;
 }
 
+export interface TransportSubscribeHandlers {
+  onDelta: (frameType: string) => void;
+  onStream?: (projectId: string, chunk: FocusStreamChunkItem) => void;
+  onConnectionChange?: (connected: boolean) => void;
+}
+
 export interface PipaV2Transport {
   call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
-  subscribe?(onDelta: (frameType: string) => void): () => void;
+  subscribe?(handlers: TransportSubscribeHandlers): () => void;
+  watchProject?(projectId: string): void;
+  steerProject?(projectId: string, text: string): void;
   getOutboxCount?(): number;
   flushOutbox?(): Promise<number>;
 }
@@ -47,10 +57,29 @@ export class HttpRpcTransport implements PipaV2Transport {
   private outbox: QueuedMutation[] = [];
   private lastEventSeq = 0;
   private lastBbSeq = 0;
+  private activeWs: WebSocket | null = null;
+  private watchedProjectId: string | null = null;
 
   constructor(baseUrl = "http://127.0.0.1:7421", token?: string) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.token = token;
+  }
+
+  watchProject(projectId: string): void {
+    const prev = this.watchedProjectId;
+    this.watchedProjectId = projectId;
+    if (!this.activeWs || this.activeWs.readyState !== WebSocket.OPEN) return;
+    if (prev && prev !== projectId) {
+      this.activeWs.send(JSON.stringify({ type: "unwatch.focus", projectId: prev }));
+    }
+    this.activeWs.send(JSON.stringify({ type: "watch.focus", projectId }));
+  }
+
+  steerProject(projectId: string, text: string): void {
+    if (!this.activeWs || this.activeWs.readyState !== WebSocket.OPEN) return;
+    this.activeWs.send(
+      JSON.stringify({ type: "steer", projectId, focusId: "root", text }),
+    );
   }
 
   getOutboxCount(): number {
@@ -101,8 +130,8 @@ export class HttpRpcTransport implements PipaV2Transport {
     }
   }
 
-  /** 连接 Cloudflare UserHubDO Hibernating WebSocket，断线指数退避重连并自动冲刷离线 Outbox */
-  subscribe(onDelta: (frameType: string) => void): () => void {
+  /** 连接 Cloudflare UserHubDO 或 Bun Daemon WebSocket，断线指数退避重连、实时流式订阅并自动冲刷离线 Outbox */
+  subscribe(handlers: TransportSubscribeHandlers): () => void {
     let closed = false;
     let attempt = 0;
     let ws: WebSocket | null = null;
@@ -115,9 +144,11 @@ export class HttpRpcTransport implements PipaV2Transport {
         ? `${wsBase}/ws?token=${encodeURIComponent(this.token)}`
         : `${wsBase}/ws`;
       ws = new WebSocket(url);
+      this.activeWs = ws;
 
       ws.onopen = () => {
         attempt = 0;
+        handlers.onConnectionChange?.(true);
         ws?.send(
           JSON.stringify({
             type: "hello",
@@ -126,9 +157,14 @@ export class HttpRpcTransport implements PipaV2Transport {
             deviceId: "nsh-client",
           }),
         );
+        if (this.watchedProjectId) {
+          ws?.send(
+            JSON.stringify({ type: "watch.focus", projectId: this.watchedProjectId }),
+          );
+        }
         void this.flushOutbox()
           .then((n) => {
-            if (n > 0) onDelta("outbox.flushed");
+            if (n > 0) handlers.onDelta("outbox.flushed");
           })
           .catch(() => {});
       };
@@ -141,16 +177,22 @@ export class HttpRpcTransport implements PipaV2Transport {
             type: string;
             headEventSeq?: number;
             headBbSeq?: number;
+            projectId?: string;
+            chunk?: FocusStreamChunkItem;
           };
           if (typeof frame.headEventSeq === "number") this.lastEventSeq = frame.headEventSeq;
           if (typeof frame.headBbSeq === "number") this.lastBbSeq = frame.headBbSeq;
+          if (frame.type === "focus.stream" && frame.projectId && frame.chunk) {
+            handlers.onStream?.(frame.projectId, frame.chunk);
+            return;
+          }
           if (
             frame.type === "delta.bb" ||
             frame.type === "delta.events" ||
             frame.type === "gate.created" ||
             frame.type === "gate.resolved"
           ) {
-            onDelta(frame.type);
+            handlers.onDelta(frame.type);
           }
         } catch {
           // 忽略非法帧
@@ -158,6 +200,8 @@ export class HttpRpcTransport implements PipaV2Transport {
       };
 
       ws.onclose = () => {
+        if (this.activeWs === ws) this.activeWs = null;
+        handlers.onConnectionChange?.(false);
         if (closed) return;
         const delay = Math.min(30_000, 1000 * 2 ** Math.min(attempt++, 5));
         timer = setTimeout(connect, delay);
@@ -168,6 +212,7 @@ export class HttpRpcTransport implements PipaV2Transport {
     return () => {
       closed = true;
       if (timer) clearTimeout(timer);
+      if (this.activeWs === ws) this.activeWs = null;
       ws?.close();
     };
   }
@@ -176,6 +221,31 @@ export class HttpRpcTransport implements PipaV2Transport {
 /** 确定性内存测试夹具（供 nsh test 无头 UI 验收与离线预览，零网络依赖） */
 export class InMemoryFixtureTransport implements PipaV2Transport {
   private bbSeq = 2;
+  private streamListeners = new Set<(projectId: string, chunk: FocusStreamChunkItem) => void>();
+  private fixtureOutbox = 0;
+
+  subscribe(handlers: TransportSubscribeHandlers): () => void {
+    if (handlers.onStream) this.streamListeners.add(handlers.onStream);
+    return () => {
+      if (handlers.onStream) this.streamListeners.delete(handlers.onStream);
+    };
+  }
+
+  getOutboxCount(): number {
+    return this.fixtureOutbox;
+  }
+
+  async flushOutbox(): Promise<number> {
+    const n = this.fixtureOutbox;
+    this.fixtureOutbox = 0;
+    return n;
+  }
+
+  private emitStream(projectId: string, chunk: FocusStreamChunkItem): void {
+    for (const fn of this.streamListeners) {
+      fn(projectId, chunk);
+    }
+  }
   private projects: ProjectItem[] = [
     {
       id: "personal-ops",
@@ -328,6 +398,11 @@ export class InMemoryFixtureTransport implements PipaV2Transport {
       case "projects.send": {
         const pid = String(params.projectId ?? "personal-ops");
         const text = String(params.text ?? "");
+        const reply = `收到：「${text}」。已纳入项目黑板并安排执行。`;
+        this.emitStream(pid, { kind: "state", state: "running" });
+        this.emitStream(pid, { kind: "tool_start", callId: "fx-1", tool: "bb_write", summary: "bb_write" });
+        this.emitStream(pid, { kind: "text_delta", text: reply });
+        this.emitStream(pid, { kind: "tool_end", callId: "fx-1", ok: true });
         const list = this.messages.get(pid) ?? [];
         const next: ChatMessageItem[] = [
           ...list,
@@ -335,11 +410,13 @@ export class InMemoryFixtureTransport implements PipaV2Transport {
           {
             id: `a-${Date.now() + 1}`,
             role: "assistant",
-            text: `收到：「${text}」。已纳入项目黑板并安排执行。`,
+            text: reply,
             createdAt: Date.now() + 1,
           },
         ];
         this.messages.set(pid, next);
+        this.emitStream(pid, { kind: "state", state: "done" });
+        this.emitStream(pid, { kind: "state", state: "idle" });
         return { ok: true } as T;
       }
       case "tasks.list": {
@@ -440,6 +517,19 @@ export class InMemoryFixtureTransport implements PipaV2Transport {
         };
         this.entries.set(uri, next);
         return { ok: true, entry: next, backlinks: [] } as T;
+      }
+      case "edge.nodes": {
+        return { nodes: ["mac-local"] } as T;
+      }
+      case "settings.info": {
+        const info: ServerSettingsInfo = {
+          runtime: "bun-daemon (fixture)",
+          version: "2.0.0-alpha.0",
+          defaultModel: "anthropic/claude-sonnet-4-5",
+          hasRealModel: true,
+          onlineEdgeNodes: ["mac-local"],
+        };
+        return info as T;
       }
       case "live.session": {
         const state: LiveSessionState = {

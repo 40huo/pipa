@@ -156,6 +156,12 @@ app.post("/rpc", async (c) => {
             }),
           });
         }
+        const hub = c.env.USER_HUB.get(c.env.USER_HUB.idFromName("default"));
+        await hub.fetch("https://hub.internal/internal/gate-event", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind: "resolved", gateId: gate.id, status: gate.status }),
+        });
         return ok({ gate });
       }
       case "projects.list": {
@@ -211,6 +217,32 @@ app.post("/rpc", async (c) => {
       }
       case "gates.list": {
         return ok(await gates.listPending());
+      }
+      case "edge.nodes": {
+        const hub = c.env.USER_HUB.get(c.env.USER_HUB.idFromName("default"));
+        const res = await hub.fetch("https://hub.internal/internal/edge-nodes");
+        return ok(await res.json());
+      }
+      case "settings.info": {
+        const hub = c.env.USER_HUB.get(c.env.USER_HUB.idFromName("default"));
+        const res = await hub.fetch("https://hub.internal/internal/edge-nodes");
+        const data = (await res.json()) as { nodes?: string[] };
+        const hasRealModel = Boolean(
+          c.env.ANTHROPIC_API_KEY ||
+            c.env.OPENAI_API_KEY ||
+            c.env.DEEPSEEK_API_KEY ||
+            c.env.GEMINI_API_KEY ||
+            c.env.CLOUDFLARE_AI_GATEWAY_API_KEY,
+        );
+        return ok({
+          runtime: "cloudflare-workers",
+          version: "2.0.0-alpha.0",
+          defaultModel: hasRealModel
+            ? (c.env.DEFAULT_MODEL ?? "anthropic/claude-sonnet-4-5")
+            : "fake-test/fake-v2",
+          hasRealModel,
+          onlineEdgeNodes: data.nodes ?? [],
+        });
       }
       case "live.session": {
         return ok({

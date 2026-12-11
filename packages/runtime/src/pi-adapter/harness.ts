@@ -17,6 +17,7 @@ import {
   section,
   type Conversation,
   type ConversationId,
+  type LiveState,
   type ModelRef,
   type SignalResult,
   type Storage,
@@ -66,21 +67,31 @@ function toTaskId(id: string): TaskId {
   return Number(id) as unknown as TaskId;
 }
 
-function extractAssistantText(
+function extractAssistantBlocks(
   modelMessages: readonly { role: string; content?: unknown }[] | undefined,
-): string {
-  if (!modelMessages) return "";
-  const parts: string[] = [];
+): { text: string; thinking: string } {
+  if (!modelMessages) return { text: "", thinking: "" };
+  const textParts: string[] = [];
+  const thinkingParts: string[] = [];
   for (const m of modelMessages) {
     if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
     for (const c of m.content) {
-      if (c && typeof c === "object" && (c as { type?: string }).type === "text") {
-        const text = (c as { text?: unknown }).text;
-        if (typeof text === "string") parts.push(text);
+      if (!c || typeof c !== "object") continue;
+      const block = c as { type?: string; text?: unknown; thinking?: unknown };
+      if (block.type === "text" && typeof block.text === "string") {
+        textParts.push(block.text);
+      } else if (block.type === "thinking" && typeof block.thinking === "string") {
+        thinkingParts.push(block.thinking);
       }
     }
   }
-  return parts.join("\n");
+  return { text: textParts.join("\n"), thinking: thinkingParts.join("\n") };
+}
+
+function extractAssistantText(
+  modelMessages: readonly { role: string; content?: unknown }[] | undefined,
+): string {
+  return extractAssistantBlocks(modelMessages).text;
 }
 
 export class PipaFocusRuntime {
@@ -278,7 +289,7 @@ export class PipaFocusRuntime {
     );
   }
 
-  /** 挂接 pi-durable Conversation.watch() 输出轻量 FocusStreamChunk */
+  /** 挂接 pi-durable Conversation.watch()，实时差分输出 text_delta / thinking_delta / tool_start / tool_end / state */
   async watchFocus(
     focusId: string | undefined,
     onChunk: (chunk: FocusStreamChunk) => void,
@@ -288,14 +299,130 @@ export class PipaFocusRuntime {
         (await this.harness.root(BACKGROUND_CONTEXT))
       : await this.harness.root(BACKGROUND_CONTEXT);
 
+    let initialized = false;
+    let activeRunTaskId: string | null = null;
+    let emittedText = "";
+    let emittedThinking = "";
+    let lastState: "running" | "waiting_gate" | "idle" | "done" | "aborted" | null = null;
+    const seenEntries = new Set<string>();
+    const startedTools = new Set<string>();
+    const endedTools = new Set<string>();
+
+    const emitState = (next: "running" | "waiting_gate" | "idle" | "done" | "aborted") => {
+      if (lastState === next) return;
+      lastState = next;
+      onChunk({ kind: "state", state: next });
+    };
+
     const handle = await conv.watch(BACKGROUND_CONTEXT);
     handle.start(async (call) => {
       if (call.kind !== "value") return;
-      const live = call.value.docs["pi.live"] as { run?: unknown } | undefined;
-      if (live?.run) {
-        onChunk({ kind: "state", state: "running" });
+      const view = call.value;
+      const live = view.docs["pi.live"] as LiveState | undefined;
+
+      // 首帧只记录历史已落盘 entry ID，避免把旧对话重播为增量 chunk
+      if (!initialized) {
+        initialized = true;
+        for (const e of view.entries) {
+          seenEntries.add(String(e.id));
+        }
       } else {
-        onChunk({ kind: "state", state: "idle" });
+        // 检查新落盘的助手消息，补发节流窗口末尾尚未推出的剩余文本
+        for (const e of view.entries) {
+          const eid = String(e.id);
+          if (seenEntries.has(eid)) continue;
+          seenEntries.add(eid);
+          const blocks = extractAssistantBlocks(e.model as readonly { role: string; content?: unknown }[] | undefined);
+          if (blocks.thinking.length > 0) {
+            const tailThink = blocks.thinking.startsWith(emittedThinking)
+              ? blocks.thinking.slice(emittedThinking.length)
+              : blocks.thinking;
+            if (tailThink) onChunk({ kind: "thinking_delta", text: tailThink });
+            emittedThinking = "";
+          }
+          if (blocks.text.length > 0) {
+            const tailText = blocks.text.startsWith(emittedText)
+              ? blocks.text.slice(emittedText.length)
+              : blocks.text;
+            if (tailText) onChunk({ kind: "text_delta", text: tailText });
+            emittedText = "";
+          }
+        }
+      }
+
+      const runTaskId = live?.run ? String(live.run.taskId) : null;
+      if (runTaskId !== activeRunTaskId) {
+        activeRunTaskId = runTaskId;
+        emittedText = "";
+        emittedThinking = "";
+        startedTools.clear();
+        endedTools.clear();
+      }
+
+      // 1. 增量提取在途生成内容（pi.live.generation.message）
+      const partialMsg = live?.generation?.message as
+        | { role: string; content?: unknown }
+        | undefined;
+      if (partialMsg) {
+        const blocks = extractAssistantBlocks([partialMsg]);
+        if (blocks.thinking.length > 0) {
+          if (blocks.thinking.startsWith(emittedThinking)) {
+            const delta = blocks.thinking.slice(emittedThinking.length);
+            if (delta) onChunk({ kind: "thinking_delta", text: delta });
+          } else {
+            onChunk({ kind: "thinking_delta", text: blocks.thinking });
+          }
+          emittedThinking = blocks.thinking;
+        }
+        if (blocks.text.length > 0) {
+          if (blocks.text.startsWith(emittedText)) {
+            const delta = blocks.text.slice(emittedText.length);
+            if (delta) onChunk({ kind: "text_delta", text: delta });
+          } else {
+            onChunk({ kind: "text_delta", text: blocks.text });
+          }
+          emittedText = blocks.text;
+        }
+      }
+
+      // 2. 增量提取工具执行槽位状态（tool_start / tool_end）
+      const tools = live?.tools ?? [];
+      for (const slot of tools) {
+        if (slot.status !== "pending" && !startedTools.has(slot.callId)) {
+          startedTools.add(slot.callId);
+          onChunk({
+            kind: "tool_start",
+            callId: slot.callId,
+            tool: slot.name,
+            summary:
+              slot.status === "waiting" || slot.status === "sleeping"
+                ? `${slot.name}（等待确认）`
+                : slot.name,
+          });
+        }
+        if (slot.status === "done" && !endedTools.has(slot.callId)) {
+          endedTools.add(slot.callId);
+          onChunk({
+            kind: "tool_end",
+            callId: slot.callId,
+            ok: Boolean(slot.entry),
+          });
+        }
+      }
+
+      // 3. 推导生命周期状态机
+      const isWaitingGate = tools.some((t) => t.status === "waiting" || t.status === "sleeping");
+      if (isWaitingGate) {
+        emitState("waiting_gate");
+      } else if (live?.run) {
+        emitState("running");
+      } else if (live?.runFailure?.reason === "aborted") {
+        emitState("aborted");
+      } else if (lastState === "running" || lastState === "waiting_gate") {
+        emitState("done");
+        emitState("idle");
+      } else {
+        emitState("idle");
       }
     });
 

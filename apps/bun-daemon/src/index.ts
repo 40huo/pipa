@@ -1,6 +1,12 @@
-// 单机自托管 Bun HTTP 入口（仅绑回环地址，与 Cloudflare Worker 共享同一套 JSON-RPC 协议）
+// 单机自托管 Bun HTTP + WebSocket 入口（仅绑回环地址，与 Cloudflare Worker 共享同一套 JSON-RPC 与 WS 协议）
 import type { RpcRequest, RpcResponse, ScheduleSpec } from "@pipa/protocol";
 import { TeachRecorderService, verifyBearerAuth } from "@pipa/core";
+import {
+  ExternalIngressService,
+  normalizeGenericWebhook,
+  normalizeTelegramUpdate,
+  verifyHmacSha256,
+} from "@pipa/connectors";
 import { BunSandboxHost } from "@pipa/platform/bun";
 import {
   createRuntimeModels,
@@ -9,18 +15,45 @@ import {
   hasConfiguredModelKey,
   parseModelRef,
 } from "@pipa/runtime";
+import type { Server, WebSocketHandler } from "bun";
 import { Hono } from "hono";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { PipaLocalOrchestrator } from "./orchestrator.ts";
+import { BunDaemonWsHub, type DaemonWsData, WsEdgeHost } from "./ws-hub.ts";
+
+export interface BunDaemonAppOptions {
+  masterSecret?: string;
+  telegramSecret?: string;
+  webhookSecret?: string;
+  defaultModelLabel?: string;
+  hasRealModel?: boolean;
+}
 
 export function createBunDaemonApp(
   orch: PipaLocalOrchestrator,
-  opts: { masterSecret?: string } = {},
+  opts: BunDaemonAppOptions = {},
 ): Hono {
   const app = new Hono();
 
-  app.get("/health", (c) => c.json({ ok: true, runtime: "bun-daemon", version: "2.0.0-alpha.0" }));
+  const ingress = new ExternalIngressService({
+    db: orch.db,
+    bb: orch.bb,
+    workspace: orch.workspace,
+    onDispatch: async (projectId, event, inboxUri) => {
+      const unit = await orch.getOrOpenProject(projectId);
+      await unit.runtime.enqueue({
+        idempotencyKey: event.idempotencyKey ?? event.id,
+        text: `[外部输入] 已落盘黑板条目 ${inboxUri}\n${JSON.stringify(event.payload)}`,
+        triggerHeader: `${event.type} uri=${inboxUri}`,
+        wait: false,
+      });
+    },
+  });
+
+  app.get("/health", (c) =>
+    c.json({ ok: true, runtime: "bun-daemon", version: "2.0.0-alpha.0" }),
+  );
 
   app.post("/rpc", async (c) => {
     if (!verifyBearerAuth(c.req.header("authorization"), opts.masterSecret)) {
@@ -104,7 +137,9 @@ export function createBunDaemonApp(
         case "projects.messages": {
           const projectId = String(p.projectId ?? "personal-ops");
           const unit = await orch.getOrOpenProject(projectId);
-          return ok({ messages: await unit.runtime.listMessages(undefined, Number(p.limit ?? 50)) });
+          return ok({
+            messages: await unit.runtime.listMessages(undefined, Number(p.limit ?? 50)),
+          });
         }
         case "tasks.list":
           return ok(await orch.workspace.listTasks(p.projectId ? String(p.projectId) : undefined));
@@ -145,8 +180,22 @@ export function createBunDaemonApp(
         }
         case "gates.list":
           return ok(await orch.gates.listPending());
+        case "edge.nodes":
+          return ok({ nodes: await orch.listOnlineEdgeNodes() });
+        case "settings.info":
+          return ok({
+            runtime: "bun-daemon",
+            version: "2.0.0-alpha.0",
+            defaultModel: opts.defaultModelLabel ?? "local",
+            hasRealModel: Boolean(opts.hasRealModel),
+            onlineEdgeNodes: await orch.listOnlineEdgeNodes(),
+          });
         case "live.session":
-          return ok({ available: true, sandboxId: String(p.sandboxId ?? "local"), mode: "local" });
+          return ok({
+            available: true,
+            sandboxId: String(p.sandboxId ?? "local"),
+            mode: "local",
+          });
         case "teach.start": {
           const teach = new TeachRecorderService(orch.bb);
           return ok(
@@ -192,11 +241,107 @@ export function createBunDaemonApp(
     }
   });
 
+  app.post("/hooks/telegram", async (c) => {
+    if (opts.telegramSecret) {
+      const hdr = c.req.header("x-telegram-bot-api-secret-token");
+      if (hdr !== opts.telegramSecret) {
+        return c.json({ ok: false, error: "INVALID_TELEGRAM_SECRET" }, 401);
+      }
+    }
+    const payload = await c.req.json();
+    const signal = normalizeTelegramUpdate(payload);
+    if (!signal) return c.json({ ok: true, ignored: true });
+    return c.json({ ok: true, ...(await ingress.ingestSignal(signal)) });
+  });
+
+  app.post("/hooks/:source", async (c) => {
+    const source = c.req.param("source");
+    const rawBody = await c.req.text();
+    if (opts.webhookSecret) {
+      const sig = c.req.header("x-hub-signature-256") ?? c.req.header("x-pipa-signature");
+      if (!(await verifyHmacSha256(rawBody, sig, opts.webhookSecret))) {
+        return c.json({ ok: false, error: "INVALID_SIGNATURE" }, 401);
+      }
+    }
+    const signal = normalizeGenericWebhook({
+      source,
+      rawBody,
+      deliveryId: c.req.header("x-github-delivery") ?? c.req.header("x-pipa-delivery"),
+      eventHeader: c.req.header("x-github-event") ?? c.req.header("x-pipa-event"),
+      projectSlug: c.req.query("project"),
+    });
+    return c.json({ ok: true, ...(await ingress.ingestSignal(signal)) });
+  });
+
   return app;
 }
 
+/** 构造带真实 WebSocket（/ws 客户端实时流 + /edge/ws 反向隧道）的完整 Bun.serve 处理器 */
+export function createBunDaemonServer(
+  orch: PipaLocalOrchestrator,
+  opts: BunDaemonAppOptions = {},
+): {
+  app: Hono;
+  hub: BunDaemonWsHub;
+  fetch: (req: Request, server: Server<DaemonWsData>) => Promise<Response | undefined> | Response | undefined;
+  websocket: WebSocketHandler<DaemonWsData>;
+} {
+  const edgeHost = new WsEdgeHost();
+  orch.setEdgeHost(edgeHost);
+  const hub = new BunDaemonWsHub(orch, edgeHost);
+
+  orch.subscribeRealtime({
+    onBbWritten: (summary) => {
+      hub.broadcastBbDelta(summary);
+    },
+    onGateCreated: (gate) => {
+      hub.broadcastGateCreated(gate);
+    },
+    onGateResolved: (gate) => {
+      hub.broadcastGateResolved(gate.id, gate.status);
+    },
+  });
+
+  const app = createBunDaemonApp(orch, opts);
+
+  const fetch = (req: Request, server: Server<DaemonWsData>) => {
+    const url = new URL(req.url);
+    if (url.pathname === "/ws" || url.pathname === "/edge/ws") {
+      const token =
+        req.headers.get("authorization") ??
+        (url.searchParams.get("token") ? `Bearer ${url.searchParams.get("token")}` : null);
+      if (!verifyBearerAuth(token, opts.masterSecret)) {
+        return Response.json(
+          { ok: false, error: { code: "UNAUTHORIZED", message: "无效鉴权令牌" } },
+          { status: 401 },
+        );
+      }
+      const data: DaemonWsData =
+        url.pathname === "/edge/ws"
+          ? { kind: "edge", nodeId: url.searchParams.get("nodeId") ?? "default" }
+          : { kind: "client", watches: new Map(), seq: 0 };
+      const upgraded = server.upgrade(req, { data });
+      if (upgraded) return undefined;
+      return new Response("WebSocket Upgrade Required", { status: 426 });
+    }
+    return app.fetch(req);
+  };
+
+  const websocket: WebSocketHandler<DaemonWsData> = {
+    open: (ws) => hub.onOpen(ws),
+    message: (ws, msg) => {
+      void hub.onMessage(ws, msg);
+    },
+    close: (ws) => hub.onClose(ws),
+  };
+
+  return { app, hub, fetch, websocket };
+}
+
+export { BunDaemonWsHub, WsEdgeHost, type DaemonWsData } from "./ws-hub.ts";
+
 if (import.meta.main) {
-  const dataDir = join(process.cwd(), ".pipa-v2-data");
+  const dataDir = process.env.PIPA_DATA_DIR || join(process.cwd(), ".pipa-v2-data");
   const piDir = join(dataDir, "pi");
   const sandboxDir = join(dataDir, "sandboxes");
   await mkdir(piDir, { recursive: true });
@@ -212,14 +357,13 @@ if (import.meta.main) {
     CLOUDFLARE_AI_GATEWAY_ID: process.env.CLOUDFLARE_AI_GATEWAY_ID,
   };
   const useReal = hasConfiguredModelKey(envMap);
+  const defaultModelStr = process.env.PIPA_MODEL ?? "anthropic/claude-sonnet-4-5";
   const models = useReal
     ? createRuntimeModels(envMap)
     : createScriptedTestModels(() => ({
         text: "Pipa v2 单机 Bun Daemon 已就绪（未配置模型 API Key，当前为本地回显模式）。",
       }));
-  const defaultModel = useReal
-    ? parseModelRef(process.env.PIPA_MODEL ?? "anthropic/claude-sonnet-4-5")
-    : FAKE_MODEL_REF;
+  const defaultModel = useReal ? parseModelRef(defaultModelStr) : FAKE_MODEL_REF;
 
   const orch = await PipaLocalOrchestrator.open({
     dbPath: join(dataDir, "pipa.sqlite"),
@@ -228,16 +372,26 @@ if (import.meta.main) {
     defaultModel,
     modelsForProject: () => models,
   });
-  const app = createBunDaemonApp(orch, { masterSecret: process.env.PIPA_MASTER_SECRET });
+  const srv = createBunDaemonServer(orch, {
+    masterSecret: process.env.PIPA_MASTER_SECRET,
+    telegramSecret: process.env.PIPA_TELEGRAM_SECRET,
+    webhookSecret: process.env.PIPA_WEBHOOK_SECRET,
+    defaultModelLabel: useReal ? defaultModelStr : "fake-test/fake-v2",
+    hasRealModel: useReal,
+  });
   const timer = setInterval(() => {
     void orch.tickAlarms();
   }, 30_000);
   timer.unref?.();
 
-  Bun.serve({
+  const port = Number(process.env.PIPA_PORT ?? 7421);
+  Bun.serve<DaemonWsData>({
     hostname: "127.0.0.1",
-    port: 7421,
-    fetch: app.fetch,
+    port,
+    fetch: srv.fetch,
+    websocket: srv.websocket,
   });
-  console.log("pipa v2 bun-daemon listening on http://127.0.0.1:7421");
+  console.log(
+    `pipa v2 bun-daemon listening on http://127.0.0.1:${port} (ws: /ws, edge: /edge/ws, model: ${useReal ? defaultModelStr : "echo-mode"})`,
+  );
 }

@@ -8,9 +8,11 @@ import type {
   BbEntryItem,
   BbSearchHitItem,
   ChatMessageItem,
+  FocusStreamChunkItem,
   LiveSessionState,
   ProjectItem,
   ScheduleItem,
+  ServerSettingsInfo,
   TaskItem,
 } from "./types";
 
@@ -19,6 +21,11 @@ let activeTransport: PipaV2Transport = new HttpRpcTransport();
 export const activeTab = signal<AppTab>("now");
 export const connStatus = signal<"connecting" | "connected" | "error">("connecting");
 export const connError = signal<string | null>(null);
+export const endpointUrl = signal<string>("http://127.0.0.1:7421");
+export const authToken = signal<string>("");
+export const settingsOpen = signal<boolean>(false);
+export const serverInfo = signal<ServerSettingsInfo | null>(null);
+export const onlineEdgeNodes = signal<string[]>([]);
 
 export const projects = signal<ProjectItem[]>([]);
 export const gates = signal<ActionGateItem[]>([]);
@@ -27,6 +34,9 @@ export const selectedProjectId = signal<string>("personal-ops");
 export const projectMessages = signal<ChatMessageItem[]>([]);
 export const projectTasks = signal<TaskItem[]>([]);
 export const xrayOpen = signal<boolean>(true);
+export const focusStreamState = signal<"idle" | "running" | "waiting_gate" | "done" | "aborted">("idle");
+export const streamingText = signal<string>("");
+export const activeToolName = signal<string | null>(null);
 
 export const bbQuery = signal<string>("");
 export const bbHits = signal<BbSearchHitItem[]>([]);
@@ -69,8 +79,16 @@ export async function refreshNow(): Promise<void> {
     schedules.set(snap.activeSchedules);
     connStatus.set("connected");
     connError.set(null);
+    outboxCount.set(activeTransport.getOutboxCount?.() ?? 0);
     if (snap.projects.length > 0 && !snap.projects.some((p) => p.id === selectedProjectId())) {
       selectedProjectId.set(snap.projects[0]!.id);
+    }
+    try {
+      const info = await activeTransport.call<ServerSettingsInfo>("settings.info");
+      serverInfo.set(info);
+      onlineEdgeNodes.set(info.onlineEdgeNodes ?? []);
+    } catch {
+      // 兼容尚未提供 settings.info 的旧后端
     }
   } catch (err) {
     connStatus.set("error");
@@ -80,6 +98,10 @@ export async function refreshNow(): Promise<void> {
 
 export async function selectProject(projectId: string): Promise<void> {
   selectedProjectId.set(projectId);
+  streamingText.set("");
+  activeToolName.set(null);
+  focusStreamState.set("idle");
+  activeTransport.watchProject?.(projectId);
   const [msgRes, taskList] = await Promise.all([
     activeTransport.call<{ messages: ChatMessageItem[] }>("projects.messages", { projectId }),
     activeTransport.call<TaskItem[]>("tasks.list", { projectId }),
@@ -91,9 +113,80 @@ export async function selectProject(projectId: string): Promise<void> {
 export async function sendToProject(projectId: string, text: string): Promise<void> {
   const trimmed = text.trim();
   if (!trimmed) return;
-  await activeTransport.call("projects.send", { projectId, text: trimmed, wait: true });
+  const isSteering = focusStreamState() === "running";
+  if (isSteering && activeTransport.steerProject) {
+    activeTransport.steerProject(projectId, trimmed);
+    void toast({ kind: "info", title: "已发送中途纠偏指令" });
+    return;
+  }
+  await activeTransport.call("projects.send", {
+    projectId,
+    text: trimmed,
+    mode: isSteering ? "steer" : "queue",
+    wait: true,
+  });
+  outboxCount.set(activeTransport.getOutboxCount?.() ?? 0);
   await selectProject(projectId);
   await refreshNow();
+}
+
+export async function applyConnectionConfig(nextEndpoint: string, nextToken: string): Promise<void> {
+  const cleanUrl = nextEndpoint.trim().replace(/\/+$/, "");
+  if (!cleanUrl) return;
+  endpointUrl.set(cleanUrl);
+  authToken.set(nextToken.trim());
+  setTransport(new HttpRpcTransport(cleanUrl, nextToken.trim() || undefined));
+  settingsOpen.set(false);
+  connStatus.set("connecting");
+  await bootstrapApp();
+  if (connStatus() === "connected") {
+    void toast({ kind: "success", title: `已连接到 ${cleanUrl}` });
+  } else {
+    void toast({ kind: "error", title: `连接失败：${connError() ?? "请检查后端地址与令牌"}` });
+  }
+}
+
+export async function flushOutboxNow(): Promise<void> {
+  if (!activeTransport.flushOutbox) return;
+  try {
+    const flushed = await activeTransport.flushOutbox();
+    outboxCount.set(activeTransport.getOutboxCount?.() ?? 0);
+    await refreshNow();
+    void toast({
+      kind: "success",
+      title: flushed > 0 ? `已补发 ${flushed} 条离线操作` : "当前无待补发离线操作",
+    });
+  } catch (err) {
+    void toast({
+      kind: "error",
+      title: `补发失败：${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
+}
+
+function handleStreamChunk(projectId: string, chunk: FocusStreamChunkItem): void {
+  if (projectId !== selectedProjectId()) return;
+  switch (chunk.kind) {
+    case "text_delta":
+      streamingText.set(streamingText() + chunk.text);
+      return;
+    case "tool_start":
+      activeToolName.set(chunk.summary || chunk.tool);
+      return;
+    case "tool_end":
+      activeToolName.set(null);
+      return;
+    case "state":
+      focusStreamState.set(chunk.state);
+      if (chunk.state === "done" || chunk.state === "idle" || chunk.state === "aborted") {
+        activeToolName.set(null);
+        if (chunk.state === "done") {
+          streamingText.set("");
+          void selectProject(projectId);
+        }
+      }
+      return;
+  }
 }
 
 export async function createProject(title: string): Promise<void> {
@@ -242,9 +335,15 @@ export async function toggleTeachRecording(): Promise<void> {
 export async function bootstrapApp(): Promise<void> {
   stopWsSub?.();
   if (activeTransport.subscribe) {
-    stopWsSub = activeTransport.subscribe(() => {
-      outboxCount.set(activeTransport.getOutboxCount?.() ?? 0);
-      void refreshNow();
+    stopWsSub = activeTransport.subscribe({
+      onDelta: () => {
+        outboxCount.set(activeTransport.getOutboxCount?.() ?? 0);
+        void refreshNow();
+      },
+      onStream: handleStreamChunk,
+      onConnectionChange: (ok) => {
+        if (ok) connStatus.set("connected");
+      },
     });
   }
   await refreshNow();

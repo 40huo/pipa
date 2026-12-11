@@ -1,5 +1,6 @@
 // ProjectDO：单项目持久化执行容器（内嵌 DO SQLite 专供 pi-durable，黑板与日程读写统一 D1）
-import type { DomainEvent, ScheduleSpec } from "@pipa/protocol";
+import type { DomainEvent, EdgeRpcMethod, ScheduleSpec } from "@pipa/protocol";
+import type { EdgeHost, EdgeInvokeResult } from "@pipa/platform";
 import {
   CloudflareSandboxHost,
   D1UnifiedDB,
@@ -35,6 +36,7 @@ export class ProjectDO {
   private projectId: string | null = null;
   private runtime: PipaFocusRuntime | null = null;
   private schedules: AlarmMultiplexer | null = null;
+  private watchAttached = false;
   private migrated = false;
 
   constructor(state: DurableObjectState, env: Env) {
@@ -81,7 +83,40 @@ export class ProjectDO {
       },
     });
     const workspace = new WorkspaceService(this.db, bb);
-    const gates = new ActionGateService(this.db);
+    const gates = new ActionGateService(this.db, {
+      onCreated: async (gate) => {
+        const hub = this.env.USER_HUB.get(this.env.USER_HUB.idFromName("default"));
+        await hub.fetch("https://hub.internal/internal/gate-event", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind: "created", gate }),
+        });
+      },
+    });
+
+    const edgeHost: EdgeHost = {
+      invoke: async (
+        nodeId: string,
+        pid: string,
+        method: EdgeRpcMethod,
+        params: Record<string, unknown>,
+        timeoutMs?: number,
+      ): Promise<EdgeInvokeResult> => {
+        const hub = this.env.USER_HUB.get(this.env.USER_HUB.idFromName("default"));
+        const res = await hub.fetch("https://hub.internal/internal/edge-rpc", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ nodeId, projectId: pid, method, params, timeoutMs }),
+        });
+        return (await res.json()) as EdgeInvokeResult;
+      },
+      listOnlineNodes: async (): Promise<string[]> => {
+        const hub = this.env.USER_HUB.get(this.env.USER_HUB.idFromName("default"));
+        const res = await hub.fetch("https://hub.internal/internal/edge-nodes");
+        const data = (await res.json()) as { nodes?: string[] };
+        return data.nodes ?? [];
+      },
+    };
 
     const schedules = new AlarmMultiplexer({
       target,
@@ -139,6 +174,7 @@ export class ProjectDO {
       gates,
       blobs: this.blobs,
       sandbox: new CloudflareSandboxHost({ containerRunner: this.env.SANDBOX_RUNNER }),
+      edge: edgeHost,
       secrets: new AllowlistedSecretProxy([]),
       messaging: {
         async dispatchToTarget() {},
@@ -254,6 +290,23 @@ export class ProjectDO {
       const { schedules } = await this.ensureBooted(body.projectId);
       const updated = await schedules.setStatus(body.id, body.status);
       return Response.json({ ok: true, schedule: updated });
+    }
+
+    if (url.pathname === "/internal/watch-start" && request.method === "POST") {
+      const body = (await request.json()) as { projectId: string };
+      const { projectId, runtime } = await this.ensureBooted(body.projectId);
+      if (!this.watchAttached) {
+        this.watchAttached = true;
+        await runtime.watchFocus(undefined, (chunk) => {
+          const hub = this.env.USER_HUB.get(this.env.USER_HUB.idFromName("default"));
+          void hub.fetch("https://hub.internal/internal/stream-chunk", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ projectId, focusId: "root", chunk }),
+          });
+        });
+      }
+      return Response.json({ ok: true });
     }
 
     if (url.pathname === "/internal/schedule/run-now" && request.method === "POST") {

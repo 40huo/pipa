@@ -1,8 +1,10 @@
 // Projects 项目指挥舱：项目主管纯净直连对话 + 可折叠 X 光面板（任务列表）
 import { Scroll, signal, Text, View } from "nsh";
 import {
+  activeToolName,
   createProject,
   createTaskInCurrentProject,
+  focusStreamState,
   projectMessages,
   projects,
   projectTasks,
@@ -10,6 +12,7 @@ import {
   selectedProjectId,
   selectProject,
   sendToProject,
+  streamingText,
   toggleTaskDone,
   xrayOpen,
 } from "../client/store";
@@ -146,6 +149,48 @@ export function ProjectsView(props: { compact?: boolean }) {
                 </Card>
               )}
             </Each>
+
+            {/* 实时流式输出与工具调用气泡 */}
+            <If
+              when={
+                focusStreamState() === "running" ||
+                focusStreamState() === "waiting_gate" ||
+                streamingText().length > 0
+              }
+            >
+              <View testID="project-streaming-bubble">
+                <Card
+                  style={{
+                    padding: 12,
+                    borderRadius: radius.card,
+                    backgroundColor: colors.surface,
+                  }}
+                >
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      marginBottom: 6,
+                    }}
+                  >
+                    <Text style={{ fontSize: 11, color: colors.accent, fontWeight: "600" }}>
+                      {focusStreamState() === "waiting_gate"
+                        ? "项目主管 · 等待人工审批"
+                        : "项目主管 · 实时输出中"}
+                    </Text>
+                    <If when={Boolean(activeToolName())}>
+                      <Badge label={`工具: ${activeToolName() ?? ""}`} tone="accent" />
+                    </If>
+                  </View>
+                  <Markdown
+                    md={streamingText() || "正在思考与调度工具..."}
+                    streaming
+                    compact
+                  />
+                </Card>
+              </View>
+            </If>
           </View>
         </Scroll>
 
@@ -170,7 +215,7 @@ export function ProjectsView(props: { compact?: boolean }) {
           </View>
           <Button
             testID="project-chat-send"
-            label="发送"
+            label={focusStreamState() === "running" ? "中途纠偏" : "发送"}
             variant="accent"
             onPress={() => void sendMsg()}
           />
