@@ -32,7 +32,7 @@
   ],
   "scripts": {
     "v2:check": "tsc -p tsconfig.v2.json --noEmit && bun run --cwd apps/cf-worker check && cd apps/app && nsh check",
-    "v2:test": "bun test ./packages/core/tests/blackboard.test.ts ./packages/core/tests/schedules.test.ts ./packages/core/tests/security.test.ts ./packages/core/tests/teach.test.ts ./packages/core/tests/llm-config.test.ts ./packages/connectors/tests/connectors.test.ts ./packages/runtime/tests/focus-runtime.test.ts ./packages/runtime/tests/m1-tools.test.ts ./apps/edge/tests/edge-and-vault-sync.test.ts ./apps/bun-daemon/tests/e2e.test.ts ./apps/bun-daemon/tests/dogfood-ws-edge.test.ts && cd apps/app && nsh test",
+    "v2:test": "bun test ./packages/core/tests/blackboard.test.ts ./packages/core/tests/schedules.test.ts ./packages/core/tests/security.test.ts ./packages/core/tests/teach.test.ts ./packages/core/tests/llm-config.test.ts ./packages/connectors/tests/connectors.test.ts ./packages/runtime/tests/focus-runtime.test.ts ./packages/runtime/tests/m1-tools.test.ts ./apps/edge/tests/edge-and-vault-sync.test.ts ./apps/bun-daemon/tests/e2e.test.ts ./apps/bun-daemon/tests/dogfood-ws-edge.test.ts ./apps/bun-daemon/tests/overnight-resilience.test.ts && cd apps/app && nsh test",
     "v2:app:dev": "cd apps/app && nsh dev",
     "v2:app:web": "cd apps/app && nsh run --target web",
     "v2:app:build": "cd apps/app && nsh build",

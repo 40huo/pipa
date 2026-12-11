@@ -10,6 +10,7 @@ import type {
   EdgeRpcMethod,
   EdgeToCloudResult,
   FocusStreamChunk,
+  PushNotification,
   ServerFrame,
   Subscription,
 } from "@pipa/protocol";
@@ -193,6 +194,23 @@ export class UserHubDO {
         });
       }
       return Response.json({ ok: true });
+    }
+
+    // 4.5 实时分级通知广播与事件落盘（与 Bun 端 notify 语义对齐，确保“后台盯着、到点叫我”确有送达凭据）
+    if (url.pathname === "/internal/notify" && request.method === "POST") {
+      const notification = (await request.json()) as PushNotification;
+      const deliveredClients = this.broadcastClients({ type: "notification", notification });
+      await this.db.run(
+        `INSERT INTO events (id, type, target, payload, created_at)
+         VALUES (?, 'focus.done', ?, ?, ?)`,
+        [
+          `notify-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          notification.projectId ? `project:${notification.projectId}` : "hub",
+          JSON.stringify({ kind: "notification", ...notification, deliveredClients }),
+          Date.now(),
+        ],
+      );
+      return Response.json({ ok: true, deliveredClients });
     }
 
     // 5. 查询当前在线的 pipa-edge 节点列表
@@ -423,17 +441,20 @@ export class UserHubDO {
     }
   }
 
-  private broadcastClients(frame: ServerFrame): void {
+  private broadcastClients(frame: ServerFrame): number {
     const encoded = JSON.stringify(frame);
+    let delivered = 0;
     for (const ws of this.state.getWebSockets()) {
       const att = this.getAttachment(ws);
       if (att?.kind === "edge") continue;
       try {
         ws.send(encoded);
+        delivered += 1;
       } catch {
         // 已断开的 socket 忽略
       }
     }
+    return delivered;
   }
 
   private broadcastWatchingProject(projectId: string, frame: ServerFrame): void {

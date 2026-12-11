@@ -1,5 +1,24 @@
 # pipa
 
+> **当前分支：`feature/v2`（Pipa v2 架构演进中）**
+>
+> 在 v2 架构中，Pipa 已升级为 **以项目为第一层、用户级统一黑板（SQLite / Cloudflare D1）为主事实源、`pi-durable` 为持久化执行运行时、NSH + TSX 单代码库覆盖 Web / macOS / iOS / Android** 的个人超级 Agent OS。
+>
+> **数据与备份职责边界（重要）**：
+> - **数据库（`.pipa-v2-data/pipa.sqlite` 或 Cloudflare D1 + R2）**：统一黑板、项目/任务索引、定时日程、Action Gate 审批记录与加密后的模型 API 配置的主事实源；备份与恢复请以数据库目录为准。
+> - **Obsidian Vault（经 `pipa-edge` 双向同步）**：人机共读的本地 Markdown 镜像（首次同名冲突与重叠编辑均保留 `.conflict-<ts>.md` 副本，零静默覆盖）；API Key 等凭据**绝不**同步进 Vault。
+> - **详细架构与协议**：见 [docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md) 与 [docs/SPEC_V2.md](docs/SPEC_V2.md)。
+>
+> **Pipa v2 快速试用（无需配置 LLM 环境变量，启动后在设置中心填写端点/协议/Key/模型即可热生效）**：
+> ```bash
+> bun run v2:dev:bun      # 启动单机 Bun Daemon（http://127.0.0.1:7421）
+> bun run v2:app:dev      # 启动 NSH 客户端（或 bun run v2:app:web 打开 Web 端）
+> bun run v2:edge -- --vault ~/Obsidian/Pipa   # 可选：挂载本地 Obsidian 双向同步与安全反向隧道
+> ```
+>
+> ---
+>
+> 以下为 v1（主分支兼容保留）说明：
 > 本地优先的个人 Agent：Obsidian Vault 作为唯一事实来源，无头 Bun daemon 负责编排与定时唤醒，macOS 原生 App 作为主控台。
 
 **设计原则一句话**：**模型负责判断，代码负责胶水和边界。** 行为规则（晨报、分派、验收、巡检、日报、反思）全部写在 Vault 的 `90-Meta/runbook.md` 中，人机共读；代码只做定时、读写文件、工具守卫、并发与原子写入。

@@ -295,13 +295,29 @@ export class PipaFocusRuntime {
     gateId: string,
     value: GateDecisionValue,
   ): Promise<SignalResult> {
-    return this.harness.signal(
+    // pi-durable 严格按 JSON schema 校验信号载荷，禁止出现值为 undefined 的属性键
+    const cleanPayload: GateDecisionValue =
+      value.resolution !== undefined
+        ? {
+            decision: value.decision,
+            verifiedPayload: value.verifiedPayload,
+            resolution: value.resolution,
+          }
+        : {
+            decision: value.decision,
+            verifiedPayload: value.verifiedPayload,
+          };
+    const res = await this.harness.signal(
       toTaskId(taskId),
       GateDecisionSignal,
       gateId,
-      value,
+      cleanPayload,
       BACKGROUND_CONTEXT,
     );
+    if (res === "invalid") {
+      throw new Error(`Action Gate 信号载荷校验失败（taskId=${taskId}, gateId=${gateId}）`);
+    }
+    return res;
   }
 
   /** 挂接 pi-durable Conversation.watch()，实时差分输出 text_delta / thinking_delta / tool_start / tool_end / state */

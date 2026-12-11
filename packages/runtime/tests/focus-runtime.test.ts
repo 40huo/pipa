@@ -443,4 +443,110 @@ describe("@pipa/runtime（基于 pi-durable 的 Focus 运行时）", () => {
     await rt.close();
     db.close();
   });
+
+  test("external_action 诚实边界：未配置外部执行器时批准后明确返回 executed=false 而非伪造成功", async () => {
+    const db = new BunSqliteDB(":memory:");
+    await applyCoreMigrations(db);
+    const bb = new UnifiedBlackboard(db);
+    const workspace = new WorkspaceService(db, bb);
+    await workspace.createProject({ id: "honest-proj", slug: "honest-proj", title: "诚实回执测试" });
+    const gates = new ActionGateService(db);
+
+    let seenToolResult = "";
+    let seenIsError = false;
+    const models = createScriptedTestModels((ctx) => {
+      const last = [...ctx.messages].reverse().find((m) => m.role !== "system");
+      if (last?.role === "user") {
+        return {
+          toolCalls: [
+            {
+              id: "call-no-exec",
+              name: "external_action",
+              arguments: {
+                action: "send_email",
+                preview: "发送测试邮件",
+                params: { to: "bob@example.com" },
+              },
+            },
+          ],
+        };
+      }
+      if (last?.role === "toolResult") {
+        seenIsError = Boolean((last as { isError?: boolean }).isError);
+        seenToolResult = last.content
+          .filter((c): c is { type: "text"; text: string } => c.type === "text")
+          .map((c) => c.text)
+          .join("");
+      }
+      return { text: "已收到工具回执，将如实转告用户尚未执行。" };
+    });
+
+    const rt = await PipaFocusRuntime.open({
+      projectId: "honest-proj",
+      target: "project:honest-proj",
+      storage: new MemoryStorage(),
+      models,
+      defaultModel: FAKE_MODEL_REF,
+      bb,
+      workspace,
+      schedules: new AlarmMultiplexer({
+        target: "project:honest-proj",
+        db,
+        alarmHost: new MemoryAlarmHost(),
+        onFire: async () => {},
+      }),
+      gates,
+      blobs: new MemoryBlobStore(),
+      sandbox: {
+        async runScript() {
+          return { ok: true, output: {} };
+        },
+        async execContainer() {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      },
+      messaging: {
+        async dispatchToTarget() {},
+        async pushNotify() {},
+      },
+      // 刻意不提供 executeExternalAction
+    });
+
+    await rt.ensureRootFocus({
+      kind: "project_lead",
+      projectId: "honest-proj",
+      objective: "验证未接入执行器不伪造成功",
+      mountUris: [],
+      allowedTools: [],
+      maxCostUsd: 1,
+    });
+
+    await rt.enqueue({ idempotencyKey: "honest-1", text: "帮我发邮件给 Bob", wait: false });
+
+    let pending = await gates.listPending();
+    for (let i = 0; i < 40 && pending.length === 0; i++) {
+      await Bun.sleep(20);
+      pending = await gates.listPending();
+    }
+    expect(pending).toHaveLength(1);
+    const gate = pending[0]!;
+
+    const { gate: resolved, verifiedPayload } = await gates.resolve({
+      gateId: gate.id,
+      payloadHash: gate.payloadHash,
+      decision: "approved",
+    });
+    await rt.signalGate(resolved.taskId!, resolved.id, {
+      decision: "approved",
+      verifiedPayload,
+    });
+    await rt.waitForIdle();
+
+    expect(seenIsError).toBe(true);
+    expect(seenToolResult).toContain('"executed":false');
+    expect(seenToolResult).toContain("尚未实际执行");
+
+    await rt.close();
+    db.close();
+  });
 });

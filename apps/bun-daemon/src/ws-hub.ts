@@ -9,6 +9,7 @@ import type {
   EdgeRegisterFrame,
   EdgeRpcMethod,
   EdgeToCloudResult,
+  PushNotification,
   ServerFrame,
 } from "@pipa/protocol";
 import type { EdgeHost, EdgeInvokeResult } from "@pipa/platform";
@@ -326,5 +327,9 @@ export class BunDaemonWsHub {
 
   broadcastGateResolved(gateId: string, status: ActionGateStatus): void {
     this.broadcastClient({ type: "gate.resolved", gateId, status });
+  }
+
+  broadcastNotification(notification: PushNotification): void {
+    this.broadcastClient({ type: "notification", notification });
   }
 }

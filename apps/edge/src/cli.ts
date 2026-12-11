@@ -101,36 +101,44 @@ export async function startEdgeAgent(
   let fsWatcher: FSWatcher | null = null;
   let syncInterval: ReturnType<typeof setInterval> | null = null;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-  let syncInFlight = false;
+  let activeSyncPromise: Promise<void> | null = null;
   let syncQueued = false;
 
-  const runSync = async () => {
+  const runSync = async (): Promise<void> => {
     if (!syncEngine) return;
-    if (syncInFlight) {
+    if (activeSyncPromise) {
       syncQueued = true;
-      return;
-    }
-    syncInFlight = true;
-    try {
-      const report = await syncEngine.syncOnce();
-      const total =
-        report.pulled.length +
-        report.pushed.length +
-        report.autoMerged.length +
-        report.conflicts.length;
-      if (total > 0) {
-        log(
-          `同步完成：下拉 ${report.pulled.length}，上推 ${report.pushed.length}，自动合并 ${report.autoMerged.length}，冲突另存 ${report.conflicts.length}`,
-        );
-      }
-    } catch (err) {
-      log(`Vault 同步异常：${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      syncInFlight = false;
+      await activeSyncPromise;
       if (syncQueued) {
         syncQueued = false;
-        scheduleSync();
+        await runSync();
       }
+      return;
+    }
+    const exec = (async () => {
+      try {
+        const report = await syncEngine.syncOnce();
+        const total =
+          report.pulled.length +
+          report.pushed.length +
+          report.autoMerged.length +
+          report.conflicts.length;
+        if (total > 0) {
+          log(
+            `同步完成：下拉 ${report.pulled.length}，上推 ${report.pushed.length}，自动合并 ${report.autoMerged.length}，冲突另存 ${report.conflicts.length}`,
+          );
+        }
+      } catch (err) {
+        log(`Vault 同步异常：${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        activeSyncPromise = null;
+      }
+    })();
+    activeSyncPromise = exec;
+    await exec;
+    if (syncQueued) {
+      syncQueued = false;
+      await runSync();
     }
   };
 

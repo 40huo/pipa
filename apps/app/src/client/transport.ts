@@ -24,9 +24,63 @@ export interface QueuedMutation {
   createdAt: number;
 }
 
+export interface OfflineQueuedReceipt {
+  queuedOffline: true;
+  clientMutationId: string;
+}
+
+export function isQueuedOfflineReceipt(v: unknown): v is OfflineQueuedReceipt {
+  return Boolean(v && typeof v === "object" && (v as { queuedOffline?: unknown }).queuedOffline === true);
+}
+
+/** 服务端明确拒绝的错误（401/400/403/409/500 等）：绝不混入离线重试队列 */
+export class RpcRejectedError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(message: string, status: number, code: string) {
+    super(message);
+    this.name = "RpcRejectedError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface OutboxStorage {
+  load(): QueuedMutation[];
+  save(items: QueuedMutation[]): void;
+}
+
+const DEFAULT_OUTBOX_KEY = "pipa_v2_offline_outbox_v1";
+
+function createDefaultOutboxStorage(): OutboxStorage {
+  return {
+    load() {
+      try {
+        const ls = (globalThis as { localStorage?: { getItem(k: string): string | null } }).localStorage;
+        const raw = ls?.getItem(DEFAULT_OUTBOX_KEY);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? (parsed as QueuedMutation[]) : [];
+      } catch {
+        return [];
+      }
+    },
+    save(items) {
+      try {
+        const ls = (globalThis as { localStorage?: { setItem(k: string, v: string): void } }).localStorage;
+        ls?.setItem(DEFAULT_OUTBOX_KEY, JSON.stringify(items));
+      } catch {
+        // 无持久化 localStorage 宿主（如无头测试）回退至进程内存
+      }
+    },
+  };
+}
+
 export interface TransportSubscribeHandlers {
   onDelta: (frameType: string) => void;
   onStream?: (projectId: string, chunk: FocusStreamChunkItem) => void;
+  onNotification?: (note: { title: string; body: string; urgency: "silent" | "normal" | "critical" }) => void;
   onConnectionChange?: (connected: boolean) => void;
 }
 
@@ -58,15 +112,26 @@ let reqSeq = 1;
 export class HttpRpcTransport implements PipaV2Transport {
   private readonly baseUrl: string;
   private readonly token?: string;
+  private readonly outboxStorage: OutboxStorage;
   private outbox: QueuedMutation[] = [];
   private lastEventSeq = 0;
   private lastBbSeq = 0;
   private activeWs: WebSocket | null = null;
   private watchedProjectId: string | null = null;
 
-  constructor(baseUrl = "http://127.0.0.1:7421", token?: string) {
+  constructor(
+    baseUrl = "http://127.0.0.1:7421",
+    token?: string,
+    opts: { outboxStorage?: OutboxStorage } = {},
+  ) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.token = token;
+    this.outboxStorage = opts.outboxStorage ?? createDefaultOutboxStorage();
+    this.outbox = this.outboxStorage.load();
+  }
+
+  private persistOutbox(): void {
+    this.outboxStorage.save(this.outbox);
   }
 
   watchProject(projectId: string): void {
@@ -94,9 +159,19 @@ export class HttpRpcTransport implements PipaV2Transport {
     let flushed = 0;
     while (this.outbox.length > 0) {
       const head = this.outbox[0]!;
-      await this.sendRpc(head.id, head.method, head.params);
-      this.outbox.shift();
-      flushed++;
+      try {
+        await this.sendRpc(head.id, head.method, head.params);
+        this.outbox.shift();
+        this.persistOutbox();
+        flushed++;
+      } catch (err) {
+        if (err instanceof RpcRejectedError && err.status >= 400 && err.status < 500 && err.status !== 401) {
+          // 服务端明确判定该条业务参数无效（非鉴权失败、非断网），移出队头避免永久阻塞后续队列
+          this.outbox.shift();
+          this.persistOutbox();
+        }
+        throw err;
+      }
     }
     return flushed;
   }
@@ -109,13 +184,26 @@ export class HttpRpcTransport implements PipaV2Transport {
       headers,
       body: JSON.stringify({ id, method, params, clientMutationId: id }),
     });
-    const json = (await resp.json()) as {
-      ok: boolean;
+    let json: {
+      ok?: boolean;
       result?: T;
-      error?: { code: string; message: string };
-    };
-    if (!resp.ok || !json.ok) {
-      throw new Error(json.error?.message ?? `RPC 失败（HTTP ${resp.status}）`);
+      error?: { code?: string; message?: string };
+    } | null = null;
+    try {
+      json = (await resp.json()) as {
+        ok?: boolean;
+        result?: T;
+        error?: { code?: string; message?: string };
+      };
+    } catch {
+      json = null;
+    }
+    if (!resp.ok || !json?.ok) {
+      throw new RpcRejectedError(
+        json?.error?.message ?? `服务端拒绝请求（HTTP ${resp.status}）`,
+        resp.status,
+        json?.error?.code ?? `HTTP_${resp.status}`,
+      );
     }
     return json.result as T;
   }
@@ -125,10 +213,15 @@ export class HttpRpcTransport implements PipaV2Transport {
     try {
       return await this.sendRpc<T>(id, method, params);
     } catch (err) {
-      // 网络断开时把幂等写操作暂存本地 Outbox，待恢复连接自动补发
+      // 服务端明确拒绝（鉴权失败、参数错误、版本冲突等）绝不伪装为离线暂存
+      if (err instanceof RpcRejectedError) {
+        throw err;
+      }
+      // 仅在真实网络不可达时把幂等写操作持久化暂存 Outbox，待恢复连接补发
       if (MUTATING_METHODS.has(method)) {
         this.outbox.push({ id, method, params, createdAt: Date.now() });
-        return { queuedOffline: true, clientMutationId: id } as T;
+        this.persistOutbox();
+        return { queuedOffline: true, clientMutationId: id } as OfflineQueuedReceipt as T;
       }
       throw err;
     }
@@ -183,11 +276,16 @@ export class HttpRpcTransport implements PipaV2Transport {
             headBbSeq?: number;
             projectId?: string;
             chunk?: FocusStreamChunkItem;
+            notification?: { title: string; body: string; urgency: "silent" | "normal" | "critical" };
           };
           if (typeof frame.headEventSeq === "number") this.lastEventSeq = frame.headEventSeq;
           if (typeof frame.headBbSeq === "number") this.lastBbSeq = frame.headBbSeq;
           if (frame.type === "focus.stream" && frame.projectId && frame.chunk) {
             handlers.onStream?.(frame.projectId, frame.chunk);
+            return;
+          }
+          if (frame.type === "notification" && frame.notification) {
+            handlers.onNotification?.(frame.notification);
             return;
           }
           if (
@@ -639,9 +737,11 @@ export class InMemoryFixtureTransport implements PipaV2Transport {
       }
       case "live.session": {
         const state: LiveSessionState = {
-          available: true,
-          sandboxId: String(params.sandboxId ?? "cloud-browser-1"),
-          mode: "webrtc",
+          available: false,
+          streamConnected: false,
+          sandboxId: String(params.sandboxId ?? "local"),
+          mode: "unconfigured",
+          note: "当前未接入远端 WebRTC 实时浏览器流，仅 Teach-a-Task 轨迹录制可用。",
         };
         return state as T;
       }

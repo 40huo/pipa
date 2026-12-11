@@ -233,9 +233,11 @@ export function createBunDaemonApp(
         }
         case "live.session":
           return ok({
-            available: true,
+            available: false,
+            streamConnected: false,
             sandboxId: String(p.sandboxId ?? "local"),
-            mode: "local",
+            mode: "unconfigured",
+            note: "当前为单机模式，尚未接入远端 WebRTC 实时浏览器流；Teach-a-Task 轨迹录制可正常使用。",
           });
         case "teach.start": {
           const teach = new TeachRecorderService(orch.bb);
@@ -340,6 +342,9 @@ export function createBunDaemonServer(
     },
     onGateResolved: (gate) => {
       hub.broadcastGateResolved(gate.id, gate.status);
+    },
+    onPush: (msg) => {
+      hub.broadcastNotification(msg);
     },
   });
 

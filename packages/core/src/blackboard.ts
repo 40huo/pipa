@@ -198,12 +198,46 @@ export class UnifiedBlackboard {
         humanAnnotation: input.humanAnnotation ?? false,
       };
 
-      // 先做 CAS 原子检查更新：只有在 rev 未变时才推进序列并更新条目
-      const casRes = await this.db.batch([
+      // 单事务原子 CAS 提交：所有辅助表先以 WHERE EXISTS(uri, existing.rev) 条件写入，最后更新 bb_entries 推进 rev；
+      // 任何并发冲突或中途异常都会整批原子回滚，杜绝正文、bb_seq、FTS5、修订历史与事件日志脱节。
+      const existsClause = `EXISTS (SELECT 1 FROM bb_entries WHERE uri = ? AND rev = ?)`;
+      const stmts: SqlStatement[] = [
+        {
+          sql: `UPDATE meta_counters SET value = value + 1 WHERE key = 'bb_seq' AND ${existsClause}`,
+          params: [cleanUri, existing.rev],
+        },
+        {
+          sql: `INSERT INTO bb_revisions (uri, rev, body, updated_by, created_at)
+                SELECT ?, ?, ?, ?, ? WHERE ${existsClause}`,
+          params: [cleanUri, nextRev, input.body, input.updatedBy, ts, cleanUri, existing.rev],
+        },
+        {
+          sql: `DELETE FROM bb_fts WHERE uri = ? AND ${existsClause}`,
+          params: [cleanUri, cleanUri, existing.rev],
+        },
+        {
+          sql: `INSERT INTO bb_fts (uri, title, body, tags)
+                SELECT ?, ?, ?, ? WHERE ${existsClause}`,
+          params: [cleanUri, title, input.body, tagsText, cleanUri, existing.rev],
+        },
+        {
+          sql: `DELETE FROM bb_backlinks WHERE from_uri = ? AND ${existsClause}`,
+          params: [cleanUri, cleanUri, existing.rev],
+        },
+        ...backlinks.map((toUri) => ({
+          sql: `INSERT OR IGNORE INTO bb_backlinks (from_uri, to_uri)
+                SELECT ?, ? WHERE ${existsClause}`,
+          params: [cleanUri, toUri, cleanUri, existing.rev],
+        })),
+        {
+          sql: `INSERT INTO events (id, type, target, payload, created_at)
+                SELECT ?, 'bb.written', NULL, ?, ? WHERE ${existsClause}`,
+          params: [eventId, JSON.stringify(eventPayload), ts, cleanUri, existing.rev],
+        },
         {
           sql: `UPDATE bb_entries
                 SET title = ?, body = ?, tags = ?, rev = ?,
-                    bb_seq = (SELECT value + 1 FROM meta_counters WHERE key = 'bb_seq'),
+                    bb_seq = (SELECT value FROM meta_counters WHERE key = 'bb_seq'),
                     content_hash = ?, updated_by = ?, updated_at = ?
                 WHERE uri = ? AND rev = ?`,
           params: [
@@ -218,9 +252,11 @@ export class UnifiedBlackboard {
             existing.rev,
           ],
         },
-      ]);
+      ];
+      const casRes = await this.db.batch(stmts);
+      const updateResult = casRes[casRes.length - 1];
 
-      if ((casRes[0]?.changes ?? 0) === 0) {
+      if ((updateResult?.changes ?? 0) === 0) {
         const latest = await this.db.first<BbRow>(`SELECT * FROM bb_entries WHERE uri = ?`, [
           cleanUri,
         ]);
@@ -233,29 +269,6 @@ export class UnifiedBlackboard {
           updatedBy: latest?.updated_by ?? existing.updated_by,
         };
       }
-
-      const stmts: SqlStatement[] = [
-        { sql: `UPDATE meta_counters SET value = value + 1 WHERE key = 'bb_seq'` },
-        {
-          sql: `INSERT INTO bb_revisions (uri, rev, body, updated_by, created_at) VALUES (?, ?, ?, ?, ?)`,
-          params: [cleanUri, nextRev, input.body, input.updatedBy, ts],
-        },
-        { sql: `DELETE FROM bb_fts WHERE uri = ?`, params: [cleanUri] },
-        {
-          sql: `INSERT INTO bb_fts (uri, title, body, tags) VALUES (?, ?, ?, ?)`,
-          params: [cleanUri, title, input.body, tagsText],
-        },
-        { sql: `DELETE FROM bb_backlinks WHERE from_uri = ?`, params: [cleanUri] },
-        ...backlinks.map((toUri) => ({
-          sql: `INSERT OR IGNORE INTO bb_backlinks (from_uri, to_uri) VALUES (?, ?)`,
-          params: [cleanUri, toUri],
-        })),
-        {
-          sql: `INSERT INTO events (id, type, target, payload, created_at) VALUES (?, 'bb.written', NULL, ?, ?)`,
-          params: [eventId, JSON.stringify(eventPayload), ts],
-        },
-      ];
-      await this.db.batch(stmts);
 
       const updated = (await this.db.first<BbRow>(`SELECT * FROM bb_entries WHERE uri = ?`, [
         cleanUri,

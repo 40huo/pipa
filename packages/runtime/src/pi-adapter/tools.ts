@@ -528,9 +528,21 @@ export function createPipaTools(deps: PipaToolsDeps): {
             action: string;
             params: Record<string, unknown>;
           };
-          const out = deps.executeExternalAction
-            ? await deps.executeExternalAction(locked)
-            : `已按已批准参数执行外部动作 ${locked.action}: ${JSON.stringify(locked.params)}`;
+          // 诚实回执边界：宿主未接入真实外部执行器时，绝不伪造“已执行”成功回执
+          if (!deps.executeExternalAction) {
+            return textResult(
+              JSON.stringify({
+                approved: true,
+                executed: false,
+                gateId: checkpoint.gateId,
+                action: locked.action,
+                message:
+                  "人类已批准该请求，但当前宿主尚未配置对应的外部动作执行器，外部动作尚未实际执行。请如实告知用户。",
+              }),
+              true,
+            );
+          }
+          const out = await deps.executeExternalAction(locked);
           return textResult(out);
         }
       }

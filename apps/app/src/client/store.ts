@@ -1,7 +1,11 @@
 // NSH 细粒度响应式状态中心（Solid-style Signals，四端共用一套状态逻辑）
 import { computed, signal } from "nsh";
 import { toast } from "../ui";
-import { HttpRpcTransport, type PipaV2Transport } from "./transport";
+import {
+  HttpRpcTransport,
+  isQueuedOfflineReceipt,
+  type PipaV2Transport,
+} from "./transport";
 import type {
   ActionGateItem,
   AppTab,
@@ -135,15 +139,26 @@ export async function sendToProject(projectId: string, text: string): Promise<vo
     void toast({ kind: "info", title: "已发送中途纠偏指令" });
     return;
   }
-  await activeTransport.call("projects.send", {
-    projectId,
-    text: trimmed,
-    mode: isSteering ? "steer" : "queue",
-    wait: true,
-  });
-  outboxCount.set(activeTransport.getOutboxCount?.() ?? 0);
-  await selectProject(projectId);
-  await refreshNow();
+  try {
+    const res = await activeTransport.call("projects.send", {
+      projectId,
+      text: trimmed,
+      mode: isSteering ? "steer" : "queue",
+      wait: true,
+    });
+    outboxCount.set(activeTransport.getOutboxCount?.() ?? 0);
+    if (isQueuedOfflineReceipt(res)) {
+      void toast({ kind: "warning", title: "当前离线：消息已暂存待补发队列，联网后自动送达" });
+      return;
+    }
+    await selectProject(projectId);
+    await refreshNow();
+  } catch (err) {
+    void toast({
+      kind: "error",
+      title: `发送失败：${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
 }
 
 export function openSettings(tab: "llm" | "connection" = "llm"): void {
@@ -321,13 +336,28 @@ export async function resolveGate(
   gate: ActionGateItem,
   decision: "approved" | "rejected",
 ): Promise<void> {
-  await activeTransport.call("gates.resolve", {
-    gateId: gate.id,
-    payloadHash: gate.payloadHash,
-    decision,
-  });
-  await refreshNow();
-  void toast({ kind: "success", title: decision === "approved" ? `已批准：${gate.title}` : `已拒绝：${gate.title}` });
+  try {
+    const res = await activeTransport.call("gates.resolve", {
+      gateId: gate.id,
+      payloadHash: gate.payloadHash,
+      decision,
+    });
+    outboxCount.set(activeTransport.getOutboxCount?.() ?? 0);
+    if (isQueuedOfflineReceipt(res)) {
+      void toast({ kind: "warning", title: "当前离线：审批决定已暂存待补发，尚未送达服务端" });
+      return;
+    }
+    await refreshNow();
+    void toast({
+      kind: "success",
+      title: decision === "approved" ? `已批准：${gate.title}` : `已拒绝：${gate.title}`,
+    });
+  } catch (err) {
+    void toast({
+      kind: "error",
+      title: `审批未生效：${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
 }
 
 export async function createSchedule(input: {
@@ -386,18 +416,30 @@ export async function openBlackboardEntry(uri: string): Promise<void> {
 export async function saveBlackboardEntry(): Promise<void> {
   const cur = activeBbEntry();
   if (!cur) return;
-  const res = await activeTransport.call<{ ok: boolean; entry?: BbEntryItem }>("bb.put", {
-    uri: cur.uri,
-    title: cur.title,
-    body: activeBbDraft(),
-    tags: cur.tags,
-    expectedRev: cur.rev,
-  });
-  if (res.ok && res.entry) {
-    activeBbEntry.set(res.entry);
-    activeBbDraft.set(res.entry.body);
-    await searchBlackboard(bbQuery());
-    void toast({ kind: "success", title: `已保存黑板 rev ${res.entry.rev}` });
+  try {
+    const res = await activeTransport.call<{ ok?: boolean; entry?: BbEntryItem }>("bb.put", {
+      uri: cur.uri,
+      title: cur.title,
+      body: activeBbDraft(),
+      tags: cur.tags,
+      expectedRev: cur.rev,
+    });
+    outboxCount.set(activeTransport.getOutboxCount?.() ?? 0);
+    if (isQueuedOfflineReceipt(res)) {
+      void toast({ kind: "warning", title: "当前离线：黑板修改已暂存待补发队列，尚未写入服务端" });
+      return;
+    }
+    if (res.ok && res.entry) {
+      activeBbEntry.set(res.entry);
+      activeBbDraft.set(res.entry.body);
+      await searchBlackboard(bbQuery());
+      void toast({ kind: "success", title: `已保存黑板 rev ${res.entry.rev}` });
+    }
+  } catch (err) {
+    void toast({
+      kind: "error",
+      title: `保存失败：${err instanceof Error ? err.message : String(err)}`,
+    });
   }
 }
 
@@ -443,6 +485,13 @@ export async function bootstrapApp(): Promise<void> {
         void refreshNow();
       },
       onStream: handleStreamChunk,
+      onNotification: (note) => {
+        if (note.urgency === "silent") return;
+        void toast({
+          kind: note.urgency === "critical" ? "warning" : "info",
+          title: `${note.title}${note.body ? `：${note.body}` : ""}`,
+        });
+      },
       onConnectionChange: (ok) => {
         if (ok) connStatus.set("connected");
       },

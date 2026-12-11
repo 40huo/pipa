@@ -124,6 +124,78 @@ describe("Milestone 2: Obsidian VaultSync 三方合并 + pipa-edge 隧道安全�
     }
   });
 
+  test("VaultSync 零丢数据回归：首次同步同名碰撞保留本地原稿 + 超过 200 篇分页完整拉取不漏页", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pipa-vaultsync-p0-"));
+    try {
+      const db = new BunSqliteDB(":memory:");
+      await applyCoreMigrations(db);
+      const bb = new UnifiedBlackboard(db);
+
+      // 1. 准备首次同步同名碰撞：本地已有原稿，远端有同路径不同正文，双方无共同基线
+      await Bun.write(
+        join(dir, "notes/shared-draft.md"),
+        "# 本地未同步原稿\n\n这是用户珍贵的原始草稿，绝不能被首次同步覆盖。",
+      );
+      await bb.write({
+        uri: "bb://notes/shared-draft.md",
+        title: "远端同名笔记",
+        body: "# 远端同名笔记\n\n这是云端版本。",
+        updatedBy: "focus:lead",
+      });
+
+      // 2. 再写入 205 篇笔记（总计 206 篇 > 单页 200 限制），验证分页全部拉齐且游标精确
+      for (let i = 1; i <= 205; i++) {
+        await bb.write({
+          uri: `bb://bulk/note-${String(i).padStart(3, "0")}.md`,
+          title: `批量笔记 ${i}`,
+          body: `# 批量笔记 ${i}\n\n内容 ${i}`,
+          updatedBy: "focus:lead",
+        });
+      }
+
+      const sync = new VaultSyncEngine({
+        vaultRoot: dir,
+        now: () => 1797111111111,
+        remote: {
+          delta: (seq, limit) => bb.delta(seq, limit),
+          get: async (uri) => (await bb.read(uri))?.entry ?? null,
+          put: (input) => bb.write(input, "obsidian"),
+        },
+      });
+
+      const report = await sync.syncOnce();
+
+      // 首次同名碰撞必须产生冲突副本并保留本地原稿
+      expect(report.conflicts).toHaveLength(1);
+      expect(report.conflicts[0]).toEqual({
+        uri: "bb://notes/shared-draft.md",
+        conflictPath: "notes/shared-draft.conflict-1797111111111.md",
+      });
+      expect(await Bun.file(join(dir, "notes/shared-draft.md")).text()).toContain("这是云端版本");
+      expect(
+        await Bun.file(join(dir, "notes/shared-draft.conflict-1797111111111.md")).text(),
+      ).toContain("这是用户珍贵的原始草稿");
+
+      // 205 篇批量笔记全部落盘，第 201~205 篇绝不漏页
+      expect(report.pulled).toHaveLength(205);
+      expect(await Bun.file(join(dir, "bulk/note-200.md")).exists()).toBe(true);
+      expect(await Bun.file(join(dir, "bulk/note-201.md")).exists()).toBe(true);
+      expect(await Bun.file(join(dir, "bulk/note-205.md")).text()).toContain("内容 205");
+      expect(sync.getLastBbSeq()).toBe(206);
+
+      // 第二轮无新增时幂等为 0 变更
+      const report2 = await sync.syncOnce();
+      expect(report2.pulled).toHaveLength(0);
+      expect(report2.pushed).toHaveLength(0);
+      expect(report2.conflicts).toHaveLength(0);
+
+      sync.close();
+      db.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("threeWayMerge 纯函数：互不重叠自动合并，重叠返回 conflict", () => {
     const ok = threeWayMerge("a\nb\nc", "A\nb\nc", "a\nb\nC");
     expect(ok).toEqual({ ok: true, merged: "A\nb\nC", autoMerged: true });

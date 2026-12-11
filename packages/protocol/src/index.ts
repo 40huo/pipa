@@ -270,6 +270,7 @@ export type ServerFrame =
   | { type: "delta.bb"; entries: BbEntrySummary[]; headBbSeq: number }
   | { type: "gate.created"; gate: ActionGate }
   | { type: "gate.resolved"; gateId: string; status: ActionGateStatus }
+  | { type: "notification"; notification: PushNotification }
   | { type: "focus.stream"; projectId: string; focusId: string; seq: number; chunk: FocusStreamChunk }
   | { type: "pong"; ts: number };
 

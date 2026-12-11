@@ -107,4 +107,49 @@ describe("@pipa/connectors（全渠道接入：Email Workers / Telegram / Signed
     expect(tg?.projectSlug).toBe("tokyo-trip");
     expect(tg?.body).toBe("帮我查一下新宿到羽田的利木津巴士时刻表");
   });
+
+  test("入站失败恢复：onDispatch 中途失败后重投可完整续跑，不因提前去重丢消息", async () => {
+    const db = new BunSqliteDB(":memory:");
+    await applyCoreMigrations(db);
+    const bb = new UnifiedBlackboard(db);
+    const workspace = new WorkspaceService(db, bb);
+    await workspace.ensureEvergreenProject();
+
+    let attempts = 0;
+    const delivered: string[] = [];
+    const ingress = new ExternalIngressService({
+      db,
+      bb,
+      workspace,
+      onDispatch: async (_projectId, _event, inboxUri) => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error("模拟下游 ProjectDO 瞬时不可达");
+        }
+        delivered.push(inboxUri);
+      },
+    });
+
+    const sig = normalizeGenericWebhook({
+      source: "github",
+      rawBody: JSON.stringify({ action: "opened", number: 7 }),
+      deliveryId: "retry-delivery-7",
+    });
+
+    // 第一次投递：写黑板后 onDispatch 抛错
+    await expect(ingress.ingestSignal(sig)).rejects.toThrow("瞬时不可达");
+
+    // 第二次重投：不应被误判去重，复用了同一确定性 inboxUri 并成功完成唤醒
+    const r2 = await ingress.ingestSignal(sig);
+    expect(r2.deduplicated).toBe(false);
+    expect(delivered).toEqual([r2.inboxUri!]);
+    expect((await bb.read(r2.inboxUri!))?.entry.rev).toBe(1);
+
+    // 第三次重复投递：完整成功后正确去重
+    const r3 = await ingress.ingestSignal(sig);
+    expect(r3.deduplicated).toBe(true);
+    expect(delivered).toHaveLength(1);
+
+    db.close();
+  });
 });

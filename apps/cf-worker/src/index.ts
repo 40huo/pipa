@@ -281,10 +281,15 @@ app.post("/rpc", async (c) => {
         });
       }
       case "live.session": {
+        const hasRunner = Boolean(c.env.SANDBOX_RUNNER);
         return ok({
-          available: Boolean(c.env.SANDBOX_RUNNER),
+          available: hasRunner,
+          streamConnected: false,
           sandboxId: String(p.sandboxId ?? "default"),
-          mode: c.env.SANDBOX_RUNNER ? "webrtc" : "unconfigured",
+          mode: hasRunner ? "webrtc" : "unconfigured",
+          note: hasRunner
+            ? "已绑定沙箱容器，等待建立 WebRTC 实时画面会话。"
+            : "尚未绑定 Cloudflare Sandbox 容器，当前仅可使用 Teach-a-Task 轨迹录制。",
         });
       }
       case "teach.start": {

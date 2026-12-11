@@ -175,7 +175,14 @@ export class ProjectDO {
       secrets: new AllowlistedSecretProxy([]),
       messaging: {
         async dispatchToTarget() {},
-        async pushNotify() {},
+        pushNotify: async (msg) => {
+          const hub = this.env.USER_HUB.get(this.env.USER_HUB.idFromName("default"));
+          await hub.fetch("https://hub.internal/internal/notify", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(msg),
+          });
+        },
       },
       onWake: (wake) => {
         if (wake.at) {

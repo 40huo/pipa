@@ -36,15 +36,13 @@ test("desktop: Now 审批 Action Gate -> 项目直连对话 -> 定时日程 -> �
   await app.press("id:bb-save-btn");
   await app.waitFor("text:/rev 2/");
 
-  // 5. Live 页切换 L3 接管与 Teach-a-Task 录制并沉淀 Skill 到黑板
+  // 5. Live 页如实展示未接入远端浏览器流（不伪装可接管），同时 Teach-a-Task 录制沉淀 Skill 到黑板正常可用
   await app.press("id:nav-live");
-  await app.waitFor("id:live-takeover-btn");
-  await app.press("id:live-takeover-btn");
-  await app.waitFor("text:/L3 人工接管控制中/");
+  await app.waitFor("text:尚未接入远端 WebRTC 实时浏览器沙箱");
   await app.press("id:live-teach-btn");
   await app.waitFor("text:示教录制中");
   await app.press("id:live-teach-btn");
-  await app.waitFor("text:旁观模式");
+  await app.waitFor("text:仅轨迹录制可用");
   await app.press("id:nav-blackboard");
   await app.waitFor("id:bb-hit-bb://skills/demo-skill.md");
 

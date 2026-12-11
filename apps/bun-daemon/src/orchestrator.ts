@@ -72,6 +72,7 @@ export class PipaLocalOrchestrator {
   private readonly bbListeners = new Set<(entry: BbEntrySummary, event: DomainEvent) => Promise<void> | void>();
   private readonly gateCreatedListeners = new Set<(gate: ActionGate) => Promise<void> | void>();
   private readonly gateResolvedListeners = new Set<(gate: ActionGate) => Promise<void> | void>();
+  private readonly pushListeners = new Set<(msg: PushNotification) => Promise<void> | void>();
   readonly db: BunSqliteDB;
   readonly blobs: BlobStore;
   readonly bb: UnifiedBlackboard;
@@ -166,10 +167,12 @@ export class PipaLocalOrchestrator {
     onBbWritten?: (entry: BbEntrySummary, event: DomainEvent) => Promise<void> | void;
     onGateCreated?: (gate: ActionGate) => Promise<void> | void;
     onGateResolved?: (gate: ActionGate) => Promise<void> | void;
+    onPush?: (msg: PushNotification) => Promise<void> | void;
   }): void {
     if (listeners.onBbWritten) this.bbListeners.add(listeners.onBbWritten);
     if (listeners.onGateCreated) this.gateCreatedListeners.add(listeners.onGateCreated);
     if (listeners.onGateResolved) this.gateResolvedListeners.add(listeners.onGateResolved);
+    if (listeners.onPush) this.pushListeners.add(listeners.onPush);
   }
 
   /** 挂接实时 EdgeHost（确保后续或动态创建的 ProjectUnit 可调用在线 pipa-edge 节点） */
@@ -306,7 +309,20 @@ export class PipaLocalOrchestrator {
         dispatchToTarget: async () => {},
         pushNotify: async (msg) => {
           this.pushedNotifications.push(msg);
+          await this.db.run(
+            `INSERT INTO events (id, type, target, payload, created_at)
+             VALUES (?, 'focus.done', ?, ?, ?)`,
+            [
+              `notify-${this.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              msg.projectId ? `project:${msg.projectId}` : "hub",
+              JSON.stringify({ kind: "notification", ...msg }),
+              this.now(),
+            ],
+          );
           await this.opts.onPush?.(msg);
+          for (const listener of this.pushListeners) {
+            await listener(msg);
+          }
         },
       },
       now: this.now,

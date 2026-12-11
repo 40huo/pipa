@@ -85,8 +85,10 @@ export interface NowSnapshot {
 
 export interface LiveSessionState {
   available: boolean;
+  streamConnected?: boolean;
   sandboxId: string;
   mode: string;
+  note?: string;
 }
 
 export type FocusStreamChunkItem =

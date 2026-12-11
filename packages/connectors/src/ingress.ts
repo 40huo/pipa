@@ -1,7 +1,7 @@
 // 全渠道统一收口服务：幂等去重 -> 写入统一黑板 bb://inbox/* -> 自动定位目标项目并唤醒主管
 import type { DomainEvent } from "@pipa/protocol";
 import type { UnifiedDB } from "@pipa/platform";
-import type { UnifiedBlackboard, WorkspaceService } from "@pipa/core";
+import { sha256Hex, type UnifiedBlackboard, type WorkspaceService } from "@pipa/core";
 import { ulid } from "ulid";
 import { parseRawEmail, resolveEmailProjectSlug } from "./email.ts";
 import type { ExternalSignal } from "./webhooks.ts";
@@ -81,7 +81,19 @@ export class ExternalIngressService {
     }
 
     const safeSource = signal.source.replace(/[^a-z0-9_-]/gi, "-");
-    const inboxUri = `bb://inbox/${safeSource}-${eventId.toLowerCase()}.md`;
+    // 按 idempotencyKey 确定性派生 inboxUri：若中途写黑板或唤醒失败，重投会幂等续跑同一 URI 而不会重复建档或丢消息
+    const keyDigest = (await sha256Hex(signal.idempotencyKey)).slice(0, 16);
+    const inboxUri = `bb://inbox/${safeSource}-${keyDigest}.md`;
+
+    // 仅当同一 idempotencyKey 已完整走完「写黑板 + 唤醒项目」并完成提交后，才判定为重复投递
+    const existingEvent = await this.opts.db.first<{ id: string }>(
+      `SELECT id FROM events WHERE idempotency_key = ?`,
+      [signal.idempotencyKey],
+    );
+    if (existingEvent) {
+      return { deduplicated: true, eventId: existingEvent.id, inboxUri, targetProjectId };
+    }
+
     const payload = {
       source: signal.source,
       sender: signal.sender,
@@ -91,28 +103,22 @@ export class ExternalIngressService {
       rawMeta: signal.rawMeta ?? {},
     };
 
-    // 先做全局事件表幂等占位，防止邮件/Webhook 重复投递生成多份黑板笔记
-    const insertRes = await this.opts.db.run(
-      `INSERT OR IGNORE INTO events (id, type, target, idempotency_key, payload, created_at)
-       VALUES (?, 'external.in', ?, ?, ?, ?)`,
-      [eventId, `project:${targetProjectId}`, signal.idempotencyKey, JSON.stringify(payload), ts],
-    );
-
-    if (insertRes.changes === 0) {
-      return { deduplicated: true, targetProjectId };
+    // 1. 幂等写入黑板（若前次崩溃已写入 inboxUri 则跳过重复写）
+    const existingDoc = await this.opts.bb.read(inboxUri);
+    if (!existingDoc) {
+      await this.opts.bb.write(
+        {
+          uri: inboxUri,
+          title: signal.title,
+          body: signal.body,
+          tags: signal.tags,
+          updatedBy: `connector:${signal.source}`,
+        },
+        `connector:${signal.source}`,
+      );
     }
 
-    await this.opts.bb.write(
-      {
-        uri: inboxUri,
-        title: signal.title,
-        body: signal.body,
-        tags: signal.tags,
-        updatedBy: `connector:${signal.source}`,
-      },
-      `connector:${signal.source}`,
-    );
-
+    // 2. 唤醒目标项目主管（下游 Focus 队列按 idempotencyKey 去重；若此处失败不落盘去重键，允许重投恢复）
     const event: DomainEvent = {
       id: eventId,
       type: "external.in",
@@ -122,6 +128,13 @@ export class ExternalIngressService {
       createdAt: ts,
     };
     await this.opts.onDispatch(targetProjectId, event, inboxUri);
+
+    // 3. 全部关键步骤完成后再落盘幂等提交记录
+    await this.opts.db.run(
+      `INSERT OR IGNORE INTO events (id, type, target, idempotency_key, payload, created_at)
+       VALUES (?, 'external.in', ?, ?, ?, ?)`,
+      [eventId, `project:${targetProjectId}`, signal.idempotencyKey, JSON.stringify(payload), ts],
+    );
 
     return {
       deduplicated: false,
