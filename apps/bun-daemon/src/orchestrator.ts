@@ -12,10 +12,12 @@ import {
   ActionGateService,
   AlarmMultiplexer,
   applyCoreMigrations,
+  LlmConfigService,
   UnifiedBlackboard,
   WorkspaceService,
 } from "@pipa/core";
 import {
+  DynamicModelsRegistry,
   FAKE_MODEL_REF,
   MemoryStorage,
   PipaFocusRuntime,
@@ -38,8 +40,10 @@ export interface LocalOrchestratorOptions {
   fetchImpl?: typeof fetch;
   now?: () => number;
   defaultTimezone?: string;
-  /** 为不同项目提供对应模型（测试中可按项目注入不同脚本模型） */
-  modelsForProject: (projectId: string) => RuntimeModels;
+  /** 可选主密钥（用于静态加密存储在 SQLite 中的 LLM API Key） */
+  masterSecret?: string;
+  /** 为不同项目提供对应模型（测试中可按项目注入不同脚本模型；生产留空自动使用产品内置 LLM 配置表热重载） */
+  modelsForProject?: (projectId: string) => RuntimeModels;
   defaultModel?: RuntimeModelRef;
   onPush?: (msg: PushNotification) => Promise<void> | void;
   onScheduleFired?: (projectId: string, meta: ScheduleFireMeta) => Promise<void> | void;
@@ -63,6 +67,7 @@ export class PipaLocalOrchestrator {
   private readonly opts: LocalOrchestratorOptions;
   private readonly now: () => number;
   private readonly units = new Map<string, ProjectUnit>();
+  private readonly dynamicModels = new DynamicModelsRegistry();
   private edgeHost: EdgeHost | undefined;
   private readonly bbListeners = new Set<(entry: BbEntrySummary, event: DomainEvent) => Promise<void> | void>();
   private readonly gateCreatedListeners = new Set<(gate: ActionGate) => Promise<void> | void>();
@@ -72,6 +77,7 @@ export class PipaLocalOrchestrator {
   readonly bb: UnifiedBlackboard;
   readonly workspace: WorkspaceService;
   readonly gates: ActionGateService;
+  readonly llmConfig: LlmConfigService;
   readonly pushedNotifications: PushNotification[] = [];
 
   private constructor(opts: LocalOrchestratorOptions, db: BunSqliteDB) {
@@ -80,6 +86,10 @@ export class PipaLocalOrchestrator {
     this.edgeHost = opts.edge;
     this.db = db;
     this.blobs = opts.blobs ?? new MemoryBlobStore();
+    this.llmConfig = new LlmConfigService(this.db, {
+      encryptionSecret: opts.masterSecret,
+      now: this.now,
+    });
     if (opts.onBbWritten) this.bbListeners.add(opts.onBbWritten);
     if (opts.onGateCreated) this.gateCreatedListeners.add(opts.onGateCreated);
     if (opts.onGateResolved) this.gateResolvedListeners.add(opts.onGateResolved);
@@ -184,12 +194,34 @@ export class PipaLocalOrchestrator {
     }
   }
 
-  static async open(opts: LocalOrchestratorOptions): Promise<PipaLocalOrchestrator> {
+  static async open(opts: LocalOrchestratorOptions = {}): Promise<PipaLocalOrchestrator> {
     const db = new BunSqliteDB(opts.dbPath ?? ":memory:");
     await applyCoreMigrations(db);
     const orch = new PipaLocalOrchestrator(opts, db);
     await orch.workspace.ensureEvergreenProject();
+    await orch.reloadLlmProviders();
     return orch;
+  }
+
+  /** 从 SQLite 热重载所有用户配置的 LLM 供应商，并立即更新全部已打开项目的活跃模型 */
+  async reloadLlmProviders(): Promise<void> {
+    const records = await this.llmConfig.listStored();
+    const activeRef = this.dynamicModels.syncProviders(records);
+    if (this.opts.modelsForProject) return;
+    for (const unit of this.units.values()) {
+      await unit.runtime.setDefaultModel(activeRef);
+    }
+  }
+
+  getModelStatus(): { defaultModel: string; hasRealModel: boolean } {
+    if (this.opts.modelsForProject) {
+      const m = this.opts.defaultModel ?? FAKE_MODEL_REF;
+      return { defaultModel: `${m.provider}/${m.modelId}`, hasRealModel: false };
+    }
+    return {
+      defaultModel: this.dynamicModels.getActiveLabel(),
+      hasRealModel: this.dynamicModels.hasConfiguredProvider(),
+    };
   }
 
   async getOrOpenProject(projectId: string): Promise<ProjectUnit> {
@@ -235,8 +267,12 @@ export class PipaLocalOrchestrator {
       projectId,
       target,
       storage,
-      models: this.opts.modelsForProject(projectId),
-      defaultModel: this.opts.defaultModel ?? FAKE_MODEL_REF,
+      models: this.opts.modelsForProject
+        ? this.opts.modelsForProject(projectId)
+        : this.dynamicModels.models,
+      defaultModel: this.opts.modelsForProject
+        ? (this.opts.defaultModel ?? FAKE_MODEL_REF)
+        : this.dynamicModels.getActiveModelRef(),
       defaultTimezone: this.opts.defaultTimezone ?? "Asia/Shanghai",
       bb: this.bb,
       workspace: this.workspace,

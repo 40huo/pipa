@@ -12,17 +12,11 @@ import {
   AlarmMultiplexer,
   AllowlistedSecretProxy,
   applyCoreMigrations,
+  LlmConfigService,
   UnifiedBlackboard,
   WorkspaceService,
 } from "@pipa/core";
-import {
-  createRuntimeModels,
-  createScriptedTestModels,
-  FAKE_MODEL_REF,
-  hasConfiguredModelKey,
-  parseModelRef,
-  PipaFocusRuntime,
-} from "@pipa/runtime";
+import { DynamicModelsRegistry, PipaFocusRuntime } from "@pipa/runtime";
 import { openDurableObjectSqliteStorage } from "@pipa/runtime/cloudflare";
 import type { DurableObjectState } from "@cloudflare/workers-types";
 import type { Env } from "../env.ts";
@@ -33,6 +27,9 @@ export class ProjectDO {
   private readonly db: D1UnifiedDB;
   private readonly blobs: R2BlobStore;
   private readonly alarmHost: DoAlarmHost;
+  private readonly llmConfig: LlmConfigService;
+  private readonly dynamicModels = new DynamicModelsRegistry();
+  private lastLlmVersion = "";
   private projectId: string | null = null;
   private runtime: PipaFocusRuntime | null = null;
   private schedules: AlarmMultiplexer | null = null;
@@ -45,6 +42,22 @@ export class ProjectDO {
     this.db = new D1UnifiedDB(env.USER_D1);
     this.blobs = new R2BlobStore(env.R2);
     this.alarmHost = new DoAlarmHost(state.storage);
+    this.llmConfig = new LlmConfigService(this.db, { encryptionSecret: env.MASTER_SECRET });
+  }
+
+  /** 检查 D1 中用户配置的 LLM 供应商是否有更新，若有则热同步到当前 ProjectDO 运行时 */
+  private async syncLlmIfChanged(): Promise<void> {
+    const meta = await this.db.first<{ cnt: number; max_ts: number | null }>(
+      `SELECT COUNT(*) AS cnt, MAX(updated_at) AS max_ts FROM llm_providers`,
+    );
+    const ver = `${meta?.cnt ?? 0}:${meta?.max_ts ?? 0}`;
+    if (ver === this.lastLlmVersion) return;
+    const records = await this.llmConfig.listStored();
+    const activeRef = this.dynamicModels.syncProviders(records);
+    this.lastLlmVersion = ver;
+    if (this.runtime) {
+      await this.runtime.setDefaultModel(activeRef);
+    }
   }
 
   private async ensureBooted(projectIdHint?: string): Promise<{
@@ -65,6 +78,7 @@ export class ProjectDO {
     }
 
     if (this.runtime && this.schedules) {
+      await this.syncLlmIfChanged();
       return { projectId: this.projectId, runtime: this.runtime, schedules: this.schedules };
     }
 
@@ -141,32 +155,15 @@ export class ProjectDO {
       { prefix: "pi_" },
     );
 
-    // 优先使用真实多供应商模型（Anthropic / OpenAI / DeepSeek / Google / Cloudflare AI Gateway）
-    const modelEnv = {
-      ANTHROPIC_API_KEY: this.env.ANTHROPIC_API_KEY,
-      OPENAI_API_KEY: this.env.OPENAI_API_KEY,
-      DEEPSEEK_API_KEY: this.env.DEEPSEEK_API_KEY,
-      GEMINI_API_KEY: this.env.GEMINI_API_KEY,
-      CLOUDFLARE_AI_GATEWAY_API_KEY: this.env.CLOUDFLARE_AI_GATEWAY_API_KEY,
-      CLOUDFLARE_ACCOUNT_ID: this.env.CLOUDFLARE_ACCOUNT_ID,
-      CLOUDFLARE_AI_GATEWAY_ID: this.env.CLOUDFLARE_AI_GATEWAY_ID,
-    };
-    const useRealModels = hasConfiguredModelKey(modelEnv);
-    const models = useRealModels
-      ? createRuntimeModels(modelEnv)
-      : createScriptedTestModels(() => ({
-          text: "当前尚未配置模型密钥（ANTHROPIC_API_KEY / OPENAI_API_KEY / DEEPSEEK_API_KEY / GEMINI_API_KEY / CLOUDFLARE_AI_GATEWAY_API_KEY），请在 Worker Secret 中配置后重启对话。",
-        }));
-    const defaultModel = useRealModels
-      ? parseModelRef(this.env.DEFAULT_MODEL ?? "anthropic/claude-sonnet-4-5")
-      : FAKE_MODEL_REF;
+    // 从 D1 产品内置 LLM 配置表加载全部用户配置（零环境变量依赖，实时热更新）
+    await this.syncLlmIfChanged();
 
     const runtime = await PipaFocusRuntime.open({
       projectId,
       target,
       storage: piStorage,
-      models,
-      defaultModel,
+      models: this.dynamicModels.models,
+      defaultModel: this.dynamicModels.getActiveModelRef(),
       defaultTimezone: this.env.DEFAULT_TIMEZONE ?? "Asia/Shanghai",
       bb,
       workspace,

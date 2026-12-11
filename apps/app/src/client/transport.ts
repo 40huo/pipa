@@ -6,6 +6,10 @@ import type {
   ChatMessageItem,
   FocusStreamChunkItem,
   LiveSessionState,
+  LlmConfigSnapshotItem,
+  LlmProbeResultItem,
+  LlmProviderProfileItem,
+  LlmProviderUpsertPayload,
   NowSnapshot,
   ProjectItem,
   ScheduleItem,
@@ -223,6 +227,21 @@ export class InMemoryFixtureTransport implements PipaV2Transport {
   private bbSeq = 2;
   private streamListeners = new Set<(projectId: string, chunk: FocusStreamChunkItem) => void>();
   private fixtureOutbox = 0;
+  private llmProviders: LlmProviderProfileItem[] = [
+    {
+      id: "anthropic-default",
+      name: "Anthropic 官方",
+      protocol: "anthropic-messages",
+      baseUrl: "https://api.anthropic.com",
+      authMode: "api_key",
+      hasApiKey: true,
+      apiKeyHint: "sk-a...demo",
+      models: ["claude-sonnet-4-5", "claude-opus-4-5"],
+      defaultModel: "claude-sonnet-4-5",
+      isDefault: true,
+      updatedAt: 1797000000000,
+    },
+  ];
 
   subscribe(handlers: TransportSubscribeHandlers): () => void {
     if (handlers.onStream) this.streamListeners.add(handlers.onStream);
@@ -521,12 +540,99 @@ export class InMemoryFixtureTransport implements PipaV2Transport {
       case "edge.nodes": {
         return { nodes: ["mac-local"] } as T;
       }
+      case "llm.list": {
+        const active = this.llmProviders.find((p) => p.isDefault) ?? this.llmProviders[0] ?? null;
+        const snap: LlmConfigSnapshotItem = {
+          providers: [...this.llmProviders],
+          activeProviderId: active?.id ?? null,
+          activeModel: active ? `${active.id}/${active.defaultModel}` : null,
+        };
+        return snap as T;
+      }
+      case "llm.upsert": {
+        const input = params as unknown as LlmProviderUpsertPayload;
+        const id = input.id?.trim() || `llm-${this.llmProviders.length + 1}`;
+        const existing = this.llmProviders.find((p) => p.id === id);
+        const makeDef = Boolean(input.setAsDefault || this.llmProviders.length === 0 || existing?.isDefault);
+        if (makeDef) {
+          this.llmProviders = this.llmProviders.map((p) => ({ ...p, isDefault: false }));
+        }
+        const keyStr = (input.apiKey ?? "").trim();
+        const next: LlmProviderProfileItem = {
+          id,
+          name: input.name.trim() || id,
+          protocol: input.protocol,
+          baseUrl: input.baseUrl.trim().replace(/\/+$/, ""),
+          authMode: input.authMode ?? "api_key",
+          hasApiKey: keyStr.length > 0 || Boolean(existing?.hasApiKey),
+          apiKeyHint:
+            keyStr.length > 0
+              ? `${keyStr.slice(0, 4)}...${keyStr.slice(-4)}`
+              : (existing?.apiKeyHint ?? ""),
+          models: [...new Set([input.defaultModel.trim(), ...(input.models ?? [])].filter(Boolean))],
+          defaultModel: input.defaultModel.trim(),
+          isDefault: makeDef,
+          updatedAt: Date.now(),
+        };
+        this.llmProviders = existing
+          ? this.llmProviders.map((p) => (p.id === id ? next : p))
+          : [next, ...this.llmProviders];
+        const active = this.llmProviders.find((p) => p.isDefault) ?? this.llmProviders[0] ?? null;
+        return {
+          providers: [...this.llmProviders],
+          activeProviderId: active?.id ?? null,
+          activeModel: active ? `${active.id}/${active.defaultModel}` : null,
+        } as T;
+      }
+      case "llm.setDefault": {
+        const providerId = String(params.providerId ?? "");
+        const model = params.model ? String(params.model) : undefined;
+        this.llmProviders = this.llmProviders.map((p) =>
+          p.id === providerId
+            ? {
+                ...p,
+                isDefault: true,
+                defaultModel: model ?? p.defaultModel,
+                models: model && !p.models.includes(model) ? [model, ...p.models] : p.models,
+              }
+            : { ...p, isDefault: false },
+        );
+        const active = this.llmProviders.find((p) => p.isDefault) ?? null;
+        return {
+          providers: [...this.llmProviders],
+          activeProviderId: active?.id ?? null,
+          activeModel: active ? `${active.id}/${active.defaultModel}` : null,
+        } as T;
+      }
+      case "llm.delete": {
+        const id = String(params.id ?? "");
+        this.llmProviders = this.llmProviders.filter((p) => p.id !== id);
+        if (this.llmProviders.length > 0 && !this.llmProviders.some((p) => p.isDefault)) {
+          this.llmProviders[0] = { ...this.llmProviders[0]!, isDefault: true };
+        }
+        const active = this.llmProviders.find((p) => p.isDefault) ?? null;
+        return {
+          providers: [...this.llmProviders],
+          activeProviderId: active?.id ?? null,
+          activeModel: active ? `${active.id}/${active.defaultModel}` : null,
+        } as T;
+      }
+      case "llm.test": {
+        const res: LlmProbeResultItem = {
+          ok: true,
+          latencyMs: 42,
+          message: "连接成功（42ms），发现 2 个可用模型",
+          discoveredModels: ["deepseek-chat", "deepseek-reasoner"],
+        };
+        return res as T;
+      }
       case "settings.info": {
+        const active = this.llmProviders.find((p) => p.isDefault) ?? this.llmProviders[0] ?? null;
         const info: ServerSettingsInfo = {
           runtime: "bun-daemon (fixture)",
           version: "2.0.0-alpha.0",
-          defaultModel: "anthropic/claude-sonnet-4-5",
-          hasRealModel: true,
+          defaultModel: active ? `${active.name} / ${active.defaultModel}` : "未配置模型",
+          hasRealModel: Boolean(active),
           onlineEdgeNodes: ["mac-local"],
         };
         return info as T;

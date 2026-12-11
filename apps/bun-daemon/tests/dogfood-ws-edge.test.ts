@@ -218,6 +218,34 @@ describe("Track A 真实回环 Dogfooding 闭环（WS 流式 + pipa-edge 隧道 
 
       const syncedEntry = await orch.bb.read("bb://notes/human-idea.md");
       expect(syncedEntry?.entry.body).toContain("明天检查 BTC 与日程告警");
+
+      // 8. 验证产品内置 LLM API 配置 RPC 全闭环（新增自定义端点 -> 脱敏列表 -> 切换默认 -> 删除）
+      const upsertRes = await rpc<{
+        activeProviderId: string;
+        activeModel: string;
+        providers: Array<{ id: string; apiKeyHint: string }>;
+      }>("llm.upsert", {
+        id: "my-deepseek",
+        name: "DeepSeek 自定义",
+        protocol: "openai-completions",
+        baseUrl: "https://api.deepseek.com/v1",
+        apiKey: "sk-live-secret-5566",
+        models: ["deepseek-chat", "deepseek-reasoner"],
+        defaultModel: "deepseek-chat",
+        setAsDefault: true,
+      });
+      expect(upsertRes.json.ok).toBe(true);
+      expect(upsertRes.json.result?.activeProviderId).toBe("my-deepseek");
+      expect(upsertRes.json.result?.activeModel).toBe("my-deepseek/deepseek-chat");
+      expect(JSON.stringify(upsertRes.json)).not.toContain("sk-live-secret-5566");
+
+      const listRes = await rpc<{ providers: Array<{ id: string }> }>("llm.list");
+      expect(listRes.json.result?.providers).toHaveLength(1);
+
+      const delRes = await rpc<{ providers: Array<{ id: string }> }>("llm.delete", {
+        id: "my-deepseek",
+      });
+      expect(delRes.json.result?.providers).toHaveLength(0);
     } finally {
       clientWs.close();
       await edge.stop();

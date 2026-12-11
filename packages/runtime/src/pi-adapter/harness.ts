@@ -11,6 +11,7 @@ import {
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import {
+  configure,
   createRegistry,
   defineExtension,
   Harness,
@@ -98,22 +99,26 @@ export class PipaFocusRuntime {
   private readonly opts: PipaFocusRuntimeOptions;
   private readonly defaultTimezone: string;
   private readonly toolsByName: Map<string, ReturnType<typeof createPipaTools>["all"][number]>;
+  private readonly modelBox: { current: ModelRef };
   readonly harness: Harness;
 
   private constructor(
     opts: PipaFocusRuntimeOptions,
     harness: Harness,
     toolsByName: Map<string, ReturnType<typeof createPipaTools>["all"][number]>,
+    modelBox: { current: ModelRef },
   ) {
     this.opts = opts;
     this.harness = harness;
     this.toolsByName = toolsByName;
+    this.modelBox = modelBox;
     this.defaultTimezone = opts.defaultTimezone ?? "Asia/Shanghai";
   }
 
   static async open(opts: PipaFocusRuntimeOptions): Promise<PipaFocusRuntime> {
     const now = opts.now ?? (() => Date.now());
     const defaultTimezone = opts.defaultTimezone ?? "Asia/Shanghai";
+    const modelBox = { current: opts.defaultModel };
     let harnessRef: Harness | null = null;
 
     const tools = createPipaTools({
@@ -130,6 +135,7 @@ export class PipaFocusRuntime {
       fetchImpl: opts.fetchImpl,
       messaging: opts.messaging,
       defaultModel: opts.defaultModel,
+      getDefaultModel: () => modelBox.current,
       defaultTimezone,
       getHarness: () => {
         if (!harnessRef) throw new Error("Harness 尚未初始化完成");
@@ -190,7 +196,16 @@ export class PipaFocusRuntime {
       BACKGROUND_CONTEXT,
     );
     harnessRef = harness;
-    return new PipaFocusRuntime(opts, harness, tools.byName);
+    return new PipaFocusRuntime(opts, harness, tools.byName, modelBox);
+  }
+
+  /** 热更新当前 Focus 及其后续子 Worker 使用的默认模型（无需重启服务或清空历史对话） */
+  async setDefaultModel(model: ModelRef): Promise<void> {
+    this.modelBox.current = model;
+    const conv = await this.harness.root(BACKGROUND_CONTEXT);
+    await conv.commit(async (tx) => {
+      await configure(tx, conv.id, { model });
+    }, BACKGROUND_CONTEXT);
   }
 
   /** 确保根 Focus（项目主管或总控 Concierge）存在，幂等写入其 FocusSpec */
@@ -203,7 +218,7 @@ export class PipaFocusRuntime {
 
     const conv = await this.harness.root(BACKGROUND_CONTEXT, {
       agent: {
-        model: this.opts.defaultModel,
+        model: this.modelBox.current,
         tools: selectedTools,
       },
       init: async (tx, convId) => {

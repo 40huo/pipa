@@ -5,9 +5,13 @@ export {
   type ScriptedModelStep,
 } from "./pi-adapter/fake-models.ts";
 export {
+  buildCustomLlmProvider,
   createRuntimeModels,
+  DynamicModelsRegistry,
   hasConfiguredModelKey,
   parseModelRef,
+  probeLlmProvider,
+  UNCONFIGURED_MODEL_REF,
   type RuntimeModelEnv,
 } from "./pi-adapter/models.ts";
 export { PipaFocusRuntime, type PipaFocusRuntimeOptions } from "./pi-adapter/harness.ts";

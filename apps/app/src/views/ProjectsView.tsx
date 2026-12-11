@@ -5,6 +5,8 @@ import {
   createProject,
   createTaskInCurrentProject,
   focusStreamState,
+  llmConfig,
+  openSettings,
   projectMessages,
   projects,
   projectTasks,
@@ -130,6 +132,35 @@ export function ProjectsView(props: { compact?: boolean }) {
             onPress={() => xrayOpen.set(!xrayOpen())}
           />
         </View>
+
+        {/* 尚未配置模型 API 时的产品内快捷引导条 */}
+        <If when={!llmConfig().activeProviderId}>
+          <View
+            testID="llm-unconfigured-banner"
+            style={{
+              paddingHorizontal: 16,
+              paddingVertical: 10,
+              borderBottomWidth: 1,
+              borderColor: colors.border,
+              backgroundColor: colors.raised,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+            }}
+          >
+            <Text style={{ fontSize: 12, color: colors.text, flex: 1 }}>
+              尚未配置 LLM 模型 API，点击配置端点、协议与密钥后立即生效
+            </Text>
+            <Button
+              testID="banner-config-llm-btn"
+              label="配置模型 API"
+              size="small"
+              variant="accent"
+              onPress={() => openSettings("llm")}
+            />
+          </View>
+        </If>
 
         <Scroll style={{ flex: 1 }} scrollbar={scrollbarTheme}>
           <View style={{ padding: 16, gap: 12 }}>

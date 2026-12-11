@@ -1,5 +1,11 @@
 // 单机自托管 Bun HTTP + WebSocket 入口（仅绑回环地址，与 Cloudflare Worker 共享同一套 JSON-RPC 与 WS 协议）
-import type { RpcRequest, RpcResponse, ScheduleSpec } from "@pipa/protocol";
+import type {
+  LlmApiProtocol,
+  LlmProviderUpsertInput,
+  RpcRequest,
+  RpcResponse,
+  ScheduleSpec,
+} from "@pipa/protocol";
 import { TeachRecorderService, verifyBearerAuth } from "@pipa/core";
 import {
   ExternalIngressService,
@@ -8,13 +14,7 @@ import {
   verifyHmacSha256,
 } from "@pipa/connectors";
 import { BunSandboxHost } from "@pipa/platform/bun";
-import {
-  createRuntimeModels,
-  createScriptedTestModels,
-  FAKE_MODEL_REF,
-  hasConfiguredModelKey,
-  parseModelRef,
-} from "@pipa/runtime";
+import { probeLlmProvider } from "@pipa/runtime";
 import type { Server, WebSocketHandler } from "bun";
 import { Hono } from "hono";
 import { mkdir } from "node:fs/promises";
@@ -28,6 +28,7 @@ export interface BunDaemonAppOptions {
   webhookSecret?: string;
   defaultModelLabel?: string;
   hasRealModel?: boolean;
+  fetchImpl?: typeof fetch;
 }
 
 export function createBunDaemonApp(
@@ -182,14 +183,54 @@ export function createBunDaemonApp(
           return ok(await orch.gates.listPending());
         case "edge.nodes":
           return ok({ nodes: await orch.listOnlineEdgeNodes() });
-        case "settings.info":
+        case "llm.list":
+          return ok(await orch.llmConfig.getSnapshot());
+        case "llm.upsert": {
+          const snap = await orch.llmConfig.upsert(p as unknown as LlmProviderUpsertInput);
+          await orch.reloadLlmProviders();
+          return ok(snap);
+        }
+        case "llm.delete": {
+          const snap = await orch.llmConfig.delete(String(p.id ?? ""));
+          await orch.reloadLlmProviders();
+          return ok(snap);
+        }
+        case "llm.setDefault": {
+          const snap = await orch.llmConfig.setDefault(
+            String(p.providerId ?? ""),
+            p.model ? String(p.model) : undefined,
+          );
+          await orch.reloadLlmProviders();
+          return ok(snap);
+        }
+        case "llm.test": {
+          let apiKey = typeof p.apiKey === "string" ? p.apiKey : "";
+          if (!apiKey && p.id) {
+            const stored = await orch.llmConfig.getStored(String(p.id));
+            apiKey = stored?.apiKey ?? "";
+          }
+          return ok(
+            await probeLlmProvider(
+              {
+                protocol: (p.protocol as LlmApiProtocol) ?? "openai-completions",
+                baseUrl: String(p.baseUrl ?? ""),
+                apiKey,
+                model: p.model ? String(p.model) : undefined,
+              },
+              opts.fetchImpl,
+            ),
+          );
+        }
+        case "settings.info": {
+          const modelStatus = orch.getModelStatus();
           return ok({
             runtime: "bun-daemon",
             version: "2.0.0-alpha.0",
-            defaultModel: opts.defaultModelLabel ?? "local",
-            hasRealModel: Boolean(opts.hasRealModel),
+            defaultModel: opts.defaultModelLabel ?? modelStatus.defaultModel,
+            hasRealModel: opts.hasRealModel ?? modelStatus.hasRealModel,
             onlineEdgeNodes: await orch.listOnlineEdgeNodes(),
           });
+        }
         case "live.session":
           return ok({
             available: true,
@@ -347,37 +388,17 @@ if (import.meta.main) {
   await mkdir(piDir, { recursive: true });
   await mkdir(sandboxDir, { recursive: true });
 
-  const envMap = {
-    ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
-    OPENAI_API_KEY: process.env.OPENAI_API_KEY,
-    DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY,
-    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
-    CLOUDFLARE_AI_GATEWAY_API_KEY: process.env.CLOUDFLARE_AI_GATEWAY_API_KEY,
-    CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID,
-    CLOUDFLARE_AI_GATEWAY_ID: process.env.CLOUDFLARE_AI_GATEWAY_ID,
-  };
-  const useReal = hasConfiguredModelKey(envMap);
-  const defaultModelStr = process.env.PIPA_MODEL ?? "anthropic/claude-sonnet-4-5";
-  const models = useReal
-    ? createRuntimeModels(envMap)
-    : createScriptedTestModels(() => ({
-        text: "Pipa v2 单机 Bun Daemon 已就绪（未配置模型 API Key，当前为本地回显模式）。",
-      }));
-  const defaultModel = useReal ? parseModelRef(defaultModelStr) : FAKE_MODEL_REF;
-
+  // 零环境变量开箱即用：LLM 供应商、端点、协议、密钥与模型全部在产品界面中配置并热生效
   const orch = await PipaLocalOrchestrator.open({
     dbPath: join(dataDir, "pipa.sqlite"),
     piDir,
     sandbox: new BunSandboxHost({ workspaceRoot: sandboxDir }),
-    defaultModel,
-    modelsForProject: () => models,
+    masterSecret: process.env.PIPA_MASTER_SECRET,
   });
   const srv = createBunDaemonServer(orch, {
     masterSecret: process.env.PIPA_MASTER_SECRET,
     telegramSecret: process.env.PIPA_TELEGRAM_SECRET,
     webhookSecret: process.env.PIPA_WEBHOOK_SECRET,
-    defaultModelLabel: useReal ? defaultModelStr : "fake-test/fake-v2",
-    hasRealModel: useReal,
   });
   const timer = setInterval(() => {
     void orch.tickAlarms();
@@ -385,6 +406,7 @@ if (import.meta.main) {
   timer.unref?.();
 
   const port = Number(process.env.PIPA_PORT ?? 7421);
+  const status = orch.getModelStatus();
   Bun.serve<DaemonWsData>({
     hostname: "127.0.0.1",
     port,
@@ -392,6 +414,6 @@ if (import.meta.main) {
     websocket: srv.websocket,
   });
   console.log(
-    `pipa v2 bun-daemon listening on http://127.0.0.1:${port} (ws: /ws, edge: /edge/ws, model: ${useReal ? defaultModelStr : "echo-mode"})`,
+    `pipa v2 bun-daemon listening on http://127.0.0.1:${port} (ws: /ws, edge: /edge/ws, model: ${status.defaultModel})`,
   );
 }

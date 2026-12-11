@@ -42,6 +42,8 @@ export interface PipaToolsDeps {
   fetchImpl?: typeof fetch;
   messaging: MessagingHost;
   defaultModel: ModelRef;
+  /** 动态获取当前默认模型（支持用户热切换 LLM 配置后新派生的 Worker 立即生效） */
+  getDefaultModel?: () => ModelRef;
   defaultTimezone: string;
   getHarness: () => Harness;
   /** 外部 L2 动作执行器（仅在人类通过 Action Gate 批准后以 verifiedPayload 调用） */
@@ -263,7 +265,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
         {
           ownership: { kind: "task", taskId: api.taskId },
           agent: {
-            model: deps.defaultModel,
+            model: deps.getDefaultModel ? deps.getDefaultModel() : deps.defaultModel,
             tools: selectedTools,
           },
           init: async (tx, convId) => {

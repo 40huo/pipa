@@ -48,9 +48,22 @@ test("desktop: Now 审批 Action Gate -> 项目直连对话 -> 定时日程 -> �
   await app.press("id:nav-blackboard");
   await app.waitFor("id:bb-hit-bb://skills/demo-skill.md");
 
-  // 6. 打开连接与节点设置弹窗，检查在线 Edge 节点与后端预设切换
+  // 6. 打开设置中心：配置模型 API（预设 + API Key + 测试探测 + 保存生效 + OAuth 占位 + 后端/Edge 切换）
   await app.press("id:open-settings-btn");
-  await app.waitFor("text:连接与节点设置");
+  await app.waitFor("text:设置中心");
+  await app.press("id:llm-preset-deepseek");
+  await app.type("id:llm-apikey-input", "sk-deepseek-demo-9988");
+  await app.press("id:llm-test-btn");
+  await app.waitFor("text:/连接成功/");
+  await app.press("id:llm-save-btn");
+  await app.waitFor("text:/sk-d\\.\\.\\.9988/");
+
+  // 验证 OAuth 登录占位提示
+  await app.press("id:llm-auth-mode-oauth");
+  await app.waitFor("text:OAuth 一键登录即将开放");
+
+  // 切换到后端与 Edge 节点标签页
+  await app.press("id:settings-tab-connection");
   await app.waitFor("text:/mac-local/");
   await app.press("id:preset-cf-btn");
   await app.press("id:settings-close-btn");

@@ -10,6 +10,10 @@ import type {
   ChatMessageItem,
   FocusStreamChunkItem,
   LiveSessionState,
+  LlmApiProtocol,
+  LlmConfigSnapshotItem,
+  LlmProbeResultItem,
+  LlmProviderUpsertPayload,
   ProjectItem,
   ScheduleItem,
   ServerSettingsInfo,
@@ -24,8 +28,16 @@ export const connError = signal<string | null>(null);
 export const endpointUrl = signal<string>("http://127.0.0.1:7421");
 export const authToken = signal<string>("");
 export const settingsOpen = signal<boolean>(false);
+export const settingsTab = signal<"llm" | "connection">("llm");
 export const serverInfo = signal<ServerSettingsInfo | null>(null);
 export const onlineEdgeNodes = signal<string[]>([]);
+export const llmConfig = signal<LlmConfigSnapshotItem>({
+  providers: [],
+  activeProviderId: null,
+  activeModel: null,
+});
+export const llmProbeResult = signal<LlmProbeResultItem | null>(null);
+export const llmProbing = signal<boolean>(false);
 
 export const projects = signal<ProjectItem[]>([]);
 export const gates = signal<ActionGateItem[]>([]);
@@ -84,11 +96,15 @@ export async function refreshNow(): Promise<void> {
       selectedProjectId.set(snap.projects[0]!.id);
     }
     try {
-      const info = await activeTransport.call<ServerSettingsInfo>("settings.info");
+      const [info, llmSnap] = await Promise.all([
+        activeTransport.call<ServerSettingsInfo>("settings.info"),
+        activeTransport.call<LlmConfigSnapshotItem>("llm.list"),
+      ]);
       serverInfo.set(info);
       onlineEdgeNodes.set(info.onlineEdgeNodes ?? []);
+      llmConfig.set(llmSnap);
     } catch {
-      // 兼容尚未提供 settings.info 的旧后端
+      // 兼容尚未提供 settings.info / llm.list 的旧后端
     }
   } catch (err) {
     connStatus.set("error");
@@ -128,6 +144,92 @@ export async function sendToProject(projectId: string, text: string): Promise<vo
   outboxCount.set(activeTransport.getOutboxCount?.() ?? 0);
   await selectProject(projectId);
   await refreshNow();
+}
+
+export function openSettings(tab: "llm" | "connection" = "llm"): void {
+  settingsTab.set(tab);
+  llmProbeResult.set(null);
+  settingsOpen.set(true);
+}
+
+export async function saveLlmProvider(input: LlmProviderUpsertPayload): Promise<boolean> {
+  try {
+    const snap = await activeTransport.call<LlmConfigSnapshotItem>(
+      "llm.upsert",
+      input as unknown as Record<string, unknown>,
+    );
+    llmConfig.set(snap);
+    await refreshNow();
+    void toast({ kind: "success", title: `已保存并启用模型：${input.name} / ${input.defaultModel}` });
+    return true;
+  } catch (err) {
+    void toast({
+      kind: "error",
+      title: err instanceof Error ? err.message : String(err),
+    });
+    return false;
+  }
+}
+
+export async function setDefaultLlmProvider(providerId: string, model?: string): Promise<void> {
+  try {
+    const snap = await activeTransport.call<LlmConfigSnapshotItem>("llm.setDefault", {
+      providerId,
+      model,
+    });
+    llmConfig.set(snap);
+    await refreshNow();
+    void toast({ kind: "success", title: "已切换当前默认模型，立即生效" });
+  } catch (err) {
+    void toast({
+      kind: "error",
+      title: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+export async function deleteLlmProvider(providerId: string): Promise<void> {
+  try {
+    const snap = await activeTransport.call<LlmConfigSnapshotItem>("llm.delete", {
+      id: providerId,
+    });
+    llmConfig.set(snap);
+    await refreshNow();
+    void toast({ kind: "info", title: "已移除模型配置" });
+  } catch (err) {
+    void toast({
+      kind: "error",
+      title: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+export async function testLlmProvider(input: {
+  id?: string;
+  protocol: LlmApiProtocol;
+  baseUrl: string;
+  apiKey?: string;
+  model?: string;
+}): Promise<LlmProbeResultItem | null> {
+  llmProbing.set(true);
+  llmProbeResult.set(null);
+  try {
+    const res = await activeTransport.call<LlmProbeResultItem>("llm.test", input);
+    llmProbeResult.set(res);
+    void toast({
+      kind: res.ok ? "success" : "warning",
+      title: res.message,
+    });
+    return res;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const failed: LlmProbeResultItem = { ok: false, latencyMs: 0, message: msg };
+    llmProbeResult.set(failed);
+    void toast({ kind: "error", title: msg });
+    return failed;
+  } finally {
+    llmProbing.set(false);
+  }
 }
 
 export async function applyConnectionConfig(nextEndpoint: string, nextToken: string): Promise<void> {

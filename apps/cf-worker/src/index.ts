@@ -1,9 +1,16 @@
 // Pipa v2 Cloudflare Serverless 主入口：HTTP JSON-RPC + Hibernating WS + UserHubDO + ProjectDO
-import type { RpcRequest, RpcResponse, ScheduleSpec } from "@pipa/protocol";
+import type {
+  LlmApiProtocol,
+  LlmProviderUpsertInput,
+  RpcRequest,
+  RpcResponse,
+  ScheduleSpec,
+} from "@pipa/protocol";
 import { D1UnifiedDB } from "@pipa/platform/cloudflare";
 import {
   ActionGateService,
   applyCoreMigrations,
+  LlmConfigService,
   TeachRecorderService,
   UnifiedBlackboard,
   verifyBearerAuth,
@@ -15,6 +22,7 @@ import {
   normalizeTelegramUpdate,
   verifyHmacSha256,
 } from "@pipa/connectors";
+import { probeLlmProvider } from "@pipa/runtime";
 import { Hono } from "hono";
 import type { Env } from "./env.ts";
 export { ProjectDO } from "./do/project-do.ts";
@@ -55,6 +63,7 @@ app.post("/rpc", async (c) => {
   });
   const workspace = new WorkspaceService(db, bb);
   const gates = new ActionGateService(db);
+  const llmConfig = new LlmConfigService(db, { encryptionSecret: c.env.MASTER_SECRET });
 
   const ok = (result: unknown) => c.json({ id: req.id, ok: true, result } satisfies RpcResponse);
   const fail = (code: string, message: string) =>
@@ -223,24 +232,51 @@ app.post("/rpc", async (c) => {
         const res = await hub.fetch("https://hub.internal/internal/edge-nodes");
         return ok(await res.json());
       }
+      case "llm.list": {
+        return ok(await llmConfig.getSnapshot());
+      }
+      case "llm.upsert": {
+        return ok(await llmConfig.upsert(p as unknown as LlmProviderUpsertInput));
+      }
+      case "llm.delete": {
+        return ok(await llmConfig.delete(String(p.id ?? "")));
+      }
+      case "llm.setDefault": {
+        return ok(
+          await llmConfig.setDefault(
+            String(p.providerId ?? ""),
+            p.model ? String(p.model) : undefined,
+          ),
+        );
+      }
+      case "llm.test": {
+        let apiKey = typeof p.apiKey === "string" ? p.apiKey : "";
+        if (!apiKey && p.id) {
+          const stored = await llmConfig.getStored(String(p.id));
+          apiKey = stored?.apiKey ?? "";
+        }
+        return ok(
+          await probeLlmProvider({
+            protocol: (p.protocol as LlmApiProtocol) ?? "openai-completions",
+            baseUrl: String(p.baseUrl ?? ""),
+            apiKey,
+            model: p.model ? String(p.model) : undefined,
+          }),
+        );
+      }
       case "settings.info": {
         const hub = c.env.USER_HUB.get(c.env.USER_HUB.idFromName("default"));
         const res = await hub.fetch("https://hub.internal/internal/edge-nodes");
         const data = (await res.json()) as { nodes?: string[] };
-        const hasRealModel = Boolean(
-          c.env.ANTHROPIC_API_KEY ||
-            c.env.OPENAI_API_KEY ||
-            c.env.DEEPSEEK_API_KEY ||
-            c.env.GEMINI_API_KEY ||
-            c.env.CLOUDFLARE_AI_GATEWAY_API_KEY,
-        );
+        const llmSnap = await llmConfig.getSnapshot();
+        const activeProv = llmSnap.providers.find((x) => x.id === llmSnap.activeProviderId);
         return ok({
           runtime: "cloudflare-workers",
           version: "2.0.0-alpha.0",
-          defaultModel: hasRealModel
-            ? (c.env.DEFAULT_MODEL ?? "anthropic/claude-sonnet-4-5")
-            : "fake-test/fake-v2",
-          hasRealModel,
+          defaultModel: activeProv
+            ? `${activeProv.name} / ${activeProv.defaultModel}`
+            : "未配置模型",
+          hasRealModel: Boolean(activeProv),
           onlineEdgeNodes: data.nodes ?? [],
         });
       }

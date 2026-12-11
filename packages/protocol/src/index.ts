@@ -319,3 +319,56 @@ export interface EdgeToCloudResult {
   error?: string;
 }
 
+// ============================================================
+// 9. 产品内置 LLM API 配置（端点、协议、密钥、模型 + 预留 OAuth 扩展）
+// ============================================================
+
+export type LlmApiProtocol =
+  | "anthropic-messages"
+  | "openai-completions"
+  | "openai-responses"
+  | "google-generative-ai";
+
+export type LlmAuthMode = "api_key" | "oauth";
+
+/** 面向前端与日志的安全脱敏视图（绝不回传明文 API Key） */
+export interface LlmProviderProfile {
+  id: string;
+  name: string;
+  protocol: LlmApiProtocol;
+  baseUrl: string;
+  authMode: LlmAuthMode;
+  hasApiKey: boolean;
+  apiKeyHint: string;
+  models: string[];
+  defaultModel: string;
+  isDefault: boolean;
+  updatedAt: number;
+}
+
+export interface LlmProviderUpsertInput {
+  id?: string;
+  name: string;
+  protocol: LlmApiProtocol;
+  baseUrl: string;
+  authMode?: LlmAuthMode;
+  /** 编辑已有供应商时留空表示保留原密钥 */
+  apiKey?: string;
+  models: string[];
+  defaultModel: string;
+  setAsDefault?: boolean;
+}
+
+export interface LlmConfigSnapshot {
+  providers: LlmProviderProfile[];
+  activeProviderId: string | null;
+  activeModel: string | null;
+}
+
+export interface LlmProbeResult {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+  discoveredModels?: string[];
+}
+

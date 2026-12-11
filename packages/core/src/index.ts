@@ -44,4 +44,12 @@ export {
   type TeachStep,
   type TeachTraceSession,
 } from "./teach.ts";
+export {
+  LLM_PROVIDER_PRESETS,
+  LlmConfigService,
+  maskApiKey,
+  type LlmConfigServiceOptions,
+  type LlmProviderPreset,
+  type StoredLlmProvider,
+} from "./llm-config.ts";
 export { slugify, WorkspaceService } from "./workspace.ts";

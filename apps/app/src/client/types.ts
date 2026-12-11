@@ -103,3 +103,50 @@ export interface ServerSettingsInfo {
   hasRealModel: boolean;
   onlineEdgeNodes: string[];
 }
+
+export type LlmApiProtocol =
+  | "anthropic-messages"
+  | "openai-completions"
+  | "openai-responses"
+  | "google-generative-ai";
+
+export type LlmAuthMode = "api_key" | "oauth";
+
+export interface LlmProviderProfileItem {
+  id: string;
+  name: string;
+  protocol: LlmApiProtocol;
+  baseUrl: string;
+  authMode: LlmAuthMode;
+  hasApiKey: boolean;
+  apiKeyHint: string;
+  models: string[];
+  defaultModel: string;
+  isDefault: boolean;
+  updatedAt: number;
+}
+
+export interface LlmProviderUpsertPayload {
+  id?: string;
+  name: string;
+  protocol: LlmApiProtocol;
+  baseUrl: string;
+  authMode?: LlmAuthMode;
+  apiKey?: string;
+  models: string[];
+  defaultModel: string;
+  setAsDefault?: boolean;
+}
+
+export interface LlmConfigSnapshotItem {
+  providers: LlmProviderProfileItem[];
+  activeProviderId: string | null;
+  activeModel: string | null;
+}
+
+export interface LlmProbeResultItem {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+  discoveredModels?: string[];
+}
