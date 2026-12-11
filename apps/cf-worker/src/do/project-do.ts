@@ -1,0 +1,224 @@
+// ProjectDO：单项目持久化执行容器（内嵌 DO SQLite 专供 pi-durable，黑板与日程读写统一 D1）
+import type { DomainEvent, ScheduleSpec } from "@pipa/protocol";
+import { D1UnifiedDB, DoAlarmHost, R2BlobStore } from "@pipa/platform/cloudflare";
+import {
+  ActionGateService,
+  AlarmMultiplexer,
+  applyCoreMigrations,
+  UnifiedBlackboard,
+  WorkspaceService,
+} from "@pipa/core";
+import {
+  createScriptedTestModels,
+  FAKE_MODEL_REF,
+  PipaFocusRuntime,
+} from "@pipa/runtime";
+import { openDurableObjectSqliteStorage } from "@pipa/runtime/cloudflare";
+import type { DurableObjectState } from "@cloudflare/workers-types";
+import type { Env } from "../env.ts";
+
+export class ProjectDO {
+  private readonly state: DurableObjectState;
+  private readonly env: Env;
+  private readonly db: D1UnifiedDB;
+  private readonly blobs: R2BlobStore;
+  private readonly alarmHost: DoAlarmHost;
+  private projectId: string | null = null;
+  private runtime: PipaFocusRuntime | null = null;
+  private schedules: AlarmMultiplexer | null = null;
+  private migrated = false;
+
+  constructor(state: DurableObjectState, env: Env) {
+    this.state = state;
+    this.env = env;
+    this.db = new D1UnifiedDB(env.USER_D1);
+    this.blobs = new R2BlobStore(env.R2);
+    this.alarmHost = new DoAlarmHost(state.storage);
+  }
+
+  private async ensureBooted(projectIdHint?: string): Promise<{
+    projectId: string;
+    runtime: PipaFocusRuntime;
+    schedules: AlarmMultiplexer;
+  }> {
+    if (!this.migrated) {
+      await applyCoreMigrations(this.db);
+      this.migrated = true;
+    }
+
+    if (!this.projectId) {
+      const saved = await this.state.storage.get<string>("_pipa_project_id");
+      const resolved = projectIdHint ?? saved ?? "personal-ops";
+      if (!saved) await this.state.storage.put("_pipa_project_id", resolved);
+      this.projectId = resolved;
+    }
+
+    if (this.runtime && this.schedules) {
+      return { projectId: this.projectId, runtime: this.runtime, schedules: this.schedules };
+    }
+
+    const projectId = this.projectId;
+    const target = `project:${projectId}`;
+
+    const bb = new UnifiedBlackboard(this.db, {
+      onEvent: async (event, matched) => {
+        const hubId = this.env.USER_HUB.idFromName("default");
+        const hub = this.env.USER_HUB.get(hubId);
+        await hub.fetch("https://hub.internal/internal/fanout", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ event, subscriptions: matched }),
+        });
+      },
+    });
+    const workspace = new WorkspaceService(this.db, bb);
+    const gates = new ActionGateService(this.db);
+
+    const schedules = new AlarmMultiplexer({
+      target,
+      db: this.db,
+      alarmHost: this.alarmHost,
+      onFire: async (meta, event) => {
+        const rt = this.runtime;
+        if (!rt) return;
+        const totalTag = meta.estimatedTotal ? `${meta.runIndex}/${meta.estimatedTotal}` : `${meta.runIndex}`;
+        await rt.enqueue({
+          idempotencyKey: event.idempotencyKey ?? event.id,
+          text: meta.wakePrompt,
+          triggerHeader: `schedule.fired id=${meta.scheduleId} run=${totalTag} is_final=${meta.isFinal}`,
+          wait: false,
+        });
+      },
+    });
+
+    // DO 内置 SQLite 仅存放 pi-durable 的 pi_* 执行断点表，知识全在 D1 统一黑板
+    const piStorage = await openDurableObjectSqliteStorage(
+      this.state.storage.sql as unknown as Parameters<typeof openDurableObjectSqliteStorage>[0],
+      { prefix: "pi_" },
+    );
+
+    // Milestone 0 占位回显模型（Milestone 1 接入 Cloudflare AI Gateway 真实多供应商模型）
+    const models = createScriptedTestModels((_ctx) => ({
+      text: "已收到消息并持久化至 pi-durable。",
+    }));
+
+    const runtime = await PipaFocusRuntime.open({
+      projectId,
+      target,
+      storage: piStorage,
+      models,
+      defaultModel: FAKE_MODEL_REF,
+      defaultTimezone: this.env.DEFAULT_TIMEZONE ?? "Asia/Shanghai",
+      bb,
+      workspace,
+      schedules,
+      gates,
+      blobs: this.blobs,
+      sandbox: {
+        async runScript() {
+          return { ok: false, output: "Sandbox 将在 Milestone 1 接入 Dynamic Workers" };
+        },
+        async execContainer() {
+          return { exitCode: 1, stdout: "", stderr: "Container 将在 Milestone 1 接入 ctx.container" };
+        },
+      },
+      messaging: {
+        async dispatchToTarget() {},
+        async pushNotify() {},
+      },
+      onWake: (wake) => {
+        if (wake.at) {
+          void this.alarmHost.setAlarm(wake.at);
+        }
+      },
+    });
+
+    await runtime.ensureRootFocus({
+      kind: "project_lead",
+      projectId,
+      objective: `负责项目 ${projectId} 的拆解、派工、验收与对人汇报`,
+      mountUris: [],
+      allowedTools: [],
+      maxCostUsd: 5,
+    });
+
+    this.runtime = runtime;
+    this.schedules = schedules;
+    return { projectId, runtime, schedules };
+  }
+
+  async alarm(): Promise<void> {
+    const { schedules, runtime } = await this.ensureBooted();
+    await schedules.onAlarm();
+    runtime.harness.resume();
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/internal/message" && request.method === "POST") {
+      const body = (await request.json()) as {
+        projectId: string;
+        text: string;
+        idempotencyKey: string;
+        mode?: "queue" | "steer";
+      };
+      const { runtime } = await this.ensureBooted(body.projectId);
+      const res = await runtime.enqueue({
+        idempotencyKey: body.idempotencyKey,
+        text: body.text,
+        triggerHeader: "human.msg",
+        mode: body.mode,
+        wait: false,
+      });
+      return Response.json({ ok: true, ...res });
+    }
+
+    if (url.pathname === "/internal/event" && request.method === "POST") {
+      const body = (await request.json()) as {
+        projectId: string;
+        event: DomainEvent;
+        reason?: string;
+      };
+      const { runtime } = await this.ensureBooted(body.projectId);
+      const res = await runtime.enqueue({
+        idempotencyKey: body.event.idempotencyKey ?? body.event.id,
+        text: `[跨项目黑板变更] 订阅原因：${body.reason || "关注更新"}\n${JSON.stringify(body.event.payload)}`,
+        triggerHeader: `${body.event.type} id=${body.event.id}`,
+        wait: false,
+      });
+      return Response.json({ ok: true, ...res });
+    }
+
+    if (url.pathname === "/internal/schedule" && request.method === "POST") {
+      const body = (await request.json()) as {
+        projectId: string;
+        spec: ScheduleSpec;
+        createdBy: string;
+      };
+      const { schedules } = await this.ensureBooted(body.projectId);
+      const created = await schedules.create(body.spec, body.createdBy);
+      return Response.json({ ok: true, schedule: created });
+    }
+
+    if (url.pathname === "/internal/gate-signal" && request.method === "POST") {
+      const body = (await request.json()) as {
+        projectId: string;
+        taskId: string;
+        gateId: string;
+        decision: "approved" | "rejected";
+        verifiedPayload: unknown;
+        resolution?: string;
+      };
+      const { runtime } = await this.ensureBooted(body.projectId);
+      const signalResult = await runtime.signalGate(body.taskId, body.gateId, {
+        decision: body.decision,
+        verifiedPayload: body.verifiedPayload,
+        resolution: body.resolution,
+      });
+      return Response.json({ ok: true, signalResult });
+    }
+
+    return new Response("Not Found", { status: 404 });
+  }
+}

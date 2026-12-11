@@ -1,0 +1,27 @@
+name = "pipa-v2"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+# 用户级统一黑板与事实库（Cloudflare D1 SQLite）
+[[d1_databases]]
+binding = "USER_D1"
+database_name = "pipa-user-blackboard"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+# 产物与 8KB Auto-Spill 溢出对象存储（Cloudflare R2）
+[[r2_buckets]]
+binding = "R2"
+bucket_name = "pipa-artifacts"
+
+# 持久化执行层：UserHubDO（全局协调/WS/订阅扇出）+ ProjectDO（单项目主管与并行 Workers）
+[durable_objects]
+bindings = [
+  { name = "USER_HUB", class_name = "UserHubDO" },
+  { name = "PROJECT_DO", class_name = "ProjectDO" },
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["UserHubDO", "ProjectDO"]

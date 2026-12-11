@@ -1,0 +1,20 @@
+{
+  "name": "@pipa/runtime",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./bun": "./src/pi-adapter/bun-sqlite.ts",
+    "./cloudflare": "./src/pi-adapter/cloudflare-sqlite.ts"
+  },
+  "dependencies": {
+    "@pipa/protocol": "workspace:*",
+    "@pipa/platform": "workspace:*",
+    "@pipa/core": "workspace:*",
+    "@earendil-works/pi-durable": "1.9.1",
+    "@earendil-works/pi-ai": "1.9.1",
+    "@earendil-works/pi-schema": "1.9.1",
+    "@earendil-works/chord": "1.9.1"
+  }
+}

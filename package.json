@@ -26,9 +26,15 @@
     "bun": ">=1.3.0"
   },
   "workspaces": [
-    "web"
+    "web",
+    "packages/*",
+    "apps/*"
   ],
   "scripts": {
+    "v2:check": "tsc -p tsconfig.v2.json --noEmit && bun run --cwd apps/cf-worker check",
+    "v2:test": "bun test ./packages/core/tests/blackboard.test.ts ./packages/core/tests/schedules.test.ts ./packages/runtime/tests/focus-runtime.test.ts ./apps/bun-daemon/tests/e2e.test.ts",
+    "v2:dev:cf": "bun run --cwd apps/cf-worker dev",
+    "v2:dev:bun": "bun run --cwd apps/bun-daemon dev",
     "start": "bun src/main.ts",
     "dev": "bun --hot src/main.ts",
     "tui": "bun src/cli.ts",
