@@ -21,6 +21,7 @@
       "name": "@pipa/bun-daemon",
       "version": "2.0.0-alpha.0",
       "dependencies": {
+        "@pipa/connectors": "workspace:*",
         "@pipa/core": "workspace:*",
         "@pipa/platform": "workspace:*",
         "@pipa/protocol": "workspace:*",
@@ -32,6 +33,7 @@
       "name": "@pipa/cf-worker",
       "version": "2.0.0-alpha.0",
       "dependencies": {
+        "@pipa/connectors": "workspace:*",
         "@pipa/core": "workspace:*",
         "@pipa/platform": "workspace:*",
         "@pipa/protocol": "workspace:*",
@@ -42,6 +44,28 @@
       "devDependencies": {
         "@cloudflare/workers-types": "5.20261209.1",
         "wrangler": "4.173.1",
+      },
+    },
+    "apps/edge": {
+      "name": "@pipa/edge",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@pipa/core": "workspace:*",
+        "@pipa/platform": "workspace:*",
+        "@pipa/protocol": "workspace:*",
+      },
+      "devDependencies": {
+        "@pipa/runtime": "workspace:*",
+      },
+    },
+    "packages/connectors": {
+      "name": "@pipa/connectors",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@pipa/core": "workspace:*",
+        "@pipa/platform": "workspace:*",
+        "@pipa/protocol": "workspace:*",
+        "ulid": "3.0.2",
       },
     },
     "packages/core": {
@@ -416,7 +440,11 @@
 
     "@pipa/cf-worker": ["@pipa/cf-worker@workspace:apps/cf-worker"],
 
+    "@pipa/connectors": ["@pipa/connectors@workspace:packages/connectors"],
+
     "@pipa/core": ["@pipa/core@workspace:packages/core"],
+
+    "@pipa/edge": ["@pipa/edge@workspace:apps/edge"],
 
     "@pipa/platform": ["@pipa/platform@workspace:packages/platform"],
 

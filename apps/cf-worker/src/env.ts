@@ -12,6 +12,8 @@ export interface Env {
   PROJECT_DO: DurableObjectNamespace;
   SANDBOX_RUNNER?: Fetcher;
   MASTER_SECRET?: string;
+  WEBHOOK_SECRET?: string;
+  TELEGRAM_SECRET?: string;
   DEFAULT_TIMEZONE?: string;
   /** 默认模型标识，如 "anthropic/claude-sonnet-4-5" 或 "deepseek/deepseek-chat" */
   DEFAULT_MODEL?: string;

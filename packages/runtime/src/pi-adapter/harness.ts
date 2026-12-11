@@ -1,6 +1,6 @@
 // @pipa/runtime 核心封装：围绕 pi-durable 的单点防腐层 PipaFocusRuntime
 import type { FocusSpec, FocusStreamChunk } from "@pipa/protocol";
-import type { BlobStore, MessagingHost, SandboxHost, SecretProxy } from "@pipa/platform";
+import type { BlobStore, EdgeHost, MessagingHost, SandboxHost, SecretProxy } from "@pipa/platform";
 import {
   formatLocalWallClock,
   type ActionGateService,
@@ -39,6 +39,7 @@ export interface PipaFocusRuntimeOptions {
   gates: ActionGateService;
   blobs: BlobStore;
   sandbox: SandboxHost;
+  edge?: EdgeHost;
   secrets?: SecretProxy;
   fetchImpl?: typeof fetch;
   messaging: MessagingHost;
@@ -113,6 +114,7 @@ export class PipaFocusRuntime {
       gates: opts.gates,
       blobs: opts.blobs,
       sandbox: opts.sandbox,
+      edge: opts.edge,
       secrets: opts.secrets,
       fetchImpl: opts.fetchImpl,
       messaging: opts.messaging,

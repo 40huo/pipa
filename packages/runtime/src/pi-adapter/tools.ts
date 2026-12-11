@@ -1,6 +1,13 @@
 // AI-Native ~10 个正交工具原语（全部通过 pi-durable defineTool 定义，内嵌 Auto-Spill 与 Action Gate 物理边界）
-import type { ActionGate, FocusKind, NotifyUrgency, ScheduleSpec, TaskStatus } from "@pipa/protocol";
-import type { BlobStore, MessagingHost, SandboxHost, SecretProxy } from "@pipa/platform";
+import type {
+  ActionGate,
+  EdgeRpcMethod,
+  FocusKind,
+  NotifyUrgency,
+  ScheduleSpec,
+  TaskStatus,
+} from "@pipa/protocol";
+import type { BlobStore, EdgeHost, MessagingHost, SandboxHost, SecretProxy } from "@pipa/platform";
 import {
   checkCommandSafety,
   type ActionGateService,
@@ -30,6 +37,7 @@ export interface PipaToolsDeps {
   gates: ActionGateService;
   blobs: BlobStore;
   sandbox: SandboxHost;
+  edge?: EdgeHost;
   secrets?: SecretProxy;
   fetchImpl?: typeof fetch;
   messaging: MessagingHost;
@@ -707,6 +715,49 @@ export function createPipaTools(deps: PipaToolsDeps): {
     },
   });
 
+  // 14. edge_exec（经由反向隧道调用已授权本地 Mac/Linux Edge Node 的文件或命令）
+  const edgeExec = defineTool({
+    name: "edge_exec",
+    description:
+      "调用已连接的本地 Edge Node（如用户 MacBook）上的白名单目录文件或命令；设备离线时自动登记上线通知并优雅返回。",
+    parameters: obj({
+      node_id: str({ description: "目标本地节点 ID，如 macbook" }),
+      method: union([lit("fs.read"), lit("fs.write"), lit("fs.list"), lit("shell.exec")]),
+      params: unknown({ description: "调用参数，如 { path } 或 { cmd, cwd }" }),
+      timeout_ms: opt(num()),
+    }),
+    async execute(args, api, ctx) {
+      if (!deps.edge) {
+        return textResult("当前未配置本地 Edge 隧道宿主。", true);
+      }
+      const res = await deps.edge.invoke(
+        args.node_id,
+        deps.projectId,
+        args.method as EdgeRpcMethod,
+        (args.params && typeof args.params === "object" ? args.params : {}) as Record<
+          string,
+          unknown
+        >,
+        args.timeout_ms ?? 30_000,
+      );
+      if (res.offline) {
+        return textResult(
+          JSON.stringify({ status: "edge_offline", queued: true, message: res.error }),
+        );
+      }
+      if (!res.ok) {
+        return textResult(res.error ?? "Edge 执行失败", true);
+      }
+      const meta = await readFocusMeta(api, ctx);
+      const spilled = await maybeSpillOutput(res.output ?? "", {
+        blobs: deps.blobs,
+        bb: deps.bb,
+        updatedBy: `focus:${meta?.focusId || api.conversationId}`,
+      });
+      return textResult(spilled.text);
+    },
+  });
+
   const all: ToolRegistration<any, any, any>[] = [
     bbRead,
     bbWrite,
@@ -721,13 +772,14 @@ export function createPipaTools(deps: PipaToolsDeps): {
     externalAction,
     httpRequest,
     sandboxExec,
+    edgeExec,
   ];
   const registryToolsMap = new Map(all.map((t) => [t.name, t]));
   return { all, byName: registryToolsMap };
 }
 
 export function defaultToolsForKind(kind: FocusKind): string[] {
-  if (kind === "worker") return [...DEFAULT_WORKER_TOOLS, "http_request", "sandbox_exec"];
+  if (kind === "worker") return [...DEFAULT_WORKER_TOOLS, "http_request", "sandbox_exec", "edge_exec"];
   return [
     "bb_read",
     "bb_write",
@@ -742,5 +794,6 @@ export function defaultToolsForKind(kind: FocusKind): string[] {
     "external_action",
     "http_request",
     "sandbox_exec",
+    "edge_exec",
   ];
 }

@@ -29,4 +29,14 @@ export {
   verifyBearerAuth,
   type SecretRule,
 } from "./security.ts";
+export {
+  detectPipaAnnotations,
+  parseObsidianMarkdown,
+  renderObsidianMarkdown,
+  splitFrontmatter,
+  threeWayMerge,
+  uriToVaultRelPath,
+  vaultRelPathToUri,
+  type ThreeWayMergeResult,
+} from "./vault-sync.ts";
 export { slugify, WorkspaceService } from "./workspace.ts";

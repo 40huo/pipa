@@ -8,6 +8,12 @@ import {
   verifyBearerAuth,
   WorkspaceService,
 } from "@pipa/core";
+import {
+  ExternalIngressService,
+  normalizeGenericWebhook,
+  normalizeTelegramUpdate,
+  verifyHmacSha256,
+} from "@pipa/connectors";
 import { Hono } from "hono";
 import type { Env } from "./env.ts";
 export { ProjectDO } from "./do/project-do.ts";
@@ -220,4 +226,94 @@ app.post("/rpc", async (c) => {
   }
 });
 
-export default app;
+app.get("/edge/ws", async (c) => {
+  const token =
+    c.req.header("authorization") ??
+    (c.req.query("token") ? `Bearer ${c.req.query("token")}` : null);
+  if (!verifyBearerAuth(token, c.env.MASTER_SECRET)) {
+    return c.json({ ok: false, error: { code: "UNAUTHORIZED", message: "无效 Edge 令牌" } }, 401);
+  }
+  const hubId = c.env.USER_HUB.idFromName("default");
+  const hub = c.env.USER_HUB.get(hubId);
+  return hub.fetch(c.req.raw as unknown as import("@cloudflare/workers-types").Request) as unknown as Promise<Response>;
+});
+
+async function buildIngress(env: Env): Promise<ExternalIngressService> {
+  const db = new D1UnifiedDB(env.USER_D1);
+  await applyCoreMigrations(db);
+  const bb = new UnifiedBlackboard(db, {
+    onEvent: async (event, matched) => {
+      const hub = env.USER_HUB.get(env.USER_HUB.idFromName("default"));
+      await hub.fetch("https://hub.internal/internal/fanout", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ event, subscriptions: matched }),
+      });
+    },
+  });
+  const workspace = new WorkspaceService(db, bb);
+  return new ExternalIngressService({
+    db,
+    bb,
+    workspace,
+    onDispatch: async (projectId, event, inboxUri) => {
+      const stub = env.PROJECT_DO.get(env.PROJECT_DO.idFromName(projectId));
+      await stub.fetch("https://project.internal/internal/event", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          projectId,
+          event,
+          reason: `收到外部输入（${inboxUri}）`,
+        }),
+      });
+    },
+  });
+}
+
+app.post("/hooks/telegram", async (c) => {
+  if (c.env.TELEGRAM_SECRET) {
+    const hdr = c.req.header("x-telegram-bot-api-secret-token");
+    if (hdr !== c.env.TELEGRAM_SECRET) {
+      return c.json({ ok: false, error: "INVALID_TELEGRAM_SECRET" }, 401);
+    }
+  }
+  const payload = await c.req.json();
+  const signal = normalizeTelegramUpdate(payload);
+  if (!signal) return c.json({ ok: true, ignored: true });
+  const ingress = await buildIngress(c.env);
+  return c.json({ ok: true, ...(await ingress.ingestSignal(signal)) });
+});
+
+app.post("/hooks/:source", async (c) => {
+  const source = c.req.param("source");
+  const rawBody = await c.req.text();
+  if (c.env.WEBHOOK_SECRET) {
+    const sig = c.req.header("x-hub-signature-256") ?? c.req.header("x-pipa-signature");
+    if (!(await verifyHmacSha256(rawBody, sig, c.env.WEBHOOK_SECRET))) {
+      return c.json({ ok: false, error: "INVALID_SIGNATURE" }, 401);
+    }
+  }
+  const signal = normalizeGenericWebhook({
+    source,
+    rawBody,
+    deliveryId: c.req.header("x-github-delivery") ?? c.req.header("x-pipa-delivery"),
+    eventHeader: c.req.header("x-github-event") ?? c.req.header("x-pipa-event"),
+    projectSlug: c.req.query("project"),
+  });
+  const ingress = await buildIngress(c.env);
+  return c.json({ ok: true, ...(await ingress.ingestSignal(signal)) });
+});
+
+export default {
+  fetch: app.fetch,
+  /** Cloudflare Email Workers 原生入口：零自建 SMTP 拥有无限专属项目邮箱 */
+  async email(
+    message: { from: string; to: string; raw: ReadableStream<Uint8Array> },
+    env: Env,
+  ): Promise<void> {
+    const rawText = await new Response(message.raw).text();
+    const ingress = await buildIngress(env);
+    await ingress.ingestRawEmail(rawText, { from: message.from, to: message.to });
+  },
+};

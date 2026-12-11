@@ -17,6 +17,8 @@
     "packages/*/src/**/*.ts",
     "packages/*/tests/**/*.ts",
     "apps/bun-daemon/src/**/*.ts",
-    "apps/bun-daemon/tests/**/*.ts"
+    "apps/bun-daemon/tests/**/*.ts",
+    "apps/edge/src/**/*.ts",
+    "apps/edge/tests/**/*.ts"
   ]
 }

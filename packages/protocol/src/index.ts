@@ -281,3 +281,41 @@ export interface PushNotification {
   gateId?: string;
   payloadHash?: string;
 }
+
+// ============================================================
+// 8. Local Edge Node 出站反向隧道协议（零公网端口暴露）
+// ============================================================
+
+export type EdgeRpcMethod = "fs.read" | "fs.write" | "fs.list" | "shell.exec";
+
+export interface EdgeCapabilities {
+  obsidianVault: boolean;
+  allowedRoots: string[];
+  shellEnabled: boolean;
+  macosAutomation: boolean;
+}
+
+export interface EdgeRegisterFrame {
+  type: "edge.register";
+  nodeId: string;
+  os: "macos" | "linux";
+  capabilities: EdgeCapabilities;
+}
+
+export interface CloudToEdgeRpc {
+  type: "edge.rpc";
+  callId: string;
+  projectId: string;
+  method: EdgeRpcMethod;
+  params: Record<string, unknown>;
+  timeoutMs: number;
+}
+
+export interface EdgeToCloudResult {
+  type: "edge.rpc.result";
+  callId: string;
+  ok: boolean;
+  output?: string;
+  error?: string;
+}
+

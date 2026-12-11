@@ -1,5 +1,5 @@
 // @pipa/platform — 六原语双栖平台接口（屏蔽 Cloudflare Serverless 与单机 Bun 差异）
-import type { DomainEvent, PushNotification } from "@pipa/protocol";
+import type { DomainEvent, EdgeRpcMethod, PushNotification } from "@pipa/protocol";
 
 export interface SqlStatement {
   sql: string;
@@ -84,12 +84,31 @@ export interface MessagingHost {
   pushNotify(msg: PushNotification): Promise<void>;
 }
 
+export interface EdgeInvokeResult {
+  ok: boolean;
+  offline?: boolean;
+  output?: string;
+  error?: string;
+}
+
+export interface EdgeHost {
+  invoke(
+    nodeId: string,
+    projectId: string,
+    method: EdgeRpcMethod,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<EdgeInvokeResult>;
+  listOnlineNodes(): Promise<string[]>;
+}
+
 export interface PlatformEnv {
   mode: "cloudflare" | "bun";
   db: UnifiedDB;
   blobs: BlobStore;
   vectors?: VectorIndex;
   sandbox: SandboxHost;
+  edge?: EdgeHost;
   secrets: SecretProxy;
   messaging: MessagingHost;
   now: () => number;

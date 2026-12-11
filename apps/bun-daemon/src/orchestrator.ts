@@ -1,6 +1,6 @@
 // 单机自托管 Bun 编排器：与 Cloudflare Serverless 100% 共享核心包，支持单文件 SQLite WAL 与多项目跨黑板联动
 import type { DomainEvent, PushNotification, ScheduleFireMeta } from "@pipa/protocol";
-import type { BlobStore, SandboxHost, SecretProxy } from "@pipa/platform";
+import type { BlobStore, EdgeHost, SandboxHost, SecretProxy } from "@pipa/platform";
 import { BunSqliteDB, MemoryAlarmHost, MemoryBlobStore } from "@pipa/platform/bun";
 import {
   ActionGateService,
@@ -27,6 +27,7 @@ export interface LocalOrchestratorOptions {
   piDir?: string;
   blobs?: BlobStore;
   sandbox?: SandboxHost;
+  edge?: EdgeHost;
   secrets?: SecretProxy;
   fetchImpl?: typeof fetch;
   now?: () => number;
@@ -170,6 +171,7 @@ export class PipaLocalOrchestrator {
           return { exitCode: 0, stdout: "", stderr: "" };
         },
       },
+      edge: this.opts.edge,
       secrets: this.opts.secrets,
       fetchImpl: this.opts.fetchImpl,
       messaging: {

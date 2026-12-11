@@ -12,6 +12,7 @@
     "@pipa/protocol": "workspace:*",
     "@pipa/platform": "workspace:*",
     "@pipa/core": "workspace:*",
+    "@pipa/connectors": "workspace:*",
     "@pipa/runtime": "workspace:*",
     "agents": "0.36.0",
     "hono": "4.13.21"

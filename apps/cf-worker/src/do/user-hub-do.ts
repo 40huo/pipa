@@ -29,11 +29,15 @@ export class UserHubDO {
     await this.ensureMigrated();
     const url = new URL(request.url);
 
-    // 1. 四端 Hibernating WebSocket 接入（无消息时 DO 自动休眠 0 费用）
-    if (url.pathname === "/ws" && request.headers.get("Upgrade") === "websocket") {
+    // 1. 四端 Hibernating WebSocket 与 pipa-edge 出站反向隧道接入
+    if (
+      (url.pathname === "/ws" || url.pathname === "/edge/ws") &&
+      request.headers.get("Upgrade") === "websocket"
+    ) {
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
-      this.state.acceptWebSocket(server as unknown as import("@cloudflare/workers-types").WebSocket);
+      const tag = url.pathname === "/edge/ws" ? [`edge:${url.searchParams.get("nodeId") ?? "default"}`] : ["client"];
+      this.state.acceptWebSocket(server as unknown as import("@cloudflare/workers-types").WebSocket, tag);
       return new Response(null, { status: 101, webSocket: client } as ResponseInit);
     }
 

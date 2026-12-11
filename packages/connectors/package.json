@@ -1,0 +1,15 @@
+{
+  "name": "@pipa/connectors",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@pipa/protocol": "workspace:*",
+    "@pipa/platform": "workspace:*",
+    "@pipa/core": "workspace:*",
+    "ulid": "3.0.2"
+  }
+}
