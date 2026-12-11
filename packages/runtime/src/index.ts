@@ -4,6 +4,12 @@ export {
   FAKE_MODEL_REF,
   type ScriptedModelStep,
 } from "./pi-adapter/fake-models.ts";
+export {
+  createRuntimeModels,
+  hasConfiguredModelKey,
+  parseModelRef,
+  type RuntimeModelEnv,
+} from "./pi-adapter/models.ts";
 export { PipaFocusRuntime, type PipaFocusRuntimeOptions } from "./pi-adapter/harness.ts";
 export { FocusMetaDoc, GateDecisionSignal, type GateDecisionValue } from "./pi-adapter/signals.ts";
 export {

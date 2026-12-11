@@ -187,6 +187,8 @@ function cosine(a: number[], b: number[]): number {
   return denom === 0 ? 0 : dot / denom;
 }
 
+export { BunSandboxHost, type BunSandboxHostOptions } from "./sandbox.ts";
+
 /** 可控内存 AlarmHost（供单机墙钟或模拟时钟单测精确校验武装时刻） */
 export class MemoryAlarmHost implements AlarmHost {
   armedAt: number | null = null;

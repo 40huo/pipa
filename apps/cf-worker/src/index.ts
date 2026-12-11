@@ -5,6 +5,7 @@ import {
   ActionGateService,
   applyCoreMigrations,
   UnifiedBlackboard,
+  verifyBearerAuth,
   WorkspaceService,
 } from "@pipa/core";
 import { Hono } from "hono";
@@ -17,12 +18,19 @@ const app = new Hono<{ Bindings: Env }>();
 app.get("/health", (c) => c.json({ ok: true, runtime: "cloudflare-workers", version: "2.0.0-alpha.0" }));
 
 app.get("/ws", async (c) => {
+  const token = c.req.header("authorization") ?? (c.req.query("token") ? `Bearer ${c.req.query("token")}` : null);
+  if (!verifyBearerAuth(token, c.env.MASTER_SECRET)) {
+    return c.json({ ok: false, error: { code: "UNAUTHORIZED", message: "无效鉴权令牌" } }, 401);
+  }
   const hubId = c.env.USER_HUB.idFromName("default");
   const hub = c.env.USER_HUB.get(hubId);
   return hub.fetch(c.req.raw as unknown as import("@cloudflare/workers-types").Request) as unknown as Promise<Response>;
 });
 
 app.post("/rpc", async (c) => {
+  if (!verifyBearerAuth(c.req.header("authorization"), c.env.MASTER_SECRET)) {
+    return c.json({ id: "", ok: false, error: { code: "UNAUTHORIZED", message: "无效鉴权令牌" } }, 401);
+  }
   const req = (await c.req.json()) as RpcRequest;
   const db = new D1UnifiedDB(c.env.USER_D1);
   await applyCoreMigrations(db);
@@ -142,6 +150,67 @@ app.post("/rpc", async (c) => {
           });
         }
         return ok({ gate });
+      }
+      case "projects.list": {
+        return ok(await workspace.listProjects());
+      }
+      case "projects.messages": {
+        const projectId = String(p.projectId ?? "personal-ops");
+        const limit = Number(p.limit ?? 50);
+        const stub = c.env.PROJECT_DO.get(c.env.PROJECT_DO.idFromName(projectId));
+        const res = await stub.fetch(
+          `https://project.internal/internal/messages?projectId=${encodeURIComponent(projectId)}&limit=${limit}`,
+        );
+        return ok(await res.json());
+      }
+      case "tasks.list": {
+        return ok(await workspace.listTasks(p.projectId ? String(p.projectId) : undefined));
+      }
+      case "tasks.create": {
+        return ok(
+          await workspace.createTask({
+            projectId: String(p.projectId ?? "personal-ops"),
+            title: String(p.title ?? ""),
+            briefMd: p.briefMd ? String(p.briefMd) : undefined,
+            updatedBy: "human",
+          }),
+        );
+      }
+      case "tasks.update": {
+        return ok(
+          await workspace.updateTask(String(p.id ?? ""), {
+            title: p.title ? String(p.title) : undefined,
+            status: p.status as "open" | "running" | "waiting" | "done" | undefined,
+          }),
+        );
+      }
+      case "schedules.list": {
+        const snap = await workspace.nowSnapshot();
+        return ok(snap.activeSchedules);
+      }
+      case "schedules.toggle": {
+        const projectId = String(p.projectId ?? "personal-ops");
+        const stub = c.env.PROJECT_DO.get(c.env.PROJECT_DO.idFromName(projectId));
+        const res = await stub.fetch("https://project.internal/internal/schedule/toggle", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            projectId,
+            id: String(p.id ?? ""),
+            status: p.status === "paused" || p.status === "cancelled" ? p.status : "active",
+          }),
+        });
+        return ok(await res.json());
+      }
+      case "gates.list": {
+        return ok(await gates.listPending());
+      }
+      case "live.session": {
+        return ok({
+          available: Boolean(c.env.SANDBOX_RUNNER),
+          sandboxId: String(p.sandboxId ?? "default"),
+          mode: c.env.SANDBOX_RUNNER ? "webrtc" : "unconfigured",
+        });
       }
       default:
         return fail("UNKNOWN_METHOD", `未知 RPC 方法：${req.method}`);

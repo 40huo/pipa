@@ -22,4 +22,11 @@ export {
   CORE_MIGRATION_SQL,
   CORE_MIGRATION_STATEMENTS,
 } from "./schema.ts";
+export {
+  AllowlistedSecretProxy,
+  checkCommandSafety,
+  constantTimeEqual,
+  verifyBearerAuth,
+  type SecretRule,
+} from "./security.ts";
 export { slugify, WorkspaceService } from "./workspace.ts";

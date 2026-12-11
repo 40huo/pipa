@@ -1,6 +1,6 @@
 // @pipa/runtime 核心封装：围绕 pi-durable 的单点防腐层 PipaFocusRuntime
 import type { FocusSpec, FocusStreamChunk } from "@pipa/protocol";
-import type { BlobStore, MessagingHost, SandboxHost } from "@pipa/platform";
+import type { BlobStore, MessagingHost, SandboxHost, SecretProxy } from "@pipa/platform";
 import {
   formatLocalWallClock,
   type ActionGateService,
@@ -39,6 +39,8 @@ export interface PipaFocusRuntimeOptions {
   gates: ActionGateService;
   blobs: BlobStore;
   sandbox: SandboxHost;
+  secrets?: SecretProxy;
+  fetchImpl?: typeof fetch;
   messaging: MessagingHost;
   now?: () => number;
   onWake?: (wake: Wake) => void;
@@ -111,6 +113,8 @@ export class PipaFocusRuntime {
       gates: opts.gates,
       blobs: opts.blobs,
       sandbox: opts.sandbox,
+      secrets: opts.secrets,
+      fetchImpl: opts.fetchImpl,
       messaging: opts.messaging,
       defaultModel: opts.defaultModel,
       defaultTimezone,
@@ -296,6 +300,44 @@ export class PipaFocusRuntime {
     return async () => {
       await handle.stop();
     };
+  }
+
+  /** 读取某 Focus 的最近对话消息列表（供全端 ProjectsView 渲染主管直连对话） */
+  async listMessages(
+    focusId?: string,
+    limit = 50,
+  ): Promise<Array<{ id: string; role: "user" | "assistant"; text: string; createdAt: number }>> {
+    const conv = focusId
+      ? (await this.harness.conversation(toConversationId(focusId), BACKGROUND_CONTEXT)) ??
+        (await this.harness.root(BACKGROUND_CONTEXT))
+      : await this.harness.root(BACKGROUND_CONTEXT);
+    const page = await conv.entries({ order: "ascending" }, limit, undefined, BACKGROUND_CONTEXT);
+    const out: Array<{ id: string; role: "user" | "assistant"; text: string; createdAt: number }> = [];
+    for (const entry of page.items) {
+      if (!entry.model) continue;
+      for (const m of entry.model) {
+        if (m.role === "user") {
+          const text =
+            typeof m.content === "string"
+              ? m.content
+              : Array.isArray(m.content)
+                ? m.content
+                    .filter((c): c is { type: "text"; text: string } => c.type === "text")
+                    .map((c) => c.text)
+                    .join("\n")
+                : "";
+          const ts = (m as { timestamp?: number }).timestamp ?? this.opts.now?.() ?? Date.now();
+          if (text) out.push({ id: String(entry.id), role: "user", text, createdAt: ts });
+        } else if (m.role === "assistant") {
+          const text = extractAssistantText([m]);
+          const ts = (m as { timestamp?: number }).timestamp ?? this.opts.now?.() ?? Date.now();
+          if (text) {
+            out.push({ id: String(entry.id), role: "assistant", text, createdAt: ts });
+          }
+        }
+      }
+    }
+    return out;
   }
 
   async waitForIdle(): Promise<void> {

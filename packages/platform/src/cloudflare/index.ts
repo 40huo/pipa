@@ -123,6 +123,8 @@ export class CloudflareVectorIndex implements VectorIndex {
   }
 }
 
+export { CloudflareSandboxHost, type CloudflareSandboxHostOptions } from "./sandbox.ts";
+
 /** Cloudflare Durable Object Alarm -> AlarmHost 适配器 */
 export class DoAlarmHost implements AlarmHost {
   private readonly storage: DurableObjectStorage;

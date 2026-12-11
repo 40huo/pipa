@@ -1,16 +1,25 @@
 // ProjectDO：单项目持久化执行容器（内嵌 DO SQLite 专供 pi-durable，黑板与日程读写统一 D1）
 import type { DomainEvent, ScheduleSpec } from "@pipa/protocol";
-import { D1UnifiedDB, DoAlarmHost, R2BlobStore } from "@pipa/platform/cloudflare";
+import {
+  CloudflareSandboxHost,
+  D1UnifiedDB,
+  DoAlarmHost,
+  R2BlobStore,
+} from "@pipa/platform/cloudflare";
 import {
   ActionGateService,
   AlarmMultiplexer,
+  AllowlistedSecretProxy,
   applyCoreMigrations,
   UnifiedBlackboard,
   WorkspaceService,
 } from "@pipa/core";
 import {
+  createRuntimeModels,
   createScriptedTestModels,
   FAKE_MODEL_REF,
+  hasConfiguredModelKey,
+  parseModelRef,
   PipaFocusRuntime,
 } from "@pipa/runtime";
 import { openDurableObjectSqliteStorage } from "@pipa/runtime/cloudflare";
@@ -97,31 +106,40 @@ export class ProjectDO {
       { prefix: "pi_" },
     );
 
-    // Milestone 0 占位回显模型（Milestone 1 接入 Cloudflare AI Gateway 真实多供应商模型）
-    const models = createScriptedTestModels((_ctx) => ({
-      text: "已收到消息并持久化至 pi-durable。",
-    }));
+    // 优先使用真实多供应商模型（Anthropic / OpenAI / DeepSeek / Google / Cloudflare AI Gateway）
+    const modelEnv = {
+      ANTHROPIC_API_KEY: this.env.ANTHROPIC_API_KEY,
+      OPENAI_API_KEY: this.env.OPENAI_API_KEY,
+      DEEPSEEK_API_KEY: this.env.DEEPSEEK_API_KEY,
+      GEMINI_API_KEY: this.env.GEMINI_API_KEY,
+      CLOUDFLARE_AI_GATEWAY_API_KEY: this.env.CLOUDFLARE_AI_GATEWAY_API_KEY,
+      CLOUDFLARE_ACCOUNT_ID: this.env.CLOUDFLARE_ACCOUNT_ID,
+      CLOUDFLARE_AI_GATEWAY_ID: this.env.CLOUDFLARE_AI_GATEWAY_ID,
+    };
+    const useRealModels = hasConfiguredModelKey(modelEnv);
+    const models = useRealModels
+      ? createRuntimeModels(modelEnv)
+      : createScriptedTestModels(() => ({
+          text: "当前尚未配置模型密钥（ANTHROPIC_API_KEY / OPENAI_API_KEY / DEEPSEEK_API_KEY / GEMINI_API_KEY / CLOUDFLARE_AI_GATEWAY_API_KEY），请在 Worker Secret 中配置后重启对话。",
+        }));
+    const defaultModel = useRealModels
+      ? parseModelRef(this.env.DEFAULT_MODEL ?? "anthropic/claude-sonnet-4-5")
+      : FAKE_MODEL_REF;
 
     const runtime = await PipaFocusRuntime.open({
       projectId,
       target,
       storage: piStorage,
       models,
-      defaultModel: FAKE_MODEL_REF,
+      defaultModel,
       defaultTimezone: this.env.DEFAULT_TIMEZONE ?? "Asia/Shanghai",
       bb,
       workspace,
       schedules,
       gates,
       blobs: this.blobs,
-      sandbox: {
-        async runScript() {
-          return { ok: false, output: "Sandbox 将在 Milestone 1 接入 Dynamic Workers" };
-        },
-        async execContainer() {
-          return { exitCode: 1, stdout: "", stderr: "Container 将在 Milestone 1 接入 ctx.container" };
-        },
-      },
+      sandbox: new CloudflareSandboxHost({ containerRunner: this.env.SANDBOX_RUNNER }),
+      secrets: new AllowlistedSecretProxy([]),
       messaging: {
         async dispatchToTarget() {},
         async pushNotify() {},
@@ -217,6 +235,32 @@ export class ProjectDO {
         resolution: body.resolution,
       });
       return Response.json({ ok: true, signalResult });
+    }
+
+    if (url.pathname === "/internal/messages" && request.method === "GET") {
+      const projectId = url.searchParams.get("projectId") ?? "personal-ops";
+      const limit = Number(url.searchParams.get("limit") ?? 50);
+      const { runtime } = await this.ensureBooted(projectId);
+      const messages = await runtime.listMessages(undefined, limit);
+      return Response.json({ ok: true, messages });
+    }
+
+    if (url.pathname === "/internal/schedule/toggle" && request.method === "POST") {
+      const body = (await request.json()) as {
+        projectId: string;
+        id: string;
+        status: "active" | "paused" | "cancelled";
+      };
+      const { schedules } = await this.ensureBooted(body.projectId);
+      const updated = await schedules.setStatus(body.id, body.status);
+      return Response.json({ ok: true, schedule: updated });
+    }
+
+    if (url.pathname === "/internal/schedule/run-now" && request.method === "POST") {
+      const body = (await request.json()) as { projectId: string };
+      const { schedules } = await this.ensureBooted(body.projectId);
+      const fired = await schedules.onAlarm(Date.now());
+      return Response.json({ ok: true, fired });
     }
 
     return new Response("Not Found", { status: 404 });

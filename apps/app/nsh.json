@@ -1,0 +1,28 @@
+{
+  "name": "pipa",
+  "id": "io.pipa.app",
+  "version": "2.0.0",
+  "build": 1,
+  "icon": "assets/icon.png",
+  "appearance": "system",
+  "window": {
+    "title": "pipa",
+    "titleBar": {
+      "style": "hidden",
+      "height": 44
+    }
+  },
+  "theme": "src/theme.json",
+  "capabilities": {
+    "clipboard": true,
+    "notifications": true,
+    "statusBar": true,
+    "openUrl": {
+      "schemes": ["https", "http", "obsidian"]
+    },
+    "windows": {
+      "kinds": ["normal", "dialog", "panel", "popup"]
+    },
+    "application": true
+  }
+}

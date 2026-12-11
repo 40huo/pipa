@@ -1,11 +1,12 @@
 // AI-Native ~10 个正交工具原语（全部通过 pi-durable defineTool 定义，内嵌 Auto-Spill 与 Action Gate 物理边界）
 import type { ActionGate, FocusKind, NotifyUrgency, ScheduleSpec, TaskStatus } from "@pipa/protocol";
-import type { BlobStore, MessagingHost, SandboxHost } from "@pipa/platform";
-import type {
-  ActionGateService,
-  AlarmMultiplexer,
-  UnifiedBlackboard,
-  WorkspaceService,
+import type { BlobStore, MessagingHost, SandboxHost, SecretProxy } from "@pipa/platform";
+import {
+  checkCommandSafety,
+  type ActionGateService,
+  type AlarmMultiplexer,
+  type UnifiedBlackboard,
+  type WorkspaceService,
 } from "@pipa/core";
 import {
   defineTool,
@@ -29,6 +30,8 @@ export interface PipaToolsDeps {
   gates: ActionGateService;
   blobs: BlobStore;
   sandbox: SandboxHost;
+  secrets?: SecretProxy;
+  fetchImpl?: typeof fetch;
   messaging: MessagingHost;
   defaultModel: ModelRef;
   defaultTimezone: string;
@@ -549,6 +552,161 @@ export function createPipaTools(deps: PipaToolsDeps): {
     },
   });
 
+  // 12. http_request（GET L0 直通；非 GET/HEAD 自动走 L2 Action Gate；敏感凭证经 SecretProxy 按域名白名单注入，永不进上下文）
+  const httpRequest = defineTool({
+    name: "http_request",
+    description:
+      "发起 HTTP 请求。GET/HEAD 只读请求自动执行；POST/PUT/PATCH/DELETE 写入请求自动触发 Action Gate 等待批准。可通过 secret_alias 经凭证代理注入密钥。",
+    parameters: obj({
+      url: str({ description: "完整 http/https URL" }),
+      method: opt(union([lit("GET"), lit("HEAD"), lit("POST"), lit("PUT"), lit("PATCH"), lit("DELETE")])),
+      headers: opt(unknown({ description: "可选普通请求头对象（切勿在此放密钥）" })),
+      body: opt(str({ description: "可选请求体文本/JSON" })),
+      secret_alias: opt(str({ description: "可选凭证代理别名，按域名白名单注入鉴权头" })),
+      preview: opt(str({ description: "写入请求给人类展示的审批摘要" })),
+    }),
+    async execute(args, api, ctx) {
+      const method = (args.method ?? "GET").toUpperCase();
+      const parsedUrl = new URL(args.url);
+      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+        return textResult(`仅允许 http/https 协议：${args.url}`, true);
+      }
+
+      const executeHttp = async (locked: {
+        url: string;
+        method: string;
+        headers: Record<string, string>;
+        body?: string;
+        secret_alias?: string;
+      }) => {
+        const u = new URL(locked.url);
+        const mergedHeaders: Record<string, string> = { ...locked.headers };
+        if (locked.secret_alias) {
+          if (!deps.secrets) {
+            return textResult(`未配置凭证代理，无法解析别名 "${locked.secret_alias}"`, true);
+          }
+          const injected = await deps.secrets.resolveHeaders(u.hostname, locked.secret_alias);
+          if (!injected) {
+            return textResult(`未找到凭证别名 "${locked.secret_alias}"`, true);
+          }
+          Object.assign(mergedHeaders, injected);
+        }
+        const doFetch = deps.fetchImpl ?? fetch;
+        const resp = await doFetch(locked.url, {
+          method: locked.method,
+          headers: mergedHeaders,
+          body: locked.method === "GET" || locked.method === "HEAD" ? undefined : locked.body,
+        });
+        const rawText = await resp.text();
+        const combined = `HTTP ${resp.status} ${resp.statusText}\n---\n${rawText}`;
+        const meta = await readFocusMeta(api, ctx);
+        const spilled = await maybeSpillOutput(combined, {
+          blobs: deps.blobs,
+          bb: deps.bb,
+          updatedBy: `focus:${meta?.focusId || api.conversationId}`,
+        });
+        return textResult(spilled.text, !resp.ok);
+      };
+
+      const safeHeaders: Record<string, string> = {};
+      if (args.headers && typeof args.headers === "object") {
+        for (const [k, v] of Object.entries(args.headers as Record<string, unknown>)) {
+          if (typeof v === "string") safeHeaders[k] = v;
+        }
+      }
+
+      // L0 只读直接放行
+      if (method === "GET" || method === "HEAD") {
+        return executeHttp({
+          url: args.url,
+          method,
+          headers: safeHeaders,
+          secret_alias: args.secret_alias,
+        });
+      }
+
+      // L2 写入请求：走原生 Action Gate 挂起确认
+      const checkpoint = api.checkpoint as { gateId: string } | undefined;
+      if (checkpoint) {
+        const sig = await api.readSignal(GateDecisionSignal, checkpoint.gateId, ctx);
+        if (sig?.kind === "value") {
+          if (sig.value.decision !== "approved") {
+            return textResult(
+              `人类已拒绝该 HTTP ${method} 请求（gate=${checkpoint.gateId}，备注：${sig.value.resolution ?? "无"}）。`,
+              true,
+            );
+          }
+          const locked = sig.value.verifiedPayload as {
+            url: string;
+            method: string;
+            headers: Record<string, string>;
+            body?: string;
+            secret_alias?: string;
+          };
+          return executeHttp(locked);
+        }
+      }
+
+      const meta = await readFocusMeta(api, ctx);
+      const lockedPayload = {
+        url: args.url,
+        method,
+        headers: safeHeaders,
+        body: args.body,
+        secret_alias: args.secret_alias,
+      };
+      const gate = await deps.gates.create({
+        projectId: deps.projectId,
+        focusId: meta?.focusId || String(api.conversationId),
+        taskId: String(api.taskId),
+        kind: "approve",
+        title: `HTTP ${method} ${parsedUrl.hostname}`,
+        preview: args.preview ?? `${method} ${args.url}`,
+        payload: lockedPayload,
+      });
+      return {
+        kind: "sleep" as const,
+        checkpoint: { gateId: gate.id },
+        signals: [GateDecisionSignal.key(gate.id)],
+      };
+    },
+  });
+
+  // 13. sandbox_exec（在隔离沙箱执行命令，内含纵深 DENY 校验与 8KB Auto-Spill）
+  const sandboxExec = defineTool({
+    name: "sandbox_exec",
+    description: "在项目隔离沙箱中执行 shell 命令（跑代码、单测、数据处理），输出自动防爆窗。",
+    parameters: obj({
+      cmd: str({ description: "要执行的 shell 命令" }),
+      cwd: opt(str({ description: "可选工作目录" })),
+      timeout_ms: opt(num({ description: "可选超时毫秒（默认 30000）" })),
+    }),
+    async execute(args, api, ctx) {
+      const check = checkCommandSafety(args.cmd);
+      if (!check.ok) {
+        return textResult(`命令被安全基线拦截：${check.reason}`, true);
+      }
+      const res = await deps.sandbox.execContainer(deps.projectId, args.cmd, {
+        cwd: args.cwd,
+        timeoutMs: args.timeout_ms ?? 30_000,
+      });
+      const combined = [
+        `exit_code: ${res.exitCode}`,
+        res.stdout ? `--- stdout ---\n${res.stdout}` : "",
+        res.stderr ? `--- stderr ---\n${res.stderr}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+      const meta = await readFocusMeta(api, ctx);
+      const spilled = await maybeSpillOutput(combined, {
+        blobs: deps.blobs,
+        bb: deps.bb,
+        updatedBy: `focus:${meta?.focusId || api.conversationId}`,
+      });
+      return textResult(spilled.text, res.exitCode !== 0);
+    },
+  });
+
   const all: ToolRegistration<any, any, any>[] = [
     bbRead,
     bbWrite,
@@ -561,13 +719,15 @@ export function createPipaTools(deps: PipaToolsDeps): {
     watchBb,
     notifyTool,
     externalAction,
+    httpRequest,
+    sandboxExec,
   ];
   const registryToolsMap = new Map(all.map((t) => [t.name, t]));
   return { all, byName: registryToolsMap };
 }
 
 export function defaultToolsForKind(kind: FocusKind): string[] {
-  if (kind === "worker") return [...DEFAULT_WORKER_TOOLS];
+  if (kind === "worker") return [...DEFAULT_WORKER_TOOLS, "http_request", "sandbox_exec"];
   return [
     "bb_read",
     "bb_write",
@@ -580,5 +740,7 @@ export function defaultToolsForKind(kind: FocusKind): string[] {
     "watch_bb",
     "notify",
     "external_action",
+    "http_request",
+    "sandbox_exec",
   ];
 }

@@ -1,0 +1,90 @@
+// 全端 NSH+TSX 共享类型（对齐 @pipa/protocol，零宿主运行时依赖）
+
+export type AppTab = "now" | "projects" | "schedules" | "blackboard" | "live";
+
+export interface ProjectItem {
+  id: string;
+  slug: string;
+  title: string;
+  status: "active" | "paused" | "archived";
+  charterUri: string;
+  pulseText: string;
+  updatedAt: number;
+}
+
+export interface TaskItem {
+  id: string;
+  projectId: string;
+  title: string;
+  status: "open" | "running" | "waiting" | "done";
+  docUri: string;
+  updatedAt: number;
+}
+
+export interface ActionGateItem {
+  id: string;
+  projectId: string;
+  focusId: string;
+  kind: "approve" | "takeover";
+  title: string;
+  preview: string;
+  payloadHash: string;
+  status: "pending" | "approved" | "rejected" | "expired";
+  createdAt: number;
+}
+
+export interface ScheduleItem {
+  id: string;
+  target: string;
+  title: string;
+  kind: "at" | "every" | "cron" | "idle";
+  expr: string;
+  timezone: string;
+  startAt: number | null;
+  endAt: number | null;
+  runsCount: number;
+  nextFireAt: number | null;
+  wakePrompt: string;
+  status: "active" | "paused" | "completed" | "cancelled";
+}
+
+export interface BbEntryItem {
+  uri: string;
+  title: string;
+  body: string;
+  tags: string[];
+  rev: number;
+  bbSeq: number;
+  updatedBy: string;
+  updatedAt: number;
+}
+
+export interface BbSearchHitItem {
+  uri: string;
+  title: string;
+  rev: number;
+  tags: string[];
+  snippet: string;
+  score: number;
+}
+
+export interface ChatMessageItem {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  createdAt: number;
+}
+
+export interface NowSnapshot {
+  headEventSeq: number;
+  headBbSeq: number;
+  projects: ProjectItem[];
+  gates: ActionGateItem[];
+  activeSchedules: ScheduleItem[];
+}
+
+export interface LiveSessionState {
+  available: boolean;
+  sandboxId: string;
+  mode: string;
+}
