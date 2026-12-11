@@ -39,4 +39,9 @@ export {
   vaultRelPathToUri,
   type ThreeWayMergeResult,
 } from "./vault-sync.ts";
+export {
+  TeachRecorderService,
+  type TeachStep,
+  type TeachTraceSession,
+} from "./teach.ts";
 export { slugify, WorkspaceService } from "./workspace.ts";

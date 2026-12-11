@@ -4,6 +4,7 @@ import { D1UnifiedDB } from "@pipa/platform/cloudflare";
 import {
   ActionGateService,
   applyCoreMigrations,
+  TeachRecorderService,
   UnifiedBlackboard,
   verifyBearerAuth,
   WorkspaceService,
@@ -217,6 +218,46 @@ app.post("/rpc", async (c) => {
           sandboxId: String(p.sandboxId ?? "default"),
           mode: c.env.SANDBOX_RUNNER ? "webrtc" : "unconfigured",
         });
+      }
+      case "teach.start": {
+        const teach = new TeachRecorderService(bb);
+        return ok(
+          await teach.start({
+            title: String(p.title ?? "新示教技能"),
+            projectId: String(p.projectId ?? "personal-ops"),
+          }),
+        );
+      }
+      case "teach.step": {
+        const teach = new TeachRecorderService(bb);
+        return ok(
+          await teach.appendStep(String(p.traceUri ?? ""), {
+            kind: (p.kind as "navigate" | "click" | "type" | "api_call" | "note") ?? "note",
+            target: p.target ? String(p.target) : undefined,
+            value: p.value ? String(p.value) : undefined,
+            detail: p.detail ? String(p.detail) : undefined,
+          }),
+        );
+      }
+      case "teach.finish": {
+        const teach = new TeachRecorderService(bb);
+        const projectId = String(p.projectId ?? "personal-ops");
+        const plan = teach.buildDistillPrompt({
+          traceUri: String(p.traceUri ?? ""),
+          title: String(p.title ?? "新示教技能"),
+          skillSlug: p.skillSlug ? String(p.skillSlug) : undefined,
+        });
+        const stub = c.env.PROJECT_DO.get(c.env.PROJECT_DO.idFromName(projectId));
+        await stub.fetch("https://project.internal/internal/message", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            projectId,
+            text: plan.prompt,
+            idempotencyKey: req.clientMutationId ?? req.id,
+          }),
+        });
+        return ok(plan);
       }
       default:
         return fail("UNKNOWN_METHOD", `未知 RPC 方法：${req.method}`);

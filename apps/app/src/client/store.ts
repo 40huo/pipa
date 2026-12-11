@@ -40,6 +40,10 @@ export const liveState = signal<LiveSessionState>({
 });
 export const takeoverActive = signal<boolean>(false);
 export const recordingTeach = signal<boolean>(false);
+export const activeTeachTraceUri = signal<string | null>(null);
+export const outboxCount = signal<number>(0);
+
+let stopWsSub: (() => void) | null = null;
 
 export const pendingGateCount = computed(() => gates().filter((g) => g.status === "pending").length);
 export const activeScheduleCount = computed(
@@ -209,8 +213,42 @@ export async function refreshLive(): Promise<void> {
   liveState.set(res);
 }
 
+export async function toggleTeachRecording(): Promise<void> {
+  if (!recordingTeach()) {
+    const res = await activeTransport.call<{ traceUri: string }>("teach.start", {
+      title: `${selectedProject()?.title ?? "日常"} 示教流程`,
+      projectId: selectedProjectId(),
+    });
+    activeTeachTraceUri.set(res.traceUri);
+    takeoverActive.set(false);
+    recordingTeach.set(true);
+    void toast({ kind: "info", title: "已开始录制操作轨迹" });
+  } else {
+    const traceUri = activeTeachTraceUri();
+    recordingTeach.set(false);
+    activeTeachTraceUri.set(null);
+    if (traceUri) {
+      const res = await activeTransport.call<{ skillUri: string }>("teach.finish", {
+        traceUri,
+        title: `${selectedProject()?.title ?? "日常"} 示教流程`,
+        projectId: selectedProjectId(),
+      });
+      await searchBlackboard(bbQuery());
+      void toast({ kind: "success", title: `已沉淀技能：${res.skillUri}` });
+    }
+  }
+}
+
 export async function bootstrapApp(): Promise<void> {
+  stopWsSub?.();
+  if (activeTransport.subscribe) {
+    stopWsSub = activeTransport.subscribe(() => {
+      outboxCount.set(activeTransport.getOutboxCount?.() ?? 0);
+      void refreshNow();
+    });
+  }
   await refreshNow();
+  outboxCount.set(activeTransport.getOutboxCount?.() ?? 0);
   await Promise.all([
     selectProject(selectedProjectId()),
     searchBlackboard(""),

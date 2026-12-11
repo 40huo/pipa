@@ -1,7 +1,8 @@
 import { expect, open, test } from "nsh/test";
 
 const desktop = { platform: "macos", width: 1160, height: 740 } as const;
-const mobile = { platform: "ios", width: 390, height: 844 } as const;
+const mobileIos = { platform: "ios", width: 390, height: 844 } as const;
+const mobileAndroid = { platform: "android", width: 360, height: 800 } as const;
 
 test("desktop: Now 审批 Action Gate -> 项目直连对话 -> 定时日程 -> 黑板编辑 -> Live 接管", async () => {
   const app = await open("./src/test-entry.tsx", desktop);
@@ -35,17 +36,21 @@ test("desktop: Now 审批 Action Gate -> 项目直连对话 -> 定时日程 -> �
   await app.press("id:bb-save-btn");
   await app.waitFor("text:/rev 2/");
 
-  // 5. Live 页切换 L3 接管与 Teach-a-Task 录制
+  // 5. Live 页切换 L3 接管与 Teach-a-Task 录制并沉淀 Skill 到黑板
   await app.press("id:nav-live");
   await app.waitFor("id:live-takeover-btn");
   await app.press("id:live-takeover-btn");
   await app.waitFor("text:/L3 人工接管控制中/");
   await app.press("id:live-teach-btn");
   await app.waitFor("text:示教录制中");
+  await app.press("id:live-teach-btn");
+  await app.waitFor("text:旁观模式");
+  await app.press("id:nav-blackboard");
+  await app.waitFor("id:bb-hit-bb://skills/demo-skill.md");
 });
 
 test("mobile (iOS): 响应式底部导航 + 移动端一键审批与五视图切换", async () => {
-  const app = await open("./src/test-entry.tsx", mobile);
+  const app = await open("./src/test-entry.tsx", mobileIos);
   await app.waitFor("id:gate-card-gate-mail-1");
   expect(app.shows("id:nav-now")).toBe(true);
   expect(app.shows("id:nav-schedules")).toBe(true);
@@ -55,4 +60,12 @@ test("mobile (iOS): 响应式底部导航 + 移动端一键审批与五视图切
 
   await app.press("id:nav-schedules");
   await app.waitFor("text:夜间每小时监控 BTC 走势");
+});
+
+test("mobile (Android): 响应式底部导航 + Omni-Capture 随手抛进项目", async () => {
+  const app = await open("./src/test-entry.tsx", mobileAndroid);
+  await app.waitFor("id:omni-capture-input");
+  await app.type("id:omni-capture-input", "明天上午提醒我复盘周报");
+  await app.press("id:omni-capture-send");
+  await app.waitFor("text:/已纳入项目黑板并安排执行/");
 });

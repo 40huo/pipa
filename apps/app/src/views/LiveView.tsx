@@ -1,6 +1,12 @@
 // Live 实时沙箱与示教台：L3 实时接管（过 2FA/验证码）与 Teach-a-Task 录制控制
 import { Scroll, Text, View } from "nsh";
-import { liveState, recordingTeach, refreshLive, takeoverActive } from "../client/store";
+import {
+  liveState,
+  recordingTeach,
+  refreshLive,
+  takeoverActive,
+  toggleTeachRecording,
+} from "../client/store";
 import { Badge, Button, Card, colors, radius, scrollbarTheme, Section, Status } from "../ui";
 
 export function LiveView() {
@@ -56,11 +62,7 @@ export function LiveView() {
                 testID="live-teach-btn"
                 label={recordingTeach() ? "结束示教并沉淀 Skill" : "Teach a Task（录屏示教）"}
                 variant="secondary"
-                onPress={() => {
-                  const next = !recordingTeach();
-                  recordingTeach.set(next);
-                  if (next) takeoverActive.set(false);
-                }}
+                onPress={() => void toggleTeachRecording()}
               />
               <Button
                 testID="live-refresh-btn"

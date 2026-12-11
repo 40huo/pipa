@@ -1,6 +1,6 @@
 // 单机自托管 Bun HTTP 入口（仅绑回环地址，与 Cloudflare Worker 共享同一套 JSON-RPC 协议）
 import type { RpcRequest, RpcResponse, ScheduleSpec } from "@pipa/protocol";
-import { verifyBearerAuth } from "@pipa/core";
+import { TeachRecorderService, verifyBearerAuth } from "@pipa/core";
 import { BunSandboxHost } from "@pipa/platform/bun";
 import {
   createRuntimeModels,
@@ -147,6 +147,43 @@ export function createBunDaemonApp(
           return ok(await orch.gates.listPending());
         case "live.session":
           return ok({ available: true, sandboxId: String(p.sandboxId ?? "local"), mode: "local" });
+        case "teach.start": {
+          const teach = new TeachRecorderService(orch.bb);
+          return ok(
+            await teach.start({
+              title: String(p.title ?? "新示教技能"),
+              projectId: String(p.projectId ?? "personal-ops"),
+            }),
+          );
+        }
+        case "teach.step": {
+          const teach = new TeachRecorderService(orch.bb);
+          return ok(
+            await teach.appendStep(String(p.traceUri ?? ""), {
+              kind: (p.kind as "navigate" | "click" | "type" | "api_call" | "note") ?? "note",
+              target: p.target ? String(p.target) : undefined,
+              value: p.value ? String(p.value) : undefined,
+              detail: p.detail ? String(p.detail) : undefined,
+            }),
+          );
+        }
+        case "teach.finish": {
+          const teach = new TeachRecorderService(orch.bb);
+          const projectId = String(p.projectId ?? "personal-ops");
+          const plan = teach.buildDistillPrompt({
+            traceUri: String(p.traceUri ?? ""),
+            title: String(p.title ?? "新示教技能"),
+            skillSlug: p.skillSlug ? String(p.skillSlug) : undefined,
+          });
+          const unit = await orch.getOrOpenProject(projectId);
+          await unit.runtime.enqueue({
+            idempotencyKey: req.clientMutationId ?? req.id,
+            text: plan.prompt,
+            triggerHeader: "teach.finish",
+            wait: Boolean(p.wait),
+          });
+          return ok(plan);
+        }
         default:
           return fail("UNKNOWN_METHOD", `未知 RPC 方法：${req.method}`);
       }

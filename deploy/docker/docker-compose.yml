@@ -1,0 +1,21 @@
+services:
+  pipa-daemon:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    container_name: pipa-v2-daemon
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7421:7421"
+    environment:
+      PIPA_MASTER_SECRET: "${PIPA_MASTER_SECRET:-}"
+      PIPA_MODEL: "${PIPA_MODEL:-anthropic/claude-sonnet-4-5}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+    volumes:
+      - pipa_v2_data:/app/.pipa-v2-data
+
+volumes:
+  pipa_v2_data:

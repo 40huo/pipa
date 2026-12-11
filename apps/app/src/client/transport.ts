@@ -11,24 +11,64 @@ import type {
   TaskItem,
 } from "./types";
 
+export interface QueuedMutation {
+  id: string;
+  method: string;
+  params: Record<string, unknown>;
+  createdAt: number;
+}
+
 export interface PipaV2Transport {
   call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
-  subscribe?(onDelta: () => void): () => void;
+  subscribe?(onDelta: (frameType: string) => void): () => void;
+  getOutboxCount?(): number;
+  flushOutbox?(): Promise<number>;
 }
+
+const MUTATING_METHODS = new Set([
+  "projects.create",
+  "projects.send",
+  "tasks.create",
+  "tasks.update",
+  "gates.resolve",
+  "schedules.create",
+  "schedules.toggle",
+  "bb.put",
+  "teach.start",
+  "teach.step",
+  "teach.finish",
+]);
 
 let reqSeq = 1;
 
 export class HttpRpcTransport implements PipaV2Transport {
   private readonly baseUrl: string;
   private readonly token?: string;
+  private outbox: QueuedMutation[] = [];
+  private lastEventSeq = 0;
+  private lastBbSeq = 0;
 
   constructor(baseUrl = "http://127.0.0.1:7421", token?: string) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.token = token;
   }
 
-  async call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
-    const id = `r-${Date.now()}-${reqSeq++}`;
+  getOutboxCount(): number {
+    return this.outbox.length;
+  }
+
+  async flushOutbox(): Promise<number> {
+    let flushed = 0;
+    while (this.outbox.length > 0) {
+      const head = this.outbox[0]!;
+      await this.sendRpc(head.id, head.method, head.params);
+      this.outbox.shift();
+      flushed++;
+    }
+    return flushed;
+  }
+
+  private async sendRpc<T>(id: string, method: string, params: Record<string, unknown>): Promise<T> {
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (this.token) headers["authorization"] = `Bearer ${this.token}`;
     const resp = await fetch(`${this.baseUrl}/rpc`, {
@@ -45,6 +85,91 @@ export class HttpRpcTransport implements PipaV2Transport {
       throw new Error(json.error?.message ?? `RPC 失败（HTTP ${resp.status}）`);
     }
     return json.result as T;
+  }
+
+  async call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    const id = `r-${Date.now()}-${reqSeq++}`;
+    try {
+      return await this.sendRpc<T>(id, method, params);
+    } catch (err) {
+      // 网络断开时把幂等写操作暂存本地 Outbox，待恢复连接自动补发
+      if (MUTATING_METHODS.has(method)) {
+        this.outbox.push({ id, method, params, createdAt: Date.now() });
+        return { queuedOffline: true, clientMutationId: id } as T;
+      }
+      throw err;
+    }
+  }
+
+  /** 连接 Cloudflare UserHubDO Hibernating WebSocket，断线指数退避重连并自动冲刷离线 Outbox */
+  subscribe(onDelta: (frameType: string) => void): () => void {
+    let closed = false;
+    let attempt = 0;
+    let ws: WebSocket | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const connect = () => {
+      if (closed || typeof WebSocket === "undefined") return;
+      const wsBase = this.baseUrl.replace(/^http/, "ws");
+      const url = this.token
+        ? `${wsBase}/ws?token=${encodeURIComponent(this.token)}`
+        : `${wsBase}/ws`;
+      ws = new WebSocket(url);
+
+      ws.onopen = () => {
+        attempt = 0;
+        ws?.send(
+          JSON.stringify({
+            type: "hello",
+            lastEventSeq: this.lastEventSeq,
+            lastBbSeq: this.lastBbSeq,
+            deviceId: "nsh-client",
+          }),
+        );
+        void this.flushOutbox()
+          .then((n) => {
+            if (n > 0) onDelta("outbox.flushed");
+          })
+          .catch(() => {});
+      };
+
+      ws.onmessage = (ev) => {
+        const text = typeof ev.data === "string" ? ev.data : "";
+        if (!text) return;
+        try {
+          const frame = JSON.parse(text) as {
+            type: string;
+            headEventSeq?: number;
+            headBbSeq?: number;
+          };
+          if (typeof frame.headEventSeq === "number") this.lastEventSeq = frame.headEventSeq;
+          if (typeof frame.headBbSeq === "number") this.lastBbSeq = frame.headBbSeq;
+          if (
+            frame.type === "delta.bb" ||
+            frame.type === "delta.events" ||
+            frame.type === "gate.created" ||
+            frame.type === "gate.resolved"
+          ) {
+            onDelta(frame.type);
+          }
+        } catch {
+          // 忽略非法帧
+        }
+      };
+
+      ws.onclose = () => {
+        if (closed) return;
+        const delay = Math.min(30_000, 1000 * 2 ** Math.min(attempt++, 5));
+        timer = setTimeout(connect, delay);
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (timer) clearTimeout(timer);
+      ws?.close();
+    };
   }
 }
 
@@ -323,6 +448,25 @@ export class InMemoryFixtureTransport implements PipaV2Transport {
           mode: "webrtc",
         };
         return state as T;
+      }
+      case "teach.start": {
+        const title = String(params.title ?? "新示教技能");
+        const uri = `bb://scratch/demo-${Date.now()}.md`;
+        return { id: "demo-1", title, skillSlug: "demo-skill", projectId: "personal-ops", traceUri: uri, steps: [] } as T;
+      }
+      case "teach.finish": {
+        const skillUri = "bb://skills/demo-skill.md";
+        this.entries.set(skillUri, {
+          uri: skillUri,
+          title: String(params.title ?? "示教沉淀技能"),
+          body: "# 示教沉淀技能\n\n已由 LLM 从轨迹自动提炼为可复用技能。",
+          tags: ["skill"],
+          rev: 1,
+          bbSeq: ++this.bbSeq,
+          updatedBy: "focus:lead",
+          updatedAt: Date.now(),
+        });
+        return { traceUri: String(params.traceUri ?? ""), skillUri, prompt: "distill" } as T;
       }
       default:
         throw new Error(`未知方法：${method}`);
