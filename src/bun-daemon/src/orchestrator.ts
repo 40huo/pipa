@@ -15,6 +15,8 @@ import type { BlobStore, SandboxHost, SecretProxy } from "@pipa/platform";
 import { BunSqliteDB, MemoryAlarmHost, MemoryBlobStore } from "@pipa/platform/bun";
 import {
   ActionGateService,
+  AgentConfigService,
+  AgentPackageService,
   AlarmMultiplexer,
   applyCoreMigrations,
   DocCommentService,
@@ -97,6 +99,8 @@ export class PipaLocalOrchestrator {
   readonly idempotency: MutationIdempotencyService;
   readonly bb: UnifiedBlackboard;
   readonly workspace: WorkspaceService;
+  readonly agents: AgentConfigService;
+  readonly packages: AgentPackageService;
   readonly taskRuns: TaskRunService;
   readonly comments: DocCommentService;
   readonly rules: ReviewRuleService;
@@ -166,6 +170,8 @@ export class PipaLocalOrchestrator {
     });
 
     this.workspace = new WorkspaceService(this.db, this.bb, this.now);
+    this.agents = new AgentConfigService(db, opts.masterSecret);
+    this.packages = new AgentPackageService(this.agents);
     this.taskRuns = new TaskRunService(this.db, this.now);
     this.comments = new DocCommentService(this.db, this.now);
     this.rules = new ReviewRuleService(this.db, this.now);

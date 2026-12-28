@@ -9,12 +9,12 @@ import type {
   FocusKind,
   NotifyUrgency,
   ScheduleSpec,
-  TaskStatus,
+  TaskStatusInput,
 } from "@pipa/protocol";
 import type { BlobStore, MessagingHost, SandboxHost, SecretProxy } from "@pipa/platform";
 import {
   checkCommandSafety,
-  mergeCharterWithHumanPriority,
+  normalizeBbUri,
   type ActionGateService,
   type AlarmMultiplexer,
   type ExecutionReceiptService,
@@ -147,42 +147,20 @@ export function createPipaTools(deps: PipaToolsDeps): {
     }),
     async execute(args, api, ctx) {
       const meta = await readFocusMeta(api, ctx);
-      const readonlyPrefixes = meta?.readonlyPrefixes ?? ["bb://profile/policies.yaml"];
-      for (const prefix of readonlyPrefixes) {
-        if (args.uri.startsWith(prefix)) {
-          return textResult(`物理只读保护：禁止模型直接写入 ${prefix}，该条目仅允许人类修改。`, true);
-        }
-      }
-
-      // 活简报手改优先：若写入目标是项目 charter.md，自动保留人类手改/锁定段落
-      let bodyToWrite = args.body;
-      let preservedSections: string[] = [];
-      if (args.uri.endsWith("/charter.md") || args.uri.startsWith("bb://plans/")) {
-        const cur = await deps.bb.read(args.uri);
-        if (cur) {
-          const merged = mergeCharterWithHumanPriority(
-            cur.entry.body,
-            args.body,
-            cur.entry.updatedBy,
-          );
-          bodyToWrite = merged.merged;
-          preservedSections = merged.preservedSections;
-        }
-      }
-
-      const res = await deps.bb.write(
+      const uri = normalizeBbUri(args.uri);
+      const write = await deps.workspace.writeAgentDoc(
         {
-          uri: args.uri,
-          body: bodyToWrite,
-          title: args.title,
-          tags: args.tags,
-          expectedRev: args.expected_rev,
-          projectId: args.uri.startsWith("bb://projects/") ? deps.projectId : undefined,
-          message: args.message,
-          updatedBy: `focus:${meta?.focusId || api.conversationId}`,
+          uri, body: args.body, title: args.title, tags: args.tags, expectedRev: args.expected_rev,
+          projectId: uri.startsWith("bb://projects/") ? deps.projectId : undefined,
+          message: args.message, updatedBy: `focus:${meta?.focusId || api.conversationId}`,
         },
-        originTarget,
-      );
+        originTarget, meta?.readonlyPrefixes,
+      ).catch((err: unknown) => {
+        if (err instanceof Error && err.message.startsWith("FORBIDDEN_")) return err;
+        throw err;
+      });
+      if (write instanceof Error) return textResult(write.message, true);
+      const { result: res, preservedSections } = write;
 
       if (!res.ok) {
         return textResult(
@@ -339,7 +317,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
             projectId: deps.projectId,
             title: args.objective.slice(0, 80),
             requestText: args.objective,
-            status: "running",
+            status: "doing",
             updatedBy: `focus:${parentMeta?.focusId || api.conversationId}`,
             actor: "agent",
           });
@@ -444,7 +422,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
       action: union([lit("create"), lit("update")]),
       id: opt(str()),
       title: opt(str()),
-      status: opt(union([lit("open"), lit("running"), lit("waiting"), lit("in_review"), lit("done"), lit("cancelled")])),
+      status: opt(union([lit("todo"), lit("doing"), lit("open"), lit("running"), lit("waiting"), lit("in_review"), lit("done"), lit("cancelled")])),
       doc_uri: opt(str()),
       brief_md: opt(str()),
     }),
@@ -456,7 +434,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
           const task = await deps.workspace.createTask({
             projectId: deps.projectId,
             title: args.title,
-            status: args.status as TaskStatus | undefined,
+            status: args.status as TaskStatusInput | undefined,
             docUri: args.doc_uri,
             briefMd: args.brief_md,
             updatedBy: `focus:${meta?.focusId || api.conversationId}`,
@@ -469,7 +447,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
           args.id,
           {
             title: args.title,
-            status: args.status as TaskStatus | undefined,
+            status: args.status as TaskStatusInput | undefined,
             docUri: args.doc_uri,
           },
           "agent",

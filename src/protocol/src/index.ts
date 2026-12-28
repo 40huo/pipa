@@ -138,9 +138,15 @@ export interface Project {
   updatedAt: number;
 }
 
-export type TaskStatus = "open" | "running" | "waiting" | "in_review" | "done" | "cancelled";
+export type * from "./agents.ts";
+
+export type TaskStatus = "todo" | "doing" | "waiting" | "in_review" | "done" | "cancelled";
+
+export type TaskStatusInput = TaskStatus | "open" | "running";
 
 export interface Task {
+  roleId: string | null;
+  note: string;
   id: string;
   projectId: string;
   title: string;
@@ -167,6 +173,10 @@ export interface TaskRunUsage {
 }
 
 export interface TaskRun {
+  roleId: string | null;
+  runtimeId: string;
+  nodeId: string;
+  sessionId: string | null;
   id: string;
   taskId: string;
   projectId: string;

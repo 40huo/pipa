@@ -10,7 +10,8 @@ import type {
   RpcResponse,
   ScheduleSpec,
   TaskRunStatus,
-  TaskStatus,
+  TaskStatusInput,
+  AgentPackage,
 } from "@pipa/protocol";
 import {
   IdempotencyConflictError,
@@ -224,6 +225,38 @@ export function createBunDaemonApp(
           });
         }
 
+        // 角色与技能只接受声明式定义。配置命令或发起执行须来自已鉴权的控制面。
+        case "roles.list":
+          return ok(await orch.agents.listRoles());
+        case "roles.get":
+          return ok(await orch.agents.getRole(String(p.id)));
+        case "roles.upsert":
+          return ok(await mutate(() => orch.agents.upsertRole(p)));
+        case "roles.delete":
+          return ok(await mutate(() => orch.agents.deleteRole(String(p.id))));
+        case "skills.list":
+          return ok(await orch.agents.listSkills());
+        case "skills.get":
+          return ok(await orch.agents.getSkill(String(p.id)));
+        case "skills.upsert":
+          return ok(await mutate(() => orch.agents.upsertSkill(p)));
+        case "skills.delete":
+          return ok(await mutate(() => orch.agents.deleteSkill(String(p.id))));
+        case "mcp.list":
+          return ok(await orch.agents.listMcpServers());
+        case "mcp.get":
+          return ok(await orch.agents.getMcpServer(String(p.id)));
+        case "mcp.upsert":
+          if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再配置 MCP", 403);
+          return ok(await mutate(() => orch.agents.upsertMcpServer(p)));
+        case "mcp.delete":
+          if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再删除 MCP", 403);
+          return ok(await mutate(() => orch.agents.deleteMcpServer(String(p.id))));
+        case "agents.export":
+          return ok(await orch.packages.exportPackage(p));
+        case "agents.import":
+          return ok(await mutate(() => orch.packages.importPackage(p as unknown as AgentPackage)));
+
         // === Tasks & TaskRuns（L1 强制不可变留档） ===
         case "tasks.list":
           return ok(await orch.workspace.listTasks(p.projectId ? String(p.projectId) : undefined));
@@ -233,7 +266,9 @@ export function createBunDaemonApp(
               orch.workspace.createTask({
                 projectId: String(p.projectId ?? "personal-ops"),
                 title: String(p.title ?? ""),
-                status: p.status as TaskStatus | undefined,
+                status: p.status as TaskStatusInput | undefined,
+                roleId: typeof p.roleId === "string" || p.roleId === null ? p.roleId : undefined,
+                note: typeof p.note === "string" ? p.note : undefined,
                 briefMd: p.briefMd ? String(p.briefMd) : undefined,
                 requestText: p.requestText ? String(p.requestText) : undefined,
                 outcomeAt: typeof p.outcomeAt === "number" ? p.outcomeAt : undefined,
@@ -249,7 +284,9 @@ export function createBunDaemonApp(
                 String(p.id ?? ""),
                 {
                   title: p.title ? String(p.title) : undefined,
-                  status: p.status as TaskStatus | undefined,
+                  status: p.status as TaskStatusInput | undefined,
+                  roleId: typeof p.roleId === "string" || p.roleId === null ? p.roleId : undefined,
+                  note: typeof p.note === "string" ? p.note : undefined,
                   outcomeAt: typeof p.outcomeAt === "number" ? p.outcomeAt : undefined,
                 },
                 p.actor === "agent" ? "agent" : "human",
@@ -323,8 +360,8 @@ export function createBunDaemonApp(
           return ok(await orch.bb.read(String(p.uri ?? "")));
         case "bb.put":
           return ok(
-            await mutate(() =>
-              orch.bb.write({
+            await mutate(async () => {
+              const write = {
                 uri: String(p.uri ?? ""),
                 body: String(p.body ?? ""),
                 title: p.title ? String(p.title) : undefined,
@@ -341,9 +378,12 @@ export function createBunDaemonApp(
                   | "scratch"
                   | undefined,
                 message: p.message ? String(p.message) : undefined,
-                updatedBy: p.updatedBy ? String(p.updatedBy) : "human",
-              }),
-            ),
+                updatedBy: p.actor === "agent" ? "agent" : String(p.updatedBy ?? "human"),
+              };
+              return p.actor === "agent"
+                ? (await orch.workspace.writeAgentDoc(write)).result
+                : orch.bb.write(write);
+            }),
           );
         case "bb.delete":
           return ok(

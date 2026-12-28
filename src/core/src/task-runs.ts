@@ -14,6 +14,10 @@ interface TaskRunRow {
   task_id: string;
   project_id: string;
   focus_id: string;
+  role_id: string | null;
+  runtime_id: string;
+  node_id: string;
+  session_id: string | null;
   status: TaskRunStatus;
   request_text: string;
   artifact_uris_json: string;
@@ -39,6 +43,10 @@ function rowToTaskRun(r: TaskRunRow): TaskRun {
     taskId: r.task_id,
     projectId: r.project_id,
     focusId: r.focus_id,
+    roleId: r.role_id,
+    runtimeId: r.runtime_id,
+    nodeId: r.node_id,
+    sessionId: r.session_id,
     status: r.status,
     requestText: r.request_text,
     artifactUris: safeParseJson<string[]>(r.artifact_uris_json, []),
@@ -99,6 +107,10 @@ export class TaskRunService {
     taskId: string;
     projectId: string;
     focusId?: string;
+    roleId?: string;
+    runtimeId?: string;
+    nodeId?: string;
+    sessionId?: string;
     requestText: string;
     outcomeAt?: number;
     startedAt?: number;
@@ -107,31 +119,46 @@ export class TaskRunService {
     const startedAt = input.startedAt ?? this.now();
     const outcomeAt = input.outcomeAt ?? startedAt;
 
+    const task = await this.db.first<{ project_id: string }>("SELECT project_id FROM tasks WHERE id=?", [input.taskId]);
+    if (task?.project_id !== input.projectId) throw new Error("任务不存在或不属于当前项目");
     await this.db.batch([
       {
         sql: `INSERT INTO task_runs (
-          id, task_id, project_id, focus_id, status, request_text,
+          id, task_id, project_id, focus_id, role_id, runtime_id, node_id, session_id, status, request_text,
           artifact_uris_json, evidence_refs_json, summary,
           outcome_at, started_at, ended_at, usage_json
-        ) VALUES (?, ?, ?, ?, 'running', ?, '[]', '[]', '', ?, ?, NULL, '{}')`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, '[]', '[]', '', ?, ?, NULL, '{}')`,
         params: [
           id,
           input.taskId,
           input.projectId,
           input.focusId ?? "",
+          input.roleId ?? null,
+          input.runtimeId ?? "pi-durable",
+          input.nodeId ?? "server",
+          input.sessionId ?? null,
           input.requestText,
           outcomeAt,
           startedAt,
         ],
       },
       {
-        sql: `UPDATE tasks SET status = CASE WHEN status = 'open' THEN 'running' ELSE status END, updated_at = ?
+        sql: `UPDATE tasks SET status = CASE WHEN status IN ('open','todo','running','waiting','in_review')
+                    THEN 'doing' ELSE status END, role_id=COALESCE(?,role_id), updated_at = ?
               WHERE id = ?`,
-        params: [startedAt, input.taskId],
+        params: [input.roleId ?? null, startedAt, input.taskId],
       },
     ]);
 
     return (await this.getRun(id))!;
+  }
+
+  async bindSession(id: string, sessionId: string) {
+    const bound = await this.db.run(
+      "UPDATE task_runs SET session_id=? WHERE id=? AND status='running' AND (session_id IS NULL OR session_id=?)",
+      [sessionId, id, sessionId],
+    );
+    if (!bound.changes) throw new Error("执行已结束或会话标识不匹配");
   }
 
   /** 完结一次任务执行：强制留档 done / failed / cancelled / retried；绝不将 task 自动标为 done */
@@ -151,6 +178,8 @@ export class TaskRunService {
     if (!existing) {
       throw new Error(`未找到任务执行记录：${runId}`);
     }
+    if (existing.status !== "running") return existing;
+    if (!["done", "failed", "cancelled", "retried"].includes(input.status)) throw new Error("无效执行终态");
     const endedAt = input.endedAt ?? this.now();
     const outcomeAt = input.outcomeAt ?? existing.outcomeAt ?? endedAt;
     const artifacts = input.artifactUris ?? existing.artifactUris;
@@ -164,7 +193,7 @@ export class TaskRunService {
         sql: `UPDATE task_runs
               SET status = ?, summary = ?, artifact_uris_json = ?, evidence_refs_json = ?,
                   outcome_at = ?, ended_at = ?, usage_json = ?
-              WHERE id = ?`,
+              WHERE id = ? AND status = 'running'`,
         params: [
           input.status,
           summary,
@@ -177,20 +206,8 @@ export class TaskRunService {
         ],
       },
       {
-        // 执行完成最高仅将任务推到 in_review（done 永远归人拍板）
-        sql: `UPDATE tasks
-              SET status = CASE
-                    WHEN ? = 'done' AND status IN ('open', 'running', 'waiting') THEN 'in_review'
-                    ELSE status
-                  END,
-                  outcome_at = CASE WHEN ? = 'done' THEN ? ELSE outcome_at END,
-                  updated_at = ?
-              WHERE id = ?`,
-        params: [input.status, input.status, outcomeAt, endedAt, existing.taskId],
-      },
-      {
         sql: `INSERT INTO events (id, type, target, payload, created_at)
-              VALUES (?, 'task_run.recorded', ?, ?, ?)`,
+              SELECT ?, 'task_run.recorded', ?, ?, ? WHERE changes()=1`,
         params: [
           eventId,
           `project:${existing.projectId}`,
@@ -204,6 +221,15 @@ export class TaskRunService {
           endedAt,
         ],
       },
+      {
+        // 仅首次终态转换会插入事件。人已关闭的任务和后来的执行不受迟到回调影响。
+        sql: `UPDATE tasks SET status=CASE WHEN ?='done' THEN 'in_review' ELSE 'waiting' END,
+                    outcome_at=CASE WHEN ?='done' THEN ? ELSE outcome_at END, updated_at=?
+              WHERE id=? AND changes()=1 AND status IN ('todo','doing','waiting')
+              AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id=tasks.id
+                AND rowid > (SELECT rowid FROM task_runs WHERE id=?))`,
+        params: [input.status, input.status, outcomeAt, endedAt, existing.taskId, runId],
+      },
     ]);
 
     return (await this.getRun(runId))!;
@@ -215,6 +241,10 @@ export class TaskRunService {
     taskId: string;
     projectId: string;
     focusId?: string;
+    roleId?: string;
+    runtimeId?: string;
+    nodeId?: string;
+    sessionId?: string;
     status: TaskRunStatus;
     requestText: string;
     artifactUris?: string[];
@@ -230,6 +260,7 @@ export class TaskRunService {
       taskId: input.taskId,
       projectId: input.projectId,
       focusId: input.focusId,
+      roleId: input.roleId, runtimeId: input.runtimeId, nodeId: input.nodeId, sessionId: input.sessionId,
       requestText: input.requestText,
       outcomeAt: input.outcomeAt,
       startedAt: input.startedAt,

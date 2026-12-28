@@ -71,3 +71,5 @@ export {
   slugify,
   WorkspaceService,
 } from "./workspace.ts";
+export { AgentConfigService, type StoredMcpServer } from "./agent-config.ts";
+export { AgentPackageService, portableRole, portableSkill } from "./agent-package.ts";
