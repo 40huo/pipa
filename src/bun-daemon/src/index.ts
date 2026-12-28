@@ -20,9 +20,14 @@ import {
 } from "@pipa/core";
 import {
   ExternalIngressService,
+  normalizeDingtalkEvent,
+  normalizeFeishuEvent,
   normalizeGenericWebhook,
   normalizeTelegramUpdate,
   sendImPush,
+  verifyDingtalkTimestampSign,
+  verifyFeishuSignature,
+  verifyFeishuToken,
   verifyHmacSha256,
 } from "@pipa/connectors";
 import { BunSandboxHost } from "@pipa/platform/bun";
@@ -37,6 +42,9 @@ import { BunDaemonWsHub, type DaemonWsData } from "./ws-hub.ts";
 
 export interface BunDaemonAppOptions {
   masterSecret?: string;
+  feishuVerificationToken?: string;
+  feishuEncryptKey?: string;
+  dingtalkSecret?: string;
   telegramSecret?: string;
   webhookSecret?: string;
   defaultModelLabel?: string;
@@ -95,14 +103,8 @@ export function createBunDaemonApp(
     db: orch.db,
     bb: orch.bb,
     workspace: orch.workspace,
-    onDispatch: async (projectId, event, inboxUri) => {
-      const unit = await orch.getOrOpenProject(projectId);
-      await unit.runtime.enqueue({
-        idempotencyKey: event.idempotencyKey ?? event.id,
-        text: `[外部输入] 已落盘文档 ${inboxUri}\n${JSON.stringify(event.payload)}`,
-        triggerHeader: `${event.type} uri=${inboxUri}`,
-        wait: false,
-      });
+    onDispatch: async (projectId, event, inboxUri, signal) => {
+      await orch.handleImInbound(projectId, event, inboxUri, signal);
     },
   });
 
@@ -203,25 +205,58 @@ export function createBunDaemonApp(
               }),
             ),
           );
+        // === 全局唯一总管家 Concierge ===
+        case "concierge.status":
+          return ok(await orch.getConciergeStatus());
+        case "concierge.send":
+          return ok(
+            await mutate(async () => {
+              const concierge = await orch.getConcierge();
+              const rawText = String(p.text ?? "");
+              const ctxProject =
+                typeof p.projectId === "string" && p.projectId && p.projectId !== "concierge"
+                  ? p.projectId
+                  : undefined;
+              const text = ctxProject ? `[项目上下文: ${ctxProject}] ${rawText}` : rawText;
+              return concierge.runtime.enqueue({
+                idempotencyKey: req.clientMutationId ?? req.id,
+                text,
+                triggerHeader: ctxProject ? `human.msg project=${ctxProject}` : "human.msg",
+                mode: p.mode === "steer" ? "steer" : "queue",
+                wait: Boolean(p.wait),
+              });
+            }),
+          );
+        case "concierge.messages": {
+          const concierge = await orch.getConcierge();
+          return ok({
+            messages: await concierge.runtime.listMessages(undefined, Number(p.limit ?? 50)),
+          });
+        }
+
         case "projects.send":
           return ok(
             await mutate(async () => {
               const projectId = String(p.projectId ?? "personal-ops");
-              const unit = await orch.getOrOpenProject(projectId);
-              return unit.runtime.enqueue({
+              const concierge = await orch.getConcierge();
+              const rawText = String(p.text ?? "");
+              const text =
+                projectId && projectId !== "concierge"
+                  ? `[项目上下文: ${projectId}] ${rawText}`
+                  : rawText;
+              return concierge.runtime.enqueue({
                 idempotencyKey: req.clientMutationId ?? req.id,
-                text: String(p.text ?? ""),
-                triggerHeader: "human.msg",
+                text,
+                triggerHeader: `human.msg project=${projectId}`,
                 mode: p.mode === "steer" ? "steer" : "queue",
                 wait: Boolean(p.wait),
               });
             }),
           );
         case "projects.messages": {
-          const projectId = String(p.projectId ?? "personal-ops");
-          const unit = await orch.getOrOpenProject(projectId);
+          const concierge = await orch.getConcierge();
           return ok({
-            messages: await unit.runtime.listMessages(undefined, Number(p.limit ?? 50)),
+            messages: await concierge.runtime.listMessages(undefined, Number(p.limit ?? 50)),
           });
         }
 
@@ -242,9 +277,21 @@ export function createBunDaemonApp(
         case "roles.get":
           return ok(await orch.agents.getRole(String(p.id)));
         case "roles.upsert":
-          return ok(await mutate(() => orch.agents.upsertRole(p)));
+          return ok(
+            await mutate(async () => {
+              const saved = await orch.agents.upsertRole(p);
+              if (saved.kind === "concierge") await orch.reloadConciergeConfig();
+              return saved;
+            }),
+          );
         case "roles.delete":
-          return ok(await mutate(() => orch.agents.deleteRole(String(p.id))));
+          return ok(
+            await mutate(async () => {
+              const deleted = await orch.agents.deleteRole(String(p.id));
+              if (deleted) await orch.reloadConciergeConfig();
+              return deleted;
+            }),
+          );
         case "skills.list":
           return ok(await orch.agents.listSkills());
         case "skills.get":
@@ -268,9 +315,23 @@ export function createBunDaemonApp(
         case "agents.import":
           return ok(await mutate(() => orch.packages.importPackage(p as unknown as AgentPackage)));
 
-        // === Tasks & TaskRuns（L1 强制不可变留档） ===
+        // === Tasks & TaskRuns（L1 强制不可变留档 + 轻量任务流） ===
         case "tasks.list":
-          return ok(await orch.workspace.listTasks(p.projectId ? String(p.projectId) : undefined));
+          return ok(
+            await orch.workspace.listTasks({
+              projectId: p.projectId ? String(p.projectId) : undefined,
+              roleId: p.roleId ? String(p.roleId) : undefined,
+              status: p.status as TaskStatusInput | TaskStatusInput[] | undefined,
+              limit: typeof p.limit === "number" ? p.limit : undefined,
+            }),
+          );
+        case "tasks.get": {
+          const id = String(p.id ?? "");
+          const task = await orch.workspace.getTask(id);
+          if (!task) return ok(null);
+          const runs = await orch.taskRuns.listRuns({ taskId: id });
+          return ok({ task, runs });
+        }
         case "tasks.create":
           return ok(
             await mutate(() =>
@@ -297,6 +358,35 @@ export function createBunDaemonApp(
                   title: p.title ? String(p.title) : undefined,
                   status: p.status as TaskStatusInput | undefined,
                   roleId: typeof p.roleId === "string" || p.roleId === null ? p.roleId : undefined,
+                  note: typeof p.note === "string" ? p.note : undefined,
+                  requestText: typeof p.requestText === "string" ? p.requestText : undefined,
+                  outcomeAt: typeof p.outcomeAt === "number" ? p.outcomeAt : undefined,
+                },
+                p.actor === "agent" ? "agent" : "human",
+              ),
+            ),
+          );
+        case "tasks.rerun":
+          if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再重跑任务", 403);
+          return ok(
+            await mutate(() =>
+              orch.rerunTask({
+                taskId: String(p.id ?? p.taskId ?? ""),
+                roleId: typeof p.roleId === "string" || p.roleId === null ? p.roleId : undefined,
+                note: typeof p.note === "string" ? p.note : undefined,
+                instruction: typeof p.instruction === "string" ? p.instruction : undefined,
+                idempotencyKey: req.clientMutationId ?? req.id,
+                signal: c.req.raw.signal,
+              }),
+            ),
+          );
+        case "tasks.complete":
+          return ok(
+            await mutate(() =>
+              orch.workspace.updateTask(
+                String(p.id ?? p.taskId ?? ""),
+                {
+                  status: "done",
                   note: typeof p.note === "string" ? p.note : undefined,
                   outcomeAt: typeof p.outcomeAt === "number" ? p.outcomeAt : undefined,
                 },
@@ -776,6 +866,48 @@ export function createBunDaemonApp(
     }
   });
 
+  app.post("/hooks/feishu", async (c) => {
+    const rawBody = await c.req.text();
+    let payload: unknown;
+    try {
+      payload = JSON.parse(rawBody);
+    } catch {
+      return c.json({ ok: false, error: "INVALID_JSON" }, 400);
+    }
+    if (opts.feishuEncryptKey) {
+      const okSig = await verifyFeishuSignature(
+        c.req.header("x-lark-request-timestamp"),
+        c.req.header("x-lark-request-nonce"),
+        rawBody,
+        c.req.header("x-lark-signature"),
+        opts.feishuEncryptKey,
+      );
+      if (!okSig) return c.json({ ok: false, error: "INVALID_FEISHU_SIGNATURE" }, 401);
+    }
+    if (opts.feishuVerificationToken && !verifyFeishuToken(payload, opts.feishuVerificationToken)) {
+      return c.json({ ok: false, error: "INVALID_FEISHU_TOKEN" }, 401);
+    }
+    const parsed = normalizeFeishuEvent(payload);
+    if (parsed.challenge) return c.json({ challenge: parsed.challenge });
+    if (!parsed.signal) return c.json({ ok: true, ignored: true });
+    return c.json({ ok: true, ...(await ingress.ingestSignal(parsed.signal)) });
+  });
+
+  app.post("/hooks/dingtalk", async (c) => {
+    if (opts.dingtalkSecret) {
+      const okSig = await verifyDingtalkTimestampSign(
+        c.req.header("timestamp"),
+        c.req.header("sign"),
+        opts.dingtalkSecret,
+      );
+      if (!okSig) return c.json({ ok: false, error: "INVALID_DINGTALK_SIGNATURE" }, 401);
+    }
+    const payload = await c.req.json();
+    const signal = normalizeDingtalkEvent(payload);
+    if (!signal) return c.json({ ok: true, ignored: true });
+    return c.json({ ok: true, ...(await ingress.ingestSignal(signal)) });
+  });
+
   app.post("/hooks/telegram", async (c) => {
     if (opts.telegramSecret) {
       const hdr = c.req.header("x-telegram-bot-api-secret-token");
@@ -911,6 +1043,9 @@ if (import.meta.main) {
   });
   const srv = createBunDaemonServer(orch, {
     masterSecret: process.env.PIPA_MASTER_SECRET,
+    feishuVerificationToken: process.env.PIPA_FEISHU_VERIFICATION_TOKEN,
+    feishuEncryptKey: process.env.PIPA_FEISHU_ENCRYPT_KEY,
+    dingtalkSecret: process.env.PIPA_DINGTALK_SECRET,
     telegramSecret: process.env.PIPA_TELEGRAM_SECRET,
     webhookSecret: process.env.PIPA_WEBHOOK_SECRET,
   });

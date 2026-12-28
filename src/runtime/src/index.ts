@@ -6,7 +6,7 @@ export function createRuntimeHost(options: PiDurableOptions) {
   const builtin = new PiDurableAdapter(options);
   return {
     registry: new RuntimeRegistry(builtin),
-    openProjectSession: (projectId: string) => builtin.openProjectSession(projectId),
+    openConciergeSession: () => builtin.openConciergeSession(),
   };
 }
 
@@ -42,7 +42,12 @@ export type { Models as RuntimeModels } from "@earendil-works/pi-ai";
 export type * from "./spi.ts";
 export type { AcpRuntimeAdapter } from "./adapters/acp/index.ts";
 export type { RemoteNodeAdapter } from "./adapters/remote-node/index.ts";
-export { PiDurableAdapter, type RuntimeContext, type ProjectSession } from "./adapters/pi-durable/index.ts";
+export {
+  PiDurableAdapter,
+  type ConciergeSession,
+  type RuntimeContext,
+  type ProjectSession,
+} from "./adapters/pi-durable/index.ts";
 export { RoleCompiler, allowedBuiltins } from "./role-compiler.ts";
 export { RuntimeRegistry } from "./registry.ts";
 export { RuntimeRunner, type RunRequest } from "./runner.ts";

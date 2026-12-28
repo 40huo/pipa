@@ -60,7 +60,7 @@ const builtins: RoleInput[] = [
     kind: "concierge",
     description: "统一受理需求、归类项目、派工和协调汇报。",
     systemPrompt: "明确目标与验收口径，选择合适的 Worker。维护项目活简报，需要拍板时通知人。",
-    builtinTools: [...docs, "dispatch_task", "manage_project", "manage_task", "schedule", "notify"],
+    builtinTools: [...docs, "dispatch_task", "manage_project", "manage_task", "schedule", "watch_bb", "notify"],
   },
   {
     slug: "researcher",

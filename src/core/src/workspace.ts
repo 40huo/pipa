@@ -11,6 +11,7 @@ import type {
   ReviewRule,
   ScheduleRecord,
   Task,
+  TaskListFilter,
   TaskStatus,
   TaskStatusInput,
   BbWriteInput,
@@ -464,6 +465,12 @@ export class WorkspaceService {
       );
     }
     const ts = this.now();
+    const nextOutcomeAt =
+      patch.outcomeAt !== undefined
+        ? patch.outcomeAt
+        : nextStatus === "done" && actor === "human" && cur.outcomeAt === null
+          ? ts
+          : cur.outcomeAt;
     await this.db.run(
       `UPDATE tasks
        SET title = ?, status = ?, role_id = ?, note = ?, doc_uri = ?, request_text = ?, outcome_at = ?, updated_at = ?
@@ -475,7 +482,7 @@ export class WorkspaceService {
         patch.note ?? cur.note,
         patch.docUri ?? cur.docUri,
         patch.requestText ?? cur.requestText,
-        patch.outcomeAt !== undefined ? patch.outcomeAt : cur.outcomeAt,
+        nextOutcomeAt,
         ts,
         id,
       ],
@@ -505,22 +512,44 @@ export class WorkspaceService {
     return row ? rowToTask(row) : null;
   }
 
-  async listTasks(projectId?: string): Promise<Task[]> {
-    const rows = projectId
-      ? await this.db.query<TaskRow>(
-          `SELECT * FROM tasks WHERE project_id = ? ORDER BY updated_at DESC`,
-          [projectId],
-        )
-      : await this.db.query<TaskRow>(`SELECT * FROM tasks ORDER BY updated_at DESC`);
+  async listTasks(filter?: string | TaskListFilter): Promise<Task[]> {
+    const f: TaskListFilter = typeof filter === "string" ? { projectId: filter } : (filter ?? {});
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
+    if (f.projectId) {
+      clauses.push("project_id = ?");
+      params.push(f.projectId);
+    }
+    if (f.roleId) {
+      clauses.push("role_id = ?");
+      params.push(f.roleId);
+    }
+    if (f.status !== undefined) {
+      const list = (Array.isArray(f.status) ? f.status : [f.status]).map(taskStatus);
+      if (list.length === 0) return [];
+      clauses.push(`status IN (${list.map(() => "?").join(",")})`);
+      params.push(...list);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limitSql =
+      typeof f.limit === "number" && Number.isFinite(f.limit)
+        ? `LIMIT ${Math.max(1, Math.min(1000, Math.trunc(f.limit)))}`
+        : "";
+    const rows = await this.db.query<TaskRow>(
+      `SELECT * FROM tasks ${where} ORDER BY updated_at DESC ${limitSql}`,
+      params,
+    );
     return rows.map(rowToTask);
   }
 
-  /** Now 首页单次快照查询：汇聚待审报告、Action Gate、口径提议卡、漏档告警与待核实回执 */
+  /** Now 首页单次快照查询：汇聚待确认任务、待审报告、Action Gate、口径提议卡、漏档告警与待核实回执 */
   async nowSnapshot(): Promise<NowSnapshot> {
     const [
       evHead,
       bbHead,
       projects,
+      pendingTasks,
       gateRows,
       schedRows,
       reportRows,
@@ -530,6 +559,7 @@ export class WorkspaceService {
       this.db.first<{ seq: number | null }>(`SELECT MAX(seq) AS seq FROM events`),
       this.db.first<{ value: number }>(`SELECT value FROM meta_counters WHERE key = 'bb_seq'`),
       this.listProjects("active"),
+      this.listTasks({ status: ["waiting", "in_review"], limit: 50 }),
       this.db.query<Record<string, unknown>>(
         `SELECT * FROM action_gates WHERE status = 'pending' ORDER BY created_at DESC`,
       ),
@@ -614,6 +644,7 @@ export class WorkspaceService {
       headEventSeq: evHead?.seq ?? 0,
       headBbSeq: bbHead?.value ?? 0,
       projects,
+      pendingTasks,
       gates: gateRows.map((r) => ({
         id: String(r.id),
         projectId: String(r.project_id),
@@ -635,6 +666,7 @@ export class WorkspaceService {
         id: String(r.id),
         target: String(r.target),
         taskId: r.task_id ? String(r.task_id) : null,
+        roleId: r.role_id ? String(r.role_id) : null,
         title: String(r.title),
         kind: r.kind as ScheduleRecord["kind"],
         expr: String(r.expr),

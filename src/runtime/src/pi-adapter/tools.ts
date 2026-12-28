@@ -6,9 +6,11 @@
 // - external_action 走 Action Gate + ExecutionReceipt 三段式外部回执（未知结果自动重发 0 次）
 import type {
   ActionGate,
+  AgentRole,
   FocusKind,
   NotifyUrgency,
   ScheduleSpec,
+  TaskRun,
   TaskStatusInput,
 } from "@pipa/protocol";
 import type { BlobStore, MessagingHost, SandboxHost, SecretProxy } from "@pipa/platform";
@@ -37,7 +39,6 @@ import { FocusMetaDoc, GateDecisionSignal } from "./signals.ts";
 import type { CompiledRunSpec } from "../spi.ts";
 import { mcpPayload, type McpClientManager } from "../mcp-client.ts";
 import type { RunRequest } from "../runner.ts";
-import type { TaskRun } from "@pipa/protocol";
 import { maybeSpillOutput } from "./spill.ts";
 
 export interface RoleRunContext {
@@ -50,6 +51,8 @@ export interface RoleRunContext {
 export interface PipaToolsDeps {
   run?: RoleRunContext;
   dispatch?: (request: RunRequest) => Promise<TaskRun>;
+  resolveRole?: (roleIdOrSlug: string) => Promise<AgentRole | null>;
+  getSchedulesForProject?: (projectId: string) => AlarmMultiplexer;
   projectId: string;
   target: string; // 'hub' | 'project:<id>'
   bb: UnifiedBlackboard;
@@ -445,12 +448,16 @@ export function createPipaTools(deps: PipaToolsDeps): {
   const manageTask = defineTool({
     name: "manage_task",
     description:
-      "在项目下创建或更新任务视图（done 终态仅归人类拍板，Agent 完工请置为 in_review）。",
+      "在项目下创建或更新任务视图（done 终态仅归人类拍板，Agent 完工请置为 in_review）。总管家可通过 project_id 归类目标项目。",
     parameters: obj({
       action: union([lit("create"), lit("update")]),
       id: opt(str()),
+      project_id: opt(str({ description: "可选目标项目 ID（仅总管家可跨项目归类）" })),
       title: opt(str()),
       status: opt(union([lit("todo"), lit("doing"), lit("open"), lit("running"), lit("waiting"), lit("in_review"), lit("done"), lit("cancelled")])),
+      role_id: opt(str({ description: "可选负责角色 ID" })),
+      note: opt(str({ description: "可选轻量备注" })),
+      request_text: opt(str({ description: "可选需求说明" })),
       doc_uri: opt(str()),
       brief_md: opt(str()),
     }),
@@ -459,13 +466,18 @@ export function createPipaTools(deps: PipaToolsDeps): {
       if (meta?.kind === "worker" && (args.action !== "update" || !run?.spec.taskId || args.id !== run.spec.taskId)) {
         return textResult("Worker 只能更新本次派发的任务", true);
       }
+      const targetProjectId =
+        meta?.kind === "concierge" && args.project_id ? args.project_id : deps.projectId;
       try {
         if (args.action === "create") {
           if (!args.title) return textResult("创建任务必须提供 title。", true);
           const task = await deps.workspace.createTask({
-            projectId: deps.projectId,
+            projectId: targetProjectId,
             title: args.title,
             status: args.status as TaskStatusInput | undefined,
+            roleId: args.role_id,
+            note: args.note,
+            requestText: args.request_text,
             docUri: args.doc_uri,
             briefMd: args.brief_md,
             updatedBy: `focus:${meta?.focusId || api.conversationId}`,
@@ -479,6 +491,9 @@ export function createPipaTools(deps: PipaToolsDeps): {
           {
             title: args.title,
             status: args.status as TaskStatusInput | undefined,
+            roleId: args.role_id,
+            note: args.note,
+            requestText: args.request_text,
             docUri: args.doc_uri,
           },
           "agent",
@@ -495,10 +510,12 @@ export function createPipaTools(deps: PipaToolsDeps): {
   const scheduleTool = defineTool({
     name: "schedule",
     description:
-      "维护定时唤醒与持续监测日程（支持 at/every/cron/idle、起止边界 start_at/end_at、时区与最大次数）。",
+      "维护定时唤醒与持续监测日程（支持 at/every/cron/idle、起止边界 start_at/end_at、时区、最大次数与可选 role_id 直派 Worker）。",
     parameters: obj({
       action: union([lit("create"), lit("pause"), lit("resume"), lit("cancel"), lit("list")]),
       id: opt(str()),
+      project_id: opt(str({ description: "可选目标项目 ID（仅总管家可跨项目维护）" })),
+      role_id: opt(str({ description: "可选绑定执行的 Worker 角色 ID；省略则唤醒总管家" })),
       title: opt(str()),
       kind: opt(union([lit("at"), lit("every"), lit("cron"), lit("idle")])),
       expr: opt(str({ description: "at: ISO时间 | every: 1m/15m/1h | cron: 5段cron" })),
@@ -509,12 +526,16 @@ export function createPipaTools(deps: PipaToolsDeps): {
       max_runs: opt(num()),
       script_uri: opt(str({ description: "可选 0-Token 预检脚本黑板 URI" })),
       task_id: opt(str()),
-      wake_prompt: opt(str({ description: "到点唤醒时投递给自己的指令" })),
+      wake_prompt: opt(str({ description: "到点唤醒时投递的指令" })),
     }),
     async execute(args, api, ctx) {
       const meta = await readFocusMeta(api, ctx);
+      const targetProjectId =
+        meta?.kind === "concierge" && args.project_id ? args.project_id : deps.projectId;
+      const targetSchedules =
+        deps.getSchedulesForProject?.(targetProjectId) ?? deps.schedules;
       if (args.action === "list") {
-        const list = await deps.schedules.list();
+        const list = await targetSchedules.list();
         return textResult(JSON.stringify(list, null, 2));
       }
       if (args.action === "create") {
@@ -532,9 +553,10 @@ export function createPipaTools(deps: PipaToolsDeps): {
           maxRuns: args.max_runs,
           scriptUri: args.script_uri,
           taskId: args.task_id,
+          roleId: args.role_id ?? null,
           wakePrompt: args.wake_prompt,
         };
-        const created = await deps.schedules.create(
+        const created = await targetSchedules.create(
           spec,
           `focus:${meta?.focusId || api.conversationId}`,
         );
@@ -546,7 +568,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
         resume: "active",
         cancel: "cancelled",
       } as const;
-      const updated = await deps.schedules.setStatus(args.id, statusMap[args.action]);
+      const updated = await targetSchedules.setStatus(args.id, statusMap[args.action]);
       if (!updated) return textResult(`未找到日程：${args.id}`, true);
       return textResult(JSON.stringify(updated));
     },
@@ -555,22 +577,28 @@ export function createPipaTools(deps: PipaToolsDeps): {
   // 9. watch_bb
   const watchBb = defineTool({
     name: "watch_bb",
-    description: "订阅或取消订阅统一文档库的 URI 前缀或 tag:<标签>，变更时自动唤醒本项目主管。",
+    description: "订阅或取消订阅统一文档库的 URI 前缀或 tag:<标签>，变更时自动唤醒总管家。",
     parameters: obj({
       action: union([lit("subscribe"), lit("unsubscribe"), lit("list")]),
+      project_id: opt(str({ description: "可选目标项目 ID（仅总管家可跨项目订阅）" })),
       pattern: opt(str({ description: "URI 前缀如 bb://projects/alpha/ 或 tag:pricing" })),
       reason: opt(str({ description: "订阅原因" })),
     }),
-    async execute(args) {
+    async execute(args, api, ctx) {
+      const meta = await readFocusMeta(api, ctx);
+      const watchTarget =
+        meta?.kind === "concierge" && args.project_id
+          ? `project:${args.project_id}`
+          : deps.target;
       if (args.action === "list") {
-        return textResult(JSON.stringify(await deps.bb.listSubscriptions(deps.target)));
+        return textResult(JSON.stringify(await deps.bb.listSubscriptions(watchTarget)));
       }
       if (!args.pattern) return textResult("需要提供 pattern。", true);
       if (args.action === "subscribe") {
-        const sub = await deps.bb.subscribe(deps.target, args.pattern, args.reason ?? "");
+        const sub = await deps.bb.subscribe(watchTarget, args.pattern, args.reason ?? "");
         return textResult(JSON.stringify(sub));
       }
-      const removed = await deps.bb.unsubscribe(deps.target, args.pattern);
+      const removed = await deps.bb.unsubscribe(watchTarget, args.pattern);
       return textResult(JSON.stringify({ ok: removed }));
     },
   });
@@ -876,6 +904,47 @@ export function createPipaTools(deps: PipaToolsDeps): {
     httpRequest,
     sandboxExec,
   ];
+  // 供总管家按需派发自定义 Worker（支持 run 模式与全局常驻 concierge 会话，物理强制 Worker 派生深度 = 1）
+  const dispatchTaskTool = deps.dispatch
+    ? defineTool({
+        name: "dispatch_task",
+        description: "选用目录中的 Worker 角色执行任务，返回执行留档和摘要。",
+        parameters: obj({
+          role_id: str({ description: "目标启用的 Worker 角色 ID 或 slug" }),
+          objective: str({ description: "明确任务目标、验收要求与交付说明" }),
+          project_id: opt(str({ description: "归属项目 ID（省略默认当前上下文或 personal-ops）" })),
+          task_id: opt(str({ description: "可选复用已有 task_id" })),
+        }),
+        async execute(args, api, ctx) {
+          const meta = await readFocusMeta(api, ctx);
+          if (meta?.kind !== "concierge") {
+            return textResult("仅总管家可调用 dispatch_task 派发 Worker 角色。", true);
+          }
+          const resolver = deps.resolveRole ?? (run ? (id: string) => run.agents.getRole(id) : undefined);
+          const role = resolver ? await resolver(args.role_id) : null;
+          if (!role?.enabled || role.kind !== "worker") {
+            return textResult("只能派发给启用的 Worker 角色", true);
+          }
+          const targetProjectId = args.project_id || deps.projectId;
+          const idemPrefix = run ? `dispatch:${run.spec.runId}` : `dispatch:concierge`;
+          const result = await deps.dispatch!({
+            projectId: targetProjectId,
+            roleId: role.id,
+            workerOnly: true,
+            taskId: args.task_id,
+            inputText: args.objective,
+            idempotencyKey: `${idemPrefix}:${api.taskId}:${api.callId}`,
+            signal: ctx.abortSignal,
+          });
+          return textResult(JSON.stringify(result), result.status !== "done");
+        },
+      })
+    : null;
+
+  if (dispatchTaskTool && !run) {
+    all.push(dispatchTaskTool);
+  }
+
   if (run) {
     const { spec, agents, mcp } = run;
     const skillRead = defineTool({
@@ -891,22 +960,8 @@ export function createPipaTools(deps: PipaToolsDeps): {
       },
     });
     all.push(skillRead);
-    if (spec.role.kind === "concierge" && deps.dispatch) {
-      const dispatch = deps.dispatch;
-      all.push(defineTool({
-        name: "dispatch_task",
-        description: "选用目录中的 Worker 角色执行任务，返回执行留档和摘要。",
-        parameters: obj({ role_id: str(), objective: str(), task_id: opt(str()) }),
-        async execute(args, api, ctx) {
-          const role = await agents.getRole(args.role_id);
-          if (!role?.enabled || role.kind !== "worker") return textResult("只能派发给启用的 Worker 角色", true);
-          const result = await dispatch({
-            projectId: deps.projectId, roleId: role.id, taskId: args.task_id, inputText: args.objective,
-            idempotencyKey: `dispatch:${spec.runId}:${api.taskId}:${api.callId}`, signal: ctx.abortSignal,
-          });
-          return textResult(JSON.stringify(result), result.status !== "done");
-        },
-      }));
+    if (spec.role.kind === "concierge" && dispatchTaskTool) {
+      all.push(dispatchTaskTool);
     }
     for (const binding of spec.role.mcpTools) {
       all.push(defineTool({
@@ -951,6 +1006,17 @@ export function createPipaTools(deps: PipaToolsDeps): {
 
 export function defaultToolsForKind(kind: FocusKind): string[] {
   if (kind === "worker") return [...DEFAULT_WORKER_TOOLS, "http_request", "sandbox_exec"];
+  if (kind === "concierge") {
+    return [
+      ...DEFAULT_WORKER_TOOLS,
+      "dispatch_task",
+      "manage_project",
+      "manage_task",
+      "schedule",
+      "watch_bb",
+      "notify",
+    ];
+  }
   return [
     "bb_read",
     "bb_write",

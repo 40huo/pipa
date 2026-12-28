@@ -2,27 +2,34 @@
 
 > **面向个人常驻 VPS 的 AI 管家**
 >
-> 版本 v3.2 Stage A · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
+> 版本 v3.2 Stage B1 · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
 
-## 当前实现（v3.2 Stage A）
+## 当前实现（v3.2 Stage B1）
 
-Bun 控制面以现有 SQLite WAL 保存业务事实。第 9 组表管理角色、技能与 MCP 服务。启动时迁移旧任务状态，并在同一事务内播种四个内置角色和一次性标记。删除或编辑后重启保留用户选择。任务的 `role_id` 与运行记录中的角色、运行时、节点、会话标识均保留历史引用。
+Bun 控制面已收敛为 **1 个全局常驻 `concierge` 持久会话（`concierge.sqlite`）+ 按需派发自定义 `worker` 角色（`run-*.sqlite`）**；Project 回归纯粹的知识、活简报与口径容器，不再为每个项目维护常驻 `project_lead` 会话。`schedules` 表增量新增可选 `role_id` 列（未指定或为 `concierge` 时唤醒全局总管家，指定 Worker 角色时经 `RuntimeRunner` 直接派发）。`agent_roles`、`skills`、`mcp_servers` 第 9 组表与 Stage A 物理红线保持不变。
 
-- `PipaLocalOrchestrator.runner.run` 是角色执行入口。`RoleCompiler` 合并生效口径、项目活简报、角色提示和显式绑定的技能。`always` 注入全文，`on_demand` 只给目录，按需经 `skill_read` 读取。工具按角色白名单和派工上限取交集，空清单不回退。仅总管家可调用 `dispatch_task`，子执行在服务端再次校验 Worker 身份。Agent 更新任务最高到 `in_review`，不能删档。`WorkspaceService.writeAgentDoc` 统一规范 URI、检查只读前缀、合并手改段落并按版本写入。
-- `RuntimeRunner` 在调用适配器之前写入 `task_runs` 和启动事件，以幂等键确定执行 ID。终态以条件更新锁定，超时、取消、超额与异常断流都要留档。费用上限按已报告用量执行，最后一笔模型调用可能越过预算。`PiDurableAdapter` 使用原有 pi-durable 存储。配置 `piDir` 时同一任务可复用同角色会话，冷启动按会话、权限指纹和剩余时限恢复未结束的本机执行。审批中断后按原执行 ID 接回，缺失存储或权限不符时记录失败。
-- `McpClientManager` 用 [MCP 2025-06-18 传输协议](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) 的 stdio 与 Streamable HTTP 对接显式白名单。首次调用才握手，默认 30 秒超时、空闲 60 秒回收。模型以 `mcp__<服务 slug>__<工具名>` 传入 `args` 对象。超过 8192 字节的结果经 Auto-Spill 落盘。`requireGateTools` 内的工具还要求 `allowExternalActions`，审批绑定执行、服务版本、工具和参数。回执为 `unknown_halt` 时禁止自动重发。外部命令和 MCP 服务须由人信任，白名单与最小环境不提供 OS 隔离。
-- 命令参数和 URL 只用于非敏感配置。凭证只放 `env`、`headers`，非空时必须用 `PIPA_MASTER_SECRET` 加密。RPC 读取仅提供凭证存在标志，切换命令、参数或端点时清除旧凭证。开源包采用字段白名单，排除 MCP 连接与密钥、源 URI、工作目录和机器级授权。自由文本含常见凭证格式时拒绝打包，分享前仍需审阅正文。
+- **全局总管家 `concierge`**：启动时通过 `PiDurableAdapter.openConciergeSession` 按当前启用且 `kind='concierge'` 的角色配置加载（无 Shell；默认无 `external_action`，需人显式启用后仍强制过 `ActionGate`）。每次构建系统提示词时自动注入活跃项目目录、可派发 Worker 目录及全局/活跃项目生效的 `review_rules`。通过 `roles.upsert` / `roles.delete` 修改总管家配置会立即热同步到活跃会话（停用或删除则关闭现有会话并拒绝新消息）。
+- **跨项目工具与日程直派**：总管家内置 `dispatch_task`（仅限派发启用中的 Worker，派生深度恒为 1）、`manage_task`、`manage_project`、`schedule`（支持可选 `project_id` 与 `role_id`）、`watch_bb` 与 `notify`。冷启动仅武装轻量 `AlarmMultiplexer`，不再预开每项目会话。
+- **IM 入站双向路由**：新增 `/hooks/feishu`（支持 `url_verification` challenge、可选 `feishuVerificationToken` / `feishuEncryptKey` 验签）与 `/hooks/dingtalk`（可选 `dingtalkSecret` HMAC 时间戳加签校验），与 `/hooks/telegram` 及通用 `/hooks/:source` 统一幂等落盘 `bb://inbox/*` 并路由至全局总管家。带回复目标的 IM 消息在总管家完工后**仅经本机已配置的 `im_channels` 异步双向回推**（绝不盲调入站载荷中的未受信 URL），且回推任务纳入 `waitAllIdle()`。
+- **轻量任务流闭环**：支持按 `projectId` / `roleId` / `status`（兼容 `open/running` 归一及数组）筛选；`tasks.rerun` 保留原 `taskId`、落盘备注与目标角色，并按三要素交接（原需求 + `docUri` + 人工备注/补充指令与上轮 `task_run` 摘要）发起新 `TaskRun`；`tasks.complete` 仅允许人类置 `done`（拒绝 Agent 返回 403 `FORBIDDEN_AGENT_DONE`），首次人工完工自动填充 `outcomeAt` 并关闭关联活跃日程。`now.snapshot` 新增 `pendingTasks`（`waiting` / `in_review` 任务）。
 
-### Stage B 接入点
+### Stage B2 对接契约（RPC & WS）
 
 | 接口 | 契约 |
 |---|---|
-| `roles`、`skills`、`mcp` | 各支持 `.list`、`.get`、`.upsert`、`.delete`。新增省略 `id`，修改传 `id` 与变更字段。类型见 `src/protocol/src/agents.ts`。 |
-| `agents.export` / `agents.import` | 按 `roleId` 或 `skillIds` 返回 `{roleYaml?, skills: string[]}`。每个技能为带 YAML 文件头的 Markdown。导入新建并重映射绑定，重复 slug 回滚整包，角色初始停用。 |
-| `roles.run` / `runtimes.list` | 前者接受 `roleId`、`inputText` 和可选的 `projectId`、`taskId`、`resumeSessionId`。客户端写操作传稳定的 `clientMutationId`。未指定任务时自动建档。后者返回已注册运行时的能力和健康状态。运行角色、写 MCP 配置需开启主密钥鉴权。 |
-| `tasks.create` / `tasks.update` | 支持 `roleId`、`note`，旧 `open/running` 输入归一为 `todo/doing`。执行等待审批时任务为 `waiting`，结束待人确认。 |
+| `concierge.status` | 返回 `{ roleId, roleName, sessionId, model, hasRealModel, availableWorkerRoles }` |
+| `concierge.send` / `concierge.messages` | 前者接受 `{ text, mode?: "queue" \| "steer", wait?: boolean, projectId?: string }`（写操作传 `clientMutationId`）；后者接受 `{ limit?: number }` 返回 `{ messages }`。旧 `projects.send` / `projects.messages` 保留为转发别名。 |
+| `tasks.list` / `tasks.get` | `tasks.list` 支持 `{ projectId?, roleId?, status?: TaskStatusInput \| TaskStatusInput[], limit? }`；`tasks.get` 接受 `{ id }` 返回 `{ task, runs }`（未找到返回 `null`）。 |
+| `tasks.create` / `tasks.update` | 支持 `roleId`、`note`、`requestText`，旧 `open/running` 输入归一为 `todo/doing`；执行等待审批为 `waiting`，结束待人确认停在 `in_review`。 |
+| `tasks.rerun` | `{ id, roleId?, note?, instruction? }`（需开启主密钥鉴权且传 `clientMutationId`）；更新备注与角色、追加新 `TaskRun`（三要素交接），返回 `{ task, runs }`。禁止重跑终态任务或派给非 Worker 角色。 |
+| `tasks.complete` | `{ id, note?, outcomeAt?, actor? }`；人类一键置 `done`（Agent 调用返回 403），自动填充 `outcomeAt` 并关闭绑定活跃日程。 |
+| `now.snapshot` | 新增 `pendingTasks: Task[]`（`waiting` / `in_review` 任务）；`activeSchedules` 每项新增 `roleId: string \| null`。 |
+| `schedules.create` | `spec` 新增可选 `roleId?: string \| null`（省略或 `concierge` 唤醒全局总管家，指定 Worker 角色时直派）。 |
+| `/hooks/feishu` · `/hooks/dingtalk` · `/hooks/telegram` | 均支持验签、去重、落盘 `bb://inbox/*`、路由全局总管家并经匹配 `im_channels` 双向回推。 |
+| WS `/ws` | `watch.focus` / `steer` 统一路由至全局 `concierge` 会话（支持 `projectId: "concierge"`，同时兼容原有 `projectId`）。 |
+| `roles` / `skills` / `mcp` / `agents.*` / `runtimes.list` / `roles.run` | 沿用 Stage A 契约（类型见 `src/protocol/src/agents.ts` 与 `src/protocol/src/index.ts`）。 |
 
-旧项目对话、订阅和日程仍经兼容会话运行。全局常驻总管家和工作台迁移属于 Stage B。ACP 与远端节点目前只有契约和注册入口，实际桥接与离线补送属于 Stage C。
+Web 工作台（`src/web/`）UI/UX 升级归 Stage B2；ACP 适配器、PiPa MCP Bridge 与远端 `pipa runner` 节点归 Stage C。
 
 ---
 

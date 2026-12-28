@@ -198,7 +198,7 @@ describe("PiPa v3 Phase 1：5 个基线 Bug 回归与核心不变量", () => {
           createScriptedTestModels((ctx) => {
             const last = [...ctx.messages].reverse().find((m) => m.role === "user");
             if (last && typeof last.content === "string") {
-              deliveredWakes.push(`${pid}:${last.content.slice(0, 20)}`);
+              deliveredWakes.push(`${pid}:${last.content}`);
             }
             return { text: "已收到补送" };
           }),
@@ -207,8 +207,8 @@ describe("PiPa v3 Phase 1：5 个基线 Bug 回归与核心不变量", () => {
 
       expect(await orch2.outbox.listPending(virtualNow)).toHaveLength(0);
       expect(deliveredWakes).toHaveLength(2);
-      expect(deliveredWakes.some((w) => w.startsWith("sub-p:"))).toBe(true);
-      expect(deliveredWakes.some((w) => w.startsWith("src-p:"))).toBe(true);
+      expect(deliveredWakes.some((w) => w.includes("project:sub-p"))).toBe(true);
+      expect(deliveredWakes.some((w) => w.includes("补送验证巡检"))).toBe(true);
 
       // 再次手动 drainOutbox 绝不重复投递
       const secondDrain = await orch2.drainOutbox(virtualNow);

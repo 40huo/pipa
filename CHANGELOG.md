@@ -2,6 +2,14 @@
 
 > 架构演进版本独立于 npm 包版本，历史记录中的路径和章节编号以当时为准。
 
+## v3.2 Stage B1
+
+- 编排器收敛为全局唯一常驻 `concierge` 持久会话（`concierge.sqlite`）+ 按需派发自定义 `worker` 角色（`run-*.sqlite`），不再为每个项目维护常驻 `project_lead` 会话；`concierge` 角色配置变更实时热同步至活跃会话，停用或删除即拒绝继续受理消息。
+- `schedules` 表增量新增可选 `role_id` 列；定时日程绑定 Worker 角色时经 `RuntimeRunner` 直接派发，省略或为 `concierge` 时唤醒全局总管家。
+- 新增飞书（含 URL verification challenge 与 token/签名校验）和钉钉（含时间戳 HMAC-SHA256 校验）入站回调，与 Telegram、通用 Webhook 统一幂等落盘 `bb://inbox/*` 并路由至全局总管家；回复仅经本机已配置的 `im_channels` 异步双向回推。
+- 补齐轻量任务流 RPC：`concierge.status` / `concierge.send` / `concierge.messages`、`tasks.list` 多维筛选、`tasks.get`、`tasks.rerun`（三要素交接退回换角重跑，保留原任务 ID 与全量 `task_runs`）、`tasks.complete`（仅人类一键 `done`）；`now.snapshot` 新增 `pendingTasks`；WebSocket `watch.focus` / `steer` 统一路由至全局 `concierge`。
+- 新增 `src/bun-daemon/tests/v32-stage-b1.test.ts` 完整离线 E2E 回归（含一句话下单→选角→退回换角重跑→人工 `done`→双周包按 `task_id` 去重计 1 次成果、日程直派 Worker/唤醒总管家、飞书/钉钉/Telegram 双向闭环与 WS 实时流）。契约清单见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
 ## v3.2 Stage A
 
 - 增量迁移角色、技能和 MCP 配置，首次启动播种总管家、调研、写作与巡检角色。任务支持角色和备注，兼容旧状态。新增幂等 CRUD RPC、角色 YAML 与 SKILL.md 导入导出。

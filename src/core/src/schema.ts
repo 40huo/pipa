@@ -194,6 +194,7 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     id TEXT PRIMARY KEY,
     target TEXT NOT NULL,
     task_id TEXT REFERENCES tasks(id),
+    role_id TEXT,
     title TEXT NOT NULL,
     kind TEXT NOT NULL,
     expr TEXT NOT NULL,
@@ -364,6 +365,7 @@ const V3_COLUMN_UPGRADES: ReadonlyArray<{ table: string; column: string; alterSq
   ...[
     ["tasks", "role_id", "TEXT"],
     ["tasks", "note", "TEXT NOT NULL DEFAULT ''"],
+    ["schedules", "role_id", "TEXT"],
     ["task_runs", "role_id", "TEXT"],
     ["task_runs", "runtime_id", "TEXT NOT NULL DEFAULT 'pi-durable'"],
     ["task_runs", "node_id", "TEXT NOT NULL DEFAULT 'server'"],

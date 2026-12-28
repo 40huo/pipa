@@ -242,6 +242,23 @@ describe("PiPa v3 隔夜真实韧性验收：离线补发 + 冷启动调度 + �
       const client1 = new HttpRpcTransport(boot1.endpoint, secret, {
         outboxStorage: persistentStorage,
       });
+      // 显式授权总管家使用 external_action（仍强制经过 Action Gate 审批）
+      await client1.call("roles.upsert", {
+        id: "concierge",
+        builtinTools: [
+          "bb_read",
+          "bb_write",
+          "bb_search",
+          "dispatch_task",
+          "manage_project",
+          "manage_task",
+          "schedule",
+          "watch_bb",
+          "notify",
+          "external_action",
+        ],
+        policy: { allowExternalActions: true },
+      });
       const proj = await client1.call<{ id: string }>("projects.create", {
         title: "隔夜 BTC 守护",
         slug: "btc-overnight",

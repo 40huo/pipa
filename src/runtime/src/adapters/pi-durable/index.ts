@@ -2,16 +2,25 @@ import { join } from "node:path";
 import { hashPayload, type AgentConfigService } from "@pipa/core";
 import type { TaskRunUsage } from "@pipa/protocol";
 import type { McpClientManager } from "../../mcp-client.ts";
+import { allowedBuiltins } from "../../role-compiler.ts";
 import type { AgentRunHandle, AgentRuntimeAdapter, CompiledRunSpec, RuntimeEvent } from "../../spi.ts";
 import { openBunPiStorage } from "../../pi-adapter/bun-sqlite.ts";
 import { PipaFocusRuntime, type PipaFocusRuntimeOptions } from "../../pi-adapter/harness.ts";
 import { parseModelRef } from "../../pi-adapter/models.ts";
 
 export type RuntimeContext = Omit<PipaFocusRuntimeOptions, "storage" | "run">;
-export type ProjectSession = Pick<
+export type ConciergeSession = Pick<
   PipaFocusRuntime,
-  "enqueue" | "watchFocus" | "listMessages" | "signalGate" | "setDefaultModel" | "waitForIdle" | "close"
+  | "enqueue"
+  | "watchFocus"
+  | "listMessages"
+  | "signalGate"
+  | "setDefaultModel"
+  | "updateConciergeConfig"
+  | "waitForIdle"
+  | "close"
 >;
+export type ProjectSession = ConciergeSession;
 
 export interface PiDurableOptions {
   agents: AgentConfigService;
@@ -51,7 +60,57 @@ export class PiDurableAdapter implements AgentRuntimeAdapter {
     return openBunPiStorage(path);
   }
 
-  // v3.0 项目对话仍由原持久会话承接，直到总管家入口迁移完毕。
+  async resolveRole(roleIdOrSlug: string) {
+    const direct = await this.opts.agents.getRole(roleIdOrSlug);
+    if (direct) return direct;
+    const all = await this.opts.agents.listRoles();
+    return all.find((r) => r.slug === roleIdOrSlug) ?? null;
+  }
+
+  /** 打开全局唯一总管家持久会话（concierge.sqlite），不再为每个项目创建独立常驻主管 */
+  async openConciergeSession(): Promise<{
+    roleId: string;
+    roleName: string;
+    sessionId: string;
+    runtime: ConciergeSession;
+  }> {
+    const allRoles = await this.opts.agents.listRoles();
+    const role = allRoles.find((r) => r.kind === "concierge");
+    if (!role || !role.enabled) {
+      throw new Error("总管家角色（concierge）不存在或已停用，请先在角色配置中启用");
+    }
+    const context = this.opts.context("personal-ops");
+    const allowedTools = allowedBuiltins(role);
+    const model = role.modelRef ? parseModelRef(role.modelRef) : context.defaultModel;
+    const runtime = await PipaFocusRuntime.open({
+      ...context,
+      defaultModel: model,
+      conciergePrompt: role.systemPrompt,
+      resolveRole: (id) => this.resolveRole(id),
+      listWorkerRoles: async () =>
+        (await this.opts.agents.listRoles())
+          .filter((r) => r.enabled && r.kind === "worker")
+          .map((r) => ({ id: r.id, slug: r.slug, name: r.name, description: r.description })),
+      storage: await this.storage("concierge"),
+    });
+    await runtime.ensureRootFocus({
+      kind: "concierge",
+      projectId: "personal-ops",
+      objective: "全局总管家：统一受理需求、归类项目、派发 Worker 角色与协调汇报。",
+      mountUris: [],
+      allowedTools,
+      readonlyPrefixes: ["bb://profile/policies.yaml"],
+      maxCostUsd: role.policy.maxCostUsd,
+      timezone: context.defaultTimezone,
+    });
+    return {
+      roleId: role.id,
+      roleName: role.name,
+      sessionId: "concierge",
+      runtime,
+    };
+  }
+
   async openProjectSession(projectId: string): Promise<ProjectSession> {
     const context = this.opts.context(projectId);
     const runtime = await PipaFocusRuntime.open({

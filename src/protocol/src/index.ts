@@ -349,6 +349,27 @@ export type ScheduleKind = "at" | "every" | "cron" | "idle";
 export type ScheduleStatus = "active" | "paused" | "completed" | "cancelled";
 export type MisfirePolicy = "skip" | "fire_once_late";
 
+export interface TaskDetail {
+  task: Task;
+  runs: TaskRun[];
+}
+
+export interface TaskListFilter {
+  projectId?: string;
+  roleId?: string;
+  status?: TaskStatusInput | TaskStatusInput[];
+  limit?: number;
+}
+
+export interface ConciergeStatus {
+  roleId: string;
+  roleName: string;
+  sessionId: string;
+  model: string;
+  hasRealModel: boolean;
+  availableWorkerRoles: Array<{ id: string; slug: string; name: string; description: string }>;
+}
+
 export interface ScheduleSpec {
   title: string;
   kind: ScheduleKind;
@@ -368,6 +389,8 @@ export interface ScheduleSpec {
   /** 可选 0-Token 预检脚本黑板 URI */
   scriptUri?: string;
   taskId?: string;
+  /** 可选绑定的 Worker 角色 ID；省略或为 concierge 时唤醒全局总管家 */
+  roleId?: string | null;
   wakePrompt: string;
 }
 
@@ -375,6 +398,7 @@ export interface ScheduleRecord {
   id: string;
   target: string; // 'hub' | 'project:<id>'
   taskId: string | null;
+  roleId: string | null;
   title: string;
   kind: ScheduleKind;
   expr: string;
@@ -398,6 +422,8 @@ export interface ScheduleRecord {
 
 export interface ScheduleFireMeta {
   scheduleId: string;
+  taskId?: string | null;
+  roleId?: string | null;
   title: string;
   scheduledFor: number;
   firedAt: number;
@@ -588,6 +614,7 @@ export interface NowSnapshot {
   headEventSeq: number;
   headBbSeq: number;
   projects: Project[];
+  pendingTasks: Task[];
   gates: ActionGate[];
   activeSchedules: ScheduleRecord[];
   pendingReports: ReportRecord[];
