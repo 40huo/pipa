@@ -1,4 +1,6 @@
-// 一等公民时间与主动唤醒引擎：网格锚定防漂移、起止边界 [start_at, end_at]、IANA 时区与 Cloudflare DO Alarm 多路复用器
+// 一等公民时间与主动唤醒引擎（PiPa v3）：
+// - 网格锚定防漂移、起止边界 [start_at, end_at]、IANA 时区
+// - 业务推进与 outbox 同事务原子提交，崩溃重启后自动补送不丢唤醒
 import type {
   DomainEvent,
   MisfirePolicy,
@@ -11,6 +13,7 @@ import type {
 import type { AlarmHost, PrecheckResult, SandboxHost, UnifiedDB } from "@pipa/platform";
 import { Cron } from "croner";
 import { ulid } from "ulid";
+import { buildOutboxInsertStatement } from "./outbox.ts";
 
 const MIN_INTERVAL_MS = 60_000; // 硬下限 1 分钟，防死循环刷费
 
@@ -141,7 +144,6 @@ function isInActiveWindow(epochMs: number, windowStr: string, timezone: string):
   if (startMin <= endMin) {
     return cur >= startMin && cur <= endMin;
   }
-  // 跨午夜窗口如 22:00-06:00
   return cur >= startMin || cur <= endMin;
 }
 
@@ -157,10 +159,6 @@ export interface NextFireInput {
   createdAt: number;
 }
 
-/**
- * 纯函数：计算严格大于 `afterMs`（或初次触发 `>= startAt`）的下一个精确计划触发时刻。
- * 网格锚定保证 `every` 零漂移；越过 `endAt` 或 `maxRuns` 返回 null。
- */
 export function computeNextFireAt(
   spec: NextFireInput,
   refMs: number,
@@ -195,7 +193,6 @@ export function computeNextFireAt(
       candidate = anchor + k * stepMs;
     }
 
-    // 若配置了每日允许窗口，跳过窗口外的网格刻度（最多扫描 2000 步防死循环）
     if (spec.activeWindow) {
       let guard = 0;
       while (!isInActiveWindow(candidate, spec.activeWindow, spec.timezone)) {
@@ -211,7 +208,10 @@ export function computeNextFireAt(
   }
 
   if (spec.kind === "cron") {
-    const floorMs = spec.startAt !== null ? Math.max(refMs, spec.startAt - (opts.inclusive ? 1 : 0)) : refMs;
+    const floorMs =
+      spec.startAt !== null
+        ? Math.max(refMs, spec.startAt - (opts.inclusive ? 1 : 0))
+        : refMs;
     const job = new Cron(spec.expr, { timezone: spec.timezone });
     let searchFrom = new Date(opts.inclusive ? floorMs - 1 : floorMs);
     for (let i = 0; i < 500; i++) {
@@ -232,15 +232,18 @@ export function computeNextFireAt(
     return null;
   }
 
-  // idle 日程由空闲监测驱动，不设固定墙钟时刻
   return null;
 }
 
-/** 对有明确 `[startAt, endAt]` 的 `every` 日程预估总触发次数，供帧头展示 `run=1/8` */
 export function estimateTotalRuns(spec: NextFireInput): number | undefined {
   if (spec.maxRuns !== null) return spec.maxRuns;
   if (spec.kind === "at") return 1;
-  if (spec.kind === "every" && spec.startAt !== null && spec.endAt !== null && !spec.activeWindow) {
+  if (
+    spec.kind === "every" &&
+    spec.startAt !== null &&
+    spec.endAt !== null &&
+    !spec.activeWindow
+  ) {
     const stepMs = parseIntervalMs(spec.expr);
     if (spec.endAt < spec.startAt) return 0;
     return Math.floor((spec.endAt - spec.startAt) / stepMs) + 1;
@@ -255,12 +258,15 @@ export interface AlarmMultiplexerOptions {
   now?: () => number;
   sandbox?: SandboxHost;
   readBlackboardScript?: (uri: string) => Promise<string | null>;
-  onFire: (meta: ScheduleFireMeta, event: DomainEvent) => Promise<void>;
+  /** 若为 true，到点仅将待投递事实同事务写入 outbox，交由外层 drainOutbox() 统一投递 */
+  deferDeliveryToOutbox?: boolean;
+  onFire?: (meta: ScheduleFireMeta, event: DomainEvent) => Promise<void>;
 }
 
 /**
- * Cloudflare DO 单 Alarm 槽位多路复用器（同时兼容单机 Bun 墙钟轮询）
- * 不变量：本 target 永远把最近一个活跃 next_fire_at 武装到 AlarmHost；触发先推游标+幂等落盘。
+ * 定时日程多路复用器：
+ * 不变量：本 target 永远把最近一个活跃 next_fire_at 武装到 AlarmHost；
+ * 到点触发时「推进游标 + 写 events + 写 outbox」三者在同一 SQLite 事务中原子提交，崩溃重启后通过 outbox 补送绝不丢唤醒。
  */
 export class AlarmMultiplexer {
   private readonly opts: AlarmMultiplexerOptions;
@@ -280,7 +286,6 @@ export class AlarmMultiplexer {
       throw new Error("日程结束时刻 endAt 不能早于开始时刻 startAt");
     }
 
-    // 校验表达式合法性
     if (spec.kind === "every" || spec.kind === "idle") parseIntervalMs(spec.expr);
     if (spec.kind === "cron") new Cron(spec.expr, { timezone: spec.timezone });
     if (spec.kind === "at") parseTimestampMs(spec.expr);
@@ -378,7 +383,6 @@ export class AlarmMultiplexer {
     return rows.map(rowToSchedule);
   }
 
-  /** 将本 target 最近一个即将到期的日程时刻武装到 DO Alarm */
   async armNext(): Promise<number | null> {
     const row = await this.opts.db.first<{ min_fire: number | null }>(
       `SELECT MIN(next_fire_at) AS min_fire FROM schedules
@@ -394,7 +398,6 @@ export class AlarmMultiplexer {
     return minFire;
   }
 
-  /** 到点触发入口（DO alarm() 与单机墙钟共用），返回本次实际唤醒的日程元信息列表 */
   async onAlarm(currentMs = this.now()): Promise<ScheduleFireMeta[]> {
     const dueRows = await this.opts.db.query<ScheduleRow>(
       `SELECT * FROM schedules
@@ -413,7 +416,6 @@ export class AlarmMultiplexer {
       const shouldSkip = beyondGrace && sched.misfirePolicy === "skip";
 
       const nextRuns = shouldSkip ? sched.runsCount : sched.runsCount + 1;
-      // 关键：网格锚定以 scheduledFor（或补跑时的 currentMs）为基准推进，永不漂移
       const advanceBase = beyondGrace ? currentMs : scheduledFor;
       const nextFire = computeNextFireAt({ ...sched, runsCount: nextRuns }, advanceBase, {
         inclusive: false,
@@ -429,7 +431,6 @@ export class AlarmMultiplexer {
         continue;
       }
 
-      // 可选 0-Token 预检脚本（如高频盯盘未超阈值则静默跳过 LLM）
       let precheck: PrecheckResult = { wakeLlm: true };
       if (sched.scriptUri && this.opts.sandbox && this.opts.readBlackboardScript) {
         const code = await this.opts.readBlackboardScript(sched.scriptUri);
@@ -443,7 +444,7 @@ export class AlarmMultiplexer {
           if (res.ok && res.output && typeof res.output === "object") {
             const out = res.output as Record<string, unknown>;
             precheck = {
-              wakeLlm: out.wakeLlm !== false || isFinal, // 最后一次收官强制唤醒
+              wakeLlm: out.wakeLlm !== false || isFinal,
               summary: typeof out.summary === "string" ? out.summary : undefined,
             };
           }
@@ -451,6 +452,7 @@ export class AlarmMultiplexer {
       }
 
       const idemKey = `sched:${sched.id}:${scheduledFor}`;
+      const outboxKey = `outbox:${idemKey}`;
       const eventId = ulid();
       const meta: ScheduleFireMeta = {
         scheduleId: sched.id,
@@ -467,7 +469,16 @@ export class AlarmMultiplexer {
         wakePrompt: sched.wakePrompt,
         precheckSummary: precheck.summary,
       };
+      const event: DomainEvent = {
+        id: eventId,
+        type: "schedule.fired",
+        target: this.opts.target,
+        idempotencyKey: idemKey,
+        payload: meta as unknown as Record<string, unknown>,
+        createdAt: currentMs,
+      };
 
+      // 单事务原子提交：推进日程游标 + 写不可变事件 + 写待投递 Outbox
       const batchRes = await this.opts.db.batch([
         {
           sql: `UPDATE schedules
@@ -482,22 +493,38 @@ export class AlarmMultiplexer {
                       VALUES (?, 'schedule.fired', ?, ?, ?, ?)`,
                 params: [eventId, this.opts.target, idemKey, JSON.stringify(meta), currentMs],
               },
+              buildOutboxInsertStatement({
+                idempotencyKey: outboxKey,
+                eventType: "schedule.fired",
+                target: this.opts.target,
+                payload: { meta, event },
+                createdAt: currentMs,
+              }),
             ]
           : []),
       ]);
 
       const insertedEvent = precheck.wakeLlm && (batchRes[1]?.changes ?? 0) === 1;
       if (insertedEvent) {
-        const event: DomainEvent = {
-          id: eventId,
-          type: "schedule.fired",
-          target: this.opts.target,
-          idempotencyKey: idemKey,
-          payload: meta as unknown as Record<string, unknown>,
-          createdAt: currentMs,
-        };
-        await this.opts.onFire(meta, event);
         fired.push(meta);
+        if (!this.opts.deferDeliveryToOutbox && this.opts.onFire) {
+          try {
+            await this.opts.onFire(meta, event);
+            await this.opts.db.run(
+              `UPDATE outbox SET status = 'delivered', attempts = attempts + 1, delivered_at = ?
+               WHERE idempotency_key = ? AND status != 'delivered'`,
+              [this.now(), outboxKey],
+            );
+          } catch (err) {
+            // 投递异常时不丢失唤醒：outbox 保持 pending 并记录错误，待后续 drainOutbox 自动补送
+            const errMsg = err instanceof Error ? err.message : String(err);
+            await this.opts.db.run(
+              `UPDATE outbox SET attempts = attempts + 1, last_error = ?
+               WHERE idempotency_key = ?`,
+              [errMsg, outboxKey],
+            );
+          }
+        }
       }
     }
 

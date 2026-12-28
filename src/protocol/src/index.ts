@@ -1,10 +1,20 @@
-// @pipa/protocol — 零运行时依赖，前后端、Cloudflare Worker、Bun Daemon 与 NSH 客户端共享的唯一数据契约
+// @pipa/protocol — 零运行时依赖，前后端与单机 Bun 内核共享的唯一数据契约（PiPa v3）
 
 export type IsoTimestamp = string;
+export type ActorKind = "human" | "agent" | "system";
 
 // ============================================================
-// 1. 用户级统一黑板（所有项目与任务共享）
+// 1. 用户级统一文档库（Docs / 黑板，纯 Markdown + 不可变版本 + 划词评论）
 // ============================================================
+
+export type DocKind =
+  | "global"
+  | "charter"
+  | "project_doc"
+  | "task_detail"
+  | "report"
+  | "template"
+  | "scratch";
 
 export interface BbEntry {
   uri: string;
@@ -14,6 +24,8 @@ export interface BbEntry {
   rev: number;
   bbSeq: number;
   contentHash: string;
+  projectId: string | null;
+  docKind: DocKind;
   updatedBy: string;
   updatedAt: number;
 }
@@ -24,8 +36,21 @@ export interface BbEntrySummary {
   tags: string[];
   rev: number;
   bbSeq: number;
+  contentHash: string;
+  projectId: string | null;
+  docKind: DocKind;
   updatedBy: string;
   updatedAt: number;
+}
+
+export interface BbRevision {
+  uri: string;
+  rev: number;
+  body: string;
+  contentHash: string;
+  message: string;
+  updatedBy: string;
+  createdAt: number;
 }
 
 export interface BbSearchHit {
@@ -35,6 +60,7 @@ export interface BbSearchHit {
   tags: string[];
   snippet: string;
   score: number;
+  matchSource?: "fts" | "like" | "hybrid";
 }
 
 export interface BbWriteInput {
@@ -43,9 +69,12 @@ export interface BbWriteInput {
   title?: string;
   tags?: string[];
   expectedRev?: number;
+  projectId?: string | null;
+  docKind?: DocKind;
+  message?: string;
   updatedBy: string;
-  /** 本地 Obsidian 批注唤醒标记 */
-  humanAnnotation?: boolean;
+  /** 因果链防环：记录本次写入前已经触发过的 target 列表 */
+  causalChain?: string[];
 }
 
 export type BbWriteResult =
@@ -59,8 +88,41 @@ export type BbWriteResult =
       updatedBy: string;
     };
 
+export type DocCommentStatus = "open" | "resolved";
+
+export interface DocComment {
+  id: string;
+  uri: string;
+  docRev: number;
+  anchorQuote: string;
+  anchorContext: string;
+  body: string;
+  author: string;
+  status: DocCommentStatus;
+  parentId: string | null;
+  resolvedBy: string | null;
+  resolvedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DocCommentCreateInput {
+  uri: string;
+  docRev?: number;
+  anchorQuote: string;
+  anchorContext?: string;
+  body: string;
+  author: string;
+  parentId?: string | null;
+}
+
+export interface DocDiffLine {
+  kind: "same" | "added" | "removed";
+  text: string;
+}
+
 // ============================================================
-// 2. 项目与任务（极简索引视图，详情全部在黑板里）
+// 2. 项目、任务与 L1 强制不可变执行留档（Global -> Project -> Task -> TaskRun）
 // ============================================================
 
 export type ProjectStatus = "active" | "paused" | "archived";
@@ -72,10 +134,11 @@ export interface Project {
   status: ProjectStatus;
   charterUri: string;
   pulseText: string;
+  goalRevision: number;
   updatedAt: number;
 }
 
-export type TaskStatus = "open" | "running" | "waiting" | "done";
+export type TaskStatus = "open" | "running" | "waiting" | "in_review" | "done" | "cancelled";
 
 export interface Task {
   id: string;
@@ -83,11 +146,193 @@ export interface Task {
   title: string;
   status: TaskStatus;
   docUri: string;
+  requestText: string;
+  outcomeAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type TaskRunStatus = "running" | "done" | "failed" | "cancelled" | "retried";
+
+export interface EvidenceRef {
+  uri: string;
+  rev: number;
+  sha256: string;
+}
+
+export interface TaskRunUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  costUsd?: number;
+}
+
+export interface TaskRun {
+  id: string;
+  taskId: string;
+  projectId: string;
+  focusId: string;
+  status: TaskRunStatus;
+  requestText: string;
+  artifactUris: string[];
+  evidenceRefs: EvidenceRef[];
+  summary: string;
+  outcomeAt: number;
+  startedAt: number;
+  endedAt: number | null;
+  usage: TaskRunUsage;
+}
+
+// ============================================================
+// 3. 用户可配置的级联汇报周期引擎（report_cadences & reports）
+// ============================================================
+
+export type CadenceScheduleKind = "interval_days" | "calendar" | "cron";
+export type CalendarUnit = "month" | "quarter" | "half_year" | "year";
+
+export type CadenceScheduleConfig =
+  | {
+      kind: "interval_days";
+      intervalDays: number;
+      anchorDate: string; // YYYY-MM-DD
+      timezone: string;
+      runTime?: string; // HH:mm
+    }
+  | {
+      kind: "calendar";
+      unit: CalendarUnit;
+      fiscalStartMonth?: number; // 1..12, 默认 1
+      timezone: string;
+      runTime?: string;
+    }
+  | {
+      kind: "cron";
+      expr: string;
+      timezone: string;
+    };
+
+export type CadenceProjectScope =
+  | { mode: "all" }
+  | { mode: "projects"; projectIds: string[] };
+
+export type CadenceSourcePolicy =
+  | { kind: "raw_tasks" }
+  | { kind: "upstream_cadence"; upstreamCadenceId: string };
+
+export interface CadenceReviewPolicy {
+  requireHumanApproval: boolean;
+  imChannels: string[];
+  overdueRemindHours?: number;
+}
+
+export interface ReportCadence {
+  id: string;
+  slug: string;
+  name: string;
+  enabled: boolean;
+  schedule: CadenceScheduleConfig;
+  projectScope: CadenceProjectScope;
+  sourcePolicy: CadenceSourcePolicy;
+  templateDocUri: string | null;
+  reviewPolicy: CadenceReviewPolicy;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ReportCadenceUpsertInput {
+  id?: string;
+  slug: string;
+  name: string;
+  enabled?: boolean;
+  schedule: CadenceScheduleConfig;
+  projectScope: CadenceProjectScope;
+  sourcePolicy: CadenceSourcePolicy;
+  templateDocUri?: string | null;
+  reviewPolicy?: Partial<CadenceReviewPolicy>;
+}
+
+export type ReportStatus = "draft" | "in_review" | "approved";
+
+export interface UpstreamReportRef {
+  reportId: string;
+  cadenceId: string;
+  periodKey: string;
+  docUri: string;
+  approvedRev: number;
+  approvedSha256: string;
+}
+
+export interface ReportAuditGap {
+  kind:
+    | "missing_run"
+    | "duplicate_task_outcome"
+    | "missing_evidence"
+    | "unapproved_upstream"
+    | "open_review_comments";
+  severity: "warning" | "error";
+  refId: string;
+  message: string;
+}
+
+export interface ReportAuditResult {
+  checkedAt: number;
+  totalRunsInPeriod: number;
+  uniqueTaskOutcomes: number;
+  referencedRunCount: number;
+  gaps: ReportAuditGap[];
+  clean: boolean;
+}
+
+export interface ReportSemanticReview {
+  reviewedAt: number;
+  passed: boolean;
+  findings: string[];
+  appliedRuleIds: string[];
+}
+
+export interface ReportRecord {
+  id: string;
+  cadenceId: string;
+  periodKey: string;
+  periodStart: number;
+  periodEnd: number;
+  docUri: string;
+  status: ReportStatus;
+  approvedRev: number | null;
+  approvedSha256: string | null;
+  approvedBy: string | null;
+  approvedAt: number | null;
+  sourceRunIds: string[];
+  sourceReportRefs: UpstreamReportRef[];
+  auditResult: ReportAuditResult | null;
+  semanticReview: ReportSemanticReview | null;
+  createdAt: number;
   updatedAt: number;
 }
 
 // ============================================================
-// 3. 一等公民定时与主动唤醒（赋予 Agent 活人感）
+// 4. 两级口径与偏好库（review_rules）
+// ============================================================
+
+export type ReviewRuleStatus = "proposed" | "active" | "rejected";
+
+export interface ReviewRule {
+  id: string;
+  /** 'global' 或 'project:<id>' */
+  scope: string;
+  title: string;
+  ruleText: string;
+  status: ReviewRuleStatus;
+  triggerPattern: string;
+  evidenceCommentIds: string[];
+  occurrences: number;
+  createdBy: string;
+  approvedBy: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+// ============================================================
+// 5. 一等公民定时与主动唤醒 + 事务级持久化 Outbox
 // ============================================================
 
 export type ScheduleKind = "at" | "every" | "cron" | "idle";
@@ -157,8 +402,24 @@ export interface ScheduleFireMeta {
   precheckSummary?: string;
 }
 
+export type OutboxStatus = "pending" | "delivered" | "failed";
+
+export interface OutboxRecord {
+  id: string;
+  idempotencyKey: string;
+  eventType: string;
+  target: string;
+  payload: Record<string, unknown>;
+  status: OutboxStatus;
+  attempts: number;
+  nextAttemptAt: number;
+  lastError: string | null;
+  createdAt: number;
+  deliveredAt: number | null;
+}
+
 // ============================================================
-// 4. 安全门控 Action Gate（L2 审批 / L3 接管）
+// 6. 安全门控 Action Gate + 三段式外部回执（execution_receipts）
 // ============================================================
 
 export type ActionGateKind = "approve" | "takeover";
@@ -175,14 +436,39 @@ export interface ActionGate {
   preview: string;
   payloadJson: string;
   payloadHash: string;
+  goalRevision: number;
+  snapshotHash: string | null;
   status: ActionGateStatus;
   resolution: string | null;
   createdAt: number;
   resolvedAt: number | null;
 }
 
+export type ReceiptSessionStatus = "accepted" | "failed";
+export type ReceiptModelStatus = "completed" | "failed";
+export type ReceiptDeliveryStatus = "claimed" | "delivered" | "failed" | "unknown_halt";
+
+export interface ExecutionReceipt {
+  id: string;
+  gateId: string;
+  idempotencyKey: string;
+  action: string;
+  payloadHash: string;
+  goalRevision: number;
+  snapshotHash: string | null;
+  sessionStatus: ReceiptSessionStatus;
+  modelStatus: ReceiptModelStatus;
+  deliveryStatus: ReceiptDeliveryStatus;
+  externalRef: string | null;
+  attempts: number;
+  lastError: string | null;
+  claimedAt: number;
+  settledAt: number | null;
+  updatedAt: number;
+}
+
 // ============================================================
-// 5. 事件与黑板跨项目订阅
+// 7. 事件与黑板跨项目订阅
 // ============================================================
 
 export type DomainEventType =
@@ -193,7 +479,10 @@ export type DomainEventType =
   | "focus.done"
   | "gate.created"
   | "gate.resolved"
-  | "edge.online";
+  | "task_run.recorded"
+  | "report.generated"
+  | "report.approved"
+  | "receipt.updated";
 
 export interface DomainEvent<TPayload = Record<string, unknown>> {
   seq?: number;
@@ -208,14 +497,14 @@ export interface DomainEvent<TPayload = Record<string, unknown>> {
 export interface Subscription {
   id: string;
   target: string; // 'hub' | 'project:<id>'
-  /** URI 前缀（如 'bb://knowledge/btc'）或标签（'tag:travel'） */
+  /** URI 前缀（如 'bb://projects/alpha/'）或标签（'tag:travel'） */
   pattern: string;
   reason: string;
   createdAt: number;
 }
 
 // ============================================================
-// 6. 注意力纤维 Focus 规格
+// 8. 注意力纤维 Focus 规格
 // ============================================================
 
 export type FocusKind = "concierge" | "project_lead" | "worker";
@@ -243,7 +532,7 @@ export type FocusStreamChunk =
   | { kind: "state"; state: "running" | "waiting_gate" | "idle" | "done" | "aborted" };
 
 // ============================================================
-// 7. 全端 JSON-RPC & Hibernating WebSocket 协议帧
+// 9. JSON-RPC & WebSocket 协议帧 + Now 快照
 // ============================================================
 
 export interface RpcRequest {
@@ -281,47 +570,51 @@ export interface PushNotification {
   projectId?: string;
   gateId?: string;
   payloadHash?: string;
+  reportId?: string;
+}
+
+export interface NowSnapshot {
+  headEventSeq: number;
+  headBbSeq: number;
+  projects: Project[];
+  gates: ActionGate[];
+  activeSchedules: ScheduleRecord[];
+  pendingReports: ReportRecord[];
+  proposedRules: ReviewRule[];
+  unknownReceipts: ExecutionReceipt[];
+  auditAlerts: Array<{ reportId: string; periodKey: string; docUri: string; gaps: ReportAuditGap[] }>;
 }
 
 // ============================================================
-// 8. Local Edge Node 出站反向隧道协议（零公网端口暴露）
+// 10. IM Webhook 推送通道配置（飞书 / 钉钉 / Telegram / Generic Webhook）
 // ============================================================
 
-export type EdgeRpcMethod = "fs.read" | "fs.write" | "fs.list" | "shell.exec";
+export type ImChannelKind = "feishu" | "dingtalk" | "telegram" | "webhook";
 
-export interface EdgeCapabilities {
-  obsidianVault: boolean;
-  allowedRoots: string[];
-  shellEnabled: boolean;
-  macosAutomation: boolean;
+export interface ImChannelProfile {
+  id: string;
+  name: string;
+  kind: ImChannelKind;
+  endpointUrl: string;
+  chatId: string;
+  hasSecret: boolean;
+  secretHint: string;
+  enabled: boolean;
+  updatedAt: number;
 }
 
-export interface EdgeRegisterFrame {
-  type: "edge.register";
-  nodeId: string;
-  os: "macos" | "linux";
-  capabilities: EdgeCapabilities;
-}
-
-export interface CloudToEdgeRpc {
-  type: "edge.rpc";
-  callId: string;
-  projectId: string;
-  method: EdgeRpcMethod;
-  params: Record<string, unknown>;
-  timeoutMs: number;
-}
-
-export interface EdgeToCloudResult {
-  type: "edge.rpc.result";
-  callId: string;
-  ok: boolean;
-  output?: string;
-  error?: string;
+export interface ImChannelUpsertInput {
+  id?: string;
+  name: string;
+  kind: ImChannelKind;
+  endpointUrl: string;
+  chatId?: string;
+  secret?: string;
+  enabled?: boolean;
 }
 
 // ============================================================
-// 9. 产品内置 LLM API 配置（端点、协议、密钥、模型 + 预留 OAuth 扩展）
+// 11. 产品内置 LLM API 配置
 // ============================================================
 
 export type LlmApiProtocol =
@@ -332,7 +625,6 @@ export type LlmApiProtocol =
 
 export type LlmAuthMode = "api_key" | "oauth";
 
-/** 面向前端与日志的安全脱敏视图（绝不回传明文 API Key） */
 export interface LlmProviderProfile {
   id: string;
   name: string;
@@ -353,7 +645,6 @@ export interface LlmProviderUpsertInput {
   protocol: LlmApiProtocol;
   baseUrl: string;
   authMode?: LlmAuthMode;
-  /** 编辑已有供应商时留空表示保留原密钥 */
   apiKey?: string;
   models: string[];
   defaultModel: string;
@@ -372,4 +663,3 @@ export interface LlmProbeResult {
   message: string;
   discoveredModels?: string[];
 }
-

@@ -1,17 +1,24 @@
-// AI-Native ~10 个正交工具原语（全部通过 pi-durable defineTool 定义，内嵌 Auto-Spill 与 Action Gate 物理边界）
+// PiPa v3 正交工具原语（全部通过 pi-durable defineTool 定义）
+// 硬边界：
+// - Agent 物理禁止将 task 标为 done、禁止删除任何文档或任务记录
+// - 写项目活简报时自动保留人类锁定段落
+// - spawn_focus 派生子 Worker 时强制落盘 task + task_runs 不可变留档
+// - external_action 走 Action Gate + ExecutionReceipt 三段式外部回执（未知结果自动重发 0 次）
 import type {
   ActionGate,
-  EdgeRpcMethod,
   FocusKind,
   NotifyUrgency,
   ScheduleSpec,
   TaskStatus,
 } from "@pipa/protocol";
-import type { BlobStore, EdgeHost, MessagingHost, SandboxHost, SecretProxy } from "@pipa/platform";
+import type { BlobStore, MessagingHost, SandboxHost, SecretProxy } from "@pipa/platform";
 import {
   checkCommandSafety,
+  mergeCharterWithHumanPriority,
   type ActionGateService,
   type AlarmMultiplexer,
+  type ExecutionReceiptService,
+  type TaskRunService,
   type UnifiedBlackboard,
   type WorkspaceService,
 } from "@pipa/core";
@@ -35,18 +42,17 @@ export interface PipaToolsDeps {
   workspace: WorkspaceService;
   schedules: AlarmMultiplexer;
   gates: ActionGateService;
+  taskRuns?: TaskRunService;
+  receipts?: ExecutionReceiptService;
   blobs: BlobStore;
   sandbox: SandboxHost;
-  edge?: EdgeHost;
   secrets?: SecretProxy;
   fetchImpl?: typeof fetch;
   messaging: MessagingHost;
   defaultModel: ModelRef;
-  /** 动态获取当前默认模型（支持用户热切换 LLM 配置后新派生的 Worker 立即生效） */
   getDefaultModel?: () => ModelRef;
   defaultTimezone: string;
   getHarness: () => Harness;
-  /** 外部 L2 动作执行器（仅在人类通过 Action Gate 批准后以 verifiedPayload 调用） */
   executeExternalAction?: (payload: {
     action: string;
     params: Record<string, unknown>;
@@ -66,7 +72,9 @@ async function readFocusMeta(api: ToolExecutionApi, ctx: Parameters<ToolRegistra
   return api.snapshot(FocusMetaDoc, api.conversationId, ctx);
 }
 
-function extractAssistantText(modelMessages: readonly { role: string; content?: unknown }[] | undefined): string {
+function extractAssistantText(
+  modelMessages: readonly { role: string; content?: unknown }[] | undefined,
+): string {
   if (!modelMessages) return "";
   const parts: string[] = [];
   for (const m of modelMessages) {
@@ -90,10 +98,10 @@ export function createPipaTools(deps: PipaToolsDeps): {
   // 1. bb_read（带 8KB Auto-Spill）
   const bbRead = defineTool({
     name: "bb_read",
-    description: "读取用户级统一黑板上的任意条目，支持按行切片与正则过滤。",
+    description: "读取用户级统一文档库上的任意条目，支持按行切片与正则过滤。",
     replay: "safe",
     parameters: obj({
-      uri: str({ description: "黑板 URI，如 bb://knowledge/notes.md" }),
+      uri: str({ description: "文档 URI，如 bb://projects/demo/charter.md" }),
       offset: opt(num({ description: "起始行号（从 0 开始）" })),
       limit: opt(num({ description: "最大读取行数" })),
       grep: opt(str({ description: "可选行级正则过滤" })),
@@ -105,11 +113,11 @@ export function createPipaTools(deps: PipaToolsDeps): {
         grep: args.grep,
       });
       if (!res) {
-        return textResult(`未找到黑板条目：${args.uri}`, true);
+        return textResult(`未找到文档：${args.uri}`, true);
       }
       const header = [
         `uri: ${res.entry.uri}`,
-        `rev: ${res.entry.rev} | bb_seq: ${res.entry.bbSeq} | total_lines: ${res.totalLines}`,
+        `rev: ${res.entry.rev} | sha256: ${res.entry.contentHash.slice(0, 12)} | bb_seq: ${res.entry.bbSeq} | total_lines: ${res.totalLines}`,
         `tags: ${JSON.stringify(res.entry.tags)} | backlinks: ${JSON.stringify(res.backlinks)}`,
         `---`,
         res.entry.body,
@@ -125,16 +133,17 @@ export function createPipaTools(deps: PipaToolsDeps): {
     },
   });
 
-  // 2. bb_write（CAS 乐观锁 + 只读保护前缀校验）
+  // 2. bb_write（CAS 乐观锁 + 只读保护前缀 + 项目活简报人工段落优先保护）
   const bbWrite = defineTool({
     name: "bb_write",
-    description: "写入或更新用户级统一黑板条目；更新已有条目建议传 expected_rev 防并发覆盖。",
+    description: "写入或更新文档条目；更新已有条目建议传 expected_rev 防并发覆盖。",
     parameters: obj({
-      uri: str({ description: "黑板 URI，必须以 bb:// 开头" }),
+      uri: str({ description: "文档 URI，必须以 bb:// 开头" }),
       body: str({ description: "Markdown 或 JSON 正文内容" }),
       title: opt(str({ description: "可选标题，省略时从正文首行 # 标题推导" })),
-      tags: opt(arr(str(), { description: "可选标签数组，供跨项目检索与订阅匹配" })),
-      expected_rev: opt(num({ description: "乐观锁版本号，不匹配时返回最新内容与冲突提示" })),
+      tags: opt(arr(str(), { description: "可选标签数组" })),
+      expected_rev: opt(num({ description: "乐观锁版本号" })),
+      message: opt(str({ description: "可选修订说明" })),
     }),
     async execute(args, api, ctx) {
       const meta = await readFocusMeta(api, ctx);
@@ -145,13 +154,31 @@ export function createPipaTools(deps: PipaToolsDeps): {
         }
       }
 
+      // 活简报手改优先：若写入目标是项目 charter.md，自动保留人类手改/锁定段落
+      let bodyToWrite = args.body;
+      let preservedSections: string[] = [];
+      if (args.uri.endsWith("/charter.md") || args.uri.startsWith("bb://plans/")) {
+        const cur = await deps.bb.read(args.uri);
+        if (cur) {
+          const merged = mergeCharterWithHumanPriority(
+            cur.entry.body,
+            args.body,
+            cur.entry.updatedBy,
+          );
+          bodyToWrite = merged.merged;
+          preservedSections = merged.preservedSections;
+        }
+      }
+
       const res = await deps.bb.write(
         {
           uri: args.uri,
-          body: args.body,
+          body: bodyToWrite,
           title: args.title,
           tags: args.tags,
           expectedRev: args.expected_rev,
+          projectId: args.uri.startsWith("bb://projects/") ? deps.projectId : undefined,
+          message: args.message,
           updatedBy: `focus:${meta?.focusId || api.conversationId}`,
         },
         originTarget,
@@ -175,17 +202,19 @@ export function createPipaTools(deps: PipaToolsDeps): {
           ok: true,
           uri: res.entry.uri,
           rev: res.entry.rev,
+          sha256: res.entry.contentHash,
           bb_seq: res.entry.bbSeq,
           backlinks: res.backlinks,
+          preserved_human_sections: preservedSections,
         }),
       );
     },
   });
 
-  // 3. bb_search
+  // 3. bb_search（混合 FTS5 + LIKE 中文子串召回）
   const bbSearch = defineTool({
     name: "bb_search",
-    description: "在用户级统一黑板中跨项目检索知识、记忆、计划、技能与产物。",
+    description: "在统一文档库中跨项目检索知识、简报、汇报与任务证据（支持中文子串）。",
     replay: "safe",
     parameters: obj({
       query: str({ description: "检索关键词" }),
@@ -204,28 +233,28 @@ export function createPipaTools(deps: PipaToolsDeps): {
     },
   });
 
-  // 4. spawn_focus（利用 pi-durable 子 Conversation + SubmissionSettled 信号实现崩溃安全的并行 Worker 派发！）
+  // 4. spawn_focus（并行派工 + 强制落盘 task & task_runs 不可变留档）
   const spawnFocus = defineTool({
     name: "spawn_focus",
     description:
-      "派生一个全新隔离上下文的轻量 Worker Focus 执行子任务，支持一轮内并行调用多个 spawn_focus，完工后自动回传结果。",
+      "派生隔离上下文的轻量 Worker 执行子任务，每次执行强制记入 task_runs 留档账本。",
     parameters: obj({
-      objective: str({ description: "子 Worker 的明确任务目标、验收要求与建议写入的黑板 URI" }),
-      mount_uris: opt(arr(str(), { description: "初始挂载给子 Worker 的黑板 URI" })),
+      objective: str({ description: "子 Worker 的明确任务目标、验收要求与建议写入的文档 URI" }),
+      task_id: opt(str({ description: "可选关联的已有 task_id；省略时自动建 task" })),
+      mount_uris: opt(arr(str(), { description: "初始挂载给子 Worker 的文档 URI" })),
       tools: opt(arr(str(), { description: "授予子 Worker 的最小工具集（默认 bb_read/bb_write/bb_search）" })),
       max_cost_usd: opt(num({ description: "子 Worker 硬预算上限（美元）" })),
     }),
     async execute(args, api, ctx) {
       const parentMeta = await readFocusMeta(api, ctx);
       if (parentMeta?.kind === "worker") {
-        return textResult("Worker 不可再次派生子 Focus，请将拆分建议写回黑板交由项目主管决策。", true);
+        return textResult("Worker 不可再次派生子 Focus，请将拆分建议写回文档交由项目主管决策。", true);
       }
 
       const checkpoint = api.checkpoint as
-        | { childConvId: ConversationId; signalKey: string }
+        | { childConvId: ConversationId; signalKey: string; taskId: string | null; runId: string | null }
         | undefined;
 
-      // 唤醒阶段：子 Worker 的 submission 已 settle，读取最终回答并返回给父 Focus
       if (checkpoint) {
         const sig = await api.readSignal(SubmissionSettled, checkpoint.signalKey, ctx);
         if (sig?.kind === "value") {
@@ -239,9 +268,26 @@ export function createPipaTools(deps: PipaToolsDeps): {
               finalText = extractAssistantText(ans.model);
             }
           }
+
+          // 强制落盘 TaskRun 终态（done / failed / cancelled）
+          if (deps.taskRuns && checkpoint.runId) {
+            const finalStatus =
+              sig.value.status === "done"
+                ? "done"
+                : sig.value.reason === "aborted"
+                  ? "cancelled"
+                  : "failed";
+            await deps.taskRuns.finishRun(checkpoint.runId, {
+              status: finalStatus,
+              summary: finalText.slice(0, 500) || `Worker ${finalStatus}`,
+            });
+          }
+
           return textResult(
             JSON.stringify({
               focus_id: String(checkpoint.childConvId),
+              task_id: checkpoint.taskId,
+              run_id: checkpoint.runId,
               status: sig.value.status,
               reason: sig.value.status === "unanswered" ? sig.value.reason : undefined,
               result: finalText,
@@ -251,9 +297,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
         }
       }
 
-      // 首次调用：原子创建子 Conversation 并提交任务，然后 park 挂起等待 SubmissionSettled 信号（可跨崩溃续跑！）
       const requestedTools = (args.tools ?? DEFAULT_WORKER_TOOLS).filter(
-        // Worker 物理禁止直联人或再派工
         (t) => t !== "spawn_focus" && t !== "cancel_focus" && t !== "notify" && t !== "schedule",
       );
       const selectedTools = requestedTools
@@ -286,6 +330,30 @@ export function createPipaTools(deps: PipaToolsDeps): {
         ctx,
       );
 
+      // L1 强制留档：派工即确保 task 存在并写入 running 态 task_run
+      let taskId = args.task_id;
+      let runId: string | undefined;
+      if (deps.taskRuns) {
+        if (!taskId) {
+          const createdTask = await deps.workspace.createTask({
+            projectId: deps.projectId,
+            title: args.objective.slice(0, 80),
+            requestText: args.objective,
+            status: "running",
+            updatedBy: `focus:${parentMeta?.focusId || api.conversationId}`,
+            actor: "agent",
+          });
+          taskId = createdTask.id;
+        }
+        const run = await deps.taskRuns.startRun({
+          taskId,
+          projectId: deps.projectId,
+          focusId: String(childConv.id),
+          requestText: args.objective,
+        });
+        runId = run.id;
+      }
+
       const signalKey = `child:${String(childConv.id)}`;
       await childConv.submit(
         {
@@ -299,7 +367,12 @@ export function createPipaTools(deps: PipaToolsDeps): {
 
       return {
         kind: "sleep" as const,
-        checkpoint: { childConvId: childConv.id, signalKey },
+        checkpoint: {
+          childConvId: childConv.id,
+          signalKey,
+          taskId: taskId ?? null,
+          runId: runId ?? null,
+        },
         signals: [SubmissionSettled.key(signalKey)],
       };
     },
@@ -362,44 +435,54 @@ export function createPipaTools(deps: PipaToolsDeps): {
     },
   });
 
-  // 7. manage_task
+  // 7. manage_task（物理强制：Agent 不可标 done，最高仅可推进至 in_review）
   const manageTask = defineTool({
     name: "manage_task",
-    description: "在项目下创建或更新轻量任务视图（详细正文与证据写入黑板）。",
+    description:
+      "在项目下创建或更新任务视图（done 终态仅归人类拍板，Agent 完工请置为 in_review）。",
     parameters: obj({
       action: union([lit("create"), lit("update")]),
       id: opt(str()),
       title: opt(str()),
-      status: opt(union([lit("open"), lit("running"), lit("waiting"), lit("done")])),
+      status: opt(union([lit("open"), lit("running"), lit("waiting"), lit("in_review"), lit("done"), lit("cancelled")])),
       doc_uri: opt(str()),
       brief_md: opt(str()),
     }),
     async execute(args, api, ctx) {
       const meta = await readFocusMeta(api, ctx);
-      if (args.action === "create") {
-        if (!args.title) return textResult("创建任务必须提供 title。", true);
-        const task = await deps.workspace.createTask({
-          projectId: deps.projectId,
-          title: args.title,
-          status: args.status as TaskStatus | undefined,
-          docUri: args.doc_uri,
-          briefMd: args.brief_md,
-          updatedBy: `focus:${meta?.focusId || api.conversationId}`,
-        });
-        return textResult(JSON.stringify(task));
+      try {
+        if (args.action === "create") {
+          if (!args.title) return textResult("创建任务必须提供 title。", true);
+          const task = await deps.workspace.createTask({
+            projectId: deps.projectId,
+            title: args.title,
+            status: args.status as TaskStatus | undefined,
+            docUri: args.doc_uri,
+            briefMd: args.brief_md,
+            updatedBy: `focus:${meta?.focusId || api.conversationId}`,
+            actor: "agent",
+          });
+          return textResult(JSON.stringify(task));
+        }
+        if (!args.id) return textResult("更新任务必须提供 id。", true);
+        const updated = await deps.workspace.updateTask(
+          args.id,
+          {
+            title: args.title,
+            status: args.status as TaskStatus | undefined,
+            docUri: args.doc_uri,
+          },
+          "agent",
+        );
+        if (!updated) return textResult(`未找到任务：${args.id}`, true);
+        return textResult(JSON.stringify(updated));
+      } catch (err) {
+        return textResult(err instanceof Error ? err.message : String(err), true);
       }
-      if (!args.id) return textResult("更新任务必须提供 id。", true);
-      const updated = await deps.workspace.updateTask(args.id, {
-        title: args.title,
-        status: args.status as TaskStatus | undefined,
-        docUri: args.doc_uri,
-      });
-      if (!updated) return textResult(`未找到任务：${args.id}`, true);
-      return textResult(JSON.stringify(updated));
     },
   });
 
-  // 8. schedule（一等公民定时日程工具）
+  // 8. schedule
   const scheduleTool = defineTool({
     name: "schedule",
     description:
@@ -442,7 +525,10 @@ export function createPipaTools(deps: PipaToolsDeps): {
           taskId: args.task_id,
           wakePrompt: args.wake_prompt,
         };
-        const created = await deps.schedules.create(spec, `focus:${meta?.focusId || api.conversationId}`);
+        const created = await deps.schedules.create(
+          spec,
+          `focus:${meta?.focusId || api.conversationId}`,
+        );
         return textResult(JSON.stringify(created));
       }
       if (!args.id) return textResult("操作已有日程需要提供 id。", true);
@@ -457,14 +543,14 @@ export function createPipaTools(deps: PipaToolsDeps): {
     },
   });
 
-  // 9. watch_bb（跨项目黑板订阅联动）
+  // 9. watch_bb
   const watchBb = defineTool({
     name: "watch_bb",
-    description: "订阅或取消订阅用户级统一黑板的 URI 前缀或 tag:<标签>，变更时自动唤醒本项目主管。",
+    description: "订阅或取消订阅统一文档库的 URI 前缀或 tag:<标签>，变更时自动唤醒本项目主管。",
     parameters: obj({
       action: union([lit("subscribe"), lit("unsubscribe"), lit("list")]),
-      pattern: opt(str({ description: "URI 前缀如 bb://knowledge/flight 或 tag:travel" })),
-      reason: opt(str({ description: "订阅原因（唤醒时提醒自己）" })),
+      pattern: opt(str({ description: "URI 前缀如 bb://projects/alpha/ 或 tag:pricing" })),
+      reason: opt(str({ description: "订阅原因" })),
     }),
     async execute(args) {
       if (args.action === "list") {
@@ -480,10 +566,10 @@ export function createPipaTools(deps: PipaToolsDeps): {
     },
   });
 
-  // 10. notify（分级推送：silent / normal / critical 穿透免打扰）
+  // 10. notify
   const notifyTool = defineTool({
     name: "notify",
-    description: "向人类发送分级通知：silent（仅更新脉冲不响铃）/ normal / critical（紧急穿透免打扰）。",
+    description: "向人类发送分级通知：silent（仅更新脉冲不响铃）/ normal / critical（紧急强推）。",
     parameters: obj({
       title: str(),
       body: str(),
@@ -500,20 +586,19 @@ export function createPipaTools(deps: PipaToolsDeps): {
     },
   });
 
-  // 11. external_action（L2 外部不可逆副作用工具：原生通过 pi-durable ToolPark 挂起等待 Action Gate 人类批准！）
+  // 11. external_action（L2 门控 + 三段式外部回执，未知结果自动重发 0 次）
   const externalAction = defineTool({
     name: "external_action",
     description:
-      "执行具有外部不可逆副作用的动作（如对外发邮件、Git Push、提交外部订单）。调用时自动触发 Action Gate 挂起等待人类一键批准。",
+      "执行具有外部不可逆副作用的动作。调用时自动触发 Action Gate 挂起等待人类批准，批准后经三段式外部回执执行。",
     parameters: obj({
       action: str({ description: "动作类型，如 send_email / git_push / http_mutate" }),
       preview: str({ description: "给人类审批卡片展示的清晰摘要" }),
       params: unknown({ description: "精确动作参数对象（审批后锁定防篡改）" }),
     }),
     async execute(args, api, ctx) {
-      const checkpoint = api.checkpoint as { gateId: string } | undefined;
+      const checkpoint = api.checkpoint as { gateId: string; payloadHash?: string } | undefined;
 
-      // 恢复阶段：人类在 App 或通知栏批准/拒绝后，信号唤醒此挂起工具
       if (checkpoint) {
         const sig = await api.readSignal(GateDecisionSignal, checkpoint.gateId, ctx);
         if (sig?.kind === "value") {
@@ -523,12 +608,10 @@ export function createPipaTools(deps: PipaToolsDeps): {
               true,
             );
           }
-          // 物理安全核心：严格使用数据库锁定的 verifiedPayload 执行，绝不再信任模型参数
           const locked = sig.value.verifiedPayload as {
             action: string;
             params: Record<string, unknown>;
           };
-          // 诚实回执边界：宿主未接入真实外部执行器时，绝不伪造“已执行”成功回执
           if (!deps.executeExternalAction) {
             return textResult(
               JSON.stringify({
@@ -542,12 +625,30 @@ export function createPipaTools(deps: PipaToolsDeps): {
               true,
             );
           }
+
+          if (deps.receipts && checkpoint.payloadHash) {
+            const { receipt } = await deps.receipts.executeApprovedGate({
+              gateId: checkpoint.gateId,
+              expectedPayloadHash: checkpoint.payloadHash,
+              action: locked.action,
+              executor: async (verifiedPayload) => {
+                const raw = await deps.executeExternalAction!(
+                  verifiedPayload as { action: string; params: Record<string, unknown> },
+                );
+                return { kind: "delivered", externalRef: raw };
+              },
+            });
+            return textResult(
+              JSON.stringify(receipt),
+              receipt.deliveryStatus !== "delivered",
+            );
+          }
+
           const out = await deps.executeExternalAction(locked);
           return textResult(out);
         }
       }
 
-      // 首次调用：创建带 payload_hash 的 ActionGate 并休眠等待人类审批信号（可跨崩溃/DO 驱逐续跑！）
       const meta = await readFocusMeta(api, ctx);
       const lockedPayload = {
         action: args.action,
@@ -568,17 +669,17 @@ export function createPipaTools(deps: PipaToolsDeps): {
 
       return {
         kind: "sleep" as const,
-        checkpoint: { gateId: gate.id },
+        checkpoint: { gateId: gate.id, payloadHash: gate.payloadHash },
         signals: [GateDecisionSignal.key(gate.id)],
       };
     },
   });
 
-  // 12. http_request（GET L0 直通；非 GET/HEAD 自动走 L2 Action Gate；敏感凭证经 SecretProxy 按域名白名单注入，永不进上下文）
+  // 12. http_request
   const httpRequest = defineTool({
     name: "http_request",
     description:
-      "发起 HTTP 请求。GET/HEAD 只读请求自动执行；POST/PUT/PATCH/DELETE 写入请求自动触发 Action Gate 等待批准。可通过 secret_alias 经凭证代理注入密钥。",
+      "发起 HTTP 请求。GET/HEAD 只读请求自动执行；POST/PUT/PATCH/DELETE 写入请求自动触发 Action Gate 等待批准。",
     parameters: obj({
       url: str({ description: "完整 http/https URL" }),
       method: opt(union([lit("GET"), lit("HEAD"), lit("POST"), lit("PUT"), lit("PATCH"), lit("DELETE")])),
@@ -637,7 +738,6 @@ export function createPipaTools(deps: PipaToolsDeps): {
         }
       }
 
-      // L0 只读直接放行
       if (method === "GET" || method === "HEAD") {
         return executeHttp({
           url: args.url,
@@ -647,7 +747,6 @@ export function createPipaTools(deps: PipaToolsDeps): {
         });
       }
 
-      // L2 写入请求：走原生 Action Gate 挂起确认
       const checkpoint = api.checkpoint as { gateId: string } | undefined;
       if (checkpoint) {
         const sig = await api.readSignal(GateDecisionSignal, checkpoint.gateId, ctx);
@@ -694,10 +793,10 @@ export function createPipaTools(deps: PipaToolsDeps): {
     },
   });
 
-  // 13. sandbox_exec（在隔离沙箱执行命令，内含纵深 DENY 校验与 8KB Auto-Spill）
+  // 13. sandbox_exec
   const sandboxExec = defineTool({
     name: "sandbox_exec",
-    description: "在项目隔离沙箱中执行 shell 命令（跑代码、单测、数据处理），输出自动防爆窗。",
+    description: "在项目隔离沙箱中执行 shell 命令，输出自动防爆窗。",
     parameters: obj({
       cmd: str({ description: "要执行的 shell 命令" }),
       cwd: opt(str({ description: "可选工作目录" })),
@@ -729,49 +828,6 @@ export function createPipaTools(deps: PipaToolsDeps): {
     },
   });
 
-  // 14. edge_exec（经由反向隧道调用已授权本地 Mac/Linux Edge Node 的文件或命令）
-  const edgeExec = defineTool({
-    name: "edge_exec",
-    description:
-      "调用已连接的本地 Edge Node（如用户 MacBook）上的白名单目录文件或命令；设备离线时自动登记上线通知并优雅返回。",
-    parameters: obj({
-      node_id: str({ description: "目标本地节点 ID，如 macbook" }),
-      method: union([lit("fs.read"), lit("fs.write"), lit("fs.list"), lit("shell.exec")]),
-      params: unknown({ description: "调用参数，如 { path } 或 { cmd, cwd }" }),
-      timeout_ms: opt(num()),
-    }),
-    async execute(args, api, ctx) {
-      if (!deps.edge) {
-        return textResult("当前未配置本地 Edge 隧道宿主。", true);
-      }
-      const res = await deps.edge.invoke(
-        args.node_id,
-        deps.projectId,
-        args.method as EdgeRpcMethod,
-        (args.params && typeof args.params === "object" ? args.params : {}) as Record<
-          string,
-          unknown
-        >,
-        args.timeout_ms ?? 30_000,
-      );
-      if (res.offline) {
-        return textResult(
-          JSON.stringify({ status: "edge_offline", queued: true, message: res.error }),
-        );
-      }
-      if (!res.ok) {
-        return textResult(res.error ?? "Edge 执行失败", true);
-      }
-      const meta = await readFocusMeta(api, ctx);
-      const spilled = await maybeSpillOutput(res.output ?? "", {
-        blobs: deps.blobs,
-        bb: deps.bb,
-        updatedBy: `focus:${meta?.focusId || api.conversationId}`,
-      });
-      return textResult(spilled.text);
-    },
-  });
-
   const all: ToolRegistration<any, any, any>[] = [
     bbRead,
     bbWrite,
@@ -786,14 +842,13 @@ export function createPipaTools(deps: PipaToolsDeps): {
     externalAction,
     httpRequest,
     sandboxExec,
-    edgeExec,
   ];
   const registryToolsMap = new Map(all.map((t) => [t.name, t]));
   return { all, byName: registryToolsMap };
 }
 
 export function defaultToolsForKind(kind: FocusKind): string[] {
-  if (kind === "worker") return [...DEFAULT_WORKER_TOOLS, "http_request", "sandbox_exec", "edge_exec"];
+  if (kind === "worker") return [...DEFAULT_WORKER_TOOLS, "http_request", "sandbox_exec"];
   return [
     "bb_read",
     "bb_write",
@@ -808,6 +863,5 @@ export function defaultToolsForKind(kind: FocusKind): string[] {
     "external_action",
     "http_request",
     "sandbox_exec",
-    "edge_exec",
   ];
 }

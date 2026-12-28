@@ -1,0 +1,311 @@
+// L1 强制不可变执行留档账本（task_runs）：记录全部执行，成果汇总按 task_id 去重且按实际发生日 outcome_at 归期
+import type {
+  ActorKind,
+  EvidenceRef,
+  TaskRun,
+  TaskRunStatus,
+  TaskRunUsage,
+} from "@pipa/protocol";
+import type { UnifiedDB } from "@pipa/platform";
+import { ulid } from "ulid";
+
+interface TaskRunRow {
+  id: string;
+  task_id: string;
+  project_id: string;
+  focus_id: string;
+  status: TaskRunStatus;
+  request_text: string;
+  artifact_uris_json: string;
+  evidence_refs_json: string;
+  summary: string;
+  outcome_at: number;
+  started_at: number;
+  ended_at: number | null;
+  usage_json: string;
+}
+
+function safeParseJson<T>(raw: string, fallback: T): T {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function rowToTaskRun(r: TaskRunRow): TaskRun {
+  return {
+    id: r.id,
+    taskId: r.task_id,
+    projectId: r.project_id,
+    focusId: r.focus_id,
+    status: r.status,
+    requestText: r.request_text,
+    artifactUris: safeParseJson<string[]>(r.artifact_uris_json, []),
+    evidenceRefs: safeParseJson<EvidenceRef[]>(r.evidence_refs_json, []),
+    summary: r.summary,
+    outcomeAt: r.outcome_at,
+    startedAt: r.started_at,
+    endedAt: r.ended_at,
+    usage: safeParseJson<TaskRunUsage>(r.usage_json, {}),
+  };
+}
+
+/**
+ * 纯函数：成果汇总去重规则
+ * - 同一任务取消重跑记 2 条执行记录（allRuns 全量保留用于审计对账）
+ * - 业务成果严格按 task_id 去重仅计 1 次（取该 task 最新一条 status='done' 的执行记录）
+ */
+export function deduplicateTaskOutcomes(runs: readonly TaskRun[]): {
+  allRuns: TaskRun[];
+  uniqueOutcomes: TaskRun[];
+  cancelledOrFailedRuns: TaskRun[];
+} {
+  const byTask = new Map<string, TaskRun>();
+  const cancelledOrFailedRuns: TaskRun[] = [];
+
+  for (const run of runs) {
+    if (run.status === "failed" || run.status === "cancelled" || run.status === "retried") {
+      cancelledOrFailedRuns.push(run);
+      continue;
+    }
+    if (run.status === "done") {
+      const prev = byTask.get(run.taskId);
+      if (!prev || run.startedAt >= prev.startedAt) {
+        byTask.set(run.taskId, run);
+      }
+    }
+  }
+
+  return {
+    allRuns: [...runs],
+    uniqueOutcomes: [...byTask.values()].sort((a, b) => a.outcomeAt - b.outcomeAt),
+    cancelledOrFailedRuns,
+  };
+}
+
+export class TaskRunService {
+  private readonly db: UnifiedDB;
+  private readonly now: () => number;
+
+  constructor(db: UnifiedDB, now: () => number = () => Date.now()) {
+    this.db = db;
+    this.now = now;
+  }
+
+  /** 开始一次任务执行：强制落盘 running 记录并同步任务状态 */
+  async startRun(input: {
+    id?: string;
+    taskId: string;
+    projectId: string;
+    focusId?: string;
+    requestText: string;
+    outcomeAt?: number;
+    startedAt?: number;
+  }): Promise<TaskRun> {
+    const id = input.id ?? ulid();
+    const startedAt = input.startedAt ?? this.now();
+    const outcomeAt = input.outcomeAt ?? startedAt;
+
+    await this.db.batch([
+      {
+        sql: `INSERT INTO task_runs (
+          id, task_id, project_id, focus_id, status, request_text,
+          artifact_uris_json, evidence_refs_json, summary,
+          outcome_at, started_at, ended_at, usage_json
+        ) VALUES (?, ?, ?, ?, 'running', ?, '[]', '[]', '', ?, ?, NULL, '{}')`,
+        params: [
+          id,
+          input.taskId,
+          input.projectId,
+          input.focusId ?? "",
+          input.requestText,
+          outcomeAt,
+          startedAt,
+        ],
+      },
+      {
+        sql: `UPDATE tasks SET status = CASE WHEN status = 'open' THEN 'running' ELSE status END, updated_at = ?
+              WHERE id = ?`,
+        params: [startedAt, input.taskId],
+      },
+    ]);
+
+    return (await this.getRun(id))!;
+  }
+
+  /** 完结一次任务执行：强制留档 done / failed / cancelled / retried；绝不将 task 自动标为 done */
+  async finishRun(
+    runId: string,
+    input: {
+      status: Exclude<TaskRunStatus, "running">;
+      summary?: string;
+      artifactUris?: string[];
+      evidenceRefs?: EvidenceRef[];
+      outcomeAt?: number;
+      endedAt?: number;
+      usage?: TaskRunUsage;
+    },
+  ): Promise<TaskRun> {
+    const existing = await this.getRun(runId);
+    if (!existing) {
+      throw new Error(`未找到任务执行记录：${runId}`);
+    }
+    const endedAt = input.endedAt ?? this.now();
+    const outcomeAt = input.outcomeAt ?? existing.outcomeAt ?? endedAt;
+    const artifacts = input.artifactUris ?? existing.artifactUris;
+    const evidenceRefs = input.evidenceRefs ?? existing.evidenceRefs;
+    const summary = input.summary ?? existing.summary;
+    const usage = input.usage ?? existing.usage;
+    const eventId = ulid();
+
+    await this.db.batch([
+      {
+        sql: `UPDATE task_runs
+              SET status = ?, summary = ?, artifact_uris_json = ?, evidence_refs_json = ?,
+                  outcome_at = ?, ended_at = ?, usage_json = ?
+              WHERE id = ?`,
+        params: [
+          input.status,
+          summary,
+          JSON.stringify(artifacts),
+          JSON.stringify(evidenceRefs),
+          outcomeAt,
+          endedAt,
+          JSON.stringify(usage),
+          runId,
+        ],
+      },
+      {
+        // 执行完成最高仅将任务推到 in_review（done 永远归人拍板）
+        sql: `UPDATE tasks
+              SET status = CASE
+                    WHEN ? = 'done' AND status IN ('open', 'running', 'waiting') THEN 'in_review'
+                    ELSE status
+                  END,
+                  outcome_at = CASE WHEN ? = 'done' THEN ? ELSE outcome_at END,
+                  updated_at = ?
+              WHERE id = ?`,
+        params: [input.status, input.status, outcomeAt, endedAt, existing.taskId],
+      },
+      {
+        sql: `INSERT INTO events (id, type, target, payload, created_at)
+              VALUES (?, 'task_run.recorded', ?, ?, ?)`,
+        params: [
+          eventId,
+          `project:${existing.projectId}`,
+          JSON.stringify({
+            runId,
+            taskId: existing.taskId,
+            projectId: existing.projectId,
+            status: input.status,
+            outcomeAt,
+          }),
+          endedAt,
+        ],
+      },
+    ]);
+
+    return (await this.getRun(runId))!;
+  }
+
+  /** 一次性写入完整已结束的 TaskRun（便于脚本、导入与测试留档） */
+  async recordRun(input: {
+    id?: string;
+    taskId: string;
+    projectId: string;
+    focusId?: string;
+    status: TaskRunStatus;
+    requestText: string;
+    artifactUris?: string[];
+    evidenceRefs?: EvidenceRef[];
+    summary?: string;
+    outcomeAt?: number;
+    startedAt?: number;
+    endedAt?: number | null;
+    usage?: TaskRunUsage;
+  }): Promise<TaskRun> {
+    const run = await this.startRun({
+      id: input.id,
+      taskId: input.taskId,
+      projectId: input.projectId,
+      focusId: input.focusId,
+      requestText: input.requestText,
+      outcomeAt: input.outcomeAt,
+      startedAt: input.startedAt,
+    });
+    if (input.status === "running") return run;
+    return this.finishRun(run.id, {
+      status: input.status,
+      summary: input.summary,
+      artifactUris: input.artifactUris,
+      evidenceRefs: input.evidenceRefs,
+      outcomeAt: input.outcomeAt ?? run.outcomeAt,
+      endedAt: input.endedAt ?? this.now(),
+      usage: input.usage,
+    });
+  }
+
+  async getRun(runId: string): Promise<TaskRun | null> {
+    const row = await this.db.first<TaskRunRow>(`SELECT * FROM task_runs WHERE id = ?`, [runId]);
+    return row ? rowToTaskRun(row) : null;
+  }
+
+  async listRuns(filter: {
+    projectId?: string;
+    projectIds?: string[];
+    taskId?: string;
+    status?: TaskRunStatus;
+    fromOutcomeAt?: number;
+    toOutcomeAt?: number;
+    limit?: number;
+  } = {}): Promise<TaskRun[]> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
+    if (filter.projectId) {
+      clauses.push(`project_id = ?`);
+      params.push(filter.projectId);
+    }
+    if (filter.projectIds && filter.projectIds.length > 0) {
+      clauses.push(`project_id IN (${filter.projectIds.map(() => "?").join(",")})`);
+      params.push(...filter.projectIds);
+    }
+    if (filter.taskId) {
+      clauses.push(`task_id = ?`);
+      params.push(filter.taskId);
+    }
+    if (filter.status) {
+      clauses.push(`status = ?`);
+      params.push(filter.status);
+    }
+    if (filter.fromOutcomeAt !== undefined) {
+      clauses.push(`outcome_at >= ?`);
+      params.push(filter.fromOutcomeAt);
+    }
+    if (filter.toOutcomeAt !== undefined) {
+      clauses.push(`outcome_at < ?`);
+      params.push(filter.toOutcomeAt);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limitSql = filter.limit ? `LIMIT ${Math.max(1, Math.min(5000, filter.limit))}` : "";
+    const rows = await this.db.query<TaskRunRow>(
+      `SELECT * FROM task_runs ${where} ORDER BY outcome_at ASC, started_at ASC ${limitSql}`,
+      params,
+    );
+    return rows.map(rowToTaskRun);
+  }
+
+  /** L1 不可变留档硬红线：API 层物理禁止 Agent（及常规流程）删除执行记录 */
+  async deleteRun(runId: string, actor: ActorKind): Promise<never> {
+    if (actor !== "human") {
+      throw new Error(
+        `FORBIDDEN_AGENT_DELETE：物理安全边界禁止 Agent 删除任务执行留档（runId=${runId}）`,
+      );
+    }
+    throw new Error(
+      `IMMUTABLE_LEDGER：task_runs 为不可变审计账本，禁止删除（runId=${runId}），请改用 cancelled/retried 状态标记`,
+    );
+  }
+}

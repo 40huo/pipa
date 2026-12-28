@@ -1,21 +1,35 @@
-// 单机自托管 Bun 编排器：与 Cloudflare Serverless 100% 共享核心包，支持单文件 SQLite WAL 与多项目跨黑板联动
+// 单机自托管 Bun 编排器（PiPa v3）：
+// - 冷启动自动发现并调度所有活跃日程（无需人工先打开项目）
+// - 事务级 Outbox 崩溃重启自动补送
+// - 全量挂载 TaskRun 留档、划词审阅、可配置级联汇报周期、口径库、三段式回执与 IM Webhook 推送
 import type {
   ActionGate,
   BbEntrySummary,
   DomainEvent,
+  OutboxRecord,
   PushNotification,
   ScheduleFireMeta,
+  Subscription,
 } from "@pipa/protocol";
-import type { BlobStore, EdgeHost, SandboxHost, SecretProxy } from "@pipa/platform";
+import type { BlobStore, SandboxHost, SecretProxy } from "@pipa/platform";
 import { BunSqliteDB, MemoryAlarmHost, MemoryBlobStore } from "@pipa/platform/bun";
 import {
   ActionGateService,
   AlarmMultiplexer,
   applyCoreMigrations,
+  DocCommentService,
+  ExecutionReceiptService,
+  ImChannelService,
   LlmConfigService,
+  MutationIdempotencyService,
+  OutboxService,
+  ReportCadenceService,
+  ReviewRuleService,
+  TaskRunService,
   UnifiedBlackboard,
   WorkspaceService,
 } from "@pipa/core";
+import { broadcastImPush, type ImPushDeliveryResult } from "@pipa/connectors";
 import {
   DynamicModelsRegistry,
   FAKE_MODEL_REF,
@@ -26,6 +40,7 @@ import {
   type RuntimeStorage,
 } from "@pipa/runtime";
 import { openBunPiStorage } from "@pipa/runtime/bun";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 
 export interface LocalOrchestratorOptions {
@@ -35,17 +50,19 @@ export interface LocalOrchestratorOptions {
   piDir?: string;
   blobs?: BlobStore;
   sandbox?: SandboxHost;
-  edge?: EdgeHost;
   secrets?: SecretProxy;
   fetchImpl?: typeof fetch;
   now?: () => number;
   defaultTimezone?: string;
-  /** 可选主密钥（用于静态加密存储在 SQLite 中的 LLM API Key） */
   masterSecret?: string;
-  /** 为不同项目提供对应模型（测试中可按项目注入不同脚本模型；生产留空自动使用产品内置 LLM 配置表热重载） */
+  /** 启动时自动补送未投递的 Outbox（默认 true） */
+  autoDrainOnOpen?: boolean;
+  /** 仅测试用：将定时唤醒和订阅扇出延迟到 Outbox，模拟投递前崩溃 */
+  deferDeliveryToOutbox?: boolean;
   modelsForProject?: (projectId: string) => RuntimeModels;
   defaultModel?: RuntimeModelRef;
   onPush?: (msg: PushNotification) => Promise<void> | void;
+  onImPushResults?: (results: ImPushDeliveryResult[]) => Promise<void> | void;
   onScheduleFired?: (projectId: string, meta: ScheduleFireMeta) => Promise<void> | void;
   onBbWritten?: (entry: BbEntrySummary, event: DomainEvent) => Promise<void> | void;
   onGateCreated?: (gate: ActionGate) => Promise<void> | void;
@@ -68,26 +85,40 @@ export class PipaLocalOrchestrator {
   private readonly now: () => number;
   private readonly units = new Map<string, ProjectUnit>();
   private readonly dynamicModels = new DynamicModelsRegistry();
-  private edgeHost: EdgeHost | undefined;
-  private readonly bbListeners = new Set<(entry: BbEntrySummary, event: DomainEvent) => Promise<void> | void>();
+  private readonly bbListeners = new Set<
+    (entry: BbEntrySummary, event: DomainEvent) => Promise<void> | void
+  >();
   private readonly gateCreatedListeners = new Set<(gate: ActionGate) => Promise<void> | void>();
   private readonly gateResolvedListeners = new Set<(gate: ActionGate) => Promise<void> | void>();
   private readonly pushListeners = new Set<(msg: PushNotification) => Promise<void> | void>();
   readonly db: BunSqliteDB;
   readonly blobs: BlobStore;
+  readonly outbox: OutboxService;
+  readonly idempotency: MutationIdempotencyService;
   readonly bb: UnifiedBlackboard;
   readonly workspace: WorkspaceService;
+  readonly taskRuns: TaskRunService;
+  readonly comments: DocCommentService;
+  readonly rules: ReviewRuleService;
+  readonly reports: ReportCadenceService;
   readonly gates: ActionGateService;
+  readonly receipts: ExecutionReceiptService;
   readonly llmConfig: LlmConfigService;
+  readonly imChannels: ImChannelService;
   readonly pushedNotifications: PushNotification[] = [];
 
   private constructor(opts: LocalOrchestratorOptions, db: BunSqliteDB) {
     this.opts = opts;
     this.now = opts.now ?? (() => Date.now());
-    this.edgeHost = opts.edge;
     this.db = db;
     this.blobs = opts.blobs ?? new MemoryBlobStore();
+    this.outbox = new OutboxService(this.db, { now: this.now });
+    this.idempotency = new MutationIdempotencyService(this.db, this.now);
     this.llmConfig = new LlmConfigService(this.db, {
+      encryptionSecret: opts.masterSecret,
+      now: this.now,
+    });
+    this.imChannels = new ImChannelService(this.db, {
       encryptionSecret: opts.masterSecret,
       now: this.now,
     });
@@ -97,6 +128,7 @@ export class PipaLocalOrchestrator {
 
     this.bb = new UnifiedBlackboard(this.db, {
       now: this.now,
+      deferFanoutToOutbox: opts.deferDeliveryToOutbox,
       onEvent: async (event, matched) => {
         if (event.type === "bb.written") {
           const payload = event.payload as {
@@ -104,7 +136,10 @@ export class PipaLocalOrchestrator {
             title: string;
             rev: number;
             bbSeq: number;
+            contentHash: string;
             tags: string[];
+            projectId: string | null;
+            docKind: BbEntrySummary["docKind"];
             updatedBy: string;
           };
           const summary: BbEntrySummary = {
@@ -113,6 +148,9 @@ export class PipaLocalOrchestrator {
             tags: payload.tags,
             rev: payload.rev,
             bbSeq: payload.bbSeq,
+            contentHash: payload.contentHash ?? "",
+            projectId: payload.projectId ?? null,
+            docKind: payload.docKind ?? "global",
             updatedBy: payload.updatedBy,
             updatedAt: event.createdAt,
           };
@@ -120,22 +158,43 @@ export class PipaLocalOrchestrator {
             await listener(summary, event);
           }
         }
-        // 跨项目黑板变更自动扇出唤醒所有订阅的项目主管
+        // 非延迟模式下即时扇出；若中途失败，outbox 仍保持 pending 供崩溃后补送
         for (const sub of matched) {
-          if (!sub.target.startsWith("project:")) continue;
-          const targetProjectId = sub.target.slice("project:".length);
-          const unit = await this.getOrOpenProject(targetProjectId);
-          await unit.runtime.enqueue({
-            idempotencyKey: `${event.id}:${targetProjectId}`,
-            text: `[跨项目黑板变更] 订阅原因：${sub.reason || sub.pattern}\n${JSON.stringify(event.payload)}`,
-            triggerHeader: `${event.type} uri=${String(event.payload.uri ?? "")}`,
-            wait: false,
-          });
+          await this.deliverSubscriptionWake(sub, event.id, event.payload);
         }
       },
     });
 
     this.workspace = new WorkspaceService(this.db, this.bb, this.now);
+    this.taskRuns = new TaskRunService(this.db, this.now);
+    this.comments = new DocCommentService(this.db, this.now);
+    this.rules = new ReviewRuleService(this.db, this.now);
+    this.receipts = new ExecutionReceiptService(this.db, this.now);
+
+    this.reports = new ReportCadenceService(
+      {
+        db: this.db,
+        bb: this.bb,
+        taskRuns: this.taskRuns,
+        comments: this.comments,
+        rules: this.rules,
+      },
+      {
+        now: this.now,
+        onReportReadyForReview: async (report, cadence) => {
+          await this.dispatchPush(
+            {
+              title: `周期汇报待审：${cadence.name} · ${report.periodKey}`,
+              body: `文档 ${report.docUri} 已完成 0-Token 漏档核对（${report.auditResult?.clean ? "齐全" : `发现 ${report.auditResult?.gaps.length ?? 0} 项提醒`}），请前往审阅并确认锁版。`,
+              urgency: "normal",
+              reportId: report.id,
+            },
+            cadence.reviewPolicy.imChannels,
+          );
+        },
+      },
+    );
+
     this.gates = new ActionGateService(this.db, {
       now: this.now,
       onCreated: async (gate) => {
@@ -144,8 +203,7 @@ export class PipaLocalOrchestrator {
         }
       },
       onPush: async (msg) => {
-        this.pushedNotifications.push(msg);
-        await this.opts.onPush?.(msg);
+        await this.dispatchPush(msg);
       },
       onResolved: async (gate, verifiedPayload) => {
         for (const listener of this.gateResolvedListeners) {
@@ -162,7 +220,80 @@ export class PipaLocalOrchestrator {
     });
   }
 
-  /** 注册实时事件监听器（供 WebSocket Hub 在打开编排器后挂接） */
+  private async dispatchPush(msg: PushNotification, channelIds?: readonly string[]): Promise<void> {
+    this.pushedNotifications.push(msg);
+    await this.opts.onPush?.(msg);
+    for (const listener of this.pushListeners) {
+      await listener(msg);
+    }
+    if (msg.urgency === "silent") return;
+    const channels = await this.imChannels.listStored(true);
+    if (channels.length === 0) return;
+    const results = await broadcastImPush(channels, msg, {
+      channelIds,
+      fetchImpl: this.opts.fetchImpl,
+      nowMs: this.now(),
+    });
+    if (results.length > 0) {
+      await this.opts.onImPushResults?.(results);
+    }
+  }
+
+  private async deliverSubscriptionWake(
+    sub: Subscription,
+    eventId: string,
+    eventPayload: Record<string, unknown>,
+  ): Promise<void> {
+    if (!sub.target.startsWith("project:")) return;
+    const targetProjectId = sub.target.slice("project:".length);
+    const unit = await this.getOrOpenProject(targetProjectId);
+    await unit.runtime.enqueue({
+      idempotencyKey: `${eventId}:${targetProjectId}`,
+      text: `[跨项目文档变更] 订阅原因：${sub.reason || sub.pattern}\n${JSON.stringify(eventPayload)}`,
+      triggerHeader: `bb.written uri=${String(eventPayload.uri ?? "")}`,
+      wait: false,
+    });
+  }
+
+  private async deliverOutboxItem(item: OutboxRecord): Promise<void> {
+    if (item.eventType === "schedule.fired") {
+      if (!item.target.startsWith("project:")) return;
+      const projectId = item.target.slice("project:".length);
+      const payload = item.payload as { meta: ScheduleFireMeta; event: DomainEvent };
+      const unit = await this.getOrOpenProject(projectId);
+      await this.opts.onScheduleFired?.(projectId, payload.meta);
+      const totalTag = payload.meta.estimatedTotal
+        ? `${payload.meta.runIndex}/${payload.meta.estimatedTotal}`
+        : `${payload.meta.runIndex}`;
+      await unit.runtime.enqueue({
+        idempotencyKey: payload.event.idempotencyKey ?? payload.event.id,
+        text: payload.meta.wakePrompt,
+        triggerHeader: `schedule.fired id=${payload.meta.scheduleId} run=${totalTag} is_final=${payload.meta.isFinal}`,
+        wait: false,
+      });
+      return;
+    }
+
+    if (item.eventType === "bb.written.fanout") {
+      const payload = item.payload as {
+        eventId: string;
+        subscription: Subscription;
+        eventPayload: Record<string, unknown>;
+      };
+      await this.deliverSubscriptionWake(
+        payload.subscription,
+        payload.eventId,
+        payload.eventPayload,
+      );
+      return;
+    }
+  }
+
+  /** 补送所有未投递的 Outbox 记录（崩溃重启后自动恢复，不丢任何定时唤醒或跨项目联动） */
+  async drainOutbox(currentMs = this.now()): Promise<{ delivered: number; failed: number }> {
+    return this.outbox.drain((item) => this.deliverOutboxItem(item), currentMs);
+  }
+
   subscribeRealtime(listeners: {
     onBbWritten?: (entry: BbEntrySummary, event: DomainEvent) => Promise<void> | void;
     onGateCreated?: (gate: ActionGate) => Promise<void> | void;
@@ -175,38 +306,40 @@ export class PipaLocalOrchestrator {
     if (listeners.onPush) this.pushListeners.add(listeners.onPush);
   }
 
-  /** 挂接实时 EdgeHost（确保后续或动态创建的 ProjectUnit 可调用在线 pipa-edge 节点） */
-  setEdgeHost(edge: EdgeHost): void {
-    this.edgeHost = edge;
-  }
-
-  async listOnlineEdgeNodes(): Promise<string[]> {
-    return (await this.edgeHost?.listOnlineNodes()) ?? [];
-  }
-
-  /** 当离线的 pipa-edge 节点恢复上线时，自动向等待中的项目主管投递 edge.online 唤醒事件 */
-  async notifyEdgeOnline(nodeId: string, waitingProjects: string[]): Promise<void> {
-    for (const projectId of waitingProjects) {
-      const unit = await this.getOrOpenProject(projectId);
-      await unit.runtime.enqueue({
-        idempotencyKey: `edge.online:${nodeId}:${projectId}:${this.now()}`,
-        text: `本地节点 "${nodeId}" 已恢复上线，你可以继续执行此前因离线挂起的本地操作。`,
-        triggerHeader: `edge.online node=${nodeId}`,
-        wait: false,
-      });
-    }
-  }
-
   static async open(opts: LocalOrchestratorOptions = {}): Promise<PipaLocalOrchestrator> {
+    if (opts.piDir) {
+      await mkdir(opts.piDir, { recursive: true });
+    }
     const db = new BunSqliteDB(opts.dbPath ?? ":memory:");
     await applyCoreMigrations(db);
     const orch = new PipaLocalOrchestrator(opts, db);
     await orch.workspace.ensureEvergreenProject();
+    await orch.reports.ensureDefaultCadences();
     await orch.reloadLlmProviders();
+    // 冷启动自动发现并武装所有活跃日程（无人打开项目也能准时触发）
+    await orch.discoverActiveSchedules();
+    if (opts.autoDrainOnOpen !== false && !opts.deferDeliveryToOutbox) {
+      await orch.drainOutbox();
+    }
     return orch;
   }
 
-  /** 从 SQLite 热重载所有用户配置的 LLM 供应商，并立即更新全部已打开项目的活跃模型 */
+  /** 冷启动自动发现 SQLite 中所有存在活跃日程的项目，逐一打开并武装闹钟 */
+  async discoverActiveSchedules(): Promise<string[]> {
+    const rows = await this.db.query<{ target: string }>(
+      `SELECT DISTINCT target FROM schedules
+       WHERE status = 'active' AND next_fire_at IS NOT NULL`,
+    );
+    const opened: string[] = [];
+    for (const row of rows) {
+      if (!row.target.startsWith("project:")) continue;
+      const projectId = row.target.slice("project:".length);
+      await this.getOrOpenProject(projectId);
+      opened.push(projectId);
+    }
+    return opened;
+  }
+
   async reloadLlmProviders(): Promise<void> {
     const records = await this.llmConfig.listStored();
     const activeRef = this.dynamicModels.syncProviders(records);
@@ -241,6 +374,7 @@ export class PipaLocalOrchestrator {
       alarmHost,
       now: this.now,
       sandbox: this.opts.sandbox,
+      deferDeliveryToOutbox: this.opts.deferDeliveryToOutbox,
       readBlackboardScript: async (uri) => {
         const res = await this.bb.read(uri);
         return res?.entry.body ?? null;
@@ -281,6 +415,9 @@ export class PipaLocalOrchestrator {
       workspace: this.workspace,
       schedules,
       gates: this.gates,
+      taskRuns: this.taskRuns,
+      reviewRules: this.rules,
+      receipts: this.receipts,
       blobs: this.blobs,
       sandbox: this.opts.sandbox ?? {
         async runScript() {
@@ -290,25 +427,11 @@ export class PipaLocalOrchestrator {
           return { exitCode: 0, stdout: "", stderr: "" };
         },
       },
-      edge: {
-        invoke: async (nodeId, pid, method, params, timeoutMs) => {
-          if (!this.edgeHost) {
-            return {
-              ok: false,
-              offline: true,
-              error: `当前未启用本地 Edge 桥接，节点 "${nodeId}" 不可达。`,
-            };
-          }
-          return this.edgeHost.invoke(nodeId, pid, method, params, timeoutMs);
-        },
-        listOnlineNodes: async () => (await this.edgeHost?.listOnlineNodes()) ?? [],
-      },
       secrets: this.opts.secrets,
       fetchImpl: this.opts.fetchImpl,
       messaging: {
         dispatchToTarget: async () => {},
         pushNotify: async (msg) => {
-          this.pushedNotifications.push(msg);
           await this.db.run(
             `INSERT INTO events (id, type, target, payload, created_at)
              VALUES (?, 'focus.done', ?, ?, ?)`,
@@ -319,10 +442,7 @@ export class PipaLocalOrchestrator {
               this.now(),
             ],
           );
-          await this.opts.onPush?.(msg);
-          for (const listener of this.pushListeners) {
-            await listener(msg);
-          }
+          await this.dispatchPush(msg);
         },
       },
       now: this.now,
@@ -346,12 +466,32 @@ export class PipaLocalOrchestrator {
     return unitRef;
   }
 
-  /** 触发当前时钟下所有已打开项目的到期日程 */
+  /**
+   * 触发当前时钟下所有到期活跃日程（即使项目此前从未被打开过，也会自动从 SQLite 发现并打开），
+   * 并顺带补送任何待投递 Outbox 记录。
+   */
   async tickAlarms(currentMs = this.now()): Promise<ScheduleFireMeta[]> {
+    const dueTargets = await this.db.query<{ target: string }>(
+      `SELECT DISTINCT target FROM schedules
+       WHERE status = 'active' AND next_fire_at IS NOT NULL AND next_fire_at <= ?`,
+      [currentMs],
+    );
+    for (const row of dueTargets) {
+      if (!row.target.startsWith("project:")) continue;
+      const pid = row.target.slice("project:".length);
+      if (!this.units.has(pid)) {
+        await this.getOrOpenProject(pid);
+      }
+    }
+
     const all: ScheduleFireMeta[] = [];
     for (const unit of this.units.values()) {
       const fired = await unit.schedules.onAlarm(currentMs);
       all.push(...fired);
+    }
+
+    if (!this.opts.deferDeliveryToOutbox) {
+      await this.drainOutbox(currentMs);
     }
     return all;
   }

@@ -1,26 +1,38 @@
-// 单机自托管 Bun HTTP + WebSocket 入口（仅绑回环地址，与 Cloudflare Worker 共享同一套 JSON-RPC 与 WS 协议）
+// 单机自托管 Bun HTTP + WebSocket + 3 页 Web SPA 统一入口（PiPa v3）
+// - 仅绑回环地址，所有写 RPC 经过 clientMutationId 持久化幂等去重
+// - 托管 web-dist/ 静态产物（真实路径 + 禁止符号链接逃逸校验）与 /api/export 数据主权导出
 import type {
+  ImChannelUpsertInput,
   LlmApiProtocol,
   LlmProviderUpsertInput,
+  ReportCadenceUpsertInput,
   RpcRequest,
   RpcResponse,
   ScheduleSpec,
+  TaskRunStatus,
+  TaskStatus,
 } from "@pipa/protocol";
-import { TeachRecorderService, verifyBearerAuth } from "@pipa/core";
+import {
+  IdempotencyConflictError,
+  TeachRecorderService,
+  verifyBearerAuth,
+} from "@pipa/core";
 import {
   ExternalIngressService,
   normalizeGenericWebhook,
   normalizeTelegramUpdate,
+  sendImPush,
   verifyHmacSha256,
 } from "@pipa/connectors";
 import { BunSandboxHost } from "@pipa/platform/bun";
 import { probeLlmProvider } from "@pipa/runtime";
 import type { Server, WebSocketHandler } from "bun";
 import { Hono } from "hono";
-import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, mkdir, realpath } from "node:fs/promises";
+import { extname, join, resolve } from "node:path";
+import { buildExportBundle, buildExportTarGz } from "./export.ts";
 import { PipaLocalOrchestrator } from "./orchestrator.ts";
-import { BunDaemonWsHub, type DaemonWsData, WsEdgeHost } from "./ws-hub.ts";
+import { BunDaemonWsHub, type DaemonWsData } from "./ws-hub.ts";
 
 export interface BunDaemonAppOptions {
   masterSecret?: string;
@@ -29,6 +41,47 @@ export interface BunDaemonAppOptions {
   defaultModelLabel?: string;
   hasRealModel?: boolean;
   fetchImpl?: typeof fetch;
+  /** 可选前端静态产物目录（默认项目根 web-dist） */
+  staticDir?: string;
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+};
+
+/** 校验静态文件真实路径，禁止目录穿越与符号链接逃逸 */
+async function resolveSafeStaticFile(rootDir: string, reqPath: string): Promise<string | null> {
+  const cleanRel = decodeURIComponent(reqPath).replace(/^\/+/, "");
+  if (cleanRel.includes("..") || cleanRel.includes("\0") || cleanRel.includes("\\")) {
+    return null;
+  }
+  let realRoot: string;
+  try {
+    realRoot = await realpath(rootDir);
+  } catch {
+    return null;
+  }
+  const candidate = resolve(realRoot, cleanRel || "index.html");
+  if (candidate !== realRoot && !candidate.startsWith(`${realRoot}/`)) {
+    return null;
+  }
+  try {
+    const st = await lstat(candidate);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    const realTarget = await realpath(candidate);
+    if (!realTarget.startsWith(`${realRoot}/`)) return null;
+    return realTarget;
+  } catch {
+    return null;
+  }
 }
 
 export function createBunDaemonApp(
@@ -45,7 +98,7 @@ export function createBunDaemonApp(
       const unit = await orch.getOrOpenProject(projectId);
       await unit.runtime.enqueue({
         idempotencyKey: event.idempotencyKey ?? event.id,
-        text: `[外部输入] 已落盘黑板条目 ${inboxUri}\n${JSON.stringify(event.payload)}`,
+        text: `[外部输入] 已落盘文档 ${inboxUri}\n${JSON.stringify(event.payload)}`,
         triggerHeader: `${event.type} uri=${inboxUri}`,
         wait: false,
       });
@@ -53,8 +106,38 @@ export function createBunDaemonApp(
   });
 
   app.get("/health", (c) =>
-    c.json({ ok: true, runtime: "bun-daemon", version: "2.0.0-alpha.0" }),
+    c.json({ ok: true, runtime: "bun-daemon", version: "3.0.0-alpha.0" }),
   );
+
+  // 一键数据主权导出包（.tar.gz 含纯 Markdown 树 + JSON 账本，或 ?format=json）
+  app.get("/api/export", async (c) => {
+    const tokenHeader =
+      c.req.header("authorization") ??
+      (c.req.query("token") ? `Bearer ${c.req.query("token")}` : null);
+    if (!verifyBearerAuth(tokenHeader, opts.masterSecret)) {
+      return c.json({ ok: false, error: { code: "UNAUTHORIZED", message: "无效鉴权令牌" } }, 401);
+    }
+    const format = c.req.query("format") ?? "tar.gz";
+    const stamp = new Date().toISOString().slice(0, 10);
+    if (format === "json") {
+      const bundle = await buildExportBundle(orch);
+      return new Response(JSON.stringify(bundle, null, 2), {
+        status: 200,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "content-disposition": `attachment; filename="pipa-v3-export-${stamp}.json"`,
+        },
+      });
+    }
+    const archive = await buildExportTarGz(orch);
+    return new Response(archive as BodyInit, {
+      status: 200,
+      headers: {
+        "content-type": "application/gzip",
+        "content-disposition": `attachment; filename="pipa-v3-export-${stamp}.tar.gz"`,
+      },
+    });
+  });
 
   app.post("/rpc", async (c) => {
     if (!verifyBearerAuth(c.req.header("authorization"), opts.masterSecret)) {
@@ -65,76 +148,74 @@ export function createBunDaemonApp(
     }
     const req = (await c.req.json()) as RpcRequest;
     const ok = (result: unknown) => c.json({ id: req.id, ok: true, result } satisfies RpcResponse);
-    const fail = (code: string, message: string) =>
-      c.json({ id: req.id, ok: false, error: { code, message } } satisfies RpcResponse, 400);
+    const fail = (code: string, message: string, status: 400 | 403 | 409 = 400) =>
+      c.json({ id: req.id, ok: false, error: { code, message } } satisfies RpcResponse, status);
     const p = req.params ?? {};
+
+    // 所有写 RPC 统一经过持久化 clientMutationId 幂等去重层
+    const mutate = async <T>(fn: () => Promise<T>): Promise<T> => {
+      const { result } = await orch.idempotency.run(req.clientMutationId, req.method, p, fn);
+      return result;
+    };
 
     try {
       switch (req.method) {
+        // === Now 首页快照 ===
         case "now.snapshot":
           return ok(await orch.workspace.nowSnapshot());
-        case "projects.create":
-          return ok(
-            await orch.workspace.createProject({
-              title: String(p.title ?? ""),
-              slug: p.slug ? String(p.slug) : undefined,
-              charterMd: p.charterMd ? String(p.charterMd) : undefined,
-              updatedBy: "human",
-            }),
-          );
-        case "projects.send": {
-          const projectId = String(p.projectId ?? "personal-ops");
-          const unit = await orch.getOrOpenProject(projectId);
-          return ok(
-            await unit.runtime.enqueue({
-              idempotencyKey: req.clientMutationId ?? req.id,
-              text: String(p.text ?? ""),
-              triggerHeader: "human.msg",
-              mode: p.mode === "steer" ? "steer" : "queue",
-              wait: Boolean(p.wait),
-            }),
-          );
-        }
-        case "bb.get":
-          return ok(await orch.bb.read(String(p.uri ?? "")));
-        case "bb.put":
-          return ok(
-            await orch.bb.write({
-              uri: String(p.uri ?? ""),
-              body: String(p.body ?? ""),
-              title: p.title ? String(p.title) : undefined,
-              tags: Array.isArray(p.tags) ? (p.tags as string[]) : undefined,
-              expectedRev: typeof p.expectedRev === "number" ? p.expectedRev : undefined,
-              updatedBy: "human",
-            }),
-          );
-        case "bb.search":
-          return ok(
-            await orch.bb.search({
-              query: String(p.query ?? ""),
-              tags: Array.isArray(p.tags) ? (p.tags as string[]) : undefined,
-              prefix: p.prefix ? String(p.prefix) : undefined,
-              limit: typeof p.limit === "number" ? p.limit : undefined,
-            }),
-          );
-        case "bb.delta":
-          return ok(await orch.bb.delta(Number(p.sinceBbSeq ?? 0), Number(p.limit ?? 100)));
-        case "schedules.create": {
-          const projectId = String(p.projectId ?? "personal-ops");
-          const unit = await orch.getOrOpenProject(projectId);
-          return ok(await unit.schedules.create(p.spec as ScheduleSpec, "human"));
-        }
-        case "gates.resolve":
-          return ok(
-            await orch.gates.resolve({
-              gateId: String(p.gateId ?? ""),
-              payloadHash: String(p.payloadHash ?? ""),
-              decision: p.decision === "approved" ? "approved" : "rejected",
-              resolution: p.resolution ? String(p.resolution) : undefined,
-            }),
-          );
+
+        // === Projects ===
         case "projects.list":
           return ok(await orch.workspace.listProjects());
+        case "projects.create":
+          return ok(
+            await mutate(() =>
+              orch.workspace.createProject({
+                title: String(p.title ?? ""),
+                slug: p.slug ? String(p.slug) : undefined,
+                charterMd: p.charterMd ? String(p.charterMd) : undefined,
+                updatedBy: "human",
+              }),
+            ),
+          );
+        case "projects.update":
+          return ok(
+            await mutate(() =>
+              orch.workspace.updateProject(String(p.id ?? ""), {
+                title: p.title ? String(p.title) : undefined,
+                status: p.status as "active" | "paused" | "archived" | undefined,
+                pulseText: typeof p.pulseText === "string" ? p.pulseText : undefined,
+                bumpGoalRevision: Boolean(p.bumpGoalRevision),
+              }),
+            ),
+          );
+        case "projects.charter.update":
+          return ok(
+            await mutate(() =>
+              orch.workspace.updateProjectCharter({
+                projectId: String(p.projectId ?? ""),
+                body: String(p.body ?? ""),
+                actor: p.actor === "agent" ? "agent" : "human",
+                updatedBy: p.updatedBy ? String(p.updatedBy) : "human",
+                bumpGoalRevision: Boolean(p.bumpGoalRevision),
+                message: p.message ? String(p.message) : undefined,
+              }),
+            ),
+          );
+        case "projects.send":
+          return ok(
+            await mutate(async () => {
+              const projectId = String(p.projectId ?? "personal-ops");
+              const unit = await orch.getOrOpenProject(projectId);
+              return unit.runtime.enqueue({
+                idempotencyKey: req.clientMutationId ?? req.id,
+                text: String(p.text ?? ""),
+                triggerHeader: "human.msg",
+                mode: p.mode === "steer" ? "steer" : "queue",
+                wait: Boolean(p.wait),
+              });
+            }),
+          );
         case "projects.messages": {
           const projectId = String(p.projectId ?? "personal-ops");
           const unit = await orch.getOrOpenProject(projectId);
@@ -142,67 +223,426 @@ export function createBunDaemonApp(
             messages: await unit.runtime.listMessages(undefined, Number(p.limit ?? 50)),
           });
         }
+
+        // === Tasks & TaskRuns（L1 强制不可变留档） ===
         case "tasks.list":
           return ok(await orch.workspace.listTasks(p.projectId ? String(p.projectId) : undefined));
         case "tasks.create":
           return ok(
-            await orch.workspace.createTask({
-              projectId: String(p.projectId ?? "personal-ops"),
-              title: String(p.title ?? ""),
-              briefMd: p.briefMd ? String(p.briefMd) : undefined,
-              updatedBy: "human",
-            }),
+            await mutate(() =>
+              orch.workspace.createTask({
+                projectId: String(p.projectId ?? "personal-ops"),
+                title: String(p.title ?? ""),
+                status: p.status as TaskStatus | undefined,
+                briefMd: p.briefMd ? String(p.briefMd) : undefined,
+                requestText: p.requestText ? String(p.requestText) : undefined,
+                outcomeAt: typeof p.outcomeAt === "number" ? p.outcomeAt : undefined,
+                updatedBy: p.actor === "agent" ? "agent" : "human",
+                actor: p.actor === "agent" ? "agent" : "human",
+              }),
+            ),
           );
         case "tasks.update":
           return ok(
-            await orch.workspace.updateTask(String(p.id ?? ""), {
-              title: p.title ? String(p.title) : undefined,
-              status: p.status as "open" | "running" | "waiting" | "done" | undefined,
+            await mutate(() =>
+              orch.workspace.updateTask(
+                String(p.id ?? ""),
+                {
+                  title: p.title ? String(p.title) : undefined,
+                  status: p.status as TaskStatus | undefined,
+                  outcomeAt: typeof p.outcomeAt === "number" ? p.outcomeAt : undefined,
+                },
+                p.actor === "agent" ? "agent" : "human",
+              ),
+            ),
+          );
+        case "tasks.delete":
+          return ok(
+            await orch.workspace.deleteTask(
+              String(p.id ?? ""),
+              p.actor === "agent" ? "agent" : "human",
+            ),
+          );
+        case "task_runs.list":
+          return ok(
+            await orch.taskRuns.listRuns({
+              projectId: p.projectId ? String(p.projectId) : undefined,
+              taskId: p.taskId ? String(p.taskId) : undefined,
+              status: p.status as TaskRunStatus | undefined,
+              fromOutcomeAt: typeof p.fromOutcomeAt === "number" ? p.fromOutcomeAt : undefined,
+              toOutcomeAt: typeof p.toOutcomeAt === "number" ? p.toOutcomeAt : undefined,
+              limit: typeof p.limit === "number" ? p.limit : 200,
             }),
           );
+        case "task_runs.record":
+          return ok(
+            await mutate(() =>
+              orch.taskRuns.recordRun({
+                taskId: String(p.taskId ?? ""),
+                projectId: String(p.projectId ?? "personal-ops"),
+                focusId: p.focusId ? String(p.focusId) : "manual",
+                status: (p.status as TaskRunStatus) ?? "done",
+                requestText: String(p.requestText ?? ""),
+                summary: p.summary ? String(p.summary) : "",
+                artifactUris: Array.isArray(p.artifactUris) ? (p.artifactUris as string[]) : [],
+                evidenceRefs: Array.isArray(p.evidenceRefs)
+                  ? (p.evidenceRefs as Array<{ uri: string; rev: number; sha256: string }>)
+                  : [],
+                outcomeAt: typeof p.outcomeAt === "number" ? p.outcomeAt : undefined,
+              }),
+            ),
+          );
+        case "task_runs.delete":
+          return ok(
+            await orch.taskRuns.deleteRun(
+              String(p.id ?? ""),
+              p.actor === "agent" ? "agent" : "human",
+            ),
+          );
+
+        // === Docs（统一文档库 + 版本历史 Diff + 划词锚定评论） ===
+        case "bb.list":
+          return ok(
+            await orch.bb.list({
+              projectId:
+                p.projectId === null ? null : p.projectId ? String(p.projectId) : undefined,
+              docKind: p.docKind as
+                | "global"
+                | "charter"
+                | "project_doc"
+                | "task_detail"
+                | "report"
+                | "template"
+                | "scratch"
+                | undefined,
+              prefix: p.prefix ? String(p.prefix) : undefined,
+              limit: typeof p.limit === "number" ? p.limit : 200,
+            }),
+          );
+        case "bb.get":
+          return ok(await orch.bb.read(String(p.uri ?? "")));
+        case "bb.put":
+          return ok(
+            await mutate(() =>
+              orch.bb.write({
+                uri: String(p.uri ?? ""),
+                body: String(p.body ?? ""),
+                title: p.title ? String(p.title) : undefined,
+                tags: Array.isArray(p.tags) ? (p.tags as string[]) : undefined,
+                expectedRev: typeof p.expectedRev === "number" ? p.expectedRev : undefined,
+                projectId: p.projectId ? String(p.projectId) : undefined,
+                docKind: p.docKind as
+                  | "global"
+                  | "charter"
+                  | "project_doc"
+                  | "task_detail"
+                  | "report"
+                  | "template"
+                  | "scratch"
+                  | undefined,
+                message: p.message ? String(p.message) : undefined,
+                updatedBy: p.updatedBy ? String(p.updatedBy) : "human",
+              }),
+            ),
+          );
+        case "bb.delete":
+          return ok(
+            await orch.bb.deleteDoc(String(p.uri ?? ""), p.actor === "agent" ? "agent" : "human"),
+          );
+        case "bb.search":
+          return ok(
+            await orch.bb.search({
+              query: String(p.query ?? ""),
+              tags: Array.isArray(p.tags) ? (p.tags as string[]) : undefined,
+              prefix: p.prefix ? String(p.prefix) : undefined,
+              projectId: p.projectId ? String(p.projectId) : undefined,
+              limit: typeof p.limit === "number" ? p.limit : undefined,
+            }),
+          );
+        case "bb.delta":
+          return ok(await orch.bb.delta(Number(p.sinceBbSeq ?? 0), Number(p.limit ?? 100)));
+        case "docs.revisions":
+          return ok(await orch.bb.listRevisions(String(p.uri ?? "")));
+        case "docs.revision.get":
+          return ok(await orch.bb.getRevision(String(p.uri ?? ""), Number(p.rev ?? 1)));
+        case "docs.diff":
+          return ok(
+            await orch.bb.diffRevisions(
+              String(p.uri ?? ""),
+              Number(p.fromRev ?? 1),
+              Number(p.toRev ?? 1),
+            ),
+          );
+        case "docs.restore":
+          return ok(
+            await mutate(() =>
+              orch.bb.restoreRevision(
+                String(p.uri ?? ""),
+                Number(p.targetRev ?? 1),
+                "human",
+                p.message ? String(p.message) : undefined,
+              ),
+            ),
+          );
+        case "docs.comments.list":
+          return ok(
+            await orch.comments.list(
+              String(p.uri ?? ""),
+              p.status === "open" || p.status === "resolved" ? p.status : undefined,
+            ),
+          );
+        case "docs.comments.add":
+          return ok(
+            await mutate(() =>
+              orch.comments.addComment({
+                uri: String(p.uri ?? ""),
+                docRev: typeof p.docRev === "number" ? p.docRev : undefined,
+                anchorQuote: String(p.anchorQuote ?? ""),
+                anchorContext: p.anchorContext ? String(p.anchorContext) : undefined,
+                body: String(p.body ?? ""),
+                author: p.author ? String(p.author) : "human",
+                parentId: p.parentId ? String(p.parentId) : null,
+              }),
+            ),
+          );
+        case "docs.comments.resolve":
+          return ok(
+            await mutate(() =>
+              orch.comments.resolve(String(p.id ?? ""), p.resolvedBy ? String(p.resolvedBy) : "human"),
+            ),
+          );
+        case "docs.comments.reopen":
+          return ok(await mutate(() => orch.comments.reopen(String(p.id ?? ""))));
+
+        // === Report Cadences & Reports（可配置级联周期汇报引擎） ===
+        case "cadences.list":
+          return ok(await orch.reports.listCadences());
+        case "cadences.upsert":
+          return ok(
+            await mutate(() =>
+              orch.reports.upsertCadence(p as unknown as ReportCadenceUpsertInput),
+            ),
+          );
+        case "cadences.delete":
+          return ok(
+            await mutate(() =>
+              orch.reports.deleteCadence(
+                String(p.id ?? ""),
+                p.actor === "agent" ? "agent" : "human",
+              ),
+            ),
+          );
+        case "reports.list":
+          return ok(
+            await orch.reports.listReports({
+              cadenceId: p.cadenceId ? String(p.cadenceId) : undefined,
+              status: p.status as "draft" | "in_review" | "approved" | undefined,
+            }),
+          );
+        case "reports.get":
+          return ok(
+            p.docUri
+              ? await orch.reports.getReportByDocUri(String(p.docUri))
+              : await orch.reports.getReport(String(p.id ?? "")),
+          );
+        case "reports.generate":
+          return ok(
+            await mutate(() =>
+              orch.reports.generateReport({
+                cadenceId: String(p.cadenceId ?? ""),
+                periodKey: p.periodKey ? String(p.periodKey) : undefined,
+                periodStart: typeof p.periodStart === "number" ? p.periodStart : undefined,
+                periodEnd: typeof p.periodEnd === "number" ? p.periodEnd : undefined,
+                refMs: typeof p.refMs === "number" ? p.refMs : undefined,
+                author: p.author ? String(p.author) : "human",
+                customBody: typeof p.customBody === "string" ? p.customBody : undefined,
+                submitForReview: Boolean(p.submitForReview),
+              }),
+            ),
+          );
+        case "reports.audit":
+          return ok(await orch.reports.auditReport(String(p.reportId ?? p.id ?? "")));
+        case "reports.submitReview":
+          return ok(
+            await mutate(() => orch.reports.submitForReview(String(p.reportId ?? p.id ?? ""))),
+          );
+        case "reports.requestRevision":
+          return ok(
+            await mutate(() => orch.reports.requestRevision(String(p.reportId ?? p.id ?? ""))),
+          );
+        case "reports.approve":
+          return ok(
+            await mutate(() =>
+              orch.reports.approveReport(String(p.reportId ?? p.id ?? ""), {
+                actor: p.actor === "agent" ? "agent" : "human",
+                approvedBy: p.approvedBy ? String(p.approvedBy) : "human",
+                expectedRev: typeof p.expectedRev === "number" ? p.expectedRev : undefined,
+              }),
+            ),
+          );
+
+        // === Review Rules（两级口径与偏好库） ===
+        case "rules.list":
+          return ok(
+            await orch.rules.list({
+              scope: p.scope ? String(p.scope) : undefined,
+              status: p.status as "proposed" | "active" | "rejected" | undefined,
+            }),
+          );
+        case "rules.propose":
+          return ok(
+            await mutate(() =>
+              orch.rules.proposeOrAccumulate({
+                scope: String(p.scope ?? "global"),
+                title: String(p.title ?? ""),
+                ruleText: String(p.ruleText ?? ""),
+                triggerPattern: p.triggerPattern ? String(p.triggerPattern) : undefined,
+                evidenceCommentId: p.evidenceCommentId ? String(p.evidenceCommentId) : undefined,
+                createdBy: p.createdBy ? String(p.createdBy) : "human",
+              }),
+            ),
+          );
+        case "rules.approve":
+          return ok(
+            await mutate(() =>
+              orch.rules.approve(
+                String(p.id ?? ""),
+                p.actor === "agent" ? "agent" : "human",
+                p.approvedBy ? String(p.approvedBy) : "human",
+              ),
+            ),
+          );
+        case "rules.reject":
+          return ok(
+            await mutate(() =>
+              orch.rules.reject(String(p.id ?? ""), p.actor === "agent" ? "agent" : "human"),
+            ),
+          );
+
+        // === Schedules & Outbox ===
         case "schedules.list": {
           const snap = await orch.workspace.nowSnapshot();
           return ok(snap.activeSchedules);
         }
-        case "schedules.toggle": {
-          const projectId = String(p.projectId ?? "personal-ops");
-          const unit = await orch.getOrOpenProject(projectId);
+        case "schedules.create":
           return ok(
-            await unit.schedules.setStatus(
-              String(p.id ?? ""),
-              p.status === "paused" || p.status === "cancelled" ? p.status : "active",
-            ),
+            await mutate(async () => {
+              const projectId = String(p.projectId ?? "personal-ops");
+              const unit = await orch.getOrOpenProject(projectId);
+              return unit.schedules.create(p.spec as ScheduleSpec, "human");
+            }),
           );
-        }
+        case "schedules.toggle":
+          return ok(
+            await mutate(async () => {
+              const projectId = String(p.projectId ?? "personal-ops");
+              const unit = await orch.getOrOpenProject(projectId);
+              return unit.schedules.setStatus(
+                String(p.id ?? ""),
+                p.status === "paused" || p.status === "cancelled" ? p.status : "active",
+              );
+            }),
+          );
         case "schedules.runNow": {
           const projectId = String(p.projectId ?? "personal-ops");
           const unit = await orch.getOrOpenProject(projectId);
           return ok({ fired: await unit.schedules.onAlarm(Date.now()) });
         }
+        case "outbox.list":
+          return ok(await orch.outbox.listAll());
+        case "outbox.drain":
+          return ok(await orch.drainOutbox());
+
+        // === Action Gates & Three-Stage Execution Receipts ===
         case "gates.list":
           return ok(await orch.gates.listPending());
-        case "edge.nodes":
-          return ok({ nodes: await orch.listOnlineEdgeNodes() });
+        case "gates.resolve":
+          return ok(
+            await mutate(() =>
+              orch.gates.resolve({
+                gateId: String(p.gateId ?? ""),
+                payloadHash: String(p.payloadHash ?? ""),
+                decision: p.decision === "approved" ? "approved" : "rejected",
+                resolution: p.resolution ? String(p.resolution) : undefined,
+                expectedGoalRevision:
+                  typeof p.expectedGoalRevision === "number"
+                    ? p.expectedGoalRevision
+                    : undefined,
+              }),
+            ),
+          );
+        case "receipts.list":
+          return ok(
+            await orch.receipts.list(
+              p.status as "claimed" | "delivered" | "failed" | "unknown_halt" | undefined,
+            ),
+          );
+        case "receipts.reconcile":
+          return ok(
+            await mutate(() =>
+              orch.receipts.reconcileLateReceipt(String(p.receiptId ?? p.gateId ?? ""), {
+                deliveryStatus: p.deliveryStatus === "failed" ? "failed" : "delivered",
+                externalRef: p.externalRef ? String(p.externalRef) : undefined,
+                note: p.note ? String(p.note) : undefined,
+              }),
+            ),
+          );
+
+        // === IM Webhook Channels ===
+        case "im.list":
+          return ok(await orch.imChannels.listProfiles());
+        case "im.upsert":
+          return ok(
+            await mutate(() => orch.imChannels.upsert(p as unknown as ImChannelUpsertInput)),
+          );
+        case "im.delete":
+          return ok(await mutate(() => orch.imChannels.delete(String(p.id ?? ""))));
+        case "im.test": {
+          const ch = await orch.imChannels.getStored(String(p.id ?? ""));
+          if (!ch) return fail("NOT_FOUND", `未找到 IM 推送通道：${String(p.id ?? "")}`);
+          return ok(
+            await sendImPush(
+              ch,
+              {
+                title: "PiPa v3 推送连通测试",
+                body: `通道「${ch.name}」配置正常，周期汇报与审批提醒将经此送达。`,
+                urgency: "normal",
+              },
+              opts.fetchImpl,
+            ),
+          );
+        }
+
+        // === LLM Config & Settings ===
         case "llm.list":
           return ok(await orch.llmConfig.getSnapshot());
-        case "llm.upsert": {
-          const snap = await orch.llmConfig.upsert(p as unknown as LlmProviderUpsertInput);
-          await orch.reloadLlmProviders();
-          return ok(snap);
-        }
-        case "llm.delete": {
-          const snap = await orch.llmConfig.delete(String(p.id ?? ""));
-          await orch.reloadLlmProviders();
-          return ok(snap);
-        }
-        case "llm.setDefault": {
-          const snap = await orch.llmConfig.setDefault(
-            String(p.providerId ?? ""),
-            p.model ? String(p.model) : undefined,
+        case "llm.upsert":
+          return ok(
+            await mutate(async () => {
+              const snap = await orch.llmConfig.upsert(p as unknown as LlmProviderUpsertInput);
+              await orch.reloadLlmProviders();
+              return snap;
+            }),
           );
-          await orch.reloadLlmProviders();
-          return ok(snap);
-        }
+        case "llm.delete":
+          return ok(
+            await mutate(async () => {
+              const snap = await orch.llmConfig.delete(String(p.id ?? ""));
+              await orch.reloadLlmProviders();
+              return snap;
+            }),
+          );
+        case "llm.setDefault":
+          return ok(
+            await mutate(async () => {
+              const snap = await orch.llmConfig.setDefault(
+                String(p.providerId ?? ""),
+                p.model ? String(p.model) : undefined,
+              );
+              await orch.reloadLlmProviders();
+              return snap;
+            }),
+          );
         case "llm.test": {
           let apiKey = typeof p.apiKey === "string" ? p.apiKey : "";
           if (!apiKey && p.id) {
@@ -225,20 +665,13 @@ export function createBunDaemonApp(
           const modelStatus = orch.getModelStatus();
           return ok({
             runtime: "bun-daemon",
-            version: "2.0.0-alpha.0",
+            version: "3.0.0-alpha.0",
             defaultModel: opts.defaultModelLabel ?? modelStatus.defaultModel,
             hasRealModel: opts.hasRealModel ?? modelStatus.hasRealModel,
-            onlineEdgeNodes: await orch.listOnlineEdgeNodes(),
           });
         }
-        case "live.session":
-          return ok({
-            available: false,
-            streamConnected: false,
-            sandboxId: String(p.sandboxId ?? "local"),
-            mode: "unconfigured",
-            note: "当前为单机模式，尚未接入远端 WebRTC 实时浏览器流；Teach-a-Task 轨迹录制可正常使用。",
-          });
+
+        // === Teach-a-Task ===
         case "teach.start": {
           const teach = new TeachRecorderService(orch.bb);
           return ok(
@@ -276,11 +709,19 @@ export function createBunDaemonApp(
           });
           return ok(plan);
         }
+
         default:
           return fail("UNKNOWN_METHOD", `未知 RPC 方法：${req.method}`);
       }
     } catch (err) {
-      return fail("RPC_ERROR", err instanceof Error ? err.message : String(err));
+      if (err instanceof IdempotencyConflictError) {
+        return fail(err.code, err.message, 409);
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("FORBIDDEN_")) {
+        return fail("FORBIDDEN", msg, 403);
+      }
+      return fail("RPC_ERROR", msg);
     }
   });
 
@@ -316,22 +757,42 @@ export function createBunDaemonApp(
     return c.json({ ok: true, ...(await ingress.ingestSignal(signal)) });
   });
 
+  // 托管 3 页 Web SPA 静态产物（web-dist/），带路径越界与符号链接安全校验
+  const staticRoot = opts.staticDir ?? resolve(import.meta.dir, "../../../web-dist");
+  app.get("*", async (c) => {
+    const pathname = new URL(c.req.url).pathname;
+    if (pathname.startsWith("/api/") || pathname.startsWith("/hooks/") || pathname === "/rpc") {
+      return c.notFound();
+    }
+    const exact = await resolveSafeStaticFile(staticRoot, pathname);
+    const filePath = exact ?? (await resolveSafeStaticFile(staticRoot, "/index.html"));
+    if (!filePath) {
+      return c.text("PiPa v3 Web 工作台尚未构建，请运行 bun run build:web", 404);
+    }
+    const mime = MIME_BY_EXT[extname(filePath).toLowerCase()] ?? "application/octet-stream";
+    return new Response(Bun.file(filePath), {
+      status: 200,
+      headers: { "content-type": mime },
+    });
+  });
+
   return app;
 }
 
-/** 构造带真实 WebSocket（/ws 客户端实时流 + /edge/ws 反向隧道）的完整 Bun.serve 处理器 */
+/** 构造带实时 WebSocket (/ws) 与静态 SPA 托管的完整 Bun.serve 处理器 */
 export function createBunDaemonServer(
   orch: PipaLocalOrchestrator,
   opts: BunDaemonAppOptions = {},
 ): {
   app: Hono;
   hub: BunDaemonWsHub;
-  fetch: (req: Request, server: Server<DaemonWsData>) => Promise<Response | undefined> | Response | undefined;
+  fetch: (
+    req: Request,
+    server: Server<DaemonWsData>,
+  ) => Promise<Response | undefined> | Response | undefined;
   websocket: WebSocketHandler<DaemonWsData>;
 } {
-  const edgeHost = new WsEdgeHost();
-  orch.setEdgeHost(edgeHost);
-  const hub = new BunDaemonWsHub(orch, edgeHost);
+  const hub = new BunDaemonWsHub(orch);
 
   orch.subscribeRealtime({
     onBbWritten: (summary) => {
@@ -352,7 +813,7 @@ export function createBunDaemonServer(
 
   const fetch = (req: Request, server: Server<DaemonWsData>) => {
     const url = new URL(req.url);
-    if (url.pathname === "/ws" || url.pathname === "/edge/ws") {
+    if (url.pathname === "/ws") {
       const token =
         req.headers.get("authorization") ??
         (url.searchParams.get("token") ? `Bearer ${url.searchParams.get("token")}` : null);
@@ -362,10 +823,7 @@ export function createBunDaemonServer(
           { status: 401 },
         );
       }
-      const data: DaemonWsData =
-        url.pathname === "/edge/ws"
-          ? { kind: "edge", nodeId: url.searchParams.get("nodeId") ?? "default" }
-          : { kind: "client", watches: new Map(), seq: 0 };
+      const data: DaemonWsData = { kind: "client", watches: new Map(), seq: 0 };
       const upgraded = server.upgrade(req, { data });
       if (upgraded) return undefined;
       return new Response("WebSocket Upgrade Required", { status: 426 });
@@ -384,16 +842,16 @@ export function createBunDaemonServer(
   return { app, hub, fetch, websocket };
 }
 
-export { BunDaemonWsHub, WsEdgeHost, type DaemonWsData } from "./ws-hub.ts";
+export { BunDaemonWsHub, type DaemonWsData } from "./ws-hub.ts";
+export { buildExportBundle, buildExportTarGz } from "./export.ts";
 
 if (import.meta.main) {
-  const dataDir = process.env.PIPA_DATA_DIR || join(process.cwd(), ".pipa-v2-data");
+  const dataDir = process.env.PIPA_DATA_DIR || join(process.cwd(), ".pipa-v3-data");
   const piDir = join(dataDir, "pi");
   const sandboxDir = join(dataDir, "sandboxes");
   await mkdir(piDir, { recursive: true });
   await mkdir(sandboxDir, { recursive: true });
 
-  // 零环境变量开箱即用：LLM 供应商、端点、协议、密钥与模型全部在产品界面中配置并热生效
   const orch = await PipaLocalOrchestrator.open({
     dbPath: join(dataDir, "pipa.sqlite"),
     piDir,
@@ -419,6 +877,6 @@ if (import.meta.main) {
     websocket: srv.websocket,
   });
   console.log(
-    `pipa v2 bun-daemon listening on http://127.0.0.1:${port} (ws: /ws, edge: /edge/ws, model: ${status.defaultModel})`,
+    `PiPa v3 daemon listening on http://127.0.0.1:${port} (ws: /ws, export: /api/export, model: ${status.defaultModel})`,
   );
 }

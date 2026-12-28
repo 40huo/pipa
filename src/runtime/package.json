@@ -1,12 +1,11 @@
 {
   "name": "@pipa/runtime",
-  "version": "2.0.0-alpha.0",
+  "version": "3.0.0-alpha.0",
   "private": true,
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./bun": "./src/pi-adapter/bun-sqlite.ts",
-    "./cloudflare": "./src/pi-adapter/cloudflare-sqlite.ts"
+    "./bun": "./src/pi-adapter/bun-sqlite.ts"
   },
   "dependencies": {
     "@pipa/protocol": "workspace:*",

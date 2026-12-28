@@ -1,15 +1,65 @@
-// 用户级统一 SQLite 6 表核心 Schema（Cloudflare D1 与单机 bun:sqlite 100% 同构共用）
+// PiPa v3 单文件 SQLite (WAL) 8 组核心 Schema（支持幂等初始化与从 v2 平滑增量迁移）
 import type { UnifiedDB } from "@pipa/platform";
 
 export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
-  // 内部单调序列器（确保 D1.batch 内全局 bb_seq 严格递增）
+  // 内部单调序列器（确保全局 bb_seq 严格递增）
   `CREATE TABLE IF NOT EXISTS meta_counters (
     key TEXT PRIMARY KEY,
     value INTEGER NOT NULL DEFAULT 0
   )`,
   `INSERT OR IGNORE INTO meta_counters (key, value) VALUES ('bb_seq', 0)`,
 
-  // 1. 统一黑板条目（所有项目与任务共享同一事实源）
+  // ============================================================
+  // 1. projects（一级容器：独立目录、活简报与 goal_revision）
+  // ============================================================
+  `CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    charter_uri TEXT NOT NULL,
+    pulse_text TEXT NOT NULL DEFAULT '',
+    goal_revision INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL
+  )`,
+
+  // ============================================================
+  // 2. tasks & task_runs（L1 强制不可变执行留档账本）
+  // ============================================================
+  `CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    doc_uri TEXT NOT NULL,
+    request_text TEXT NOT NULL DEFAULT '',
+    outcome_at INTEGER,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id, status)`,
+
+  `CREATE TABLE IF NOT EXISTS task_runs (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    focus_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    request_text TEXT NOT NULL DEFAULT '',
+    artifact_uris_json TEXT NOT NULL DEFAULT '[]',
+    evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+    summary TEXT NOT NULL DEFAULT '',
+    outcome_at INTEGER NOT NULL,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    usage_json TEXT NOT NULL DEFAULT '{}'
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_task_runs_task ON task_runs(task_id, started_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_task_runs_period ON task_runs(project_id, outcome_at ASC)`,
+
+  // ============================================================
+  // 3. docs (bb_entries)、doc_revisions (bb_revisions) & doc_comments
+  // ============================================================
   `CREATE TABLE IF NOT EXISTS bb_entries (
     uri TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -18,13 +68,15 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     rev INTEGER NOT NULL DEFAULT 1,
     bb_seq INTEGER NOT NULL,
     content_hash TEXT NOT NULL,
+    project_id TEXT,
+    doc_kind TEXT NOT NULL DEFAULT 'global',
     updated_by TEXT NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_bb_seq ON bb_entries(bb_seq)`,
   `CREATE INDEX IF NOT EXISTS idx_bb_updated ON bb_entries(updated_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_bb_project_kind ON bb_entries(project_id, doc_kind)`,
 
-  // FTS5 独立全文索引表（随 bb_write 在同一 batch 内同步，D1 与 bun:sqlite 行为完全一致）
   `CREATE VIRTUAL TABLE IF NOT EXISTS bb_fts USING fts5(
     uri UNINDEXED,
     title,
@@ -34,9 +86,11 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
   )`,
 
   `CREATE TABLE IF NOT EXISTS bb_revisions (
-    uri TEXT NOT NULL REFERENCES bb_entries(uri) ON DELETE CASCADE,
+    uri TEXT NOT NULL REFERENCES bb_entries(uri),
     rev INTEGER NOT NULL,
     body TEXT NOT NULL,
+    content_hash TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
     updated_by TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (uri, rev)
@@ -49,29 +103,86 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_bb_backlinks_to ON bb_backlinks(to_uri)`,
 
-  // 2. 项目索引
-  `CREATE TABLE IF NOT EXISTS projects (
+  `CREATE TABLE IF NOT EXISTS doc_comments (
+    id TEXT PRIMARY KEY,
+    uri TEXT NOT NULL REFERENCES bb_entries(uri),
+    doc_rev INTEGER NOT NULL,
+    anchor_quote TEXT NOT NULL,
+    anchor_context TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    author TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    parent_id TEXT,
+    resolved_by TEXT,
+    resolved_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_doc_comments_uri ON doc_comments(uri, status, created_at ASC)`,
+
+  // ============================================================
+  // 4. report_cadences & reports（用户可配置的级联汇报周期引擎）
+  // ============================================================
+  `CREATE TABLE IF NOT EXISTS report_cadences (
     id TEXT PRIMARY KEY,
     slug TEXT NOT NULL UNIQUE,
-    title TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'active',
-    charter_uri TEXT NOT NULL,
-    pulse_text TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    schedule_kind TEXT NOT NULL,
+    schedule_config_json TEXT NOT NULL,
+    project_scope_json TEXT NOT NULL,
+    source_policy_kind TEXT NOT NULL,
+    upstream_cadence_id TEXT REFERENCES report_cadences(id),
+    template_doc_uri TEXT,
+    review_policy_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
 
-  // 3. 任务索引（极简 4 态视图，详细正文在黑板里）
-  `CREATE TABLE IF NOT EXISTS tasks (
+  `CREATE TABLE IF NOT EXISTS reports (
     id TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL REFERENCES projects(id),
-    title TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'open',
+    cadence_id TEXT NOT NULL REFERENCES report_cadences(id),
+    period_key TEXT NOT NULL,
+    period_start INTEGER NOT NULL,
+    period_end INTEGER NOT NULL,
     doc_uri TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft',
+    approved_rev INTEGER,
+    approved_sha256 TEXT,
+    approved_by TEXT,
+    approved_at INTEGER,
+    source_run_ids_json TEXT NOT NULL DEFAULT '[]',
+    source_report_refs_json TEXT NOT NULL DEFAULT '[]',
+    audit_gaps_json TEXT,
+    semantic_review_json TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(cadence_id, period_key)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_reports_cadence_status ON reports(cadence_id, status, period_start ASC)`,
+
+  // ============================================================
+  // 5. review_rules（两级口径与偏好库：global | project:<id>）
+  // ============================================================
+  `CREATE TABLE IF NOT EXISTS review_rules (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    title TEXT NOT NULL,
+    rule_text TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'proposed',
+    trigger_pattern TEXT NOT NULL DEFAULT '',
+    evidence_comment_ids_json TEXT NOT NULL DEFAULT '[]',
+    occurrences INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    approved_by TEXT,
+    created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id, status)`,
+  `CREATE INDEX IF NOT EXISTS idx_review_rules_scope ON review_rules(scope, status)`,
 
-  // 4. 一等公民：定时日程与主动唤醒表
+  // ============================================================
+  // 6. schedules、outbox & client_mutations（定时、事务级补送、写操作幂等）
+  // ============================================================
   `CREATE TABLE IF NOT EXISTS schedules (
     id TEXT PRIMARY KEY,
     target TEXT NOT NULL,
@@ -98,7 +209,32 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(target, status, next_fire_at)`,
 
-  // 5. 安全门控 Action Gate（L2 外部变更审批 / L3 实时接管）
+  `CREATE TABLE IF NOT EXISTS outbox (
+    id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    event_type TEXT NOT NULL,
+    target TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    delivered_at INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(status, next_attempt_at ASC)`,
+
+  `CREATE TABLE IF NOT EXISTS client_mutations (
+    mutation_id TEXT PRIMARY KEY,
+    method TEXT NOT NULL,
+    params_hash TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+
+  // ============================================================
+  // 7. action_gates & execution_receipts（防篡改门控 + 三段式外部回执）
+  // ============================================================
   `CREATE TABLE IF NOT EXISTS action_gates (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL,
@@ -109,6 +245,8 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     preview TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     payload_hash TEXT NOT NULL,
+    goal_revision INTEGER NOT NULL DEFAULT 1,
+    snapshot_hash TEXT,
     status TEXT NOT NULL DEFAULT 'pending',
     resolution TEXT,
     created_at INTEGER NOT NULL,
@@ -116,7 +254,29 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_gates_pending ON action_gates(status, created_at DESC)`,
 
-  // 6. 全局不可变事件日志 + 黑板跨项目订阅表
+  `CREATE TABLE IF NOT EXISTS execution_receipts (
+    id TEXT PRIMARY KEY,
+    gate_id TEXT NOT NULL UNIQUE REFERENCES action_gates(id),
+    idempotency_key TEXT NOT NULL UNIQUE,
+    action TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    goal_revision INTEGER NOT NULL DEFAULT 1,
+    snapshot_hash TEXT,
+    session_status TEXT NOT NULL,
+    model_status TEXT NOT NULL,
+    delivery_status TEXT NOT NULL,
+    external_ref TEXT,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    last_error TEXT,
+    claimed_at INTEGER NOT NULL,
+    settled_at INTEGER,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_receipts_delivery ON execution_receipts(delivery_status, updated_at DESC)`,
+
+  // ============================================================
+  // 8. events、subscriptions、im_channels & llm_providers
+  // ============================================================
   `CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
@@ -136,7 +296,18 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_subscriptions_pattern ON subscriptions(pattern)`,
 
-  // 7. 产品内置 LLM API 供应商配置表（不进入统一黑板、不随 Obsidian Vault 同步）
+  `CREATE TABLE IF NOT EXISTS im_channels (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    endpoint_url TEXT NOT NULL,
+    chat_id TEXT NOT NULL DEFAULT '',
+    secret_enc TEXT NOT NULL DEFAULT '',
+    secret_hint TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL
+  )`,
+
   `CREATE TABLE IF NOT EXISTS llm_providers (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -154,7 +325,78 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
 
 export const CORE_MIGRATION_SQL = `${CORE_MIGRATION_STATEMENTS.join(";\n\n")};\n`;
 
-/** 幂等初始化 6 张核心表（D1 与 bun:sqlite 通用） */
+/** 兼容已存在的 v2 数据库：按需补齐 v3 新增列 */
+const V3_COLUMN_UPGRADES: ReadonlyArray<{ table: string; column: string; alterSql: string }> = [
+  {
+    table: "projects",
+    column: "goal_revision",
+    alterSql: `ALTER TABLE projects ADD COLUMN goal_revision INTEGER NOT NULL DEFAULT 1`,
+  },
+  {
+    table: "tasks",
+    column: "request_text",
+    alterSql: `ALTER TABLE tasks ADD COLUMN request_text TEXT NOT NULL DEFAULT ''`,
+  },
+  {
+    table: "tasks",
+    column: "outcome_at",
+    alterSql: `ALTER TABLE tasks ADD COLUMN outcome_at INTEGER`,
+  },
+  {
+    table: "tasks",
+    column: "created_at",
+    alterSql: `ALTER TABLE tasks ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0`,
+  },
+  {
+    table: "bb_entries",
+    column: "project_id",
+    alterSql: `ALTER TABLE bb_entries ADD COLUMN project_id TEXT`,
+  },
+  {
+    table: "bb_entries",
+    column: "doc_kind",
+    alterSql: `ALTER TABLE bb_entries ADD COLUMN doc_kind TEXT NOT NULL DEFAULT 'global'`,
+  },
+  {
+    table: "bb_revisions",
+    column: "content_hash",
+    alterSql: `ALTER TABLE bb_revisions ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''`,
+  },
+  {
+    table: "bb_revisions",
+    column: "message",
+    alterSql: `ALTER TABLE bb_revisions ADD COLUMN message TEXT NOT NULL DEFAULT ''`,
+  },
+  {
+    table: "action_gates",
+    column: "goal_revision",
+    alterSql: `ALTER TABLE action_gates ADD COLUMN goal_revision INTEGER NOT NULL DEFAULT 1`,
+  },
+  {
+    table: "action_gates",
+    column: "snapshot_hash",
+    alterSql: `ALTER TABLE action_gates ADD COLUMN snapshot_hash TEXT`,
+  },
+];
+
+async function ensureColumns(db: UnifiedDB): Promise<void> {
+  const checkedTables = new Map<string, Set<string>>();
+  for (const item of V3_COLUMN_UPGRADES) {
+    let cols = checkedTables.get(item.table);
+    if (!cols) {
+      const info = await db.query<{ name: string }>(`PRAGMA table_info(${item.table})`);
+      cols = new Set(info.map((c) => c.name));
+      checkedTables.set(item.table, cols);
+    }
+    if (!cols.has(item.column)) {
+      await db.run(item.alterSql);
+      cols.add(item.column);
+    }
+  }
+}
+
+/** 幂等初始化 PiPa v3 核心 8 组表（兼容从 v2 平滑升级） */
 export async function applyCoreMigrations(db: UnifiedDB): Promise<void> {
   await db.batch(CORE_MIGRATION_STATEMENTS.map((sql) => ({ sql })));
+  await ensureColumns(db);
 }

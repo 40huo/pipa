@@ -1,8 +1,8 @@
 {
   "name": "@pipaio/pipa",
-  "version": "2.0.0-alpha.0",
+  "version": "3.0.0-alpha.0",
   "type": "module",
-  "description": "pipa v2：AI-Native、黑板与事件驱动的个人超级 Agent 操作系统（Pure Go Lobe MyGo 桌面端 + Cloudflare/Bun 双栖内核）。",
+  "description": "PiPa v3：面向个人常驻 VPS 的 Document-First、Attention-First 个人 AI 管家（Bun + 单文件 SQLite WAL + pi-durable + 3 页 Web 工作台）。",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/40huo/pipa.git"
@@ -21,20 +21,20 @@
     "src/runtime",
     "src/connectors",
     "src/bun-daemon",
-    "src/cf-worker",
-    "src/edge"
+    "src/web"
   ],
   "scripts": {
+    "dev": "bun run --cwd src/bun-daemon dev",
     "dev:bun": "bun run --cwd src/bun-daemon dev",
-    "dev:cf": "bun run --cwd src/cf-worker dev",
-    "edge": "bun src/edge/src/cli.ts",
-    "app:dev": "cd src/app && CGO_ENABLED=0 go run .",
-    "app:build": "cd src/app && CGO_ENABLED=0 go build -o ../../dist/pipa-desktop .",
-    "app:check": "cd src/app && CGO_ENABLED=0 go vet ./...",
-    "app:test": "cd src/app && CGO_ENABLED=0 go test -count=1 ./...",
-    "check": "tsc -p tsconfig.json --noEmit && bun run --cwd src/cf-worker check && bun run app:check",
-    "test:backend": "bun test ./src/core/tests ./src/connectors/tests ./src/runtime/tests ./src/edge/tests ./src/bun-daemon/tests",
-    "test": "bun run test:backend && bun run app:test"
+    "dev:web": "bun run --cwd src/web dev",
+    "build:web": "bun run --cwd src/web build",
+    "build": "bun run build:web",
+    "start": "bun run --cwd src/bun-daemon start",
+    "check:backend": "tsc -p tsconfig.json --noEmit",
+    "check:web": "bun run --cwd src/web check",
+    "check": "bun run check:backend && bun run check:web",
+    "test:backend": "bun test ./src/core/tests ./src/connectors/tests ./src/runtime/tests ./src/bun-daemon/tests",
+    "test": "bun run test:backend"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",

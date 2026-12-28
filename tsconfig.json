@@ -23,8 +23,6 @@
     "src/connectors/src/**/*.ts",
     "src/connectors/tests/**/*.ts",
     "src/bun-daemon/src/**/*.ts",
-    "src/bun-daemon/tests/**/*.ts",
-    "src/edge/src/**/*.ts",
-    "src/edge/tests/**/*.ts"
+    "src/bun-daemon/tests/**/*.ts"
   ]
 }

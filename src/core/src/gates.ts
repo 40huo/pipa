@@ -1,4 +1,6 @@
-// 不可绕过的安全门控引擎（L2 外部变更审批 / L3 实时接管），带 payload_hash 防篡改校验
+// 不可绕过的安全门控引擎（PiPa v3）：
+// - 锁定 goal_revision + payload_hash + snapshot_hash
+// - 并发审批使用单事务条件写事件（INSERT ... SELECT ... WHERE EXISTS + UPDATE），确保仅产生 1 条 gate.resolved 且仅执行 1 次
 import type {
   ActionGate,
   ActionGateKind,
@@ -20,6 +22,8 @@ interface GateRow {
   preview: string;
   payload_json: string;
   payload_hash: string;
+  goal_revision: number;
+  snapshot_hash: string | null;
   status: ActionGateStatus;
   resolution: string | null;
   created_at: number;
@@ -37,6 +41,8 @@ function rowToGate(r: GateRow): ActionGate {
     preview: r.preview,
     payloadJson: r.payload_json,
     payloadHash: r.payload_hash,
+    goalRevision: r.goal_revision ?? 1,
+    snapshotHash: r.snapshot_hash ?? null,
     status: r.status,
     resolution: r.resolution,
     createdAt: r.created_at,
@@ -71,6 +77,8 @@ export class ActionGateService {
     title: string;
     preview: string;
     payload: unknown;
+    goalRevision?: number;
+    snapshotHash?: string | null;
   }): Promise<ActionGate> {
     const id = input.id ?? ulid();
     const ts = this.now();
@@ -78,12 +86,22 @@ export class ActionGateService {
     const payloadHash = await hashPayload(input.payload);
     const eventId = ulid();
 
+    let goalRevision = input.goalRevision;
+    if (goalRevision === undefined) {
+      const proj = await this.db.first<{ goal_revision: number }>(
+        `SELECT goal_revision FROM projects WHERE id = ?`,
+        [input.projectId],
+      );
+      goalRevision = proj?.goal_revision ?? 1;
+    }
+
     await this.db.batch([
       {
         sql: `INSERT INTO action_gates (
           id, project_id, focus_id, task_id, kind, title, preview,
-          payload_json, payload_hash, status, resolution, created_at, resolved_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)`,
+          payload_json, payload_hash, goal_revision, snapshot_hash,
+          status, resolution, created_at, resolved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)`,
         params: [
           id,
           input.projectId,
@@ -94,6 +112,8 @@ export class ActionGateService {
           input.preview,
           payloadJson,
           payloadHash,
+          goalRevision,
+          input.snapshotHash ?? null,
           ts,
         ],
       },
@@ -103,7 +123,14 @@ export class ActionGateService {
         params: [
           eventId,
           `project:${input.projectId}`,
-          JSON.stringify({ gateId: id, title: input.title, kind: input.kind, payloadHash }),
+          JSON.stringify({
+            gateId: id,
+            title: input.title,
+            kind: input.kind,
+            payloadHash,
+            goalRevision,
+            snapshotHash: input.snapshotHash ?? null,
+          }),
           ts,
         ],
       },
@@ -135,14 +162,16 @@ export class ActionGateService {
   }
 
   /**
-   * 强校验 payloadHash 防篡改（TOCTOU 防护）：
-   * 批准后返回的 verifiedPayload 即为数据库锁定的原始参数，工具层直接执行、不再经 LLM 二次转述。
+   * 强校验 payloadHash + goal_revision 防篡改（TOCTOU 防护）与并发单胜者互斥：
+   * 在同一 IMMEDIATE 事务内，先以 WHERE EXISTS(id, status='pending', payload_hash) 条件写 gate.resolved 事件，
+   * 再执行条件 UPDATE action_gates；所有并发败者写 0 条事件且抛出并发冲突，绝不产生重复事件或重复执行。
    */
   async resolve(input: {
     gateId: string;
     payloadHash: string;
     decision: "approved" | "rejected";
     resolution?: string;
+    expectedGoalRevision?: number;
   }): Promise<{ gate: ActionGate; verifiedPayload: unknown }> {
     const existing = await this.get(input.gateId);
     if (!existing) {
@@ -155,34 +184,75 @@ export class ActionGateService {
       throw new Error("GATE_HASH_MISMATCH：审批参数哈希不匹配，拒绝执行以防参数被篡改");
     }
 
+    // 批准前校验项目目标版本是否已漂移（拒绝执行过期目标下的动作）
+    if (input.decision === "approved") {
+      const proj = await this.db.first<{ goal_revision: number }>(
+        `SELECT goal_revision FROM projects WHERE id = ?`,
+        [existing.projectId],
+      );
+      if (proj && proj.goal_revision !== existing.goalRevision) {
+        await this.db.run(
+          `UPDATE action_gates SET status = 'expired', resolution = ?, resolved_at = ?
+           WHERE id = ? AND status = 'pending'`,
+          [
+            `项目目标已更新（v${existing.goalRevision} -> v${proj.goal_revision}），原审批自动失效`,
+            this.now(),
+            existing.id,
+          ],
+        );
+        throw new Error(
+          `GATE_GOAL_REVISION_STALE：项目目标已变更（门控锁定 v${existing.goalRevision}，当前 v${proj.goal_revision}），拒绝执行`,
+        );
+      }
+      if (
+        input.expectedGoalRevision !== undefined &&
+        input.expectedGoalRevision !== existing.goalRevision
+      ) {
+        throw new Error(
+          `GATE_GOAL_REVISION_MISMATCH：期望 goal_revision=${input.expectedGoalRevision}，门控锁定为 ${existing.goalRevision}`,
+        );
+      }
+    }
+
     const ts = this.now();
     const eventId = ulid();
+    const eventPayload = {
+      gateId: existing.id,
+      focusId: existing.focusId,
+      taskId: existing.taskId,
+      decision: input.decision,
+      resolution: input.resolution ?? null,
+      goalRevision: existing.goalRevision,
+      snapshotHash: existing.snapshotHash,
+    };
+
     const res = await this.db.batch([
+      {
+        sql: `INSERT OR IGNORE INTO events (id, type, target, idempotency_key, payload, created_at)
+              SELECT ?, 'gate.resolved', ?, ?, ?, ?
+              WHERE EXISTS (
+                SELECT 1 FROM action_gates
+                WHERE id = ? AND status = 'pending' AND payload_hash = ?
+              )`,
+        params: [
+          eventId,
+          `project:${existing.projectId}`,
+          `gate.resolved:${existing.id}`,
+          JSON.stringify(eventPayload),
+          ts,
+          input.gateId,
+          input.payloadHash,
+        ],
+      },
       {
         sql: `UPDATE action_gates
               SET status = ?, resolution = ?, resolved_at = ?
               WHERE id = ? AND status = 'pending' AND payload_hash = ?`,
         params: [input.decision, input.resolution ?? null, ts, input.gateId, input.payloadHash],
       },
-      {
-        sql: `INSERT INTO events (id, type, target, payload, created_at)
-              VALUES (?, 'gate.resolved', ?, ?, ?)`,
-        params: [
-          eventId,
-          `project:${existing.projectId}`,
-          JSON.stringify({
-            gateId: existing.id,
-            focusId: existing.focusId,
-            taskId: existing.taskId,
-            decision: input.decision,
-            resolution: input.resolution ?? null,
-          }),
-          ts,
-        ],
-      },
     ]);
 
-    if ((res[0]?.changes ?? 0) === 0) {
+    if ((res[1]?.changes ?? 0) === 0) {
       throw new Error(`审批项已被并发处理：${input.gateId}`);
     }
 
@@ -192,13 +262,8 @@ export class ActionGateService {
       id: eventId,
       type: "gate.resolved",
       target: `project:${gate.projectId}`,
-      payload: {
-        gateId: gate.id,
-        focusId: gate.focusId,
-        taskId: gate.taskId,
-        decision: input.decision,
-        resolution: input.resolution ?? null,
-      },
+      idempotencyKey: `gate.resolved:${existing.id}`,
+      payload: eventPayload,
       createdAt: ts,
     };
     await this.opts.onResolved?.(gate, verifiedPayload, event);

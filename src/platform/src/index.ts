@@ -2,8 +2,6 @@ export type {
   AlarmHost,
   BlobObject,
   BlobStore,
-  EdgeHost,
-  EdgeInvokeResult,
   MessagingHost,
   PlatformEnv,
   PrecheckResult,

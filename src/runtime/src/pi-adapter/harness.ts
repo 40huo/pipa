@@ -1,10 +1,14 @@
-// @pipa/runtime 核心封装：围绕 pi-durable 的单点防腐层 PipaFocusRuntime
+// @pipa/runtime 核心封装：围绕 pi-durable 的单点防腐层 PipaFocusRuntime（PiPa v3）
 import type { FocusSpec, FocusStreamChunk } from "@pipa/protocol";
-import type { BlobStore, EdgeHost, MessagingHost, SandboxHost, SecretProxy } from "@pipa/platform";
+import type { BlobStore, MessagingHost, SandboxHost, SecretProxy } from "@pipa/platform";
 import {
+  formatActiveRulesForPrompt,
   formatLocalWallClock,
   type ActionGateService,
   type AlarmMultiplexer,
+  type ExecutionReceiptService,
+  type ReviewRuleService,
+  type TaskRunService,
   type UnifiedBlackboard,
   type WorkspaceService,
 } from "@pipa/core";
@@ -39,9 +43,11 @@ export interface PipaFocusRuntimeOptions {
   workspace: WorkspaceService;
   schedules: AlarmMultiplexer;
   gates: ActionGateService;
+  taskRuns?: TaskRunService;
+  reviewRules?: ReviewRuleService;
+  receipts?: ExecutionReceiptService;
   blobs: BlobStore;
   sandbox: SandboxHost;
-  edge?: EdgeHost;
   secrets?: SecretProxy;
   fetchImpl?: typeof fetch;
   messaging: MessagingHost;
@@ -54,10 +60,10 @@ export interface PipaFocusRuntimeOptions {
 }
 
 const AI_NATIVE_SYSTEM_GUIDE = [
-  "你是 Pipa 个人超级 Agent 操作系统中的一个注意力纤维（Focus）。",
-  "所有知识、记忆、项目宪章、任务证据与技能共享同一座用户级统一黑板（bb://）。",
-  "协作原则：通过 bb_write/bb_read/bb_search 共享事实，必要时用 spawn_focus 派生隔离上下文的子 Worker，用 schedule 管理主动定时唤醒，用 watch_bb 订阅跨项目黑板变化。",
-  "对外不可逆动作必须通过 external_action 接受 Action Gate 审批；保持克制，只用清晰简洁的中文向人类汇报关键信息。",
+  "你是 PiPa v3 个人 AI 管家中的一个注意力纤维（Focus）。",
+  "核心原则：Document-First、Attention-First。所有结论、依据与交付物必须落盘统一文档库（bb://），保留可追溯的证据引用。",
+  "协作原则：通过 bb_write/bb_read/bb_search 维护项目文档，用 spawn_focus 派生隔离上下文的子 Worker（每次执行强制记入 task_runs），用 schedule 管理主动定时唤醒，用 watch_bb 订阅跨项目文档变更。",
+  "物理红线：done 终态永远归人拍板（最多将任务推进至 in_review）；严禁删除历史文档与任务记录；项目活简报中由人类锁定/手改的段落不可覆盖；对外不可逆动作必须经 external_action 走 Action Gate 审批。",
 ].join("\n");
 
 function toConversationId(id: string): ConversationId {
@@ -128,9 +134,10 @@ export class PipaFocusRuntime {
       workspace: opts.workspace,
       schedules: opts.schedules,
       gates: opts.gates,
+      taskRuns: opts.taskRuns,
+      receipts: opts.receipts,
       blobs: opts.blobs,
       sandbox: opts.sandbox,
-      edge: opts.edge,
       secrets: opts.secrets,
       fetchImpl: opts.fetchImpl,
       messaging: opts.messaging,
@@ -156,17 +163,27 @@ export class PipaFocusRuntime {
               const meta = await input.read.snapshot(FocusMetaDoc, input.conversationId, ctx);
               const tz = meta?.timezone || defaultTimezone;
               const nowHeader = formatLocalWallClock(now(), tz);
+              const projId = meta?.projectId || opts.projectId;
               const lines = [
                 AI_NATIVE_SYSTEM_GUIDE,
                 "",
                 `[NOW] ${nowHeader}`,
-                `[FOCUS] kind=${meta?.kind || "project_lead"} project=${meta?.projectId || opts.projectId} max_cost=$${meta?.maxCostUsd ?? 5}`,
+                `[FOCUS] kind=${meta?.kind || "project_lead"} project=${projId} max_cost=$${meta?.maxCostUsd ?? 5}`,
                 meta?.lastTrigger ? `[TRIGGER] ${meta.lastTrigger}` : `[TRIGGER] direct`,
               ];
 
+              // 强制注入当前项目生效的两级汇报与审阅口径（global + project:<id>）
+              if (opts.reviewRules) {
+                const activeRules = await opts.reviewRules.listEffectiveActive([projId]);
+                const ruleBlock = formatActiveRulesForPrompt(activeRules);
+                if (ruleBlock) {
+                  lines.push("", ruleBlock);
+                }
+              }
+
               const mountUris = meta?.mountUris ?? [];
               if (mountUris.length > 0) {
-                lines.push("", "--- 初始挂载黑板条目 ---");
+                lines.push("", "--- 初始挂载项目文档 ---");
                 for (const uri of mountUris) {
                   const doc = await opts.bb.read(uri);
                   if (doc) {
@@ -199,7 +216,6 @@ export class PipaFocusRuntime {
     return new PipaFocusRuntime(opts, harness, tools.byName, modelBox);
   }
 
-  /** 热更新当前 Focus 及其后续子 Worker 使用的默认模型（无需重启服务或清空历史对话） */
   async setDefaultModel(model: ModelRef): Promise<void> {
     this.modelBox.current = model;
     const conv = await this.harness.root(BACKGROUND_CONTEXT);
@@ -208,7 +224,6 @@ export class PipaFocusRuntime {
     }, BACKGROUND_CONTEXT);
   }
 
-  /** 确保根 Focus（项目主管或总控 Concierge）存在，幂等写入其 FocusSpec */
   async ensureRootFocus(spec: Omit<FocusSpec, "id">): Promise<Conversation> {
     const toolNames =
       spec.allowedTools.length > 0 ? spec.allowedTools : defaultToolsForKind(spec.kind);
@@ -238,7 +253,6 @@ export class PipaFocusRuntime {
     return conv;
   }
 
-  /** 向 Focus 投递唤醒消息（幂等、支持 steer/followUp），可选等待完成 */
   async enqueue(input: {
     focusId?: string;
     idempotencyKey: string;
@@ -289,13 +303,11 @@ export class PipaFocusRuntime {
     };
   }
 
-  /** 将人类在 Action Gate 的批准/拒绝信号精确投递到挂起的 pi-durable 工具任务 */
   async signalGate(
     taskId: string,
     gateId: string,
     value: GateDecisionValue,
   ): Promise<SignalResult> {
-    // pi-durable 严格按 JSON schema 校验信号载荷，禁止出现值为 undefined 的属性键
     const cleanPayload: GateDecisionValue =
       value.resolution !== undefined
         ? {
@@ -320,7 +332,6 @@ export class PipaFocusRuntime {
     return res;
   }
 
-  /** 挂接 pi-durable Conversation.watch()，实时差分输出 text_delta / thinking_delta / tool_start / tool_end / state */
   async watchFocus(
     focusId: string | undefined,
     onChunk: (chunk: FocusStreamChunk) => void,
@@ -351,19 +362,19 @@ export class PipaFocusRuntime {
       const view = call.value;
       const live = view.docs["pi.live"] as LiveState | undefined;
 
-      // 首帧只记录历史已落盘 entry ID，避免把旧对话重播为增量 chunk
       if (!initialized) {
         initialized = true;
         for (const e of view.entries) {
           seenEntries.add(String(e.id));
         }
       } else {
-        // 检查新落盘的助手消息，补发节流窗口末尾尚未推出的剩余文本
         for (const e of view.entries) {
           const eid = String(e.id);
           if (seenEntries.has(eid)) continue;
           seenEntries.add(eid);
-          const blocks = extractAssistantBlocks(e.model as readonly { role: string; content?: unknown }[] | undefined);
+          const blocks = extractAssistantBlocks(
+            e.model as readonly { role: string; content?: unknown }[] | undefined,
+          );
           if (blocks.thinking.length > 0) {
             const tailThink = blocks.thinking.startsWith(emittedThinking)
               ? blocks.thinking.slice(emittedThinking.length)
@@ -390,7 +401,6 @@ export class PipaFocusRuntime {
         endedTools.clear();
       }
 
-      // 1. 增量提取在途生成内容（pi.live.generation.message）
       const partialMsg = live?.generation?.message as
         | { role: string; content?: unknown }
         | undefined;
@@ -416,7 +426,6 @@ export class PipaFocusRuntime {
         }
       }
 
-      // 2. 增量提取工具执行槽位状态（tool_start / tool_end）
       const tools = live?.tools ?? [];
       for (const slot of tools) {
         if (slot.status !== "pending" && !startedTools.has(slot.callId)) {
@@ -441,7 +450,6 @@ export class PipaFocusRuntime {
         }
       }
 
-      // 3. 推导生命周期状态机
       const isWaitingGate = tools.some((t) => t.status === "waiting" || t.status === "sleeping");
       if (isWaitingGate) {
         emitState("waiting_gate");
@@ -462,7 +470,6 @@ export class PipaFocusRuntime {
     };
   }
 
-  /** 读取某 Focus 的最近对话消息列表（供全端 ProjectsView 渲染主管直连对话） */
   async listMessages(
     focusId?: string,
     limit = 50,

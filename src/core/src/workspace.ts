@@ -1,8 +1,14 @@
-// 项目、任务与 Now 首页极简只读快照（全部直查 UnifiedDB，不唤醒休眠 DO）
+// 项目（含 goal_revision 与人手改优先活简报）、任务（done 永远归人拍板）与 Now 首页聚合快照
 import type {
   ActionGate,
+  ActorKind,
+  ExecutionReceipt,
+  NowSnapshot,
   Project,
   ProjectStatus,
+  ReportAuditResult,
+  ReportRecord,
+  ReviewRule,
   ScheduleRecord,
   Task,
   TaskStatus,
@@ -18,6 +24,7 @@ interface ProjectRow {
   status: ProjectStatus;
   charter_uri: string;
   pulse_text: string;
+  goal_revision: number;
   updated_at: number;
 }
 
@@ -27,6 +34,9 @@ interface TaskRow {
   title: string;
   status: TaskStatus;
   doc_uri: string;
+  request_text: string;
+  outcome_at: number | null;
+  created_at: number;
   updated_at: number;
 }
 
@@ -38,6 +48,7 @@ function rowToProject(r: ProjectRow): Project {
     status: r.status,
     charterUri: r.charter_uri,
     pulseText: r.pulse_text,
+    goalRevision: r.goal_revision ?? 1,
     updatedAt: r.updated_at,
   };
 }
@@ -49,6 +60,9 @@ function rowToTask(r: TaskRow): Task {
     title: r.title,
     status: r.status,
     docUri: r.doc_uri,
+    requestText: r.request_text ?? "",
+    outcomeAt: r.outcome_at ?? null,
+    createdAt: r.created_at ?? r.updated_at,
     updatedAt: r.updated_at,
   };
 }
@@ -60,6 +74,107 @@ export function slugify(input: string): string {
     .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, "-")
     .replace(/^-+|-+$/g, "");
   return ascii || `proj-${ulid().slice(-6).toLowerCase()}`;
+}
+
+/**
+ * 项目活简报人手改段落优先合并：
+ * - 以二级标题 `## <section>` 划分段落
+ * - 当现有文档中包含 `<!-- human-locked -->` 或标题为「已确认决定」且由人手改过时，
+ *   Bot 自动更新不得覆盖这些人工段落，而是原样保留人工段落，仅更新讨论建议/待拍板等其他段落。
+ */
+export function mergeCharterWithHumanPriority(
+  existingMd: string,
+  proposedMd: string,
+  existingUpdatedBy: string,
+): { merged: string; preservedSections: string[] } {
+  const parseSections = (md: string) => {
+    const lines = md.split("\n");
+    const preamble: string[] = [];
+    const sections: Array<{ heading: string; body: string[] }> = [];
+    let current: { heading: string; body: string[] } | null = null;
+    for (const line of lines) {
+      if (line.startsWith("## ")) {
+        current = { heading: line.slice(3).trim(), body: [] };
+        sections.push(current);
+      } else if (current) {
+        current.body.push(line);
+      } else {
+        preamble.push(line);
+      }
+    }
+    return { preamble, sections };
+  };
+
+  const cur = parseSections(existingMd);
+  const next = parseSections(proposedMd);
+  const isHumanAuthored = existingUpdatedBy === "human";
+
+  const curMap = new Map(cur.sections.map((s) => [s.heading, s]));
+  const preservedSections: string[] = [];
+  const outSections: Array<{ heading: string; body: string[] }> = [];
+  const seen = new Set<string>();
+
+  for (const s of next.sections) {
+    seen.add(s.heading);
+    const prev = curMap.get(s.heading);
+    const prevText = prev?.body.join("\n") ?? "";
+    const isLocked =
+      Boolean(prev) &&
+      (prevText.includes("<!-- human-locked -->") ||
+        (isHumanAuthored && (s.heading.includes("已确认决定") || s.heading.includes("目标"))));
+    if (isLocked && prev) {
+      preservedSections.push(s.heading);
+      outSections.push(prev);
+    } else {
+      outSections.push(s);
+    }
+  }
+
+  // 保留原简报中带 human-locked 但提案遗漏的章节
+  for (const prev of cur.sections) {
+    if (seen.has(prev.heading)) continue;
+    if (prev.body.join("\n").includes("<!-- human-locked -->") || isHumanAuthored) {
+      preservedSections.push(prev.heading);
+      outSections.push(prev);
+    }
+  }
+
+  const parts: string[] = [];
+  const preambleText = (next.preamble.length > 0 ? next.preamble : cur.preamble).join("\n").trimEnd();
+  if (preambleText) parts.push(preambleText);
+  for (const s of outSections) {
+    parts.push(`## ${s.heading}\n${s.body.join("\n").replace(/^\n+/, "")}`.trimEnd());
+  }
+  return { merged: `${parts.join("\n\n")}\n`, preservedSections };
+}
+
+function defaultProjectCharter(title: string): string {
+  return [
+    `# ${title}`,
+    "",
+    "## 目标",
+    "待补充。",
+    "",
+    "## 已确认决定",
+    "<!-- human-locked -->",
+    "- （此处由人类确认或手改，Bot 不可覆盖）",
+    "",
+    "## 讨论建议",
+    "- 暂无。",
+    "",
+    "## 待拍板",
+    "- 暂无。",
+    "",
+  ].join("\n");
+}
+
+function safeParseJson<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== "string" || !raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
 }
 
 export class WorkspaceService {
@@ -81,7 +196,23 @@ export class WorkspaceService {
       id: "personal-ops",
       slug: "personal-ops",
       title: "Personal Ops（日常与主动监测）",
-      charterMd: "# Personal Ops\n\n承接日常单次杂务、主动监测、提醒、账单与个人日程跟进。\n",
+      charterMd: [
+        "# Personal Ops（日常与主动监测）",
+        "",
+        "## 目标",
+        "承接日常单次杂务、主动监测、提醒、账单与个人日程跟进。",
+        "",
+        "## 已确认决定",
+        "<!-- human-locked -->",
+        "- 常青兜底项目，默认保留。",
+        "",
+        "## 讨论建议",
+        "- 暂无。",
+        "",
+        "## 待拍板",
+        "- 暂无。",
+        "",
+      ].join("\n"),
     });
   }
 
@@ -94,24 +225,26 @@ export class WorkspaceService {
   }): Promise<Project> {
     const id = input.id ?? ulid();
     const slug = input.slug ? slugify(input.slug) : slugify(input.title);
-    const charterUri = `bb://plans/${slug}.md`;
+    const charterUri = `bb://projects/${slug}/charter.md`;
     const ts = this.now();
 
     await this.db.run(
-      `INSERT INTO projects (id, slug, title, status, charter_uri, pulse_text, updated_at)
-       VALUES (?, ?, ?, 'active', ?, '', ?)`,
+      `INSERT INTO projects (id, slug, title, status, charter_uri, pulse_text, goal_revision, updated_at)
+       VALUES (?, ?, ?, 'active', ?, '', 1, ?)`,
       [id, slug, input.title, charterUri, ts],
     );
 
-    const charterBody =
-      input.charterMd ?? `# ${input.title}\n\n## 目标\n\n待补充。\n`;
+    const charterBody = input.charterMd ?? defaultProjectCharter(input.title);
     await this.bb.write(
       {
         uri: charterUri,
-        title: input.title,
+        title: `${input.title} · 项目简报`,
         body: charterBody,
         tags: ["charter", `project:${slug}`],
+        projectId: id,
+        docKind: "charter",
         updatedBy: input.updatedBy ?? "system",
+        message: "初始化项目活简报",
       },
       `project:${id}`,
     );
@@ -121,22 +254,88 @@ export class WorkspaceService {
 
   async updateProject(
     id: string,
-    patch: { title?: string; status?: ProjectStatus; pulseText?: string },
+    patch: {
+      title?: string;
+      status?: ProjectStatus;
+      pulseText?: string;
+      bumpGoalRevision?: boolean;
+    },
   ): Promise<Project | null> {
     const cur = await this.getProject(id);
     if (!cur) return null;
     const ts = this.now();
+    const nextGoalRev = patch.bumpGoalRevision ? cur.goalRevision + 1 : cur.goalRevision;
     await this.db.run(
-      `UPDATE projects SET title = ?, status = ?, pulse_text = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE projects
+       SET title = ?, status = ?, pulse_text = ?, goal_revision = ?, updated_at = ?
+       WHERE id = ?`,
       [
         patch.title ?? cur.title,
         patch.status ?? cur.status,
         patch.pulseText ?? cur.pulseText,
+        nextGoalRev,
         ts,
         id,
       ],
     );
     return this.getProject(id);
+  }
+
+  /** 更新项目活简报：人类写入时直接落盘并可递增 goal_revision；Agent 写入时自动保护人工锁定段落 */
+  async updateProjectCharter(input: {
+    projectId: string;
+    body: string;
+    actor: ActorKind;
+    updatedBy?: string;
+    bumpGoalRevision?: boolean;
+    message?: string;
+  }): Promise<{ uri: string; rev: number; preservedSections: string[]; goalRevision: number }> {
+    const proj = await this.getProject(input.projectId);
+    if (!proj) throw new Error(`未找到项目：${input.projectId}`);
+
+    const existing = await this.bb.read(proj.charterUri);
+    let finalBody = input.body;
+    let preservedSections: string[] = [];
+
+    if (existing && input.actor !== "human") {
+      const merged = mergeCharterWithHumanPriority(
+        existing.entry.body,
+        input.body,
+        existing.entry.updatedBy,
+      );
+      finalBody = merged.merged;
+      preservedSections = merged.preservedSections;
+    }
+
+    const res = await this.bb.write(
+      {
+        uri: proj.charterUri,
+        title: `${proj.title} · 项目简报`,
+        body: finalBody,
+        tags: ["charter", `project:${proj.slug}`],
+        projectId: proj.id,
+        docKind: "charter",
+        updatedBy: input.updatedBy ?? input.actor,
+        message: input.message ?? (input.actor === "human" ? "人工修订项目简报" : "更新项目活简报"),
+      },
+      `project:${proj.id}`,
+    );
+    if (!res.ok) {
+      throw new Error(`更新项目简报发生版本冲突（latestRev=${res.latestRev}）`);
+    }
+
+    let goalRevision = proj.goalRevision;
+    if (input.actor === "human" && input.bumpGoalRevision) {
+      const updatedProj = await this.updateProject(proj.id, { bumpGoalRevision: true });
+      goalRevision = updatedProj?.goalRevision ?? proj.goalRevision;
+    }
+
+    return {
+      uri: res.entry.uri,
+      rev: res.entry.rev,
+      preservedSections,
+      goalRevision,
+    };
   }
 
   async getProject(id: string): Promise<Project | null> {
@@ -166,15 +365,34 @@ export class WorkspaceService {
     status?: TaskStatus;
     docUri?: string;
     briefMd?: string;
+    requestText?: string;
+    outcomeAt?: number | null;
     updatedBy?: string;
+    actor?: ActorKind;
   }): Promise<Task> {
+    if (input.status === "done" && input.actor && input.actor !== "human") {
+      throw new Error("FORBIDDEN_AGENT_DONE：done 终态仅允许人类确认，Agent 不可直接创建已完成任务");
+    }
     const id = input.id ?? ulid();
-    const docUri = input.docUri ?? `bb://tasks/${id}.md`;
+    const proj = await this.getProject(input.projectId);
+    const docUri =
+      input.docUri ??
+      (proj ? `bb://projects/${proj.slug}/tasks/${id}.md` : `bb://tasks/${id}.md`);
     const ts = this.now();
     await this.db.run(
-      `INSERT INTO tasks (id, project_id, title, status, doc_uri, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [id, input.projectId, input.title, input.status ?? "open", docUri, ts],
+      `INSERT INTO tasks (id, project_id, title, status, doc_uri, request_text, outcome_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        input.projectId,
+        input.title,
+        input.status ?? "open",
+        docUri,
+        input.requestText ?? "",
+        input.outcomeAt ?? null,
+        ts,
+        ts,
+      ],
     );
     if (input.briefMd) {
       await this.bb.write(
@@ -183,6 +401,8 @@ export class WorkspaceService {
           title: input.title,
           body: input.briefMd,
           tags: ["task", `project:${input.projectId}`],
+          projectId: input.projectId,
+          docKind: "task_detail",
           updatedBy: input.updatedBy ?? "system",
         },
         `project:${input.projectId}`,
@@ -193,18 +413,39 @@ export class WorkspaceService {
 
   async updateTask(
     id: string,
-    patch: { title?: string; status?: TaskStatus; docUri?: string },
+    patch: {
+      title?: string;
+      status?: TaskStatus;
+      docUri?: string;
+      requestText?: string;
+      outcomeAt?: number | null;
+    },
+    actor: ActorKind = "human",
   ): Promise<Task | null> {
     const cur = await this.getTask(id);
     if (!cur) return null;
-    const ts = this.now();
     const nextStatus = patch.status ?? cur.status;
+    if (nextStatus === "done" && actor !== "human") {
+      throw new Error(
+        "FORBIDDEN_AGENT_DONE：物理安全边界规定 `done` 永远归人拍板，Agent 最多将任务推进至 `in_review`",
+      );
+    }
+    const ts = this.now();
     await this.db.run(
-      `UPDATE tasks SET title = ?, status = ?, doc_uri = ?, updated_at = ? WHERE id = ?`,
-      [patch.title ?? cur.title, nextStatus, patch.docUri ?? cur.docUri, ts, id],
+      `UPDATE tasks
+       SET title = ?, status = ?, doc_uri = ?, request_text = ?, outcome_at = ?, updated_at = ?
+       WHERE id = ?`,
+      [
+        patch.title ?? cur.title,
+        nextStatus,
+        patch.docUri ?? cur.docUri,
+        patch.requestText ?? cur.requestText,
+        patch.outcomeAt !== undefined ? patch.outcomeAt : cur.outcomeAt,
+        ts,
+        id,
+      ],
     );
-    // 任务完成时自动停用绑定到该任务的活跃日程，避免收官后继续打扰
-    if (nextStatus === "done") {
+    if (nextStatus === "done" || nextStatus === "cancelled") {
       await this.db.run(
         `UPDATE schedules SET status = 'completed', next_fire_at = NULL, updated_at = ?
          WHERE task_id = ? AND status = 'active'`,
@@ -212,6 +453,16 @@ export class WorkspaceService {
       );
     }
     return this.getTask(id);
+  }
+
+  /** API 层物理禁止 Agent 删除任务记录 */
+  async deleteTask(id: string, actor: ActorKind): Promise<never> {
+    if (actor !== "human") {
+      throw new Error(`FORBIDDEN_AGENT_DELETE：物理安全边界禁止 Agent 删除任务记录（taskId=${id}）`);
+    }
+    throw new Error(
+      `IMMUTABLE_ARCHIVE：任务记录属于长期审计账本，禁止物理删除（taskId=${id}），请将状态更新为 cancelled`,
+    );
   }
 
   async getTask(id: string): Promise<Task | null> {
@@ -229,15 +480,18 @@ export class WorkspaceService {
     return rows.map(rowToTask);
   }
 
-  /** Now 首页单次快照查询（直查 D1，不唤醒任何休眠 DO） */
-  async nowSnapshot(): Promise<{
-    headEventSeq: number;
-    headBbSeq: number;
-    projects: Project[];
-    gates: ActionGate[];
-    activeSchedules: ScheduleRecord[];
-  }> {
-    const [evHead, bbHead, projects, gateRows, schedRows] = await Promise.all([
+  /** Now 首页单次快照查询：汇聚待审报告、Action Gate、口径提议卡、漏档告警与待核实回执 */
+  async nowSnapshot(): Promise<NowSnapshot> {
+    const [
+      evHead,
+      bbHead,
+      projects,
+      gateRows,
+      schedRows,
+      reportRows,
+      ruleRows,
+      receiptRows,
+    ] = await Promise.all([
       this.db.first<{ seq: number | null }>(`SELECT MAX(seq) AS seq FROM events`),
       this.db.first<{ value: number }>(`SELECT value FROM meta_counters WHERE key = 'bb_seq'`),
       this.listProjects("active"),
@@ -247,7 +501,79 @@ export class WorkspaceService {
       this.db.query<Record<string, unknown>>(
         `SELECT * FROM schedules WHERE status = 'active' ORDER BY next_fire_at ASC LIMIT 50`,
       ),
+      this.db.query<Record<string, unknown>>(
+        `SELECT * FROM reports WHERE status IN ('draft', 'in_review') ORDER BY period_end DESC LIMIT 30`,
+      ),
+      this.db.query<Record<string, unknown>>(
+        `SELECT * FROM review_rules WHERE status = 'proposed' ORDER BY occurrences DESC, updated_at DESC LIMIT 30`,
+      ),
+      this.db.query<Record<string, unknown>>(
+        `SELECT * FROM execution_receipts WHERE delivery_status = 'unknown_halt' ORDER BY updated_at DESC LIMIT 30`,
+      ),
     ]);
+
+    const pendingReports: ReportRecord[] = reportRows.map((r) => ({
+      id: String(r.id),
+      cadenceId: String(r.cadence_id),
+      periodKey: String(r.period_key),
+      periodStart: Number(r.period_start),
+      periodEnd: Number(r.period_end),
+      docUri: String(r.doc_uri),
+      status: r.status as ReportRecord["status"],
+      approvedRev: r.approved_rev != null ? Number(r.approved_rev) : null,
+      approvedSha256: r.approved_sha256 ? String(r.approved_sha256) : null,
+      approvedBy: r.approved_by ? String(r.approved_by) : null,
+      approvedAt: r.approved_at != null ? Number(r.approved_at) : null,
+      sourceRunIds: safeParseJson<string[]>(r.source_run_ids_json, []),
+      sourceReportRefs: safeParseJson(r.source_report_refs_json, []),
+      auditResult: safeParseJson<ReportAuditResult | null>(r.audit_gaps_json, null),
+      semanticReview: safeParseJson(r.semantic_review_json, null),
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    }));
+
+    const auditAlerts = pendingReports
+      .filter((r) => r.auditResult && !r.auditResult.clean && r.auditResult.gaps.length > 0)
+      .map((r) => ({
+        reportId: r.id,
+        periodKey: r.periodKey,
+        docUri: r.docUri,
+        gaps: r.auditResult!.gaps,
+      }));
+
+    const proposedRules: ReviewRule[] = ruleRows.map((r) => ({
+      id: String(r.id),
+      scope: String(r.scope),
+      title: String(r.title),
+      ruleText: String(r.rule_text),
+      status: r.status as ReviewRule["status"],
+      triggerPattern: String(r.trigger_pattern ?? ""),
+      evidenceCommentIds: safeParseJson<string[]>(r.evidence_comment_ids_json, []),
+      occurrences: Number(r.occurrences ?? 1),
+      createdBy: String(r.created_by),
+      approvedBy: r.approved_by ? String(r.approved_by) : null,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    }));
+
+    const unknownReceipts: ExecutionReceipt[] = receiptRows.map((r) => ({
+      id: String(r.id),
+      gateId: String(r.gate_id),
+      idempotencyKey: String(r.idempotency_key),
+      action: String(r.action),
+      payloadHash: String(r.payload_hash),
+      goalRevision: Number(r.goal_revision ?? 1),
+      snapshotHash: r.snapshot_hash ? String(r.snapshot_hash) : null,
+      sessionStatus: r.session_status as ExecutionReceipt["sessionStatus"],
+      modelStatus: r.model_status as ExecutionReceipt["modelStatus"],
+      deliveryStatus: r.delivery_status as ExecutionReceipt["deliveryStatus"],
+      externalRef: r.external_ref ? String(r.external_ref) : null,
+      attempts: Number(r.attempts ?? 1),
+      lastError: r.last_error ? String(r.last_error) : null,
+      claimedAt: Number(r.claimed_at),
+      settledAt: r.settled_at != null ? Number(r.settled_at) : null,
+      updatedAt: Number(r.updated_at),
+    }));
 
     return {
       headEventSeq: evHead?.seq ?? 0,
@@ -263,6 +589,8 @@ export class WorkspaceService {
         preview: String(r.preview),
         payloadJson: String(r.payload_json),
         payloadHash: String(r.payload_hash),
+        goalRevision: Number(r.goal_revision ?? 1),
+        snapshotHash: r.snapshot_hash ? String(r.snapshot_hash) : null,
         status: r.status as ActionGate["status"],
         resolution: r.resolution ? String(r.resolution) : null,
         createdAt: Number(r.created_at),
@@ -292,6 +620,10 @@ export class WorkspaceService {
         createdAt: Number(r.created_at),
         updatedAt: Number(r.updated_at),
       })),
+      pendingReports,
+      proposedRules,
+      unknownReceipts,
+      auditAlerts,
     };
   }
 }

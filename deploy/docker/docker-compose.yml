@@ -3,19 +3,16 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
-    container_name: pipa-v2-daemon
+    container_name: pipa-v3-daemon
     restart: unless-stopped
     ports:
       - "127.0.0.1:7421:7421"
     environment:
+      PIPA_DATA_DIR: "/app/.pipa-v3-data"
       PIPA_MASTER_SECRET: "${PIPA_MASTER_SECRET:-}"
-      PIPA_MODEL: "${PIPA_MODEL:-anthropic/claude-sonnet-4-5}"
-      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
-      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
-      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
-      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      PIPA_PORT: "7421"
     volumes:
-      - pipa_v2_data:/app/.pipa-v2-data
+      - pipa_v3_data:/app/.pipa-v3-data
 
 volumes:
-  pipa_v2_data:
+  pipa_v3_data:

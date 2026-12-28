@@ -1,16 +1,27 @@
-// 用户级统一黑板引擎：原子 CAS 写入、单一 bb_seq 游标、FTS5 全文检索、[[WikiLink]] 反向链接与跨项目订阅扇出
+// 用户级统一文档/黑板引擎（PiPa v3）：
+// - 原子 CAS 写入 + 不可变 sha256 版本历史 (bb_revisions) + Diff / 回滚
+// - 同事务写入 outbox 实现崩溃安全的跨项目订阅扇出（含因果链防环）
+// - FTS5 + LIKE 混合召回（彻底修复中文子串漏召回）
+// - API 层物理禁止 Agent 删除历史档案
 import type {
+  ActorKind,
   BbEntry,
   BbEntrySummary,
+  BbRevision,
   BbSearchHit,
   BbWriteInput,
   BbWriteResult,
+  DocDiffLine,
+  DocKind,
   DomainEvent,
   Subscription,
 } from "@pipa/protocol";
 import type { SqlStatement, UnifiedDB } from "@pipa/platform";
 import { ulid } from "ulid";
 import { sha256Hex } from "./crypto.ts";
+import { buildOutboxInsertStatement } from "./outbox.ts";
+
+const MAX_CAUSAL_DEPTH = 8;
 
 interface BbRow {
   uri: string;
@@ -20,8 +31,20 @@ interface BbRow {
   rev: number;
   bb_seq: number;
   content_hash: string;
+  project_id: string | null;
+  doc_kind: DocKind;
   updated_by: string;
   updated_at: number;
+}
+
+interface RevisionRow {
+  uri: string;
+  rev: number;
+  body: string;
+  content_hash: string;
+  message: string;
+  updated_by: string;
+  created_at: number;
 }
 
 interface SubRow {
@@ -34,7 +57,9 @@ interface SubRow {
 
 export interface BlackboardOptions {
   now?: () => number;
-  /** 黑板提交后触发跨项目订阅扇出与客户端增量推送 */
+  /** 若设为 true，订阅扇出仅写入 outbox，由 Orchestrator.drainOutbox() 统一补送（适合故障恢复测试） */
+  deferFanoutToOutbox?: boolean;
+  /** 黑板提交后触发实时推送与（非延迟模式下）订阅扇出 */
   onEvent?: (event: DomainEvent, matchedSubscriptions: Subscription[]) => Promise<void> | void;
 }
 
@@ -74,6 +99,17 @@ function deriveTitle(uri: string, body: string): string {
   return last.replace(/\.md$/i, "");
 }
 
+function inferDocKind(uri: string, explicit?: DocKind): DocKind {
+  if (explicit) return explicit;
+  if (uri.startsWith("bb://reports/")) return "report";
+  if (uri.startsWith("bb://templates/")) return "template";
+  if (uri.startsWith("bb://scratch/")) return "scratch";
+  if (uri.startsWith("bb://tasks/")) return "task_detail";
+  if (uri.endsWith("/charter.md") || uri.startsWith("bb://plans/")) return "charter";
+  if (uri.startsWith("bb://projects/")) return "project_doc";
+  return "global";
+}
+
 function rowToEntry(row: BbRow): BbEntry {
   return {
     uri: row.uri,
@@ -83,8 +119,37 @@ function rowToEntry(row: BbRow): BbEntry {
     rev: row.rev,
     bbSeq: row.bb_seq,
     contentHash: row.content_hash,
+    projectId: row.project_id ?? null,
+    docKind: row.doc_kind ?? "global",
     updatedBy: row.updated_by,
     updatedAt: row.updated_at,
+  };
+}
+
+function rowToSummary(r: BbRow): BbEntrySummary {
+  return {
+    uri: r.uri,
+    title: r.title,
+    tags: safeParseStringArray(r.tags),
+    rev: r.rev,
+    bbSeq: r.bb_seq,
+    contentHash: r.content_hash,
+    projectId: r.project_id ?? null,
+    docKind: r.doc_kind ?? "global",
+    updatedBy: r.updated_by,
+    updatedAt: r.updated_at,
+  };
+}
+
+function rowToRevision(r: RevisionRow): BbRevision {
+  return {
+    uri: r.uri,
+    rev: r.rev,
+    body: r.body,
+    contentHash: r.content_hash,
+    message: r.message,
+    updatedBy: r.updated_by,
+    createdAt: r.created_at,
   };
 }
 
@@ -107,7 +172,6 @@ function matchesSubscription(pattern: string, uri: string, tags: readonly string
   return uri.startsWith(normalizedPrefix);
 }
 
-/** 构造安全的 FTS5 MATCH 查询串，避免特殊标点触发 SQLite 语法错误 */
 function toSafeFtsQuery(query: string): string {
   const tokens = query
     .trim()
@@ -116,6 +180,63 @@ function toSafeFtsQuery(query: string): string {
     .filter((t) => t.length > 0);
   if (tokens.length === 0) return "";
   return tokens.map((t) => `"${t}"`).join(" OR ");
+}
+
+function escapeLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+function buildSubstringSnippet(body: string, query: string): string {
+  const q = query.trim().toLowerCase();
+  if (!q) return body.slice(0, 180);
+  const idx = body.toLowerCase().indexOf(q);
+  if (idx === -1) return body.slice(0, 180);
+  const start = Math.max(0, idx - 50);
+  const end = Math.min(body.length, idx + q.length + 90);
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < body.length ? "…" : "";
+  return `${prefix}${body.slice(start, idx)}[${body.slice(idx, idx + q.length)}]${body.slice(idx + q.length, end)}${suffix}`;
+}
+
+/** 轻量 LCS 逐行 Diff，供文档版本历史对照 */
+export function diffMarkdownLines(before: string, after: string): DocDiffLine[] {
+  const a = before.split("\n");
+  const b = after.split("\n");
+  const m = a.length;
+  const n = b.length;
+  // 防极大文档 O(m*n) 内存爆炸：超过阈值降级为头尾对照
+  if (m * n > 250_000) {
+    return [
+      ...a.map((text): DocDiffLine => ({ kind: "removed", text })),
+      ...b.map((text): DocDiffLine => ({ kind: "added", text })),
+    ];
+  }
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      dp[i]![j] =
+        a[i] === b[j] ? dp[i + 1]![j + 1]! + 1 : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+    }
+  }
+  const out: DocDiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      out.push({ kind: "same", text: a[i]! });
+      i++;
+      j++;
+    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+      out.push({ kind: "removed", text: a[i]! });
+      i++;
+    } else {
+      out.push({ kind: "added", text: b[j]! });
+      j++;
+    }
+  }
+  while (i < m) out.push({ kind: "removed", text: a[i++]! });
+  while (j < n) out.push({ kind: "added", text: b[j++]! });
+  return out;
 }
 
 export class UnifiedBlackboard {
@@ -161,6 +282,116 @@ export class UnifiedBlackboard {
     };
   }
 
+  async list(filter?: {
+    projectId?: string | null;
+    docKind?: DocKind;
+    prefix?: string;
+    limit?: number;
+  }): Promise<BbEntrySummary[]> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.projectId !== undefined) {
+      if (filter.projectId === null) {
+        clauses.push(`project_id IS NULL`);
+      } else {
+        clauses.push(`project_id = ?`);
+        params.push(filter.projectId);
+      }
+    }
+    if (filter?.docKind) {
+      clauses.push(`doc_kind = ?`);
+      params.push(filter.docKind);
+    }
+    if (filter?.prefix) {
+      clauses.push(`uri LIKE ? ESCAPE '\\'`);
+      params.push(`${escapeLikePattern(filter.prefix)}%`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = Math.min(500, Math.max(1, filter?.limit ?? 200));
+    const rows = await this.db.query<BbRow>(
+      `SELECT * FROM bb_entries ${where} ORDER BY updated_at DESC LIMIT ?`,
+      [...params, limit],
+    );
+    return rows.map(rowToSummary);
+  }
+
+  async listRevisions(uri: string): Promise<BbRevision[]> {
+    const cleanUri = normalizeBbUri(uri);
+    const rows = await this.db.query<RevisionRow>(
+      `SELECT * FROM bb_revisions WHERE uri = ? ORDER BY rev DESC`,
+      [cleanUri],
+    );
+    return rows.map(rowToRevision);
+  }
+
+  async getRevision(uri: string, rev: number): Promise<BbRevision | null> {
+    const cleanUri = normalizeBbUri(uri);
+    const row = await this.db.first<RevisionRow>(
+      `SELECT * FROM bb_revisions WHERE uri = ? AND rev = ?`,
+      [cleanUri, rev],
+    );
+    return row ? rowToRevision(row) : null;
+  }
+
+  async diffRevisions(uri: string, fromRev: number, toRev: number): Promise<{
+    uri: string;
+    fromRev: number;
+    toRev: number;
+    lines: DocDiffLine[];
+  }> {
+    const [a, b] = await Promise.all([
+      this.getRevision(uri, fromRev),
+      this.getRevision(uri, toRev),
+    ]);
+    if (!a || !b) {
+      throw new Error(`找不到要比较的版本：${uri} (v${fromRev} -> v${toRev})`);
+    }
+    return {
+      uri: normalizeBbUri(uri),
+      fromRev,
+      toRev,
+      lines: diffMarkdownLines(a.body, b.body),
+    };
+  }
+
+  /** 回滚文档到指定历史版本：追加一个新版本而非删除历史，确保审计不可变 */
+  async restoreRevision(
+    uri: string,
+    targetRev: number,
+    updatedBy: string,
+    message?: string,
+  ): Promise<BbWriteResult> {
+    const cleanUri = normalizeBbUri(uri);
+    const target = await this.getRevision(cleanUri, targetRev);
+    if (!target) {
+      throw new Error(`未找到历史版本：${cleanUri} rev=${targetRev}`);
+    }
+    const cur = await this.read(cleanUri);
+    return this.write({
+      uri: cleanUri,
+      body: target.body,
+      title: cur?.entry.title,
+      tags: cur?.entry.tags,
+      projectId: cur?.entry.projectId,
+      docKind: cur?.entry.docKind,
+      expectedRev: cur?.entry.rev,
+      updatedBy,
+      message: message ?? `回滚至 v${targetRev} (${target.contentHash.slice(0, 8)})`,
+    });
+  }
+
+  /** API 层物理禁止 Agent 删除文档或历史版本 */
+  async deleteDoc(uri: string, actor: ActorKind): Promise<never> {
+    if (actor !== "human") {
+      throw new Error(
+        `FORBIDDEN_AGENT_DELETE：物理安全边界禁止 Agent 删除文档与版本历史（${uri}）`,
+      );
+    }
+    throw new Error(
+      `IMMUTABLE_ARCHIVE：PiPa v3 文档与版本历史默认不可物理删除（${uri}），请改用归档标签或新建修订`,
+    );
+  }
+
   async write(input: BbWriteInput, originTarget?: string): Promise<BbWriteResult> {
     const cleanUri = normalizeBbUri(input.uri);
     const ts = this.now();
@@ -169,6 +400,23 @@ export class UnifiedBlackboard {
     const tagsJson = JSON.stringify(tags);
     const tagsText = tags.join(" ");
     const backlinks = extractWikiLinks(input.body);
+    const message = input.message?.trim() ?? "";
+
+    // 预查询匹配订阅，并在写入同一 SQLite 事务中原子写入 outbox（含因果链防环）
+    const priorChain = input.causalChain ?? [];
+    const nextChain = originTarget
+      ? [...new Set([...priorChain, originTarget])]
+      : [...priorChain];
+    const allSubs = await this.listSubscriptions();
+    const matchedSubs =
+      nextChain.length >= MAX_CAUSAL_DEPTH
+        ? []
+        : allSubs.filter(
+            (sub) =>
+              sub.target !== originTarget &&
+              !nextChain.includes(sub.target) &&
+              matchesSubscription(sub.pattern, cleanUri, tags),
+          );
 
     const existing = await this.db.first<BbRow>(`SELECT * FROM bb_entries WHERE uri = ?`, [
       cleanUri,
@@ -187,19 +435,23 @@ export class UnifiedBlackboard {
       }
       const nextRev = existing.rev + 1;
       const title = input.title?.trim() || existing.title || deriveTitle(cleanUri, input.body);
+      const projectId =
+        input.projectId !== undefined ? input.projectId : existing.project_id;
+      const docKind = input.docKind ?? existing.doc_kind ?? inferDocKind(cleanUri);
       const eventId = ulid();
       const eventPayload = {
         uri: cleanUri,
         title,
         rev: nextRev,
+        contentHash,
         tags,
+        projectId,
+        docKind,
         updatedBy: input.updatedBy,
         originTarget: originTarget ?? null,
-        humanAnnotation: input.humanAnnotation ?? false,
+        causalChain: nextChain,
       };
 
-      // 单事务原子 CAS 提交：所有辅助表先以 WHERE EXISTS(uri, existing.rev) 条件写入，最后更新 bb_entries 推进 rev；
-      // 任何并发冲突或中途异常都会整批原子回滚，杜绝正文、bb_seq、FTS5、修订历史与事件日志脱节。
       const existsClause = `EXISTS (SELECT 1 FROM bb_entries WHERE uri = ? AND rev = ?)`;
       const stmts: SqlStatement[] = [
         {
@@ -207,9 +459,19 @@ export class UnifiedBlackboard {
           params: [cleanUri, existing.rev],
         },
         {
-          sql: `INSERT INTO bb_revisions (uri, rev, body, updated_by, created_at)
-                SELECT ?, ?, ?, ?, ? WHERE ${existsClause}`,
-          params: [cleanUri, nextRev, input.body, input.updatedBy, ts, cleanUri, existing.rev],
+          sql: `INSERT INTO bb_revisions (uri, rev, body, content_hash, message, updated_by, created_at)
+                SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${existsClause}`,
+          params: [
+            cleanUri,
+            nextRev,
+            input.body,
+            contentHash,
+            message,
+            input.updatedBy,
+            ts,
+            cleanUri,
+            existing.rev,
+          ],
         },
         {
           sql: `DELETE FROM bb_fts WHERE uri = ? AND ${existsClause}`,
@@ -234,11 +496,27 @@ export class UnifiedBlackboard {
                 SELECT ?, 'bb.written', NULL, ?, ? WHERE ${existsClause}`,
           params: [eventId, JSON.stringify(eventPayload), ts, cleanUri, existing.rev],
         },
+        ...matchedSubs.map((sub) =>
+          buildOutboxInsertStatement({
+            idempotencyKey: `bb:${eventId}:${sub.target}`,
+            eventType: "bb.written.fanout",
+            target: sub.target,
+            payload: {
+              eventId,
+              subscription: sub,
+              eventPayload,
+              causalChain: nextChain,
+            },
+            createdAt: ts,
+            whereClause: existsClause,
+            whereParams: [cleanUri, existing.rev],
+          }),
+        ),
         {
           sql: `UPDATE bb_entries
                 SET title = ?, body = ?, tags = ?, rev = ?,
                     bb_seq = (SELECT value FROM meta_counters WHERE key = 'bb_seq'),
-                    content_hash = ?, updated_by = ?, updated_at = ?
+                    content_hash = ?, project_id = ?, doc_kind = ?, updated_by = ?, updated_at = ?
                 WHERE uri = ? AND rev = ?`,
           params: [
             title,
@@ -246,6 +524,8 @@ export class UnifiedBlackboard {
             tagsJson,
             nextRev,
             contentHash,
+            projectId,
+            docKind,
             input.updatedBy,
             ts,
             cleanUri,
@@ -274,11 +554,10 @@ export class UnifiedBlackboard {
         cleanUri,
       ]))!;
       const entry = rowToEntry(updated);
-      await this.fanoutSubscriptions(eventId, entry, originTarget, input.humanAnnotation);
+      await this.dispatchPostWrite(eventId, entry, matchedSubs, originTarget, nextChain);
       return { ok: true, entry, backlinks };
     }
 
-    // 新建条目：若调用方要求 expectedRev > 0 说明预期已存在，报冲突
     if (input.expectedRev !== undefined && input.expectedRev !== 0) {
       return {
         ok: false,
@@ -291,27 +570,43 @@ export class UnifiedBlackboard {
     }
 
     const title = input.title?.trim() || deriveTitle(cleanUri, input.body);
+    const projectId = input.projectId ?? null;
+    const docKind = inferDocKind(cleanUri, input.docKind);
     const eventId = ulid();
     const eventPayload = {
       uri: cleanUri,
       title,
       rev: 1,
+      contentHash,
       tags,
+      projectId,
+      docKind,
       updatedBy: input.updatedBy,
       originTarget: originTarget ?? null,
-      humanAnnotation: input.humanAnnotation ?? false,
+      causalChain: nextChain,
     };
 
     const stmts: SqlStatement[] = [
       { sql: `UPDATE meta_counters SET value = value + 1 WHERE key = 'bb_seq'` },
       {
-        sql: `INSERT INTO bb_entries (uri, title, body, tags, rev, bb_seq, content_hash, updated_by, updated_at)
-              VALUES (?, ?, ?, ?, 1, (SELECT value FROM meta_counters WHERE key = 'bb_seq'), ?, ?, ?)`,
-        params: [cleanUri, title, input.body, tagsJson, contentHash, input.updatedBy, ts],
+        sql: `INSERT INTO bb_entries (uri, title, body, tags, rev, bb_seq, content_hash, project_id, doc_kind, updated_by, updated_at)
+              VALUES (?, ?, ?, ?, 1, (SELECT value FROM meta_counters WHERE key = 'bb_seq'), ?, ?, ?, ?, ?)`,
+        params: [
+          cleanUri,
+          title,
+          input.body,
+          tagsJson,
+          contentHash,
+          projectId,
+          docKind,
+          input.updatedBy,
+          ts,
+        ],
       },
       {
-        sql: `INSERT INTO bb_revisions (uri, rev, body, updated_by, created_at) VALUES (?, 1, ?, ?, ?)`,
-        params: [cleanUri, input.body, input.updatedBy, ts],
+        sql: `INSERT INTO bb_revisions (uri, rev, body, content_hash, message, updated_by, created_at)
+              VALUES (?, 1, ?, ?, ?, ?, ?)`,
+        params: [cleanUri, input.body, contentHash, message, input.updatedBy, ts],
       },
       {
         sql: `INSERT INTO bb_fts (uri, title, body, tags) VALUES (?, ?, ?, ?)`,
@@ -325,6 +620,20 @@ export class UnifiedBlackboard {
         sql: `INSERT INTO events (id, type, target, payload, created_at) VALUES (?, 'bb.written', NULL, ?, ?)`,
         params: [eventId, JSON.stringify(eventPayload), ts],
       },
+      ...matchedSubs.map((sub) =>
+        buildOutboxInsertStatement({
+          idempotencyKey: `bb:${eventId}:${sub.target}`,
+          eventType: "bb.written.fanout",
+          target: sub.target,
+          payload: {
+            eventId,
+            subscription: sub,
+            eventPayload,
+            causalChain: nextChain,
+          },
+          createdAt: ts,
+        }),
+      ),
     ];
     await this.db.batch(stmts);
 
@@ -332,52 +641,112 @@ export class UnifiedBlackboard {
       cleanUri,
     ]))!;
     const entry = rowToEntry(inserted);
-    await this.fanoutSubscriptions(eventId, entry, originTarget, input.humanAnnotation);
+    await this.dispatchPostWrite(eventId, entry, matchedSubs, originTarget, nextChain);
     return { ok: true, entry, backlinks };
   }
 
+  /**
+   * 混合检索（FTS5 + LIKE 并行融合去重）：
+   * 即使 FTS5 已有命中，也同时跑 LIKE 子串召回，彻底解决 unicode61 对中文连续词切分导致的子串漏召回。
+   */
   async search(opts: {
     query: string;
     tags?: string[];
     prefix?: string;
+    projectId?: string;
     limit?: number;
   }): Promise<BbSearchHit[]> {
     const limit = Math.min(50, Math.max(1, opts.limit ?? 10));
-    const ftsQuery = toSafeFtsQuery(opts.query);
-    let rows: Array<BbRow & { snippet?: string; rank?: number }> = [];
+    const trimmed = opts.query.trim();
+    const ftsQuery = toSafeFtsQuery(trimmed);
 
-    if (ftsQuery) {
-      rows = await this.db.query<BbRow & { snippet: string; rank: number }>(
-        `SELECT e.*, snippet(bb_fts, 2, '[', ']', '…', 20) AS snippet, bm25(bb_fts) AS rank
-         FROM bb_fts
-         JOIN bb_entries e ON e.uri = bb_fts.uri
-         WHERE bb_fts MATCH ?
-         ORDER BY rank ASC
-         LIMIT ?`,
-        [ftsQuery, limit * 3],
-      );
-      // CJK 短词在 unicode61 下可能不被空格切分，零命中时自动回退 LIKE 检索保证中文召回
-      if (rows.length === 0) {
-        const like = `%${opts.query.trim()}%`;
-        rows = await this.db.query<BbRow>(
-          `SELECT * FROM bb_entries
-           WHERE title LIKE ? OR body LIKE ? OR tags LIKE ?
-           ORDER BY updated_at DESC
-           LIMIT ?`,
-          [like, like, like, limit * 3],
-        );
+    const byUri = new Map<
+      string,
+      {
+        row: BbRow;
+        snippet: string;
+        score: number;
+        matchSource: "fts" | "like" | "hybrid";
+      }
+    >();
+
+    if (trimmed) {
+      const [ftsRows, likeRows] = await Promise.all([
+        ftsQuery
+          ? this.db.query<BbRow & { snippet: string; rank: number }>(
+              `SELECT e.*, snippet(bb_fts, 2, '[', ']', '…', 20) AS snippet, bm25(bb_fts) AS rank
+               FROM bb_fts
+               JOIN bb_entries e ON e.uri = bb_fts.uri
+               WHERE bb_fts MATCH ?
+               ORDER BY rank ASC
+               LIMIT ?`,
+              [ftsQuery, limit * 4],
+            )
+          : Promise.resolve([]),
+        (() => {
+          const escaped = escapeLikePattern(trimmed);
+          const pattern = `%${escaped}%`;
+          return this.db.query<BbRow>(
+            `SELECT * FROM bb_entries
+             WHERE title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\'
+             ORDER BY updated_at DESC
+             LIMIT ?`,
+            [pattern, pattern, pattern, limit * 4],
+          );
+        })(),
+      ]);
+
+      for (const r of ftsRows) {
+        const ftsScore = 1 / (1 + Math.abs(r.rank ?? 0));
+        byUri.set(r.uri, {
+          row: r,
+          snippet: r.snippet || buildSubstringSnippet(r.body, trimmed),
+          score: ftsScore,
+          matchSource: "fts",
+        });
+      }
+
+      for (const r of likeRows) {
+        const titleHit = r.title.toLowerCase().includes(trimmed.toLowerCase());
+        const likeScore = titleHit ? 0.92 : 0.72;
+        const existing = byUri.get(r.uri);
+        if (existing) {
+          existing.score = Math.min(1, existing.score + 0.2);
+          existing.matchSource = "hybrid";
+        } else {
+          byUri.set(r.uri, {
+            row: r,
+            snippet: buildSubstringSnippet(r.body, trimmed),
+            score: likeScore,
+            matchSource: "like",
+          });
+        }
       }
     } else {
-      rows = await this.db.query<BbRow>(
+      const recentRows = await this.db.query<BbRow>(
         `SELECT * FROM bb_entries ORDER BY updated_at DESC LIMIT ?`,
-        [limit * 3],
+        [limit * 4],
       );
+      for (const r of recentRows) {
+        byUri.set(r.uri, {
+          row: r,
+          snippet: r.body.slice(0, 180),
+          score: 0.5,
+          matchSource: "like",
+        });
+      }
     }
 
     const wantedTags = (opts.tags ?? []).map((t) => t.toLowerCase());
+    const merged = [...byUri.values()].sort(
+      (a, b) => b.score - a.score || b.row.updated_at - a.row.updated_at,
+    );
+
     const hits: BbSearchHit[] = [];
-    for (const r of rows) {
+    for (const item of merged) {
+      const r = item.row;
       if (opts.prefix && !r.uri.startsWith(opts.prefix)) continue;
+      if (opts.projectId && r.project_id !== opts.projectId) continue;
       const entryTags = safeParseStringArray(r.tags);
       if (
         wantedTags.length > 0 &&
@@ -390,8 +759,9 @@ export class UnifiedBlackboard {
         title: r.title,
         rev: r.rev,
         tags: entryTags,
-        snippet: r.snippet ?? r.body.slice(0, 180),
-        score: r.rank !== undefined ? 1 / (1 + Math.abs(r.rank)) : 0.5,
+        snippet: item.snippet,
+        score: item.score,
+        matchSource: item.matchSource,
       });
       if (hits.length >= limit) break;
     }
@@ -406,7 +776,7 @@ export class UnifiedBlackboard {
       `SELECT value FROM meta_counters WHERE key = 'bb_seq'`,
     );
     const rows = await this.db.query<BbRow>(
-      `SELECT uri, title, tags, rev, bb_seq, updated_by, updated_at
+      `SELECT uri, title, tags, rev, bb_seq, content_hash, project_id, doc_kind, updated_by, updated_at
        FROM bb_entries
        WHERE bb_seq > ?
        ORDER BY bb_seq ASC
@@ -415,15 +785,7 @@ export class UnifiedBlackboard {
     );
     return {
       headBbSeq: headRow?.value ?? 0,
-      entries: rows.map((r) => ({
-        uri: r.uri,
-        title: r.title,
-        tags: safeParseStringArray(r.tags),
-        rev: r.rev,
-        bbSeq: r.bb_seq,
-        updatedBy: r.updated_by,
-        updatedAt: r.updated_at,
-      })),
+      entries: rows.map(rowToSummary),
     };
   }
 
@@ -474,18 +836,14 @@ export class UnifiedBlackboard {
     }));
   }
 
-  private async fanoutSubscriptions(
+  private async dispatchPostWrite(
     eventId: string,
     entry: BbEntry,
+    matched: Subscription[],
     originTarget?: string,
-    humanAnnotation?: boolean,
+    causalChain: string[] = [],
   ): Promise<void> {
     if (!this.opts.onEvent) return;
-    const allSubs = await this.listSubscriptions();
-    const matched = allSubs.filter(
-      (sub) =>
-        sub.target !== originTarget && matchesSubscription(sub.pattern, entry.uri, entry.tags),
-    );
     const event: DomainEvent = {
       id: eventId,
       type: "bb.written",
@@ -495,13 +853,32 @@ export class UnifiedBlackboard {
         title: entry.title,
         rev: entry.rev,
         bbSeq: entry.bbSeq,
+        contentHash: entry.contentHash,
         tags: entry.tags,
+        projectId: entry.projectId,
+        docKind: entry.docKind,
         updatedBy: entry.updatedBy,
         originTarget: originTarget ?? null,
-        humanAnnotation: humanAnnotation ?? false,
+        causalChain,
       },
       createdAt: entry.updatedAt,
     };
+
+    if (this.opts.deferFanoutToOutbox) {
+      // 延迟模式：只发实时通知事件，订阅扇出留待 outbox.drain() 统一投递
+      await this.opts.onEvent(event, []);
+      return;
+    }
+
     await this.opts.onEvent(event, matched);
+    // 即时投递成功后将对应 outbox 标记为 delivered，防止重复补送
+    const ts = this.now();
+    for (const sub of matched) {
+      await this.db.run(
+        `UPDATE outbox SET status = 'delivered', attempts = attempts + 1, delivered_at = ?
+         WHERE idempotency_key = ? AND status != 'delivered'`,
+        [ts, `bb:${eventId}:${sub.target}`],
+      );
+    }
   }
 }

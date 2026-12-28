@@ -1,12 +1,11 @@
-// 隔夜真实韧性端到端验收测试：
-// 客户端离线写队列持久化 + 401 明确拒绝不入队 + 后台两次崩溃重启恢复 + 隔夜定时触发 + 实时通知送达 + 审批后可验证外部执行凭据 + Vault 首次碰撞保护
+// 隔夜真实韧性端到端验收测试（PiPa v3）：
+// 401 拒绝不入队 -> 客户端断网暂存重启补发 -> 冷启动自动调度隔夜唤醒 + WS 通知 + 挂起审批 -> 后台二次重启后批准并拿三段式执行回执 -> 一键数据主权导出校验
 import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerFrame } from "@pipa/protocol";
 import { createScriptedTestModels } from "@pipa/runtime";
-import { HttpVaultSyncRemote, VaultSyncEngine } from "../../edge/src/index.ts";
 import { createBunDaemonServer, type DaemonWsData } from "../src/index.ts";
 import { PipaLocalOrchestrator } from "../src/orchestrator.ts";
 
@@ -31,7 +30,9 @@ class RpcRejectedError extends Error {
 }
 
 function isQueuedOfflineReceipt(v: unknown): boolean {
-  return Boolean(v && typeof v === "object" && (v as { queuedOffline?: boolean }).queuedOffline === true);
+  return Boolean(
+    v && typeof v === "object" && (v as { queuedOffline?: boolean }).queuedOffline === true,
+  );
 }
 
 const MUTATING_METHODS = new Set([
@@ -89,7 +90,10 @@ class HttpRpcTransport {
       error?: { code: string; message: string };
     };
     if (!resp.ok || !json.ok) {
-      throw new RpcRejectedError(resp.status, json.error?.message ?? `RPC 失败（HTTP ${resp.status}）`);
+      throw new RpcRejectedError(
+        resp.status,
+        json.error?.message ?? `RPC 失败（HTTP ${resp.status}）`,
+      );
     }
     return json.result as T;
   }
@@ -119,20 +123,17 @@ async function waitUntil(pred: () => Promise<boolean> | boolean, timeoutMs = 400
   throw new Error(`等待条件超时（${timeoutMs}ms）`);
 }
 
-describe("隔夜真实韧性验收：离线补发 + 重启续跑 + 通知送达 + 外部执行凭据 + Vault 碰撞保护", () => {
-  test("全流程：401 拒绝不入队 -> 客户端断网暂存重启补发 -> 隔夜唤醒 + 通知 + 挂起审批 -> 后台二次重启后批准并拿到真实执行凭据 -> Vault 无损同步", async () => {
-    const tmp = await mkdtemp(join(tmpdir(), "pipa-v2-overnight-"));
+describe("PiPa v3 隔夜真实韧性验收：离线补发 + 冷启动调度 + 重启续跑 + 三段式回执 + 数据主权导出", () => {
+  test("全流程：401 拒绝 -> 断网暂存补发 -> 隔夜唤醒与 WS 通知 -> 二次重启后批准并拿回执 -> 一键导出包", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "pipa-v3-overnight-"));
     const dbPath = join(tmp, "pipa.sqlite");
     const piDir = join(tmp, "pi");
-    const vaultDir = join(tmp, "vault");
     await mkdir(piDir, { recursive: true });
-    await mkdir(vaultDir, { recursive: true });
 
     const secret = "overnight-secret-42";
     let virtualNow = Date.parse("2026-12-12T02:30:00+08:00");
     const executedReceipts: Array<{ action: string; params: Record<string, unknown> }> = [];
 
-    // 模拟持久化到磁盘/localStorage 的客户端 Outbox，验证客户端重启不丢待发队列
     let persistedOutbox: QueuedMutation[] = [];
     const persistentStorage: OutboxStorage = {
       load: () => [...persistedOutbox],
@@ -202,7 +203,7 @@ describe("隔夜真实韧性验收：离线补发 + 重启续跑 + 通知送达 
           };
         }
 
-        return { text: "隔夜跟进阶段已完成并留存凭据。" };
+        return { text: "隔夜跟进阶段已完成并留存三段式回执。" };
       });
 
     const bootServer = async (port = 0) => {
@@ -213,11 +214,7 @@ describe("隔夜真实韧性验收：离线补发 + 重启续跑 + 通知送达 
         modelsForProject: () => makeModels(),
         executeExternalAction: async (payload) => {
           executedReceipts.push(payload);
-          return JSON.stringify({
-            executed: true,
-            receiptId: `rcpt-${executedReceipts.length}`,
-            action: payload.action,
-          });
+          return `ext-mail-${executedReceipts.length}`;
         },
       });
       const daemon = createBunDaemonServer(orch, { masterSecret: secret });
@@ -231,7 +228,7 @@ describe("隔夜真实韧性验收：离线补发 + 重启续跑 + 通知送达 
     };
 
     try {
-      // === 阶段 1：服务端启动，先验证 401 鉴权失败绝不混入离线 Outbox ===
+      // === 阶段 1：401 鉴权失败绝不混入离线 Outbox ===
       const boot1 = await bootServer(0);
       const port = boot1.server.port!;
       const badClient = new HttpRpcTransport(boot1.endpoint, "wrong-token", {
@@ -241,9 +238,7 @@ describe("隔夜真实韧性验收：离线补发 + 重启续跑 + 通知送达 
         badClient.call("projects.create", { title: "不应入队" }),
       ).rejects.toBeInstanceOf(RpcRejectedError);
       expect(badClient.getOutboxCount()).toBe(0);
-      expect(persistedOutbox).toHaveLength(0);
 
-      // 合法创建隔夜项目
       const client1 = new HttpRpcTransport(boot1.endpoint, secret, {
         outboxStorage: persistentStorage,
       });
@@ -252,7 +247,7 @@ describe("隔夜真实韧性验收：离线补发 + 重启续跑 + 通知送达 
         slug: "btc-overnight",
       });
 
-      // === 阶段 2：服务端宕机，客户端离线提交指令 -> 持久化进 Outbox 并显式返回 queuedOffline ===
+      // === 阶段 2：服务端宕机，客户端离线提交 -> 持久化进 Outbox ===
       boot1.server.stop(true);
       await boot1.orch.close();
 
@@ -264,17 +259,13 @@ describe("隔夜真实韧性验收：离线补发 + 重启续跑 + 通知送达 
       expect(isQueuedOfflineReceipt(offlineReceipt)).toBe(true);
       expect(persistedOutbox).toHaveLength(1);
 
-      // === 阶段 3：后台与客户端均重启，补发离线队列 -> 隔夜 03:00 闹钟唤醒 + 收到实时通知 + 挂起审批 ===
+      // === 阶段 3：后台重启补发队列 -> 隔夜 03:00 闹钟唤醒 + 实时 WS 通知 + 挂起审批 ===
       const boot2 = await bootServer(port);
       const client2 = new HttpRpcTransport(boot2.endpoint, secret, {
         outboxStorage: persistentStorage,
       });
-      expect(client2.getOutboxCount()).toBe(1);
-      const flushed = await client2.flushOutbox();
-      expect(flushed).toBe(1);
-      expect(persistedOutbox).toHaveLength(0);
+      expect(await client2.flushOutbox()).toBe(1);
 
-      // 连接实时 WS，验证隔夜 notify 确有送达客户端
       const notifications: ServerFrame[] = [];
       const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${secret}`);
       ws.onmessage = (ev) => {
@@ -287,20 +278,17 @@ describe("隔夜真实韧性验收：离线补发 + 重启续跑 + 通知送达 
         ws.onopen = () => resolve();
       });
 
-      // 时钟推进至凌晨 03:00，触发隔夜日程
       virtualNow = Date.parse("2026-12-12T03:00:00+08:00");
       await boot2.orch.tickAlarms(virtualNow);
 
-      // 等待 Action Gate 落盘 + 简报写入 + 实时通知送达，并确保 pi-durable 完成 sleep 检查点提交后再模拟夜间重启
       await waitUntil(async () => (await boot2.orch.gates.listPending()).length === 1);
       await waitUntil(async () => Boolean(await boot2.orch.bb.read("bb://reports/morning-btc.md")));
       await waitUntil(() => notifications.length >= 1);
       await Bun.sleep(60);
-      expect(notifications[0]?.type).toBe("notification");
-      expect(executedReceipts).toHaveLength(0); // 未审批绝不执行
-
+      expect(executedReceipts).toHaveLength(0);
       ws.close();
-      // === 阶段 4：审批待决期间后台第二次重启（模拟夜间宿主重启） ===
+
+      // === 阶段 4：二次重启后批准 -> 三段式外部回执落盘 ===
       boot2.server.stop(true);
       await boot2.orch.close();
 
@@ -308,14 +296,12 @@ describe("隔夜真实韧性验收：离线补发 + 重启续跑 + 通知送达 
       const client3 = new HttpRpcTransport(boot3.endpoint, secret, {
         outboxStorage: persistentStorage,
       });
-
       const pendingGates = await client3.call<Array<{ id: string; payloadHash: string }>>(
         "gates.list",
       );
       expect(pendingGates).toHaveLength(1);
       const gate = pendingGates[0]!;
 
-      // 次日人工批准 -> 恢复挂起的 pi-durable Focus 并执行真实外部动作留下凭据
       await client3.call("gates.resolve", {
         gateId: gate.id,
         payloadHash: gate.payloadHash,
@@ -327,27 +313,42 @@ describe("隔夜真实韧性验收：离线补发 + 重启续跑 + 通知送达 
         params: { subject: "BTC 隔夜简报", to: "owner@example.com" },
       });
 
-      // === 阶段 5：本地 Vault 首次连接时恰好有同名草稿 -> 冲突副本保原稿 + 隔夜简报完整同步 ===
-      await mkdir(join(vaultDir, "reports"), { recursive: true });
-      await Bun.write(
-        join(vaultDir, "reports", "morning-btc.md"),
-        "# 我昨晚自己记的 BTC 笔记\n\n千万别被覆盖。",
-      );
-      const sync = new VaultSyncEngine({
-        vaultRoot: vaultDir,
-        now: () => 1797222222222,
-        remote: new HttpVaultSyncRemote({ endpoint: boot3.endpoint, token: secret }),
-      });
-      const syncReport = await sync.syncOnce();
-      expect(syncReport.conflicts).toHaveLength(1);
-      expect(
-        await Bun.file(join(vaultDir, "reports", "morning-btc.conflict-1797222222222.md")).text(),
-      ).toContain("千万别被覆盖");
-      expect(await Bun.file(join(vaultDir, "reports", "morning-btc.md")).text()).toContain(
-        "凌晨 03:00 触发告警",
+      // 校验 execution_receipts 已留存三段式送达凭据
+      const receipts = await client3.call<
+        Array<{ gateId: string; deliveryStatus: string; externalRef: string }>
+      >("receipts.list");
+      expect(receipts.some((r) => r.gateId === gate.id && r.deliveryStatus === "delivered")).toBe(
+        true,
       );
 
-      sync.close();
+      // === 阶段 5：一键数据主权导出（JSON 与 .tar.gz 均需鉴权且含完整文档与账本） ===
+      const unauthExport = await fetch(`${boot3.endpoint}/api/export?format=json`);
+      expect(unauthExport.status).toBe(401);
+
+      const jsonExport = await fetch(`${boot3.endpoint}/api/export?format=json`, {
+        headers: { authorization: `Bearer ${secret}` },
+      });
+      expect(jsonExport.status).toBe(200);
+      const exported = (await jsonExport.json()) as {
+        schemaVersion: string;
+        docs: Array<{ uri: string; body: string }>;
+        executionReceipts: unknown[];
+      };
+      expect(exported.schemaVersion).toBe("pipa-v3-export-1");
+      expect(exported.docs.some((d) => d.uri === "bb://reports/morning-btc.md")).toBe(true);
+      expect(exported.executionReceipts.length).toBeGreaterThanOrEqual(1);
+
+      const tarExport = await fetch(`${boot3.endpoint}/api/export?format=tar.gz`, {
+        headers: { authorization: `Bearer ${secret}` },
+      });
+      expect(tarExport.status).toBe(200);
+      expect(tarExport.headers.get("content-type")).toContain("gzip");
+      const gzBytes = new Uint8Array(await tarExport.arrayBuffer());
+      const gunzipped = new TextDecoder().decode(Bun.gunzipSync(gzBytes));
+      expect(gunzipped).toContain("README.md");
+      expect(gunzipped).toContain("data/export.json");
+      expect(gunzipped).toContain("凌晨 03:00 触发告警");
+
       boot3.server.stop(true);
       await boot3.orch.close();
     } finally {

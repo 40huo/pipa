@@ -1,11 +1,42 @@
 export {
   UnifiedBlackboard,
+  diffMarkdownLines,
   extractWikiLinks,
   normalizeBbUri,
   type BlackboardOptions,
 } from "./blackboard.ts";
 export { canonicalJson, hashPayload, sha256Hex } from "./crypto.ts";
+export { DocCommentService } from "./doc-comments.ts";
 export { ActionGateService, type ActionGateServiceOptions } from "./gates.ts";
+export {
+  IdempotencyConflictError,
+  MutationIdempotencyService,
+} from "./idempotency.ts";
+export { ImChannelService, type StoredImChannel } from "./im-channels.ts";
+export {
+  LLM_PROVIDER_PRESETS,
+  LlmConfigService,
+  maskApiKey,
+  type LlmConfigServiceOptions,
+  type LlmProviderPreset,
+  type StoredLlmProvider,
+} from "./llm-config.ts";
+export { buildOutboxInsertStatement, OutboxService } from "./outbox.ts";
+export {
+  ExecutionReceiptService,
+  type ExternalDeliveryOutcome,
+} from "./receipts.ts";
+export {
+  computeCadencePeriodWindow,
+  ReportCadenceService,
+  type ReportCadenceServiceOptions,
+  type SemanticReviewerFn,
+} from "./reports.ts";
+export {
+  formatActiveRulesForPrompt,
+  normalizeRuleScope,
+  ReviewRuleService,
+} from "./review-rules.ts";
 export {
   AlarmMultiplexer,
   assertTimezone,
@@ -29,27 +60,14 @@ export {
   verifyBearerAuth,
   type SecretRule,
 } from "./security.ts";
-export {
-  detectPipaAnnotations,
-  parseObsidianMarkdown,
-  renderObsidianMarkdown,
-  splitFrontmatter,
-  threeWayMerge,
-  uriToVaultRelPath,
-  vaultRelPathToUri,
-  type ThreeWayMergeResult,
-} from "./vault-sync.ts";
+export { deduplicateTaskOutcomes, TaskRunService } from "./task-runs.ts";
 export {
   TeachRecorderService,
   type TeachStep,
   type TeachTraceSession,
 } from "./teach.ts";
 export {
-  LLM_PROVIDER_PRESETS,
-  LlmConfigService,
-  maskApiKey,
-  type LlmConfigServiceOptions,
-  type LlmProviderPreset,
-  type StoredLlmProvider,
-} from "./llm-config.ts";
-export { slugify, WorkspaceService } from "./workspace.ts";
+  mergeCharterWithHumanPriority,
+  slugify,
+  WorkspaceService,
+} from "./workspace.ts";
