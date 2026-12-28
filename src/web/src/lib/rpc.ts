@@ -1,5 +1,7 @@
 // 轻量 JSON-RPC + WebSocket 客户端（自动附带 clientMutationId 幂等键 + 可选 Bearer Token）
-import type { ClientFrame, RpcResponse, ServerFrame } from "@pipa/protocol";
+import type { ClientFrame, ConciergeMessageItem, RpcResponse, ServerFrame } from "@pipa/protocol";
+
+export type { ConciergeMessageItem };
 
 export interface RuntimeHealthItem {
   id: string;
@@ -14,13 +16,6 @@ export interface RuntimeHealthItem {
   ok: boolean;
   version?: string;
   detail?: string;
-}
-
-export interface ConciergeMessageItem {
-  id: string;
-  role: "user" | "assistant";
-  text: string;
-  createdAt?: number;
 }
 
 const TOKEN_STORAGE_KEY = "pipa_v3_auth_token";

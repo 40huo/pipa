@@ -1,5 +1,15 @@
 // Web 工作台共享格式化、状态标签与工具常量（纯展示映射，无业务逻辑）
-import type { TaskRunStatus, TaskStatus } from "@pipa/protocol";
+import type {
+  ConciergeMessageCategory,
+  OriginChannel,
+  PresenceState,
+  SilentReason,
+  Task,
+  TaskRunStatus,
+  TaskStatus,
+  UrlWatchStatus,
+  WakeKind,
+} from "@pipa/protocol";
 import type { BadgeTone } from "../components/arc/badge/badge.tsx";
 
 export interface StatusMeta {
@@ -16,12 +26,99 @@ export const TASK_STATUS_META: Record<TaskStatus, StatusMeta> = {
   cancelled: { label: "已取消", tone: "neutral" },
 };
 
+/** v3.3 按任务状态与 waitReason 细化展示语义，区分人工介入、外部监听与执行受阻 */
+export function getTaskStatusMeta(
+  task: Pick<Task, "status" | "waitReason" | "activeWatchCount">,
+): StatusMeta {
+  if (task.status === "waiting") {
+    switch (task.waitReason) {
+      case "needs_human":
+        return { label: "需你介入", tone: "danger" };
+      case "failed":
+        return { label: "执行受阻", tone: "danger" };
+      case "watch_url":
+        return { label: "等待外部事件", tone: "info" };
+      case "action_gate":
+        return { label: "等待审批", tone: "warning" };
+      case "runner_offline":
+        return { label: "节点离线", tone: "warning" };
+      default:
+        if ((task.activeWatchCount ?? 0) > 0) {
+          return { label: "等待外部事件", tone: "info" };
+        }
+        return TASK_STATUS_META.waiting;
+    }
+  }
+  return TASK_STATUS_META[task.status];
+}
+
 export const RUN_STATUS_META: Record<TaskRunStatus, StatusMeta> = {
   running: { label: "运行中", tone: "info" },
   done: { label: "完成", tone: "success" },
   failed: { label: "失败", tone: "danger" },
   cancelled: { label: "已取消", tone: "neutral" },
   retried: { label: "已重试", tone: "warning" },
+};
+
+export const PRESENCE_STATE_META: Record<
+  PresenceState,
+  { label: string; shortHint: string; tooltip: string; tone: BadgeTone }
+> = {
+  active: {
+    label: "Active",
+    shortHint: "免插播",
+    tooltip: "在线专注（<1min）：避免插播普通进展，重要事项结束后合并汇报",
+    tone: "info",
+  },
+  present: {
+    label: "Present",
+    shortHint: "按需合并",
+    tooltip: "轻度在场：单任务及时反馈，多任务进展按需合并",
+    tone: "success",
+  },
+  away: {
+    label: "Away",
+    shortHint: "回归汇总",
+    tooltip: "离线静默（>30min）：暂缓推送，回归时触发 Catch-up 集中汇报",
+    tone: "neutral",
+  },
+};
+
+export const SILENT_REASON_TEXT: Record<SilentReason, string> = {
+  holding_updates: "已记下进展，稍后与其他更新合并汇报",
+  nothing_to_add: "总管家已阅，当前无新增需汇报内容",
+  asked_to_be_quiet: "已按约定保持静默",
+  not_for_me: "非本管家职责，已静默忽略",
+};
+
+export const WAKE_KIND_LABEL: Record<WakeKind, string> = {
+  quiet: "停顿后合并汇报",
+  time_limit: "10 分钟兜底汇报",
+  catch_up: "回归集中汇报",
+};
+
+export const CONCIERGE_CATEGORY_META: Record<ConciergeMessageCategory, StatusMeta | null> = {
+  needs_you: { label: "需你拍板", tone: "warning" },
+  finished: { label: "已完成交付", tone: "success" },
+  failed: { label: "执行受阻", tone: "danger" },
+  general: null,
+};
+
+export const ORIGIN_CHANNEL_LABEL: Record<OriginChannel, string> = {
+  web: "Web",
+  feishu: "飞书",
+  dingtalk: "钉钉",
+  telegram: "Telegram",
+  email: "邮件",
+  webhook: "Webhook",
+};
+
+export const WATCH_STATUS_META: Record<UrlWatchStatus, StatusMeta> = {
+  active: { label: "监听中", tone: "info" },
+  triggered: { label: "已触发唤醒", tone: "success" },
+  expired: { label: "已超时", tone: "warning" },
+  cancelled: { label: "已退订", tone: "neutral" },
+  failed: { label: "失败受阻", tone: "danger" },
 };
 
 export interface BuiltinToolOption {
@@ -39,6 +136,7 @@ export const BUILTIN_TOOL_OPTIONS: BuiltinToolOption[] = [
   { id: "notify", label: "notify", hint: "发送通知提醒" },
   { id: "schedule", label: "schedule", hint: "维护定时日程" },
   { id: "watch_bb", label: "watch_bb", hint: "订阅文档变更" },
+  { id: "watch_url", label: "watch_url", hint: "跨 Turn 外部 URL 只读轮询订阅" },
   { id: "manage_project", label: "manage_project", hint: "维护项目信息" },
   { id: "manage_task", label: "manage_task", hint: "创建与更新任务（禁标 done）" },
   {
@@ -63,6 +161,41 @@ export function formatDateTime(ts: number | null | undefined): string {
   } catch {
     return "-";
   }
+}
+
+export function formatRelativeTime(ts: number | null | undefined, nowMs = Date.now()): string {
+  if (!ts) return "-";
+  const diffSec = Math.floor((nowMs - ts) / 1000);
+  if (diffSec < 0) return formatDateTime(ts);
+  if (diffSec < 45) return "刚刚";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour} 小时前`;
+  const diffDay = Math.floor(diffHour / 24);
+  if (diffDay < 7) return `${diffDay} 天前`;
+  return formatDateTime(ts);
+}
+
+export function formatIntervalSec(sec: number | null | undefined): string {
+  if (!sec || sec <= 0) return "-";
+  if (sec < 60) return `每 ${sec}s`;
+  if (sec < 3600) return `每 ${Math.round(sec / 60)}m`;
+  const hrs = Math.round((sec / 3600) * 10) / 10;
+  return `每 ${hrs}h`;
+}
+
+export function formatCountdown(targetTs: number | null | undefined, nowMs = Date.now()): string {
+  if (!targetTs) return "-";
+  const diffSec = Math.floor((targetTs - nowMs) / 1000);
+  if (diffSec <= 0) return "即将检查";
+  if (diffSec < 60) return `${diffSec}s 后`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m 后`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour}h 后`;
+  const diffDay = Math.floor(diffHour / 24);
+  return `${diffDay} 天后`;
 }
 
 export function formatShortDate(ts: number | null | undefined): string {

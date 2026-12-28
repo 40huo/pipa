@@ -1,17 +1,34 @@
 // 全局总管家（Concierge）常驻对话抽屉，基于 UIArc Pro Drawer / AgentStatus / ReasoningBlock / ToolCall / Button / Badge
-import type { ConciergeStatus, FocusStreamChunk, Project } from "@pipa/protocol";
+// v3.3 补齐：三态在场胶囊（Active/Present/Away）、holdingUpdates 柔和暂存条 + 立即查看、用户触发静默分割行、结构化 post_message 分类与交付芯片
+import type {
+  ConciergeNextWakeHint,
+  ConciergeStatus,
+  FocusStreamChunk,
+  PresenceState,
+  Project,
+  SilentReason,
+} from "@pipa/protocol";
 import {
+  BellOff,
   Bot,
   Compass,
   FileText,
   RefreshCw,
   Send,
   Sparkles,
+  VolumeX,
   Wrench,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { extractBbUris, formatDateTime } from "../lib/format.ts";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  CONCIERGE_CATEGORY_META,
+  extractBbUris,
+  formatDateTime,
+  PRESENCE_STATE_META,
+  SILENT_REASON_TEXT,
+  WAKE_KIND_LABEL,
+} from "../lib/format.ts";
 import { type ConciergeMessageItem, rpcCall } from "../lib/rpc.ts";
 import { AgentStatus } from "./arc/agent-status/agent-status.tsx";
 import { Alert } from "./arc/alert/alert.tsx";
@@ -35,6 +52,15 @@ export interface ConciergeLiveState {
   streamingText: string;
   streamingThinking: string;
   tools: LiveToolItem[];
+}
+
+export interface ConciergeRuntimeMeta {
+  presenceState: PresenceState;
+  holdingUpdatesCount: number;
+  nextWakeHint?: ConciergeNextWakeHint | null;
+  lastSilentReason?: SilentReason | null;
+  lastSilentAt?: number | null;
+  lastSilentUserInitiated?: boolean;
 }
 
 export function reduceConciergeStream(
@@ -108,6 +134,8 @@ interface ConciergeDrawerProps {
   initialProjectId?: string;
   initialDraft?: string;
   live: ConciergeLiveState;
+  meta: ConciergeRuntimeMeta | null;
+  onMetaSync?: (next: ConciergeRuntimeMeta) => void;
   onResetLive: () => void;
   onOpenDoc: (uri: string) => void;
   onOpenTasks: () => void;
@@ -121,6 +149,8 @@ export function ConciergeDrawer({
   initialProjectId = "",
   initialDraft = "",
   live,
+  meta,
+  onMetaSync,
   onResetLive,
   onOpenDoc,
   onOpenTasks,
@@ -130,11 +160,14 @@ export function ConciergeDrawer({
   const [messages, setMessages] = useState<ConciergeMessageItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [sending, setSending] = useState(false);
+  const [flushing, setFlushing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [projectId, setProjectId] = useState(initialProjectId);
   const [input, setInput] = useState(initialDraft);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const metaRef = useRef(meta);
+  metaRef.current = meta;
 
   useEffect(() => {
     if (open && initialProjectId !== undefined) {
@@ -158,18 +191,39 @@ export function ConciergeDrawer({
       ]);
       setStatus(st);
       setMessages(msgRes.messages);
+      if (st.presenceState && onMetaSync) {
+        const cur = metaRef.current;
+        onMetaSync({
+          presenceState: st.presenceState,
+          holdingUpdatesCount: st.holdingUpdatesCount ?? 0,
+          nextWakeHint: st.nextWakeHint ?? null,
+          lastSilentReason: cur?.lastSilentReason ?? null,
+          lastSilentAt: cur?.lastSilentAt ?? null,
+          lastSilentUserInitiated: cur?.lastSilentUserInitiated,
+        });
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [onMetaSync]);
 
   useEffect(() => {
     if (open) {
       void loadConcierge();
     }
   }, [open, loadConcierge]);
+
+  // 收到新的静默收口回执时（例如用户发话后总管家选择 no_reply_needed），刷新对话流
+  const lastSilentAtRef = useRef(meta?.lastSilentAt ?? null);
+  useEffect(() => {
+    const nextAt = meta?.lastSilentAt ?? null;
+    if (open && nextAt && nextAt !== lastSilentAtRef.current) {
+      lastSilentAtRef.current = nextAt;
+      void loadConcierge();
+    }
+  }, [open, meta?.lastSilentAt, loadConcierge]);
 
   // 当实时流从 running / waiting_gate 回到 idle / done 时刷新历史与全局快照
   const prevStreamStateRef = useRef(live.streamState);
@@ -188,13 +242,29 @@ export function ConciergeDrawer({
     }
   }, [live.streamState, open, loadConcierge, onResetLive, onDataChanged]);
 
+  // 过滤后端传来的纯后台静默事件：仅用户触发（isUserInitiated === true）的 silent_ack 才展示 1 行极细静音提示
+  const visibleMessages = useMemo(
+    () =>
+      messages.filter((m) => {
+        if (m.kind === "silent_ack") {
+          return m.isUserInitiated === true;
+        }
+        return true;
+      }),
+    [messages],
+  );
+
   useEffect(() => {
     if (open) {
       bottomRef.current?.scrollIntoView({ behavior: "smooth" });
     }
-  }, [open, messages.length, live.streamingText, live.tools.length]);
+  }, [open, visibleMessages.length, live.streamingText, live.tools.length]);
 
   const isRunning = live.streamState === "running" || sending;
+  const presenceState: PresenceState | undefined = meta?.presenceState ?? status?.presenceState;
+  const holdingUpdatesCount = meta?.holdingUpdatesCount ?? status?.holdingUpdatesCount ?? 0;
+  const nextWakeHint = meta?.nextWakeHint ?? status?.nextWakeHint ?? null;
+  const presenceMeta = presenceState ? PRESENCE_STATE_META[presenceState] : null;
 
   const handleSend = async (mode: "queue" | "steer" = "queue") => {
     const text = input.trim();
@@ -209,6 +279,7 @@ export function ConciergeDrawer({
         role: "user",
         text: projectId ? `[项目上下文: ${projectId}] ${text}` : text,
         createdAt: Date.now(),
+        kind: "message",
       },
     ]);
     try {
@@ -234,6 +305,20 @@ export function ConciergeDrawer({
     }
   };
 
+  const handleFlushHolding = async () => {
+    setFlushing(true);
+    setError(null);
+    try {
+      await rpcCall("concierge.flushHolding", {}, { mutate: true });
+      await loadConcierge();
+      onDataChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFlushing(false);
+    }
+  };
+
   const hasLiveContent =
     live.streamState === "running" ||
     live.streamState === "waiting_gate" ||
@@ -248,6 +333,8 @@ export function ConciergeDrawer({
         ? ("needs-input" as const)
         : ("idle" as const);
 
+  const idleLabel = holdingUpdatesCount > 0 ? "节制静默中" : "常驻待命";
+
   return (
     <Drawer open={open} onOpenChange={(next) => !next && onClose()}>
       <DrawerContent
@@ -261,11 +348,11 @@ export function ConciergeDrawer({
         className="!w-full !max-w-[540px]"
       >
         <div className="flex h-full min-h-0 flex-col gap-3">
-          {/* 状态条 + 可派发幕僚 */}
+          {/* 状态条 + 三态在场感知胶囊 + 刷新 */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
             <AgentStatus
               status={agentRunStatus}
-              idleLabel="常驻待命"
+              idleLabel={idleLabel}
               agent={{
                 name: status?.roleName ?? "总管家",
                 mark: <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />,
@@ -278,17 +365,56 @@ export function ConciergeDrawer({
                     : undefined
               }
             />
-            <Button
-              variant="ghost"
-              size="sm"
-              loading={loading}
-              onClick={() => void loadConcierge()}
-              aria-label="刷新总管家对话"
-            >
-              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-              刷新
-            </Button>
+            <div className="flex items-center gap-1.5">
+              {presenceMeta && (
+                <Badge
+                  size="sm"
+                  tone={presenceMeta.tone}
+                  outline
+                  dot
+                  title={presenceMeta.tooltip}
+                >
+                  <span>{presenceMeta.label}</span>
+                  <span className="text-[var(--text-muted)]">· {presenceMeta.shortHint}</span>
+                </Badge>
+              )}
+              <Button
+                variant="ghost"
+                size="sm"
+                loading={loading}
+                onClick={() => void loadConcierge()}
+                aria-label="刷新总管家对话"
+              >
+                <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                刷新
+              </Button>
+            </div>
           </div>
+
+          {/* 节制暂存提示条（holdingUpdatesCount > 0）：柔和中性，不弹红点，允许人工主动拉取 */}
+          {holdingUpdatesCount > 0 && (
+            <div className="pipa-surface-muted flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[12px]">
+              <div className="flex min-w-0 items-center gap-2 text-[var(--text-secondary)]">
+                <BellOff
+                  className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+                <span className="truncate">
+                  已暂存 <strong className="pipa-num font-medium text-[var(--foreground)]">{holdingUpdatesCount}</strong> 条后台进展
+                  {nextWakeHint ? ` · ${WAKE_KIND_LABEL[nextWakeHint.kind]}` : " · 稍后合并汇报"}
+                </span>
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={flushing}
+                onClick={() => void handleFlushHolding()}
+              >
+                立即查看
+              </Button>
+            </div>
+          )}
 
           {status && status.availableWorkerRoles.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 text-[12px] text-[var(--text-muted)]">
@@ -310,7 +436,7 @@ export function ConciergeDrawer({
 
           {/* 对话滚动区 */}
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
-            {messages.length === 0 && !hasLiveContent && !loading && (
+            {visibleMessages.length === 0 && !hasLiveContent && !loading && (
               <EmptyState
                 icon={<Compass className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />}
                 title="随口交代一件事"
@@ -336,21 +462,65 @@ export function ConciergeDrawer({
               />
             )}
 
-            {messages.map((m, idx) => {
-              const docUris = m.role === "assistant" ? extractBbUris(m.text) : [];
+            {visibleMessages.map((m, idx) => {
+              // 显式静默收口（仅限用户发起轮次）：1 行极细静音系统提示，绝不渲染聊天大气泡
+              if (m.kind === "silent_ack") {
+                const reasonText = m.silentReason
+                  ? SILENT_REASON_TEXT[m.silentReason]
+                  : m.text || "总管家已阅，保持静默";
+                return (
+                  <div
+                    key={`${m.id}-${idx}`}
+                    className="flex items-center justify-center gap-2 py-1 text-[11px] text-[var(--text-muted)]"
+                  >
+                    <span className="h-px flex-1 bg-[var(--border-subtle)]" aria-hidden="true" />
+                    <span className="inline-flex items-center gap-1">
+                      <VolumeX className="h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                      <span>{reasonText}</span>
+                      {m.createdAt ? (
+                        <span className="pipa-num opacity-75">· {formatDateTime(m.createdAt)}</span>
+                      ) : null}
+                    </span>
+                    <span className="h-px flex-1 bg-[var(--border-subtle)]" aria-hidden="true" />
+                  </div>
+                );
+              }
+
+              const isUser = m.role === "user";
+              const categoryMeta =
+                !isUser && m.kind === "catch_up_digest"
+                  ? { label: "离线期间汇总", tone: "info" as const }
+                  : !isUser && m.category
+                    ? CONCIERGE_CATEGORY_META[m.category]
+                    : null;
+
+              // 优先使用结构化 attachedOutputs，历史纯文本消息退回正则提取
+              const docUris = !isUser
+                ? m.attachedOutputs && m.attachedOutputs.length > 0
+                  ? [...new Set(m.attachedOutputs)]
+                  : extractBbUris(m.text)
+                : [];
+
               return (
                 <div
                   key={`${m.id}-${idx}`}
-                  className={`flex flex-col ${m.role === "user" ? "items-end" : "items-start"}`}
+                  className={`flex flex-col ${isUser ? "items-end" : "items-start"}`}
                 >
                   <div
                     className={`max-w-[90%] rounded-[var(--radius-panel)] px-3.5 py-2.5 text-[13px] leading-relaxed whitespace-pre-wrap ${
-                      m.role === "user"
+                      isUser
                         ? "bg-[var(--accent)] text-[var(--accent-foreground)]"
                         : "border border-[var(--border)] bg-[var(--surface-muted)] text-[var(--foreground)]"
                     }`}
                   >
-                    {m.text}
+                    {categoryMeta && (
+                      <div className="mb-1.5 flex items-center gap-1.5">
+                        <Badge size="sm" tone={categoryMeta.tone} dot>
+                          {categoryMeta.label}
+                        </Badge>
+                      </div>
+                    )}
+                    <div>{m.text}</div>
                   </div>
                   {docUris.length > 0 && (
                     <div className="mt-1.5 flex flex-wrap gap-1.5">

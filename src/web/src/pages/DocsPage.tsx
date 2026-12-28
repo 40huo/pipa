@@ -65,6 +65,12 @@ export function DocsPage({ selectedUri, onSelectUri, onDataChanged }: DocsPagePr
   const [saveMessage, setSaveMessage] = useState("");
   const [saving, setSaving] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [conflictInfo, setConflictInfo] = useState<{
+    prevRev: number;
+    latestRev: number;
+    currentVersion?: string;
+    updatedBy?: string;
+  } | null>(null);
 
   const [rightTab, setRightTab] = useState<RightTab>("comments");
   const [comments, setComments] = useState<DocComment[]>([]);
@@ -109,6 +115,7 @@ export function DocsPage({ selectedUri, onSelectUri, onDataChanged }: DocsPagePr
   const loadDocDetail = useCallback(async (uri: string) => {
     setDiffLines(null);
     setStatusNotice(null);
+    setConflictInfo(null);
     const [readRes, commentList, revList, rep] = await Promise.all([
       rpcCall<{ entry: BbEntry; backlinks: string[] } | null>("bb.get", { uri }),
       rpcCall<DocComment[]>("docs.comments.list", { uri }),
@@ -172,8 +179,15 @@ export function DocsPage({ selectedUri, onSelectUri, onDataChanged }: DocsPagePr
     if (!currentDoc) return;
     setSaving(true);
     setStatusNotice(null);
+    setConflictInfo(null);
     try {
-      const res = await rpcCall<{ ok: boolean; conflict?: boolean; latestRev?: number }>(
+      const res = await rpcCall<{
+        ok: boolean;
+        conflict?: boolean;
+        latestRev?: number;
+        currentVersion?: string;
+        updatedBy?: string;
+      }>(
         "bb.put",
         {
           uri: currentDoc.uri,
@@ -181,6 +195,7 @@ export function DocsPage({ selectedUri, onSelectUri, onDataChanged }: DocsPagePr
           body: draftBody,
           tags: currentDoc.tags,
           expectedRev: currentDoc.rev,
+          ifVersion: currentDoc.versionToken,
           projectId: currentDoc.projectId,
           docKind: currentDoc.docKind,
           message: saveMessage.trim() || "文档编辑保存",
@@ -189,7 +204,16 @@ export function DocsPage({ selectedUri, onSelectUri, onDataChanged }: DocsPagePr
         { mutate: true },
       );
       if (!res.ok) {
-        setStatusNotice(`保存冲突：远端已更新至 v${res.latestRev}，请刷新后合并。`);
+        const latestRev = res.latestRev ?? currentDoc.rev;
+        setConflictInfo({
+          prevRev: currentDoc.rev,
+          latestRev,
+          currentVersion: res.currentVersion,
+          updatedBy: res.updatedBy,
+        });
+        setStatusNotice(
+          `保存冲突：远端已更新至 ${res.currentVersion ?? `v${latestRev}`}${res.updatedBy ? `（by ${res.updatedBy}）` : ""}，请刷新查看最新 Diff 后合并。`,
+        );
         return;
       }
       setSaveMessage("");
@@ -200,6 +224,28 @@ export function DocsPage({ selectedUri, onSelectUri, onDataChanged }: DocsPagePr
       setStatusNotice(`保存失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleConflictRefreshAndDiff = async () => {
+    if (!currentDoc || !conflictInfo) return;
+    const { prevRev, latestRev } = conflictInfo;
+    const uri = currentDoc.uri;
+    await Promise.all([loadDocDetail(uri), loadTree()]);
+    setRightTab("history");
+    setShowRightMobile(true);
+    const fromRev = Math.min(prevRev, latestRev);
+    const toRev = Math.max(prevRev, latestRev);
+    if (fromRev < toRev) {
+      try {
+        const diff = await rpcCall<{ fromRev: number; toRev: number; lines: DocDiffLine[] }>(
+          "docs.diff",
+          { uri, fromRev, toRev },
+        );
+        setDiffLines(diff);
+      } catch {
+        // Diff 拉取失败不阻断已刷新后的最新正文阅读
+      }
     }
   };
 
@@ -484,18 +530,30 @@ export function DocsPage({ selectedUri, onSelectUri, onDataChanged }: DocsPagePr
                         <button
                           key={d.uri}
                           type="button"
+                          title={
+                            d.frontmatter?.description
+                              ? `${d.frontmatter.name ? `${d.frontmatter.name} · ` : ""}${d.frontmatter.description}`
+                              : d.title
+                          }
                           onClick={() => {
                             onSelectUri(d.uri);
                             setShowLeftMobile(false);
                           }}
-                          className={`flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left transition-colors ${
+                          className={`flex w-full items-start gap-1.5 rounded-md px-2 py-1.5 text-left transition-colors ${
                             selectedUri === d.uri
                               ? "bg-amber-100/80 font-medium text-amber-950"
                               : "text-stone-700 hover:bg-stone-200/60"
                           }`}
                         >
-                          <FileText className="h-3.5 w-3.5 shrink-0 text-stone-400" />
-                          <span className="truncate">{d.title}</span>
+                          <FileText className="mt-0.5 h-3.5 w-3.5 shrink-0 text-stone-400" />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate">{d.title}</div>
+                            {d.frontmatter?.description && (
+                              <div className="mt-0.5 truncate text-[10px] font-normal text-stone-400">
+                                {d.frontmatter.description}
+                              </div>
+                            )}
+                          </div>
                         </button>
                       ))}
                     </div>
@@ -515,18 +573,30 @@ export function DocsPage({ selectedUri, onSelectUri, onDataChanged }: DocsPagePr
                   <button
                     key={d.uri}
                     type="button"
+                    title={
+                      d.frontmatter?.description
+                        ? `${d.frontmatter.name ? `${d.frontmatter.name} · ` : ""}${d.frontmatter.description}`
+                        : d.title
+                    }
                     onClick={() => {
                       onSelectUri(d.uri);
                       setShowLeftMobile(false);
                     }}
-                    className={`flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left transition-colors ${
+                    className={`flex w-full items-start gap-1.5 rounded-md px-2 py-1.5 text-left transition-colors ${
                       selectedUri === d.uri
                         ? "bg-amber-100/80 font-medium text-amber-950"
                         : "text-stone-700 hover:bg-stone-200/60"
                     }`}
                   >
-                    <FileText className="h-3.5 w-3.5 shrink-0 text-stone-400" />
-                    <span className="truncate">{d.title}</span>
+                    <FileText className="mt-0.5 h-3.5 w-3.5 shrink-0 text-stone-400" />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate">{d.title}</div>
+                      {d.frontmatter?.description && (
+                        <div className="mt-0.5 truncate text-[10px] font-normal text-stone-400">
+                          {d.frontmatter.description}
+                        </div>
+                      )}
+                    </div>
                   </button>
                 ))}
               </div>
@@ -908,13 +978,27 @@ export function DocsPage({ selectedUri, onSelectUri, onDataChanged }: DocsPagePr
                 </h2>
                 {currentDoc && (
                   <span className="shrink-0 rounded bg-stone-100 px-1.5 py-0.5 font-mono text-[11px] text-stone-500">
-                    v{currentDoc.rev} · #{currentDoc.contentHash.slice(0, 8)}
+                    {currentDoc.versionToken ?? `v${currentDoc.rev} · #${currentDoc.contentHash.slice(0, 8)}`}
                   </span>
                 )}
               </div>
               {currentDoc && (
                 <div className="truncate font-mono text-[11px] text-stone-400">
                   {currentDoc.uri}
+                </div>
+              )}
+              {currentDoc && (currentDoc.frontmatter?.name || currentDoc.frontmatter?.description) && (
+                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-stone-500">
+                  {currentDoc.frontmatter.name && (
+                    <span className="rounded bg-stone-100 px-1.5 py-0.5 font-mono text-[10px] text-stone-600">
+                      {currentDoc.frontmatter.name}
+                    </span>
+                  )}
+                  {currentDoc.frontmatter.description && (
+                    <span className="truncate" title={currentDoc.frontmatter.description}>
+                      {currentDoc.frontmatter.description}
+                    </span>
+                  )}
                 </div>
               )}
             </div>
@@ -1013,9 +1097,21 @@ export function DocsPage({ selectedUri, onSelectUri, onDataChanged }: DocsPagePr
         )}
 
         {statusNotice && (
-          <div className="flex items-center gap-1.5 border-b border-stone-200 bg-stone-50 px-4 py-1.5 text-xs text-stone-700">
-            <AlertCircle className="h-3.5 w-3.5 text-amber-600" />
-            {statusNotice}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-200 bg-stone-50 px-4 py-1.5 text-xs text-stone-700">
+            <div className="flex items-center gap-1.5">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+              <span>{statusNotice}</span>
+            </div>
+            {conflictInfo && (
+              <button
+                type="button"
+                onClick={() => void handleConflictRefreshAndDiff()}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-50"
+              >
+                <GitCompare className="h-3 w-3" />
+                刷新并查看最新 Diff
+              </button>
+            )}
           </div>
         )}
 
