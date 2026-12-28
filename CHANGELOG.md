@@ -2,6 +2,18 @@
 
 > 架构演进版本独立于 npm 包版本，历史记录中的路径和章节编号以当时为准。
 
+## v3.0.0-alpha.0
+
+- **架构收敛至单机 VPS Document-First 个人 AI 管家**：落盘 [docs/ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md)，彻底裁剪 Cloudflare Workers/D1/DO（`src/cf-worker`、双栖 `cloudflare` 适配）、Pure Go 桌面端（`src/app`）与 Obsidian 双向同步（`src/edge`、`vault-sync.ts`），收敛为单机 Bun + 单文件 SQLite WAL + `pi-durable` + 3 页 Web SPA。
+- **修复 ALNI-21 实测复现的 5 个 P0 基线 Bug**：
+  1. 全写 RPC 基于 `client_mutations` 持久化 `clientMutationId` 幂等去重（并发/串行重放返回同一 ID，同键改参返回 409 `IDEMPOTENCY_CONFLICT`）；
+  2. `PipaLocalOrchestrator` 冷启动自动发现并调度所有活跃日程，无需人工先打开项目；
+  3. 引入事务级 `outbox` 表，`schedules.onAlarm` 与 `blackboard.write` 订阅扇出同事务落盘并支持崩溃重启自动补送；
+  4. `ActionGateService.resolve` 采用单事务条件 `INSERT ... SELECT ... WHERE EXISTS` + `UPDATE`，并发审批严格产生 1 条 `gate.resolved` 并锁定 `goal_revision`；
+  5. `UnifiedBlackboard.search` 升级为 FTS5 + LIKE 并行混合召回，修复中文连续子串漏召回。
+- **落地核心领域与 Phase 2 完整闭环**：新增 `task_runs` L1 不可变全量留档（取消重跑记 2 次执行但按 `task_id` 去重仅计 1 次成果，按发生日 `outcome_at` 归期）、项目活简报人手改段落优先、`done` 仅归人拍板、API 层物理禁止 Agent 删除历史档案；落地不可变 `sha256` 版本历史/Diff/回滚与 `doc_comments` 划词锚定审阅；落地可配置级联汇报周期引擎 `report_cadences` & `reports`（默认预置 `双周包 → 季报 → 年报`、0-Token 漏档核对、物理限定只消费已锁版定稿快照）、`review_rules` 两级口径提议回流与自动注入、`execution_receipts` 三段式外部回执（`unknown_halt` 自动重发 0 次 + 迟到回执收敛）及飞书/钉钉/Telegram/Webhook 出站 IM 推送通道。
+- **构建 3 页 Document-First Web 工作台与数据主权导出**：在 `src/web/` 实现 React + Tailwind v4 + TipTap 块编辑工作台（默认主视图 Docs / 今日待决 Now / 项目与自动化 Projects & Automation，适配桌面与移动端浏览器），由 `src/bun-daemon` 统一托管 `web-dist/` 静态产物（含防路径穿越/符号链接逃逸校验）并提供 `/api/export` 一键导出 `.tar.gz`（纯 Markdown 文档树 + 全量 JSON 账本）与 `.json`。
+
 ## v0.6.15
 
 - **聚焦 macOS App，将旧 `pi-tui`（`src/tui/`）与 Web 一并纳入冻结与退役计划**：更新 [docs/web-retirement.md](docs/web-retirement.md)、[ARCHITECTURE.md](ARCHITECTURE.md) 与 [AGENTS.md](AGENTS.md)，明确产品重心转向 macOS App（含 App 内首次模型登录引导、连续工作日试跑与签名公证分发），旧 `pi-tui` 与 Web 均保持功能冻结直至满足退役条件后移除。

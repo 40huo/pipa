@@ -3,10 +3,11 @@ node_modules/
 
 # 构建产物
 dist/
-src/app/pipa-desktop
+web-dist/
 
 # 运行时数据与密钥
 .pipa-v2-data/
+.pipa-v3-data/
 .env
 .env.*
 *.local
@@ -21,4 +22,3 @@ src/app/pipa-desktop
 
 # 缓存
 .tmp*/
-src/cf-worker/.wrangler/
