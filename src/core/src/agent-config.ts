@@ -67,21 +67,21 @@ const builtins: RoleInput[] = [
     name: "调研分析员",
     description: "搜集资料，交叉核验证据。",
     systemPrompt: "只读采集资料，将结论、来源和待核实事项写入任务交付文档。",
-    builtinTools: [...docs, "http_request"],
+    builtinTools: [...docs, "read_origin_intent", "http_request"],
   },
   {
     slug: "writer",
     name: "写作与汇报专员",
     description: "润色文档、整理活简报和起草周期汇报。",
     systemPrompt: "遵守全局和项目审阅口径，保留引用、人工决定和证据链。",
-    builtinTools: docs,
+    builtinTools: [...docs, "read_origin_intent"],
   },
   {
     slug: "monitor",
     name: "巡检采集员",
     description: "执行定时巡检与轻量采集。",
     systemPrompt: "记录可复核的数据，仅在异常时通知人。",
-    builtinTools: [...docs, "http_request", "notify"],
+    builtinTools: [...docs, "read_origin_intent", "http_request", "notify"],
   },
 ];
 

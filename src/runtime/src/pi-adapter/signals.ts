@@ -38,6 +38,7 @@ export const FocusMetaDoc = defineDoc({
     maxCostUsd: 5,
     timezone: "Asia/Shanghai",
     lastTrigger: "",
+    activeOriginMessageId: "",
     accountingRun: "",
     usageBase: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
   }),

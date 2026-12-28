@@ -21,6 +21,7 @@ import {
   type AgentConfigService,
   type AlarmMultiplexer,
   type ExecutionReceiptService,
+  type OriginMessageService,
   type TaskRunService,
   type UnifiedBlackboard,
   type WorkspaceService,
@@ -57,6 +58,7 @@ export interface PipaToolsDeps {
   target: string; // 'hub' | 'project:<id>'
   bb: UnifiedBlackboard;
   workspace: WorkspaceService;
+  originMessages?: OriginMessageService;
   schedules: AlarmMultiplexer;
   gates: ActionGateService;
   taskRuns?: TaskRunService;
@@ -889,10 +891,69 @@ export function createPipaTools(deps: PipaToolsDeps): {
     },
   });
 
+  // 14. read_origin_intent（只读回溯本任务绑定的原始意图消息，物理禁止跨任务/跨项目读取）
+  const readOriginIntent = defineTool({
+    name: "read_origin_intent",
+    description:
+      "只读回溯触发本任务的原始用户/外部消息及附件指针，用于防止摘要转述失真；严禁跨任务或跨项目读取。",
+    replay: "safe",
+    parameters: obj({
+      message_id: opt(str({ description: "可选核对本任务绑定的原始消息 ID（省略则直接读取当前任务原话）" })),
+    }),
+    async execute(args, api, ctx) {
+      const meta = await readFocusMeta(api, ctx);
+      const taskBoundId = run?.spec.taskId
+        ? (run.spec.originMessageId ?? (await deps.workspace.getTask(run.spec.taskId))?.originMessageId ?? null)
+        : null;
+      const boundId = run ? taskBoundId : (meta?.activeOriginMessageId || null);
+
+      if (args.message_id !== undefined) {
+        if (!boundId || args.message_id !== boundId) {
+          return textResult(
+            "FORBIDDEN_ORIGIN_ACCESS：无权读取非本任务绑定的原始消息",
+            true,
+          );
+        }
+      }
+      if (!boundId) {
+        return textResult("当前任务未绑定原始意图消息。", true);
+      }
+      if (!deps.originMessages) {
+        return textResult("原始意图账本未启用。", true);
+      }
+      const msg = await deps.originMessages.get(boundId);
+      if (!msg) {
+        return textResult(`未找到原始意图消息：${boundId}`, true);
+      }
+      const payload = JSON.stringify(
+        {
+          readonly: true,
+          message_id: msg.id,
+          channel: msg.channel,
+          actor_kind: msg.actorKind,
+          trust_label: msg.actorKind === "human" ? "human_origin" : "external_untrusted",
+          created_at: msg.createdAt,
+          body: msg.body,
+          attachment_refs: msg.attachmentRefs,
+        },
+        null,
+        2,
+      );
+      const spilled = await maybeSpillOutput(payload, {
+        blobs: deps.blobs,
+        bb: deps.bb,
+        updatedBy: `focus:${meta?.focusId || api.conversationId}`,
+      });
+      if (spilled.spillUri) run?.onArtifact(spilled.spillUri);
+      return textResult(spilled.text);
+    },
+  });
+
   const all: ToolRegistration<any, any, any>[] = [
     bbRead,
     bbWrite,
     bbSearch,
+    readOriginIntent,
     spawnFocus,
     cancelFocus,
     manageProject,
@@ -914,6 +975,9 @@ export function createPipaTools(deps: PipaToolsDeps): {
           objective: str({ description: "明确任务目标、验收要求与交付说明" }),
           project_id: opt(str({ description: "归属项目 ID（省略默认当前上下文或 personal-ops）" })),
           task_id: opt(str({ description: "可选复用已有 task_id" })),
+          origin_message_id: opt(
+            str({ description: "可选绑定触发本任务的原始消息 ID；省略时自动绑定当前轮次原话" }),
+          ),
         }),
         async execute(args, api, ctx) {
           const meta = await readFocusMeta(api, ctx);
@@ -925,6 +989,33 @@ export function createPipaTools(deps: PipaToolsDeps): {
           if (!role?.enabled || role.kind !== "worker") {
             return textResult("只能派发给启用的 Worker 角色", true);
           }
+          const activeOriginId = meta?.activeOriginMessageId || undefined;
+          let originMessageId = activeOriginId;
+          if (args.origin_message_id !== undefined) {
+            const requestedOriginId = args.origin_message_id.trim();
+            if (!requestedOriginId) {
+              return textResult("FORBIDDEN_ORIGIN_REF：origin_message_id 不能为空", true);
+            }
+            const existingTaskOriginId = args.task_id
+              ? (await deps.workspace.getTask(args.task_id))?.originMessageId ?? null
+              : null;
+            const allowed =
+              requestedOriginId === activeOriginId ||
+              (existingTaskOriginId !== null && requestedOriginId === existingTaskOriginId);
+            if (!allowed) {
+              return textResult(
+                "FORBIDDEN_ORIGIN_REF：无权绑定非本轮次或非本任务的原始消息",
+                true,
+              );
+            }
+            if (deps.originMessages && !(await deps.originMessages.get(requestedOriginId))) {
+              return textResult(
+                `FORBIDDEN_ORIGIN_REF：未找到指定的原始消息 ${requestedOriginId}`,
+                true,
+              );
+            }
+            originMessageId = requestedOriginId;
+          }
           const targetProjectId = args.project_id || deps.projectId;
           const idemPrefix = run ? `dispatch:${run.spec.runId}` : `dispatch:concierge`;
           const result = await deps.dispatch!({
@@ -932,6 +1023,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
             roleId: role.id,
             workerOnly: true,
             taskId: args.task_id,
+            originMessageId,
             inputText: args.objective,
             idempotencyKey: `${idemPrefix}:${api.taskId}:${api.callId}`,
             signal: ctx.abortSignal,
@@ -1005,7 +1097,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
 }
 
 export function defaultToolsForKind(kind: FocusKind): string[] {
-  if (kind === "worker") return [...DEFAULT_WORKER_TOOLS, "http_request", "sandbox_exec"];
+  if (kind === "worker") return [...DEFAULT_WORKER_TOOLS, "read_origin_intent", "http_request", "sandbox_exec"];
   if (kind === "concierge") {
     return [
       ...DEFAULT_WORKER_TOOLS,

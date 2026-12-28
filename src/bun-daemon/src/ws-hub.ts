@@ -112,14 +112,25 @@ export class BunDaemonWsHub {
       }
       case "steer": {
         const concierge = await this.orch.getConcierge();
+        const idempotencyKey = `steer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const origin = await this.orch.originMessages.record({
+          channel: "web",
+          actorKind: "human",
+          senderRef: "human:web",
+          projectId:
+            frame.projectId && frame.projectId !== "concierge" ? frame.projectId : null,
+          body: frame.text,
+          idempotencyKey: `origin:${idempotencyKey}`,
+        });
         await concierge.runtime.enqueue({
           focusId:
             frame.focusId && frame.focusId !== "root" && frame.focusId !== "concierge"
               ? frame.focusId
               : undefined,
-          idempotencyKey: `steer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          idempotencyKey,
           text: frame.text,
           triggerHeader: "human.steer",
+          originMessageId: origin.id,
           mode: "steer",
           wait: false,
         });

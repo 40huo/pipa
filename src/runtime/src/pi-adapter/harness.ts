@@ -7,6 +7,7 @@ import {
   type ActionGateService,
   type AlarmMultiplexer,
   type ExecutionReceiptService,
+  type OriginMessageService,
   type ReviewRuleService,
   type TaskRunService,
   type UnifiedBlackboard,
@@ -51,6 +52,7 @@ export interface PipaFocusRuntimeOptions {
   defaultTimezone?: string;
   bb: UnifiedBlackboard;
   workspace: WorkspaceService;
+  originMessages?: OriginMessageService;
   schedules: AlarmMultiplexer;
   gates: ActionGateService;
   taskRuns?: TaskRunService;
@@ -184,6 +186,7 @@ export class PipaFocusRuntime {
       target: opts.target,
       bb: opts.bb,
       workspace: opts.workspace,
+      originMessages: opts.originMessages,
       schedules: opts.schedules,
       gates: opts.gates,
       taskRuns: opts.taskRuns,
@@ -226,6 +229,7 @@ export class PipaFocusRuntime {
                 `[NOW] ${nowHeader}`,
                 `[FOCUS] kind=${meta?.kind || "project_lead"} project=${projId} max_cost=$${meta?.maxCostUsd ?? 5}`,
                 meta?.lastTrigger ? `[TRIGGER] ${meta.lastTrigger}` : `[TRIGGER] direct`,
+                ...(meta?.activeOriginMessageId ? [`[ORIGIN] ${meta.activeOriginMessageId}`] : []),
               ];
 
               // 全局总管家动态注入项目列表与可派发 Worker 角色目录（零额外工具调用即可选角与归类）
@@ -384,6 +388,7 @@ export class PipaFocusRuntime {
     idempotencyKey: string;
     text: string;
     triggerHeader?: string;
+    originMessageId?: string | null;
     mode?: "queue" | "steer";
     wait?: boolean;
   }): Promise<{ submissionId: string; status?: "done" | "unanswered"; answerText?: string }> {
@@ -392,10 +397,13 @@ export class PipaFocusRuntime {
         (await this.harness.root(BACKGROUND_CONTEXT))
       : await this.harness.root(BACKGROUND_CONTEXT);
 
-    if (input.triggerHeader) {
+    if (input.triggerHeader || input.originMessageId !== undefined) {
       await conv.commit(async (tx) => {
         const doc = await tx.doc(FocusMetaDoc, conv.id);
-        doc.lastTrigger = input.triggerHeader!;
+        if (input.triggerHeader) doc.lastTrigger = input.triggerHeader;
+        if (input.originMessageId !== undefined) {
+          doc.activeOriginMessageId = input.originMessageId ?? "";
+        }
       }, BACKGROUND_CONTEXT);
     }
 

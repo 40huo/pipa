@@ -28,8 +28,10 @@ import {
   ImChannelService,
   LlmConfigService,
   MutationIdempotencyService,
+  OriginMessageService,
   OutboxService,
   ReportCadenceService,
+  resolveOriginSource,
   ReviewRuleService,
   TaskRunService,
   UnifiedBlackboard,
@@ -138,6 +140,7 @@ export class PipaLocalOrchestrator {
   readonly idempotency: MutationIdempotencyService;
   readonly bb: UnifiedBlackboard;
   readonly workspace: WorkspaceService;
+  readonly originMessages: OriginMessageService;
   readonly agents: AgentConfigService;
   readonly packages: AgentPackageService;
   readonly taskRuns: TaskRunService;
@@ -209,6 +212,7 @@ export class PipaLocalOrchestrator {
     });
 
     this.workspace = new WorkspaceService(this.db, this.bb, this.now);
+    this.originMessages = new OriginMessageService(this.db, this.now);
     this.agents = new AgentConfigService(db, opts.masterSecret);
     this.packages = new AgentPackageService(this.agents);
     this.taskRuns = new TaskRunService(this.db, this.now);
@@ -577,12 +581,25 @@ export class PipaLocalOrchestrator {
     ].join("\n");
     const triggerHeader = `${event.type} source=${signal.source} project=${projectId} uri=${inboxUri}`;
     const idempotencyKey = event.idempotencyKey ?? event.id;
+    const { channel, actorKind } = resolveOriginSource(signal.source);
+    const origin = await this.originMessages.record({
+      channel,
+      actorKind,
+      senderRef: signal.sender,
+      projectId,
+      body: signal.body,
+      attachmentRefs: [{ kind: "bb", ref: inboxUri, name: signal.title }],
+      sourceEventId: event.id,
+      idempotencyKey: `origin:${idempotencyKey}`,
+      createdAt: event.createdAt,
+    });
 
     if (!signal.replyTarget) {
       await concierge.runtime.enqueue({
         idempotencyKey,
         text,
         triggerHeader,
+        originMessageId: origin.id,
         wait: false,
       });
       return;
@@ -594,6 +611,7 @@ export class PipaLocalOrchestrator {
           idempotencyKey,
           text,
           triggerHeader,
+          originMessageId: origin.id,
           wait: true,
         });
         if (settled.status === "done" && settled.answerText?.trim()) {
@@ -714,6 +732,7 @@ export class PipaLocalOrchestrator {
       workerOnly: true,
       projectId: cur.projectId,
       taskId: cur.id,
+      originMessageId: cur.originMessageId ?? undefined,
       inputText: handoffLines.join("\n"),
       triggerHeader: "task.rerun",
       idempotencyKey: input.idempotencyKey,
@@ -722,7 +741,10 @@ export class PipaLocalOrchestrator {
 
     const task = (await this.workspace.getTask(cur.id))!;
     const runs = await this.taskRuns.listRuns({ taskId: cur.id });
-    return { task, runs };
+    const originIntentRef = task.originMessageId
+      ? await this.originMessages.getIntentRef(task.originMessageId)
+      : null;
+    return { task, runs, originIntentRef };
   }
 
   private projectAlarms(projectId: string) {
@@ -768,6 +790,7 @@ export class PipaLocalOrchestrator {
       defaultTimezone: this.opts.defaultTimezone ?? "Asia/Shanghai",
       bb: this.bb,
       workspace: this.workspace,
+      originMessages: this.originMessages,
       schedules,
       gates: this.gates,
       taskRuns: this.taskRuns,

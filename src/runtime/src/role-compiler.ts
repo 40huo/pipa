@@ -8,7 +8,15 @@ import {
 import type { AgentRole } from "@pipa/protocol";
 import type { CompiledRoleProfile, McpToolBinding } from "./spi.ts";
 
-const worker = new Set(["bb_read", "bb_search", "bb_write", "http_request", "notify", "manage_task"]);
+const worker = new Set([
+  "bb_read",
+  "bb_search",
+  "bb_write",
+  "read_origin_intent",
+  "http_request",
+  "notify",
+  "manage_task",
+]);
 const concierge = new Set(["dispatch_task", "manage_project", "schedule", "watch_bb"]);
 
 export function allowedBuiltins(role: AgentRole): string[] {

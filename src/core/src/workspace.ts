@@ -14,6 +14,7 @@ import type {
   TaskListFilter,
   TaskStatus,
   TaskStatusInput,
+  TaskWaitReason,
   BbWriteInput,
 } from "@pipa/protocol";
 import type { UnifiedDB } from "@pipa/platform";
@@ -41,6 +42,10 @@ interface TaskRow {
   note: string;
   doc_uri: string;
   request_text: string;
+  origin_message_id?: string | null;
+  wait_reason?: TaskWaitReason | null;
+  wait_summary?: string | null;
+  last_failure_summary?: string | null;
   outcome_at: number | null;
   created_at: number;
   updated_at: number;
@@ -78,6 +83,10 @@ function rowToTask(r: TaskRow): Task {
     note: r.note,
     docUri: r.doc_uri,
     requestText: r.request_text ?? "",
+    originMessageId: r.origin_message_id ?? null,
+    waitReason: r.wait_reason ?? null,
+    waitSummary: r.wait_summary ?? null,
+    lastFailureSummary: r.last_failure_summary ?? null,
     outcomeAt: r.outcome_at ?? null,
     createdAt: r.created_at ?? r.updated_at,
     updatedAt: r.updated_at,
@@ -393,6 +402,10 @@ export class WorkspaceService {
     docUri?: string;
     briefMd?: string;
     requestText?: string;
+    originMessageId?: string | null;
+    waitReason?: TaskWaitReason | null;
+    waitSummary?: string | null;
+    lastFailureSummary?: string | null;
     outcomeAt?: number | null;
     updatedBy?: string;
     actor?: ActorKind;
@@ -411,8 +424,11 @@ export class WorkspaceService {
     }
     const ts = this.now();
     await this.db.run(
-      `INSERT INTO tasks (id, project_id, title, status, role_id, note, doc_uri, request_text, outcome_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO tasks (
+         id, project_id, title, status, role_id, note, doc_uri, request_text,
+         origin_message_id, wait_reason, wait_summary, last_failure_summary,
+         outcome_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         input.projectId,
@@ -422,6 +438,10 @@ export class WorkspaceService {
         input.note ?? "",
         docUri,
         input.requestText ?? "",
+        input.originMessageId ?? null,
+        input.waitReason ?? null,
+        input.waitSummary ?? null,
+        input.lastFailureSummary ?? null,
         input.outcomeAt ?? null,
         ts,
         ts,
@@ -453,6 +473,10 @@ export class WorkspaceService {
       note?: string;
       docUri?: string;
       requestText?: string;
+      originMessageId?: string | null;
+      waitReason?: TaskWaitReason | null;
+      waitSummary?: string | null;
+      lastFailureSummary?: string | null;
       outcomeAt?: number | null;
     },
     actor: ActorKind = "human",
@@ -465,6 +489,17 @@ export class WorkspaceService {
         "FORBIDDEN_AGENT_DONE：物理安全边界规定 `done` 永远归人拍板，Agent 最多将任务推进至 `in_review`",
       );
     }
+    // 原始意图引用一经绑定不可被 Agent 篡改或清空
+    if (
+      patch.originMessageId !== undefined &&
+      cur.originMessageId &&
+      patch.originMessageId !== cur.originMessageId &&
+      actor !== "human"
+    ) {
+      throw new Error(
+        `FORBIDDEN_ORIGIN_MUTATION：任务已绑定原始意图 ${cur.originMessageId}，禁止 Agent 篡改`,
+      );
+    }
     const ts = this.now();
     const nextOutcomeAt =
       patch.outcomeAt !== undefined
@@ -474,10 +509,22 @@ export class WorkspaceService {
           : cur.outcomeAt;
     const closed = nextStatus === "done" || nextStatus === "cancelled";
     const roleId = patch.roleId !== undefined ? patch.roleId : cur.roleId;
+    const nextOriginMessageId =
+      patch.originMessageId !== undefined ? patch.originMessageId : cur.originMessageId ?? null;
+    const nextWaitReason =
+      patch.waitReason !== undefined ? patch.waitReason : closed ? null : cur.waitReason ?? null;
+    const nextWaitSummary =
+      patch.waitSummary !== undefined ? patch.waitSummary : closed ? null : cur.waitSummary ?? null;
+    const nextLastFailureSummary =
+      patch.lastFailureSummary !== undefined
+        ? patch.lastFailureSummary
+        : cur.lastFailureSummary ?? null;
     await this.db.batch([
       {
         sql: `UPDATE tasks
-              SET title = ?, status = ?, role_id = ?, note = ?, doc_uri = ?, request_text = ?, outcome_at = ?, updated_at = ?
+              SET title = ?, status = ?, role_id = ?, note = ?, doc_uri = ?, request_text = ?,
+                  origin_message_id = ?, wait_reason = ?, wait_summary = ?, last_failure_summary = ?,
+                  outcome_at = ?, updated_at = ?
               WHERE id = ?`,
         params: [
           patch.title ?? cur.title,
@@ -486,6 +533,10 @@ export class WorkspaceService {
           patch.note ?? cur.note,
           patch.docUri ?? cur.docUri,
           patch.requestText ?? cur.requestText,
+          nextOriginMessageId,
+          nextWaitReason,
+          nextWaitSummary,
+          nextLastFailureSummary,
           nextOutcomeAt,
           ts,
           id,

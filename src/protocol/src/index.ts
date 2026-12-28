@@ -16,6 +16,11 @@ export type DocKind =
   | "template"
   | "scratch";
 
+export interface BbFrontmatter {
+  name?: string;
+  description?: string;
+}
+
 export interface BbEntry {
   uri: string;
   title: string;
@@ -28,6 +33,10 @@ export interface BbEntry {
   docKind: DocKind;
   updatedBy: string;
   updatedAt: number;
+  /** v3.3 短版本令牌（格式 v<rev>-<sha256前8位>） */
+  versionToken?: string;
+  /** v3.3 渐进式记忆元信息 */
+  frontmatter?: BbFrontmatter | null;
 }
 
 export interface BbEntrySummary {
@@ -41,6 +50,12 @@ export interface BbEntrySummary {
   docKind: DocKind;
   updatedBy: string;
   updatedAt: number;
+  /** v3.3 短版本令牌（格式 v<rev>-<sha256前8位>） */
+  versionToken?: string;
+  /** v3.3 渐进式记忆元信息 */
+  frontmatter?: BbFrontmatter | null;
+  byteSize?: number;
+  preview?: string;
 }
 
 export interface BbRevision {
@@ -144,6 +159,84 @@ export type TaskStatus = "todo" | "doing" | "waiting" | "in_review" | "done" | "
 
 export type TaskStatusInput = TaskStatus | "open" | "running";
 
+/** v3.3 任务等待/受阻细分原因（保持 TaskStatus 枚举不变，避免破坏既有回归） */
+export type TaskWaitReason =
+  | "needs_human"
+  | "watch_url"
+  | "action_gate"
+  | "runner_offline"
+  | "failed";
+
+export type OriginChannel =
+  | "web"
+  | "feishu"
+  | "dingtalk"
+  | "telegram"
+  | "email"
+  | "webhook";
+
+export type OriginActorKind = "human" | "external";
+
+export interface OriginAttachmentRef {
+  kind: "bb" | "blob";
+  ref: string;
+  name?: string;
+  mime?: string;
+  size?: number;
+}
+
+/** v3.3 原始用户/外部意图只读溯源引用（供 TaskDetail 抽屉展示与 Worker 回溯） */
+export interface OriginIntentRef {
+  messageId: string;
+  channel: OriginChannel;
+  actorKind: OriginActorKind;
+  excerpt: string;
+  truncated?: boolean;
+  createdAt: number;
+  attachmentRefs?: OriginAttachmentRef[];
+}
+
+export type UrlWatchStatus = "active" | "triggered" | "expired" | "cancelled" | "failed";
+
+/** v3.3 外部事件订阅脱敏摘要（不含 Secret / Header / 敏感 Query） */
+export interface UrlWatchSummary {
+  id: string;
+  taskId: string;
+  displayTarget: string;
+  conditionSummary: string;
+  status: UrlWatchStatus;
+  intervalSec: number;
+  consecutiveFailures?: number;
+  lastCheckedAt: number | null;
+  lastCheckOutcome: string | null;
+  nextCheckAt: number | null;
+  expiresAt: number;
+}
+
+export type PresenceState = "active" | "present" | "away";
+export type WakeKind = "quiet" | "time_limit" | "catch_up";
+export type ConciergeMessageKind = "message" | "silent_ack" | "catch_up_digest";
+export type ConciergeMessageCategory = "needs_you" | "finished" | "failed" | "general";
+export type SilentReason =
+  | "nothing_to_add"
+  | "not_for_me"
+  | "asked_to_be_quiet"
+  | "holding_updates";
+
+export interface ConciergeMessageItem {
+  id: string;
+  role: "user" | "assistant" | "system";
+  text: string;
+  createdAt: number;
+  kind?: ConciergeMessageKind;
+  category?: ConciergeMessageCategory;
+  silentReason?: SilentReason;
+  attachedOutputs?: string[];
+  notify?: boolean;
+  originMessageId?: string | null;
+  isUserInitiated?: boolean;
+}
+
 export interface Task {
   roleId: string | null;
   note: string;
@@ -156,6 +249,13 @@ export interface Task {
   outcomeAt: number | null;
   createdAt: number;
   updatedAt: number;
+  /** v3.3 细分等待/受阻原因 */
+  waitReason?: TaskWaitReason | null;
+  waitSummary?: string | null;
+  activeWatchCount?: number;
+  nextWatchAt?: number | null;
+  lastFailureSummary?: string | null;
+  originMessageId?: string | null;
 }
 
 export type TaskRunStatus = "running" | "done" | "failed" | "cancelled" | "retried";
@@ -352,6 +452,10 @@ export type MisfirePolicy = "skip" | "fire_once_late";
 export interface TaskDetail {
   task: Task;
   runs: TaskRun[];
+  /** v3.3 原始用户/外部消息只读溯源 */
+  originIntentRef?: OriginIntentRef | null;
+  /** v3.3 关联外部事件订阅摘要（活跃优先，含最近终态） */
+  activeWatches?: UrlWatchSummary[];
 }
 
 export interface TaskListFilter {
@@ -361,6 +465,11 @@ export interface TaskListFilter {
   limit?: number;
 }
 
+export interface ConciergeNextWakeHint {
+  kind: WakeKind;
+  scheduledAt?: number;
+}
+
 export interface ConciergeStatus {
   roleId: string;
   roleName: string;
@@ -368,6 +477,11 @@ export interface ConciergeStatus {
   model: string;
   hasRealModel: boolean;
   availableWorkerRoles: Array<{ id: string; slug: string; name: string; description: string }>;
+  /** v3.3 用户三态在场与防打扰唤醒状态 */
+  presenceState?: PresenceState;
+  lastUserActivityAt?: number | null;
+  holdingUpdatesCount?: number;
+  nextWakeHint?: ConciergeNextWakeHint | null;
 }
 
 export interface ScheduleSpec {
@@ -478,6 +592,8 @@ export interface ActionGate {
   resolution: string | null;
   createdAt: number;
   resolvedAt: number | null;
+  /** v3.3 关联业务任务标题（经 focus_id -> task_runs.task_id 聚合推导） */
+  taskTitle?: string;
 }
 
 export type ReceiptSessionStatus = "accepted" | "failed";
@@ -588,6 +704,15 @@ export type ClientFrame =
   | { type: "watch.focus"; projectId: string; focusId?: string }
   | { type: "unwatch.focus"; projectId: string; focusId?: string }
   | { type: "steer"; projectId: string; focusId: string; text: string }
+  | {
+      type: "presence.context";
+      activeView: "now" | "docs" | "tasks" | "studio";
+      activeUri?: string | null;
+      activeTaskId?: string | null;
+      conciergeOpen: boolean;
+      visible: boolean;
+      deviceId?: string;
+    }
   | { type: "ping"; ts: number };
 
 export type ServerFrame =
@@ -598,6 +723,15 @@ export type ServerFrame =
   | { type: "gate.resolved"; gateId: string; status: ActionGateStatus }
   | { type: "notification"; notification: PushNotification }
   | { type: "focus.stream"; projectId: string; focusId: string; seq: number; chunk: FocusStreamChunk }
+  | {
+      type: "concierge.state";
+      presenceState: PresenceState;
+      holdingUpdatesCount: number;
+      nextWakeHint?: ConciergeNextWakeHint | null;
+      lastSilentReason?: SilentReason | null;
+      lastSilentAt?: number | null;
+      lastSilentUserInitiated?: boolean;
+    }
   | { type: "pong"; ts: number };
 
 export interface PushNotification {
@@ -608,6 +742,13 @@ export interface PushNotification {
   gateId?: string;
   payloadHash?: string;
   reportId?: string;
+}
+
+export interface NowBackgroundSummary {
+  runningTasks: number;
+  watchingTasks: number;
+  runnerWaitingTasks: number;
+  holdingUpdatesCount: number;
 }
 
 export interface NowSnapshot {
@@ -621,6 +762,8 @@ export interface NowSnapshot {
   proposedRules: ReviewRule[];
   unknownReceipts: ExecutionReceipt[];
   auditAlerts: Array<{ reportId: string; periodKey: string; docUri: string; gaps: ReportAuditGap[] }>;
+  /** v3.3 后台静默推进中脉冲摘要 */
+  backgroundSummary?: NowBackgroundSummary;
 }
 
 // ============================================================

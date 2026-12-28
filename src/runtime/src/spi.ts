@@ -27,6 +27,7 @@ export interface CompiledRunSpec {
   runId: string;
   taskId?: string;
   projectId: string;
+  originMessageId?: string;
   role: CompiledRoleProfile;
   inputText: string;
   triggerHeader?: string;

@@ -229,11 +229,21 @@ export function createBunDaemonApp(
                 typeof p.projectId === "string" && p.projectId && p.projectId !== "concierge"
                   ? p.projectId
                   : undefined;
+              const idempotencyKey = req.clientMutationId ?? req.id;
+              const origin = await orch.originMessages.record({
+                channel: "web",
+                actorKind: "human",
+                senderRef: "human:web",
+                projectId: ctxProject ?? null,
+                body: rawText,
+                idempotencyKey: `origin:${idempotencyKey}`,
+              });
               const text = ctxProject ? `[项目上下文: ${ctxProject}] ${rawText}` : rawText;
               return concierge.runtime.enqueue({
-                idempotencyKey: req.clientMutationId ?? req.id,
+                idempotencyKey,
                 text,
                 triggerHeader: ctxProject ? `human.msg project=${ctxProject}` : "human.msg",
+                originMessageId: origin.id,
                 mode: p.mode === "steer" ? "steer" : "queue",
                 wait: Boolean(p.wait),
               });
@@ -252,14 +262,24 @@ export function createBunDaemonApp(
               const projectId = String(p.projectId ?? "personal-ops");
               const concierge = await orch.getConcierge();
               const rawText = String(p.text ?? "");
+              const idempotencyKey = req.clientMutationId ?? req.id;
+              const origin = await orch.originMessages.record({
+                channel: "web",
+                actorKind: "human",
+                senderRef: "human:web",
+                projectId: projectId && projectId !== "concierge" ? projectId : null,
+                body: rawText,
+                idempotencyKey: `origin:${idempotencyKey}`,
+              });
               const text =
                 projectId && projectId !== "concierge"
                   ? `[项目上下文: ${projectId}] ${rawText}`
                   : rawText;
               return concierge.runtime.enqueue({
-                idempotencyKey: req.clientMutationId ?? req.id,
+                idempotencyKey,
                 text,
                 triggerHeader: `human.msg project=${projectId}`,
+                originMessageId: origin.id,
                 mode: p.mode === "steer" ? "steer" : "queue",
                 wait: Boolean(p.wait),
               });
@@ -352,7 +372,10 @@ export function createBunDaemonApp(
           const task = await orch.workspace.getTask(id);
           if (!task) return ok(null);
           const runs = await orch.taskRuns.listRuns({ taskId: id });
-          return ok({ task, runs });
+          const originIntentRef = task.originMessageId
+            ? await orch.originMessages.getIntentRef(task.originMessageId)
+            : null;
+          return ok({ task, runs, originIntentRef });
         }
         case "tasks.create":
           return ok(

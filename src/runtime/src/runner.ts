@@ -12,6 +12,7 @@ export interface RunRequest {
   toolLimit?: string[];
   projectId: string;
   taskId?: string;
+  originMessageId?: string;
   inputText: string;
   idempotencyKey: string;
   triggerHeader?: string;
@@ -217,10 +218,18 @@ export class RuntimeRunner {
       );
       if (!prior) throw new Error("禁止跨任务、角色或节点复用会话");
     }
+    let resolvedOriginMessageId = input.originMessageId;
     if (input.taskId) {
       const task = await workspace.getTask(taskId);
       if (task?.projectId !== projectId || ["done", "cancelled"].includes(task.status)) {
         throw new Error("任务不存在、已关闭或不属于指定项目");
+      }
+      if (input.originMessageId && task.originMessageId && input.originMessageId !== task.originMessageId) {
+        throw new Error("FORBIDDEN_ORIGIN_MUTATION：禁止改写任务已绑定的原始意图消息");
+      }
+      resolvedOriginMessageId = task.originMessageId ?? input.originMessageId ?? undefined;
+      if (!task.originMessageId && input.originMessageId) {
+        await workspace.updateTask(taskId, { originMessageId: input.originMessageId }, "agent");
       }
     } else {
       await workspace.createTask({
@@ -228,6 +237,7 @@ export class RuntimeRunner {
         projectId,
         title: inputText.slice(0, 80),
         requestText: inputText,
+        originMessageId: input.originMessageId ?? null,
         roleId,
         actor: "agent",
       });
@@ -236,6 +246,7 @@ export class RuntimeRunner {
       runId,
       taskId,
       projectId,
+      originMessageId: resolvedOriginMessageId,
       role,
       inputText: retry?.approval
         ? `${inputText}\n\n已批准的 verifiedPayload（仅限原参数）\n${retry.approval.payloadJson}`

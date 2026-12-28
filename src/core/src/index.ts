@@ -73,3 +73,10 @@ export {
 } from "./workspace.ts";
 export { AgentConfigService, type StoredMcpServer } from "./agent-config.ts";
 export { AgentPackageService, portableRole, portableSkill } from "./agent-package.ts";
+export {
+  OriginMessageService,
+  resolveOriginSource,
+  toOriginIntentRef,
+  type OriginMessage,
+  type OriginMessageRecordInput,
+} from "./origin-messages.ts";

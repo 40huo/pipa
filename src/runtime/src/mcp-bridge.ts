@@ -3,6 +3,7 @@ import {
   hashPayload,
   normalizeBbUri,
   type ActionGateService,
+  type OriginMessageService,
   type TaskRunService,
 } from "@pipa/core";
 import type { BlobStore } from "@pipa/platform";
@@ -17,6 +18,7 @@ interface BridgeDeps extends RoleCompilerDeps {
   gates: ActionGateService;
   mcp: McpClientManager;
   blobs: BlobStore;
+  originMessages?: OriginMessageService;
 }
 
 type Args = Record<string, unknown>;
@@ -33,6 +35,7 @@ const schemas: Record<string, Record<string, string>> = {
   bb_read: { uri: "string", offset: "integer?", limit: "integer?" },
   bb_search: { query: "string" },
   bb_write: { uri: "string", body: "string", expectedRev: "integer?" },
+  read_origin_intent: { message_id: "string?" },
   submit_artifact: { uri: "string" },
   request_gate: { title: "string", payload: "object" },
   skill_read: { slug: "string" },
@@ -85,7 +88,7 @@ export class McpBridge {
     approval?: ActionGate,
   ): RunBridge & { close(): void } {
     const { runId, projectId, role } = spec;
-    const { bb, workspace, taskRuns, gates, agents, mcp, blobs } = this.deps;
+    const { bb, workspace, taskRuns, gates, agents, mcp, blobs, originMessages } = this.deps;
     const token = crypto.randomUUID() + crypto.randomUUID();
     const expires = performance.now() + spec.maxDurationMs;
     const lifetime = new AbortController();
@@ -164,6 +167,31 @@ export class McpBridge {
         }
         case "bb_search":
           return bb.search({ query: string(a.query) });
+        case "read_origin_intent": {
+          const boundId =
+            spec.originMessageId ??
+            (spec.taskId ? (await workspace.getTask(spec.taskId))?.originMessageId ?? null : null);
+          if (a.message_id !== undefined) {
+            const reqId = string(a.message_id);
+            if (!boundId || reqId !== boundId) {
+              throw new Error("FORBIDDEN_ORIGIN_ACCESS：无权读取非本任务绑定的原始消息");
+            }
+          }
+          if (!boundId) throw new Error("当前任务未绑定原始意图消息");
+          if (!originMessages) throw new Error("原始意图账本未启用");
+          const msg = await originMessages.get(boundId);
+          if (!msg) throw new Error(`未找到原始意图消息：${boundId}`);
+          return {
+            readonly: true,
+            message_id: msg.id,
+            channel: msg.channel,
+            actor_kind: msg.actorKind,
+            trust_label: msg.actorKind === "human" ? "human_origin" : "external_untrusted",
+            created_at: msg.createdAt,
+            body: msg.body,
+            attachment_refs: msg.attachmentRefs,
+          };
+        }
         case "bb_write": {
           const expectedRev = a.expectedRev;
           if (expectedRev !== undefined && (!Number.isSafeInteger(expectedRev) || Number(expectedRev) < 0))
@@ -236,7 +264,7 @@ export class McpBridge {
           const name = string(params.name);
           const value = await call(name, object(params.arguments ?? {}));
           const output = JSON.stringify(value);
-          const spill = ["bb_read", "bb_search", "skill_read"].includes(name)
+          const spill = ["bb_read", "bb_search", "skill_read", "read_origin_intent"].includes(name)
             ? await maybeSpillOutput(output, { bb, blobs, updatedBy: `run:${runId}` })
             : undefined;
           if (spill?.spillUri) await taskRuns.recordArtifact(runId, spill.spillUri);

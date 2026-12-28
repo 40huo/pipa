@@ -36,6 +36,10 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     note TEXT NOT NULL DEFAULT '',
     doc_uri TEXT NOT NULL,
     request_text TEXT NOT NULL DEFAULT '',
+    origin_message_id TEXT,
+    wait_reason TEXT,
+    wait_summary TEXT,
+    last_failure_summary TEXT,
     outcome_at INTEGER,
     created_at INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
@@ -366,6 +370,91 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     last_heartbeat_at INTEGER,
     revoked_at INTEGER
   )`,
+  // ============================================================
+  // 11. v3.3 Harness：原始意图账本、结构化总管家消息/唤醒状态、外部事件订阅
+  // ============================================================
+  `CREATE TABLE IF NOT EXISTS origin_messages (
+    id TEXT PRIMARY KEY,
+    channel TEXT NOT NULL CHECK(channel IN ('web','feishu','dingtalk','telegram','email','webhook')),
+    actor_kind TEXT NOT NULL CHECK(actor_kind IN ('human','external')),
+    sender_ref TEXT NOT NULL DEFAULT '',
+    project_id TEXT,
+    body TEXT NOT NULL,
+    attachment_refs_json TEXT NOT NULL DEFAULT '[]',
+    source_event_id TEXT,
+    idempotency_key TEXT UNIQUE,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_origin_messages_project ON origin_messages(project_id, created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS concierge_messages (
+    id TEXT PRIMARY KEY,
+    origin_message_id TEXT,
+    role TEXT NOT NULL CHECK(role IN ('user','assistant','system')),
+    kind TEXT NOT NULL DEFAULT 'message' CHECK(kind IN ('message','silent_ack','catch_up_digest')),
+    category TEXT CHECK(category IN ('needs_you','finished','failed','general')),
+    silent_reason TEXT CHECK(silent_reason IN ('nothing_to_add','not_for_me','asked_to_be_quiet','holding_updates')),
+    body TEXT NOT NULL DEFAULT '',
+    attached_outputs_json TEXT NOT NULL DEFAULT '[]',
+    notify INTEGER NOT NULL DEFAULT 0,
+    is_user_initiated INTEGER NOT NULL DEFAULT 0,
+    turn_id TEXT,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_concierge_messages_created ON concierge_messages(created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS concierge_held_updates (
+    id TEXT PRIMARY KEY,
+    source_kind TEXT NOT NULL,
+    source_ref TEXT NOT NULL,
+    task_id TEXT,
+    summary TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'info' CHECK(severity IN ('info','needs_you','finished','failed')),
+    created_at INTEGER NOT NULL,
+    flushed_at INTEGER
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_held_source ON concierge_held_updates(source_kind, source_ref)`,
+  `CREATE TABLE IF NOT EXISTS concierge_wake_state (
+    id TEXT PRIMARY KEY CHECK(id = 'singleton'),
+    last_user_activity_at INTEGER,
+    session_turn_count INTEGER NOT NULL DEFAULT 0,
+    holding_since INTEGER,
+    quiet_deadline_at INTEGER,
+    time_limit_deadline_at INTEGER,
+    wake_seq INTEGER NOT NULL DEFAULT 0,
+    last_silent_reason TEXT,
+    last_silent_at INTEGER,
+    last_silent_user_initiated INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+  )`,
+  `INSERT OR IGNORE INTO concierge_wake_state (id, updated_at) VALUES ('singleton', 0)`,
+  `CREATE TABLE IF NOT EXISTS url_watches (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    role_id TEXT,
+    url TEXT NOT NULL,
+    display_target TEXT NOT NULL,
+    method TEXT NOT NULL DEFAULT 'GET' CHECK(method IN ('GET','HEAD')),
+    headers_enc TEXT NOT NULL DEFAULT '',
+    secret_alias TEXT,
+    condition_json TEXT NOT NULL,
+    condition_summary TEXT NOT NULL,
+    interval_sec INTEGER NOT NULL,
+    backoff_sec INTEGER NOT NULL,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    max_checks INTEGER NOT NULL,
+    checks_count INTEGER NOT NULL DEFAULT 0,
+    last_body_hash TEXT,
+    last_checked_at INTEGER,
+    last_check_outcome TEXT,
+    next_check_at INTEGER,
+    expires_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','triggered','expired','cancelled','failed')),
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_url_watches_due ON url_watches(status, next_check_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_url_watches_task ON url_watches(task_id, status)`,
 ];
 
 export const CORE_MIGRATION_SQL = `${CORE_MIGRATION_STATEMENTS.join(";\n\n")};\n`;
@@ -402,6 +491,27 @@ const V3_COLUMN_UPGRADES: ReadonlyArray<{ table: string; column: string; alterSq
     table: "tasks",
     column: "created_at",
     alterSql: `ALTER TABLE tasks ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0`,
+  },
+  // v3.3 tasks 扩展列（幂等平滑升级 v2 / v3 / v3.2 存量库）
+  {
+    table: "tasks",
+    column: "origin_message_id",
+    alterSql: `ALTER TABLE tasks ADD COLUMN origin_message_id TEXT`,
+  },
+  {
+    table: "tasks",
+    column: "wait_reason",
+    alterSql: `ALTER TABLE tasks ADD COLUMN wait_reason TEXT`,
+  },
+  {
+    table: "tasks",
+    column: "wait_summary",
+    alterSql: `ALTER TABLE tasks ADD COLUMN wait_summary TEXT`,
+  },
+  {
+    table: "tasks",
+    column: "last_failure_summary",
+    alterSql: `ALTER TABLE tasks ADD COLUMN last_failure_summary TEXT`,
   },
   {
     table: "bb_entries",
