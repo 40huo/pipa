@@ -10,6 +10,7 @@ web-dist/
 .pipa-v3-data/
 .env
 .env.*
+!.env.example
 *.local
 .mcp.json
 runner.yaml
