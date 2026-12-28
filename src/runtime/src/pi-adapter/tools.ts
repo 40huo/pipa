@@ -36,6 +36,8 @@ import {
   type OriginMessageService,
   type TaskRunService,
   type UnifiedBlackboard,
+  type UrlWatchService,
+  type WatchCondition,
   type WorkspaceService,
 } from "@pipa/core";
 import {
@@ -72,6 +74,7 @@ export interface PipaToolsDeps {
   workspace: WorkspaceService;
   originMessages?: OriginMessageService;
   conciergeState?: ConciergeStateService;
+  urlWatches?: UrlWatchService;
   onConciergeStateChanged?: () => void;
   schedules: AlarmMultiplexer;
   gates: ActionGateService;
@@ -182,27 +185,26 @@ export function createPipaTools(deps: PipaToolsDeps): {
     throw err;
   };
 
-  // 2. bb_write（OCC if_version + 只读保护前缀 + 活简报人工段落优先 + 渐进记忆校验）
+  // 2. bb_write（Phase 4A 全强制 if_version + 只读保护前缀 + 活简报人工段落优先 + 渐进记忆校验）
   const bbWrite = defineTool({
     name: "bb_write",
     description:
-      "写入或更新文档条目。更新已有文档请传 if_version（读取返回的 version_token），新建请传 \"new\"；Phase 2 暂兼容 expected_rev。遇 VERSION_CONFLICT 必须重读合并重试。",
+      "写入或更新文档条目。必须传 if_version（读取返回的 version_token，新建传 \"new\"）。遇 VERSION_CONFLICT 必须重读合并重试。",
     parameters: obj({
       uri: str({ description: "文档 URI，必须以 bb:// 开头" }),
       body: str({ description: "Markdown 或 JSON 正文内容；记忆文档新建需携带 YAML frontmatter（name + ≤80字 description）" }),
       title: opt(str({ description: "可选标题，省略时从正文首行 # 标题推导" })),
       tags: opt(arr(str(), { description: "可选标签数组" })),
-      if_version: opt(str({ description: "推荐：OCC 短版本令牌 v<rev>-<hash8>，新建传 \"new\"" })),
-      expected_rev: opt(num({ description: "兼容参数：旧版整数乐观锁版本号" })),
+      if_version: opt(str({ description: "必填：OCC 短版本令牌 v<rev>-<hash8>，新建传 \"new\"" })),
       message: opt(str({ description: "可选修订说明" })),
     }),
     async execute(args, api, ctx) {
-      if (args.if_version === undefined && args.expected_rev === undefined) {
+      if (!args.if_version) {
         return textResult(
           JSON.stringify({
             ok: false,
             code: "VERSION_REQUIRED",
-            message: "写入黑板必须提供 if_version（读取返回的 version_token，新建传 \"new\"）或兼容参数 expected_rev。",
+            message: "写入黑板必须提供 if_version（读取返回的 version_token，新建传 \"new\"）。",
           }),
           true,
         );
@@ -216,7 +218,6 @@ export function createPipaTools(deps: PipaToolsDeps): {
           title: args.title,
           tags: args.tags,
           ifVersion: args.if_version,
-          expectedRev: args.expected_rev,
           projectId: uri.startsWith("bb://projects/") ? deps.projectId : undefined,
           message: args.message,
           updatedBy: `focus:${meta?.focusId || api.conversationId}`,
@@ -248,25 +249,24 @@ export function createPipaTools(deps: PipaToolsDeps): {
     },
   });
 
-  // 2b. bb_append（原子追加 + OCC 校验）
+  // 2b. bb_append（原子追加 + 全强制 if_version 校验）
   const bbAppend = defineTool({
     name: "bb_append",
     description:
-      "在文档末尾原子追加内容，避免整篇重写。必须传 if_version（或兼容 expected_rev）。",
+      "在文档末尾原子追加内容，避免整篇重写。必须传 if_version（新建传 \"new\"）。",
     parameters: obj({
       uri: str({ description: "文档 URI，必须以 bb:// 开头" }),
       content: str({ description: "要追加的文本内容" }),
-      if_version: opt(str({ description: "推荐：OCC 短版本令牌 v<rev>-<hash8>，新建传 \"new\"" })),
-      expected_rev: opt(num({ description: "兼容参数：旧版整数乐观锁版本号" })),
+      if_version: opt(str({ description: "必填：OCC 短版本令牌 v<rev>-<hash8>，新建传 \"new\"" })),
       message: opt(str({ description: "可选修订说明" })),
     }),
     async execute(args, api, ctx) {
-      if (args.if_version === undefined && args.expected_rev === undefined) {
+      if (!args.if_version) {
         return textResult(
           JSON.stringify({
             ok: false,
             code: "VERSION_REQUIRED",
-            message: "追加黑板内容必须提供 if_version（或兼容参数 expected_rev）。",
+            message: "追加黑板内容必须提供 if_version（读取返回的 version_token，新建传 \"new\"）。",
           }),
           true,
         );
@@ -278,7 +278,6 @@ export function createPipaTools(deps: PipaToolsDeps): {
           uri,
           content: args.content,
           ifVersion: args.if_version,
-          expectedRev: args.expected_rev,
           projectId: uri.startsWith("bb://projects/") ? deps.projectId : undefined,
           message: args.message,
           updatedBy: `focus:${meta?.focusId || api.conversationId}`,
@@ -308,27 +307,26 @@ export function createPipaTools(deps: PipaToolsDeps): {
     },
   });
 
-  // 2c. bb_patch（局部精确替换，默认要求唯一命中）
+  // 2c. bb_patch（局部精确替换，默认要求唯一命中，全强制 if_version）
   const bbPatch = defineTool({
     name: "bb_patch",
     description:
-      "对已有文档做局部精确替换。默认要求 old_text 唯一命中（否则报 PATCH_TARGET_NOT_FOUND / PATCH_AMBIGUOUS）；必须传 if_version（或兼容 expected_rev）。",
+      "对已有文档做局部精确替换。默认要求 old_text 唯一命中（否则报 PATCH_TARGET_NOT_FOUND / PATCH_AMBIGUOUS）；必须传 if_version。",
     parameters: obj({
       uri: str({ description: "文档 URI，必须以 bb:// 开头" }),
       old_text: str({ description: "待替换原文片段" }),
       new_text: str({ description: "替换后的新文本" }),
       replace_all: opt(unknown({ description: "可选布尔值：设为 true 允许替换全部命中" })),
-      if_version: opt(str({ description: "推荐：OCC 短版本令牌 v<rev>-<hash8>" })),
-      expected_rev: opt(num({ description: "兼容参数：旧版整数乐观锁版本号" })),
+      if_version: opt(str({ description: "必填：OCC 短版本令牌 v<rev>-<hash8>" })),
       message: opt(str({ description: "可选修订说明" })),
     }),
     async execute(args, api, ctx) {
-      if (args.if_version === undefined && args.expected_rev === undefined) {
+      if (!args.if_version) {
         return textResult(
           JSON.stringify({
             ok: false,
             code: "VERSION_REQUIRED",
-            message: "局部替换必须提供 if_version（或兼容参数 expected_rev）。",
+            message: "局部替换必须提供 if_version（读取返回的 version_token）。",
           }),
           true,
         );
@@ -342,7 +340,6 @@ export function createPipaTools(deps: PipaToolsDeps): {
           newText: args.new_text,
           replaceAll: args.replace_all === true,
           ifVersion: args.if_version,
-          expectedRev: args.expected_rev,
           projectId: uri.startsWith("bb://projects/") ? deps.projectId : undefined,
           message: args.message,
           updatedBy: `focus:${meta?.focusId || api.conversationId}`,
@@ -1359,6 +1356,91 @@ export function createPipaTools(deps: PipaToolsDeps): {
         })
       : null;
 
+  // 9b. watch_url / unwatch_url（跨 Turn 外部只读轮询订阅，0-Token 确定性求值 + SSRF 硬拦截）
+  const watchUrlTool = defineTool({
+    name: "watch_url",
+    description:
+      "为当前任务注册只读 GET/HEAD 外部 HTTP(S) 条件订阅（0-Token 轮询）。命中后自动唤醒原任务续跑；严禁内网/私网地址与明文鉴权头。",
+    parameters: obj({
+      url: str({ description: "完整 http/https URL（禁内嵌账密）" }),
+      condition: unknown({
+        description:
+          "确定性条件对象：status_in / json_path_eq / json_path_exists / body_hash_changed / contains_text",
+      }),
+      method: opt(union([lit("GET"), lit("HEAD")])),
+      headers: opt(unknown({ description: "可选非敏感普通请求头（鉴权请改用 secret_alias）" })),
+      secret_alias: opt(str({ description: "可选凭证代理别名" })),
+      interval_sec: opt(num({ description: "轮询间隔秒数（最小 60，默认 300）" })),
+      max_duration_sec: opt(num({ description: "最长监听秒数（默认 86400，最长 604800）" })),
+      task_id: opt(str({ description: "任务 ID（Worker 仅可绑定自身任务）" })),
+    }),
+    async execute(args, api, ctx) {
+      if (!deps.urlWatches) {
+        return textResult("外部事件订阅服务未启用。", true);
+      }
+      const meta = await readFocusMeta(api, ctx);
+      const isWorker = meta?.kind === "worker" || (run && run.spec.role.kind === "worker");
+      const targetTaskId = isWorker ? run?.spec.taskId : (args.task_id ?? run?.spec.taskId);
+      if (isWorker && args.task_id && args.task_id !== run?.spec.taskId) {
+        return textResult("FORBIDDEN_WATCH_SCOPE：Worker 仅可为本任务创建外部事件订阅", true);
+      }
+      if (!targetTaskId) {
+        return textResult("INVALID_TOOL_ARGS：watch_url 需要关联有效的 task_id", true);
+      }
+      try {
+        const cleanHeaders: Record<string, string> | undefined =
+          args.headers && typeof args.headers === "object" && !Array.isArray(args.headers)
+            ? Object.fromEntries(
+                Object.entries(args.headers as Record<string, unknown>).filter(
+                  (e): e is [string, string] => typeof e[1] === "string",
+                ),
+              )
+            : undefined;
+        const created = await deps.urlWatches.create({
+          taskId: targetTaskId,
+          projectId: deps.projectId,
+          roleId: run?.spec.role.id ?? null,
+          url: args.url,
+          method: args.method,
+          headers: cleanHeaders,
+          secretAlias: args.secret_alias,
+          condition: args.condition as WatchCondition,
+          intervalSec: args.interval_sec,
+          maxDurationSec: args.max_duration_sec,
+          createdBy: `focus:${meta?.focusId || api.conversationId}`,
+        });
+        return textResult(JSON.stringify(created));
+      } catch (err) {
+        return textResult(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+  });
+
+  const unwatchUrlTool = defineTool({
+    name: "unwatch_url",
+    description: "退订外部 HTTP(S) 条件订阅（Worker 仅可退订本任务订阅）。",
+    parameters: obj({
+      id: str({ description: "订阅 ID" }),
+    }),
+    async execute(args, api, ctx) {
+      if (!deps.urlWatches) {
+        return textResult("外部事件订阅服务未启用。", true);
+      }
+      const meta = await readFocusMeta(api, ctx);
+      const isWorker = meta?.kind === "worker" || (run && run.spec.role.kind === "worker");
+      try {
+        const cancelled = await deps.urlWatches.cancel(
+          args.id,
+          isWorker && run?.spec.taskId ? { taskId: run.spec.taskId } : undefined,
+        );
+        if (!cancelled) return textResult(`未找到订阅：${args.id}`, true);
+        return textResult(JSON.stringify(cancelled));
+      } catch (err) {
+        return textResult(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+  });
+
   const all: ToolRegistration<any, any, any>[] = [
     bbRead,
     bbList,
@@ -1373,6 +1455,8 @@ export function createPipaTools(deps: PipaToolsDeps): {
     manageTask,
     scheduleTool,
     watchBb,
+    watchUrlTool,
+    unwatchUrlTool,
     notifyTool,
     ...(postMessageTool ? [postMessageTool] : []),
     ...(noReplyNeededTool ? [noReplyNeededTool] : []),
@@ -1512,7 +1596,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
 }
 
 export function defaultToolsForKind(kind: FocusKind): string[] {
-  if (kind === "worker") return [...DEFAULT_WORKER_TOOLS, "read_origin_intent", "http_request", "sandbox_exec"];
+  if (kind === "worker") return [...DEFAULT_WORKER_TOOLS, "read_origin_intent", "watch_url", "unwatch_url", "http_request", "sandbox_exec"];
   if (kind === "concierge") {
     return [
       ...DEFAULT_WORKER_TOOLS,
@@ -1521,6 +1605,8 @@ export function defaultToolsForKind(kind: FocusKind): string[] {
       "manage_task",
       "schedule",
       "watch_bb",
+      "watch_url",
+      "unwatch_url",
       "post_message",
       "no_reply_needed",
     ];

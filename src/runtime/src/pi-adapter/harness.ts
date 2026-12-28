@@ -12,6 +12,7 @@ import {
   type ReviewRuleService,
   type TaskRunService,
   type UnifiedBlackboard,
+  type UrlWatchService,
   type WorkspaceService,
 } from "@pipa/core";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -55,6 +56,7 @@ export interface PipaFocusRuntimeOptions {
   workspace: WorkspaceService;
   originMessages?: OriginMessageService;
   conciergeState?: ConciergeStateService;
+  urlWatches?: UrlWatchService;
   onConciergeStateChanged?: () => void;
   onImplicitReply?: (info: { turnId: string; text: string }) => Promise<void> | void;
   schedules: AlarmMultiplexer;
@@ -195,6 +197,7 @@ export class PipaFocusRuntime {
       workspace: opts.workspace,
       originMessages: opts.originMessages,
       conciergeState: opts.conciergeState,
+      urlWatches: opts.urlWatches,
       onConciergeStateChanged: opts.onConciergeStateChanged,
       schedules: opts.schedules,
       gates: opts.gates,

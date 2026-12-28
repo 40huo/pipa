@@ -132,7 +132,23 @@ describe("PiPa v3.2 Stage B1：单总管家收敛、轻量任务流、日程绑�
             }
             return { text: "初稿完成：包含内部术语与灰度 5% 核对项。" };
           }
-          if (!step) {
+          if (step === 0) {
+            return {
+              toolCalls: [
+                {
+                  id: "read-v1",
+                  name: "bb_read",
+                  arguments: { uri: "bb://projects/launch/checklist.md" },
+                },
+              ],
+            };
+          }
+          if (step === 1) {
+            const lastTool = ctx.messages
+              .filter((m) => m.role === "toolResult")
+              .at(-1) as { content?: Array<{ text?: string }> } | undefined;
+            const text = lastTool?.content?.map((c) => c.text ?? "").join("") ?? "";
+            const token = text.match(/version_token:\s*(\S+)/)?.[1] ?? "";
             return {
               toolCalls: [
                 {
@@ -142,7 +158,7 @@ describe("PiPa v3.2 Stage B1：单总管家收敛、轻量任务流、日程绑�
                     uri: "bb://projects/launch/checklist.md",
                     title: "新品发布检查清单（对外版）",
                     body: "# 发布检查清单\n\n- 面向客户版本已完成核验",
-                    expected_rev: 1,
+                    if_version: token,
                   },
                 },
               ],

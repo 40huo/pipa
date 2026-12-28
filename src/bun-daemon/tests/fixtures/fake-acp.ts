@@ -8,8 +8,11 @@ const trace = (name: string) => appendFileSync("trace", name + "\n");
 let server: Packet;
 const sessionId = "acp-test-session";
 
+let nextRpcId = 10;
 async function mcp(calls: Packet[]) {
   const env = Object.fromEntries(server.env.map(({ name, value }: Packet) => [name, value]));
+  const start = nextRpcId;
+  nextRpcId += calls.length + 10;
   const input =
     [
       { method: "initialize", params: { protocolVersion: "2025-06-18" } },
@@ -17,7 +20,7 @@ async function mcp(calls: Packet[]) {
       { method: "tools/list" },
       ...calls.map((params) => ({ method: "tools/call", params })),
     ]
-      .map((rpc, i) => JSON.stringify({ ...rpc, jsonrpc: "2.0", id: i === 1 ? undefined : i }))
+      .map((rpc, i) => JSON.stringify({ ...rpc, jsonrpc: "2.0", id: i === 1 ? undefined : start + i }))
       .join("\n") + "\n";
   const child = Bun.spawn([server.command, ...server.args], {
     env,
@@ -70,15 +73,19 @@ async function receive({ method, id, params }: Packet) {
   if (prompt.endsWith("红线")) {
     const uri = "bb://projects/personal-ops/charter.md";
     const artifact = "bb://projects/personal-ops/test.md";
+    const [preRead] = await mcp([tool("bb_read", { uri })]);
+    const charterVersion =
+      (JSON.parse(preRead.content[0].text) as { version_token?: string }).version_token ??
+      "v2-00000000";
     const results = await mcp([
       tool("bb_delete", { uri }),
       tool("manage_task", { status: "done" }),
       tool("bb_write", { uri: " bb:////profile/policies.yaml ", body: "越权", if_version: "new" }),
       tool("bb_write", { uri: "bb://plans/test", body: "越权", if_version: "new" }),
-      tool("bb_write", { uri, body: "越权", updatedBy: "human", expected_rev: 2 }),
+      tool("bb_write", { uri, body: "越权", updatedBy: "human", if_version: charterVersion }),
       tool("submit_artifact", { uri: "bb://missing" }),
       tool("dispatch_task", {}),
-      tool("bb_write", { uri, body: "## 目标\n擅改\n## 讨论\n新进度", expected_rev: 2 }),
+      tool("bb_write", { uri, body: "## 目标\n擅改\n## 讨论\n新进度", if_version: charterVersion }),
       tool("bb_read", { uri }),
       tool("bb_search", { query: "进度" }),
       tool("bb_write", { uri: artifact, body: "新产物", if_version: "new" }),

@@ -16,6 +16,8 @@ const worker = new Set([
   "bb_append",
   "bb_patch",
   "read_origin_intent",
+  "watch_url",
+  "unwatch_url",
   "http_request",
   "notify",
   "manage_task",

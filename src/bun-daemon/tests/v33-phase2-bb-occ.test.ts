@@ -201,12 +201,12 @@ describe("PiPa v3.3 Phase 2: bb:// OCC + 渐进式记忆与信任边界", () => 
     }
   });
 
-  test("pi-durable 工具路径：bb_list(include_preview) + 信任边界 + VERSION_REQUIRED + expected_rev 兼容", async () => {
+  test("pi-durable 工具路径：bb_list(include_preview) + 信任边界 + VERSION_REQUIRED + 拒旧 expected_rev", async () => {
     const toolReplies: Array<{ name: string; text: string; isError: boolean }> = [];
     const steps = [
       { id: "s1", name: "bb_write", arguments: { uri: "bb://scratch/no-ver.md", body: "缺少版本" } },
       { id: "s2", name: "bb_write", arguments: { uri: "bb://memory/guide.md", body: "---\nname: guide\ndescription: 当需要查阅部署流程时阅读\n---\n# 部署指南\n先灰度。" , if_version: "new" } },
-      { id: "s3", name: "bb_write", arguments: { uri: "bb://scratch/compat.md", body: "兼容写入", expected_rev: 0 } },
+      { id: "s3", name: "bb_write", arguments: { uri: "bb://scratch/compat.md", body: "旧参数应拒", expected_rev: 0 } },
       { id: "s4", name: "bb_list", arguments: { prefix: "bb://memory/", include_preview: true } },
       { id: "s5", name: "bb_read", arguments: { uri: "bb://memory/guide.md" } },
     ];
@@ -258,7 +258,8 @@ describe("PiPa v3.3 Phase 2: bb:// OCC + 渐进式记忆与信任边界", () => 
       const created = JSON.parse(toolReplies[1]!.text);
       expect(created.version_token).toMatch(/^v1-[a-f0-9]{8}$/);
 
-      expect(toolReplies[2]?.isError).toBe(false);
+      expect(toolReplies[2]?.isError).toBe(true);
+      expect(toolReplies[2]?.text).toMatch(/VERSION_REQUIRED|unknown field/i);
 
       const listObj = JSON.parse(toolReplies[3]!.text);
       expect(listObj.trust_note).toBe(BB_TRUST_NOTE_LIST);

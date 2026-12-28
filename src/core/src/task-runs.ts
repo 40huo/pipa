@@ -291,14 +291,63 @@ export class TaskRunService {
         ],
       },
       {
-        // 仅首次终态转换会插入事件。人已关闭的任务和后来的执行不受迟到回调影响。
-        sql: `UPDATE tasks SET status=CASE WHEN ?='done' THEN 'in_review' ELSE 'waiting' END,
+        // 仅首次终态转换会插入事件。若本轮刚挂起活跃 watch_url，保持 waiting(watch_url) 静默等待外部事件，不误推 in_review。
+        sql: `UPDATE tasks SET status=CASE
+                      WHEN ?='done' AND wait_reason='watch_url' AND EXISTS (SELECT 1 FROM url_watches WHERE task_id=tasks.id AND status='active')
+                        THEN 'waiting'
+                      WHEN ?='done' THEN 'in_review'
+                      ELSE 'waiting'
+                    END,
+                    wait_reason=CASE
+                      WHEN ?='done' AND wait_reason='watch_url' AND EXISTS (SELECT 1 FROM url_watches WHERE task_id=tasks.id AND status='active')
+                        THEN 'watch_url'
+                      WHEN ?='done' THEN NULL
+                      WHEN ?='failed' THEN 'failed'
+                      WHEN ?='retried' THEN CASE
+                        WHEN ? IS NOT NULL THEN 'action_gate'
+                        WHEN ? IS NOT NULL AND ? <> 'server' THEN 'runner_offline'
+                        ELSE 'needs_human'
+                      END
+                      ELSE 'needs_human'
+                    END,
+                    wait_summary=CASE
+                      WHEN ?='done' AND wait_reason='watch_url' AND EXISTS (SELECT 1 FROM url_watches WHERE task_id=tasks.id AND status='active')
+                        THEN wait_summary
+                      WHEN ?='done' THEN NULL
+                      ELSE substr(?, 1, 300)
+                    END,
+                    last_failure_summary=CASE
+                      WHEN ?='failed' THEN substr(?, 1, 500)
+                      ELSE last_failure_summary
+                    END,
                     outcome_at=CASE WHEN ?='done' THEN ? ELSE outcome_at END, updated_at=?
               WHERE id=? AND changes()=1 AND status IN ('todo','doing','waiting')
               AND (? IS NULL OR role_id=?)
               AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id=tasks.id
                 AND rowid > (SELECT rowid FROM task_runs WHERE id=?))`,
-        params: [input.status, input.status, outcomeAt, endedAt, existing.taskId, existing.roleId, existing.roleId, runId],
+        params: [
+          input.status,
+          input.status,
+          input.status,
+          input.status,
+          input.status,
+          input.status,
+          retry?.gateId ?? null,
+          retry?.target ?? null,
+          retry?.target ?? null,
+          input.status,
+          input.status,
+          summary,
+          input.status,
+          summary,
+          input.status,
+          outcomeAt,
+          endedAt,
+          existing.taskId,
+          existing.roleId,
+          existing.roleId,
+          runId,
+        ],
       },
       ...(retry ? [buildOutboxInsertStatement({
         idempotencyKey: `runtime.retry:${runId}`,

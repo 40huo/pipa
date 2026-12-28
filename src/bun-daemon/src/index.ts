@@ -11,10 +11,12 @@ import type {
   ScheduleSpec,
   TaskRunStatus,
   TaskStatusInput,
+  UrlWatchStatus,
   AgentPackage,
 } from "@pipa/protocol";
 import {
   IdempotencyConflictError,
+  parseAllowedHosts,
   sha256Hex,
   TeachRecorderService,
   verifyBearerAuth,
@@ -177,7 +179,11 @@ export function createBunDaemonApp(
       switch (req.method) {
         // === Now 首页快照 ===
         case "now.snapshot":
-          return ok(await orch.workspace.nowSnapshot());
+          return ok(
+            await orch.workspace.nowSnapshot({
+              runnerOfflineAlertMs: orch.runnerOfflineAlertMs,
+            }),
+          );
 
         // === Projects ===
         case "projects.list":
@@ -386,8 +392,30 @@ export function createBunDaemonApp(
           const originIntentRef = task.originMessageId
             ? await orch.originMessages.getIntentRef(task.originMessageId)
             : null;
-          return ok({ task, runs, originIntentRef });
+          const activeWatches = await orch.urlWatches.listForTaskDetail(id);
+          return ok({ task, runs, originIntentRef, activeWatches });
         }
+        // === 外部 URL 事件订阅（0-Token 主动只读轮询） ===
+        case "watches.list":
+          return ok(
+            await orch.urlWatches.list({
+              taskId: typeof p.taskId === "string" ? p.taskId : undefined,
+              status: typeof p.status === "string" ? (p.status as UrlWatchStatus) : undefined,
+              limit: typeof p.limit === "number" ? p.limit : undefined,
+            }),
+          );
+        case "watches.cancel":
+          return ok(
+            await mutate(async () => {
+              if (p.actor !== "agent") await orch.recordUserActivity();
+              return orch.urlWatches.cancel(
+                String(p.id ?? p.watchId ?? ""),
+                p.actor === "agent" && typeof p.taskId === "string"
+                  ? { taskId: p.taskId }
+                  : undefined,
+              );
+            }),
+          );
         case "tasks.create":
           return ok(
             await mutate(() =>
@@ -1122,12 +1150,20 @@ if (import.meta.main) {
 
   const acpFile = process.env.PIPA_ACP_CONFIG;
   if (acpFile && !process.env.PIPA_MASTER_SECRET) throw new Error("启用 ACP 前请配置主密钥");
+  const runnerOfflineAlertMin = Number(process.env.PIPA_RUNNER_OFFLINE_ALERT_MIN);
   const orch = await PipaLocalOrchestrator.open({
     acp: acpFile ? await parseAcpConfig(Bun.YAML.parse(await Bun.file(acpFile).text()), process.env) : undefined,
     dbPath: join(dataDir, "pipa.sqlite"),
     piDir,
     sandbox: new BunSandboxHost({ workspaceRoot: sandboxDir }),
     masterSecret: process.env.PIPA_MASTER_SECRET,
+    watchOptions: {
+      allowedHosts: parseAllowedHosts(process.env.PIPA_WATCH_ALLOWED_HOSTS),
+    },
+    runnerOfflineAlertMs:
+      Number.isFinite(runnerOfflineAlertMin) && runnerOfflineAlertMin > 0
+        ? runnerOfflineAlertMin * 60_000
+        : undefined,
   });
   const srv = createBunDaemonServer(orch, {
     masterSecret: process.env.PIPA_MASTER_SECRET,

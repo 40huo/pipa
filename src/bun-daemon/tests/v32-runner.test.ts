@@ -137,9 +137,13 @@ test("离线任务等待，在线取消优先，中途掉线再经 Outbox 补跑
     const offline = await orch.runner.run(request);
     expect(offline).toMatchObject({ nodeId: id, status: "retried" });
     expect(offline.summary).toContain("等待目标节点上线");
-    expect((await orch.workspace.nowSnapshot()).pendingTasks).toContainEqual(
-      expect.objectContaining({ id: offline.taskId, status: "waiting" }),
-    );
+    // 刚进入 runner_offline 时先沉入后台摘要；超过 30min 阈值才浮出 Now pendingTasks
+    const freshSnap = await orch.workspace.nowSnapshot();
+    expect(freshSnap.pendingTasks.some((t) => t.id === offline.taskId)).toBeFalse();
+    expect(freshSnap.backgroundSummary?.runnerWaitingTasks).toBe(1);
+    expect(
+      (await orch.workspace.nowSnapshot({ nowMs: Date.now() + 31 * 60_000 })).pendingTasks,
+    ).toContainEqual(expect.objectContaining({ id: offline.taskId, status: "waiting", waitReason: "runner_offline" }));
     expect(orch.pushedNotifications.some((n) => n.body.includes("node:laptop"))).toBeTrue();
     for (let i = 0; i < 10; i++) await orch.drainOutbox();
     expect((await orch.outbox.listAll("pending"))[0]!.attempts).toBe(0);

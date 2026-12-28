@@ -52,6 +52,8 @@ interface TaskRow {
   wait_reason?: TaskWaitReason | null;
   wait_summary?: string | null;
   last_failure_summary?: string | null;
+  active_watch_count?: number | null;
+  next_watch_at?: number | null;
   outcome_at: number | null;
   created_at: number;
   updated_at: number;
@@ -93,6 +95,12 @@ function rowToTask(r: TaskRow): Task {
     waitReason: r.wait_reason ?? null,
     waitSummary: r.wait_summary ?? null,
     lastFailureSummary: r.last_failure_summary ?? null,
+    ...(r.active_watch_count !== undefined
+      ? { activeWatchCount: Number(r.active_watch_count ?? 0) }
+      : {}),
+    ...(r.next_watch_at !== undefined
+      ? { nextWatchAt: r.next_watch_at != null ? Number(r.next_watch_at) : null }
+      : {}),
     outcomeAt: r.outcome_at ?? null,
     createdAt: r.created_at ?? r.updated_at,
     updatedAt: r.updated_at,
@@ -738,6 +746,10 @@ export class WorkspaceService {
         sql: `UPDATE schedules SET status = 'completed', next_fire_at = NULL, updated_at = ?
               WHERE task_id = ? AND status = 'active'`,
         params: [ts, id],
+      }, {
+        sql: `UPDATE url_watches SET status = 'cancelled', next_check_at = NULL, last_check_outcome = 'task_closed', updated_at = ?
+              WHERE task_id = ? AND status = 'active'`,
+        params: [ts, id],
       }] : []),
     ]);
     return this.getTask(id);
@@ -764,17 +776,17 @@ export class WorkspaceService {
     const params: unknown[] = [];
 
     if (f.projectId) {
-      clauses.push("project_id = ?");
+      clauses.push("t.project_id = ?");
       params.push(f.projectId);
     }
     if (f.roleId) {
-      clauses.push("role_id = ?");
+      clauses.push("t.role_id = ?");
       params.push(f.roleId);
     }
     if (f.status !== undefined) {
       const list = (Array.isArray(f.status) ? f.status : [f.status]).map(taskStatus);
       if (list.length === 0) return [];
-      clauses.push(`status IN (${list.map(() => "?").join(",")})`);
+      clauses.push(`t.status IN (${list.map(() => "?").join(",")})`);
       params.push(...list);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
@@ -783,31 +795,51 @@ export class WorkspaceService {
         ? `LIMIT ${Math.max(1, Math.min(1000, Math.trunc(f.limit)))}`
         : "";
     const rows = await this.db.query<TaskRow>(
-      `SELECT * FROM tasks ${where} ORDER BY updated_at DESC ${limitSql}`,
+      `SELECT t.*,
+              COALESCE(w.active_watch_count, 0) AS active_watch_count,
+              w.next_watch_at AS next_watch_at
+       FROM tasks t
+       LEFT JOIN (
+         SELECT task_id, COUNT(*) AS active_watch_count, MIN(next_check_at) AS next_watch_at
+         FROM url_watches
+         WHERE status = 'active'
+         GROUP BY task_id
+       ) w ON w.task_id = t.id
+       ${where}
+       ORDER BY t.updated_at DESC ${limitSql}`,
       params,
     );
     return rows.map(rowToTask);
   }
 
-  /** Now 首页单次快照查询：汇聚待确认任务、待审报告、Action Gate、口径提议卡、漏档告警与待核实回执 */
-  async nowSnapshot(): Promise<NowSnapshot> {
+  /** Now 首页单次快照查询：收窄仅需人工行动条目 + ActionGate 去重 + 后台脉冲摘要 */
+  async nowSnapshot(opts?: { runnerOfflineAlertMs?: number; nowMs?: number }): Promise<NowSnapshot> {
+    const nowMs = opts?.nowMs ?? this.now();
+    const runnerOfflineAlertMs = opts?.runnerOfflineAlertMs ?? 30 * 60_000;
     const [
       evHead,
       bbHead,
       projects,
-      pendingTasks,
+      candidateTasks,
       gateRows,
       schedRows,
       reportRows,
       ruleRows,
       receiptRows,
+      bgCounts,
+      holdingRow,
     ] = await Promise.all([
       this.db.first<{ seq: number | null }>(`SELECT MAX(seq) AS seq FROM events`),
       this.db.first<{ value: number }>(`SELECT value FROM meta_counters WHERE key = 'bb_seq'`),
       this.listProjects("active"),
-      this.listTasks({ status: ["waiting", "in_review"], limit: 50 }),
+      this.listTasks({ status: ["waiting", "in_review"], limit: 100 }),
       this.db.query<Record<string, unknown>>(
-        `SELECT * FROM action_gates WHERE status = 'pending' ORDER BY created_at DESC`,
+        `SELECT g.*, tr.task_id AS linked_task_id, t.title AS linked_task_title
+         FROM action_gates g
+         LEFT JOIN task_runs tr ON g.focus_id = 'run:' || tr.id
+         LEFT JOIN tasks t ON t.id = tr.task_id
+         WHERE g.status = 'pending'
+         ORDER BY g.created_at DESC`,
       ),
       this.db.query<Record<string, unknown>>(
         `SELECT * FROM schedules WHERE status = 'active' ORDER BY next_fire_at ASC LIMIT 50`,
@@ -821,7 +853,44 @@ export class WorkspaceService {
       this.db.query<Record<string, unknown>>(
         `SELECT * FROM execution_receipts WHERE delivery_status = 'unknown_halt' ORDER BY updated_at DESC LIMIT 30`,
       ),
+      this.db.first<{
+        running_tasks: number;
+        watching_tasks: number;
+        runner_waiting_tasks: number;
+      }>(
+        `SELECT
+           SUM(CASE WHEN status IN ('todo', 'doing') THEN 1 ELSE 0 END) AS running_tasks,
+           SUM(CASE WHEN status = 'waiting' AND wait_reason = 'watch_url' THEN 1 ELSE 0 END) AS watching_tasks,
+           SUM(CASE WHEN status = 'waiting' AND wait_reason = 'runner_offline' THEN 1 ELSE 0 END) AS runner_waiting_tasks
+         FROM tasks`,
+      ),
+      this.db.first<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM concierge_held_updates WHERE flushed_at IS NULL`,
+      ),
     ]);
+
+    const gatedTaskIds = new Set<string>();
+    for (const r of gateRows) {
+      if (r.linked_task_id) gatedTaskIds.add(String(r.linked_task_id));
+    }
+
+    const pendingTasks = candidateTasks
+      .filter((task) => {
+        // 关联 pending ActionGate 的任务统一收口到审批卡片，不重复刷卡
+        if (gatedTaskIds.has(task.id)) return false;
+        if (task.status === "in_review") return true;
+        if (task.status === "waiting") {
+          if (task.waitReason === "watch_url" || task.waitReason === "action_gate") return false;
+          if (task.waitReason === "runner_offline") {
+            return nowMs - task.updatedAt >= runnerOfflineAlertMs;
+          }
+          if (task.waitReason === "needs_human" || task.waitReason === "failed") return true;
+          // 兼容存量无 wait_reason 的等待任务（无活跃外部监听时保持可见）
+          return (task.activeWatchCount ?? 0) === 0;
+        }
+        return false;
+      })
+      .slice(0, 50);
 
     const pendingReports: ReportRecord[] = reportRows.map((r) => ({
       id: String(r.id),
@@ -907,6 +976,7 @@ export class WorkspaceService {
         resolution: r.resolution ? String(r.resolution) : null,
         createdAt: Number(r.created_at),
         resolvedAt: r.resolved_at != null ? Number(r.resolved_at) : null,
+        ...(r.linked_task_title ? { taskTitle: String(r.linked_task_title) } : {}),
       })),
       activeSchedules: schedRows.map((r) => ({
         id: String(r.id),
@@ -937,6 +1007,12 @@ export class WorkspaceService {
       proposedRules,
       unknownReceipts,
       auditAlerts,
+      backgroundSummary: {
+        runningTasks: Number(bgCounts?.running_tasks ?? 0),
+        watchingTasks: Number(bgCounts?.watching_tasks ?? 0),
+        runnerWaitingTasks: Number(bgCounts?.runner_waiting_tasks ?? 0),
+        holdingUpdatesCount: Number(holdingRow?.cnt ?? 0),
+      },
     };
   }
 }

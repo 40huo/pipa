@@ -102,6 +102,7 @@ test("改名、Prompt、两级口径、渐进技能、HTTP MCP 与工具红线�
   let system = "";
   let toolText = "";
   const uri = "bb://projects/personal-ops/charter.md";
+  let charterVersion = "";
   const fakeFetch = async (_url: unknown, init?: RequestInit) => {
     const { method, id, params } = JSON.parse(String(init?.body));
     calls.push(method);
@@ -139,7 +140,7 @@ test("改名、Prompt、两级口径、渐进技能、HTTP MCP 与工具红线�
               tool("spawn_focus", { objective: "旧工具也禁" }),
               tool("bb_delete", { uri }),
               tool("bb_write", { uri: " bb:///profile/policies.yaml ", body: "越权", if_version: "new" }, "readonly"),
-              tool("bb_write", { uri: ` ${uri} `, body: "## 目标\n覆盖人工决定\n## 讨论建议\n补充", expected_rev: 2 }),
+              tool("bb_write", { uri: ` ${uri} `, body: "## 目标\n覆盖人工决定\n## 讨论建议\n补充", if_version: charterVersion }),
               tool("http_request", { url: "http://mock.invalid/", method: "POST" }),
             ],
           };
@@ -158,6 +159,7 @@ test("改名、Prompt、两级口径、渐进技能、HTTP MCP 与工具红线�
       actor: "human",
       body: "## 目标\n人工结论\n## 讨论建议\n旧",
     });
+    charterVersion = (await orch.bb.read(uri))!.entry.versionToken!;
     const config = orch.agents;
     const brief = await config.upsertSkill({
       slug: "brief",

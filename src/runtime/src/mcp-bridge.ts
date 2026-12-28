@@ -9,6 +9,8 @@ import {
   type ActionGateService,
   type OriginMessageService,
   type TaskRunService,
+  type UrlWatchService,
+  type WatchCondition,
 } from "@pipa/core";
 import type { BlobStore } from "@pipa/platform";
 import { maybeSpillOutput } from "./pi-adapter/spill.ts";
@@ -23,6 +25,7 @@ interface BridgeDeps extends RoleCompilerDeps {
   mcp: McpClientManager;
   blobs: BlobStore;
   originMessages?: OriginMessageService;
+  urlWatches?: UrlWatchService;
 }
 
 type Args = Record<string, unknown>;
@@ -39,18 +42,27 @@ const schemas: Record<string, Record<string, string>> = {
   bb_read: { uri: "string", offset: "integer?", limit: "integer?" },
   bb_list: { prefix: "string?", doc_kind: "string?", include_preview: "boolean?", limit: "integer?" },
   bb_search: { query: "string" },
-  bb_write: { uri: "string", body: "string", if_version: "string?", expectedRev: "integer?", expected_rev: "integer?" },
-  bb_append: { uri: "string", content: "string", if_version: "string?", expectedRev: "integer?", expected_rev: "integer?" },
+  bb_write: { uri: "string", body: "string", if_version: "string?" },
+  bb_append: { uri: "string", content: "string", if_version: "string?" },
   bb_patch: {
     uri: "string",
     old_text: "string",
     new_text: "string",
     replace_all: "boolean?",
     if_version: "string?",
-    expectedRev: "integer?",
-    expected_rev: "integer?",
   },
   read_origin_intent: { message_id: "string?" },
+  watch_url: {
+    url: "string",
+    condition: "object",
+    method: "string?",
+    headers: "object?",
+    secret_alias: "string?",
+    interval_sec: "integer?",
+    max_duration_sec: "integer?",
+    task_id: "string?",
+  },
+  unwatch_url: { id: "string" },
   submit_artifact: { uri: "string" },
   request_gate: { title: "string", payload: "object" },
   skill_read: { slug: "string" },
@@ -103,7 +115,7 @@ export class McpBridge {
     approval?: ActionGate,
   ): RunBridge & { close(): void } {
     const { runId, projectId, role } = spec;
-    const { bb, workspace, taskRuns, gates, agents, mcp, blobs, originMessages } = this.deps;
+    const { bb, workspace, taskRuns, gates, agents, mcp, blobs, originMessages, urlWatches } = this.deps;
     const token = crypto.randomUUID() + crypto.randomUUID();
     const expires = performance.now() + spec.maxDurationMs;
     const lifetime = new AbortController();
@@ -252,21 +264,17 @@ export class McpBridge {
           };
         }
         case "bb_write": {
-          const ifVersion = a.if_version !== undefined ? string(a.if_version) : undefined;
-          const expectedRev = a.expectedRev ?? a.expected_rev;
-          if (expectedRev !== undefined && (!Number.isSafeInteger(expectedRev) || Number(expectedRev) < 0))
-            throw new Error("无效文档版本");
-          if (ifVersion === undefined && expectedRev === undefined) {
+          if (a.if_version === undefined) {
             throw new Error(
-              "VERSION_REQUIRED：写入黑板必须提供 if_version（新建传 \"new\"）或兼容参数 expected_rev",
+              "VERSION_REQUIRED：写入黑板必须提供 if_version（读取返回的 version_token，新建传 \"new\"）",
             );
           }
+          const ifVersion = string(a.if_version);
           const { result, preservedSections, warnings } = await workspace.writeAgentDoc(
             {
               uri: string(a.uri),
               body: string(a.body),
               ifVersion,
-              expectedRev: expectedRev as number | undefined,
               projectId,
               updatedBy: `run:${runId}`,
             },
@@ -288,21 +296,17 @@ export class McpBridge {
           };
         }
         case "bb_append": {
-          const ifVersion = a.if_version !== undefined ? string(a.if_version) : undefined;
-          const expectedRev = a.expectedRev ?? a.expected_rev;
-          if (expectedRev !== undefined && (!Number.isSafeInteger(expectedRev) || Number(expectedRev) < 0))
-            throw new Error("无效文档版本");
-          if (ifVersion === undefined && expectedRev === undefined) {
+          if (a.if_version === undefined) {
             throw new Error(
-              "VERSION_REQUIRED：追加黑板内容必须提供 if_version（新建传 \"new\"）或兼容参数 expected_rev",
+              "VERSION_REQUIRED：追加黑板内容必须提供 if_version（读取返回的 version_token，新建传 \"new\"）",
             );
           }
+          const ifVersion = string(a.if_version);
           const { result, preservedSections, warnings } = await workspace.appendAgentDoc(
             {
               uri: string(a.uri),
               content: string(a.content),
               ifVersion,
-              expectedRev: expectedRev as number | undefined,
               projectId,
               updatedBy: `run:${runId}`,
             },
@@ -324,16 +328,13 @@ export class McpBridge {
           };
         }
         case "bb_patch": {
-          const ifVersion = a.if_version !== undefined ? string(a.if_version) : undefined;
-          const expectedRev = a.expectedRev ?? a.expected_rev;
-          if (expectedRev !== undefined && (!Number.isSafeInteger(expectedRev) || Number(expectedRev) < 0))
-            throw new Error("无效文档版本");
           if (a.replace_all !== undefined && typeof a.replace_all !== "boolean") {
             throw new Error("replace_all 必须是布尔值");
           }
-          if (ifVersion === undefined && expectedRev === undefined) {
-            throw new Error("VERSION_REQUIRED：局部替换必须提供 if_version 或兼容参数 expected_rev");
+          if (a.if_version === undefined) {
+            throw new Error("VERSION_REQUIRED：局部替换必须提供 if_version（读取返回的 version_token）");
           }
+          const ifVersion = string(a.if_version);
           const { result, preservedSections, warnings } = await workspace.patchAgentDoc(
             {
               uri: string(a.uri),
@@ -346,7 +347,6 @@ export class McpBridge {
                     })(),
               replaceAll: a.replace_all === true,
               ifVersion,
-              expectedRev: expectedRev as number | undefined,
               projectId,
               updatedBy: `run:${runId}`,
             },
@@ -366,6 +366,53 @@ export class McpBridge {
             preservedSections,
             ...(warnings.length > 0 ? { warnings } : {}),
           };
+        }
+        case "watch_url": {
+          if (!urlWatches) throw new Error("外部事件订阅服务未启用");
+          if (role.kind === "worker" && a.task_id !== undefined && string(a.task_id) !== spec.taskId) {
+            throw new Error("FORBIDDEN_WATCH_SCOPE：Worker 仅可为本任务创建外部事件订阅");
+          }
+          const targetTaskId = role.kind === "worker" ? spec.taskId : (a.task_id !== undefined ? string(a.task_id) : spec.taskId);
+          if (!targetTaskId) throw new Error("watch_url 需要关联有效 task_id");
+          const method = a.method !== undefined ? string(a.method) : "GET";
+          if (method !== "GET" && method !== "HEAD") throw new Error("INVALID_WATCH_METHOD：仅允许 GET / HEAD");
+          let headers: Record<string, string> | undefined;
+          if (a.headers !== undefined) {
+            const rawH = object(a.headers);
+            headers = {};
+            for (const [k, v] of Object.entries(rawH)) {
+              if (typeof v !== "string") throw new Error(`INVALID_WATCH_HEADER：请求头 "${k}" 须为文本`);
+              headers[k] = v;
+            }
+          }
+          if (a.interval_sec !== undefined && (!Number.isSafeInteger(a.interval_sec) || Number(a.interval_sec) < 60)) {
+            throw new Error("INVALID_WATCH_INTERVAL：轮询间隔不得小于 60 秒");
+          }
+          if (a.max_duration_sec !== undefined && (!Number.isSafeInteger(a.max_duration_sec) || Number(a.max_duration_sec) <= 0)) {
+            throw new Error("INVALID_WATCH_DURATION：无效监听有效期");
+          }
+          return urlWatches.create({
+            taskId: targetTaskId,
+            projectId,
+            roleId: role.id,
+            url: string(a.url),
+            method,
+            headers,
+            secretAlias: a.secret_alias !== undefined ? string(a.secret_alias) : undefined,
+            condition: object(a.condition) as unknown as WatchCondition,
+            intervalSec: a.interval_sec as number | undefined,
+            maxDurationSec: a.max_duration_sec as number | undefined,
+            createdBy: `run:${runId}`,
+          });
+        }
+        case "unwatch_url": {
+          if (!urlWatches) throw new Error("外部事件订阅服务未启用");
+          const res = await urlWatches.cancel(
+            string(a.id),
+            role.kind === "worker" && spec.taskId ? { taskId: spec.taskId } : undefined,
+          );
+          if (!res) throw new Error(`未找到订阅：${String(a.id)}`);
+          return res;
         }
         case "submit_artifact": {
           const uri = normalizeBbUri(string(a.uri));

@@ -60,14 +60,14 @@ const builtins: RoleInput[] = [
     kind: "concierge",
     description: "统一受理需求、归类项目、派工和协调汇报。",
     systemPrompt: "明确目标与验收口径，选择合适的 Worker。维护项目活简报，仅在 Needs you / Finished / Failed 时用 post_message 汇报，否则用 no_reply_needed 保持沉默。",
-    builtinTools: [...docs, "dispatch_task", "manage_project", "manage_task", "schedule", "watch_bb", "post_message", "no_reply_needed"],
+    builtinTools: [...docs, "dispatch_task", "manage_project", "manage_task", "schedule", "watch_bb", "watch_url", "unwatch_url", "post_message", "no_reply_needed"],
   },
   {
     slug: "researcher",
     name: "调研分析员",
     description: "搜集资料，交叉核验证据。",
     systemPrompt: "只读采集资料，将结论、来源和待核实事项写入任务交付文档。",
-    builtinTools: [...docs, "read_origin_intent", "http_request"],
+    builtinTools: [...docs, "read_origin_intent", "watch_url", "unwatch_url", "http_request"],
   },
   {
     slug: "writer",
@@ -81,7 +81,7 @@ const builtins: RoleInput[] = [
     name: "巡检采集员",
     description: "执行定时巡检与轻量采集。",
     systemPrompt: "记录可复核的数据，仅在异常时通知人。",
-    builtinTools: [...docs, "read_origin_intent", "http_request", "notify"],
+    builtinTools: [...docs, "read_origin_intent", "watch_url", "unwatch_url", "http_request", "notify"],
   },
 ];
 
