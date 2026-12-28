@@ -35,15 +35,16 @@ import { broadcastImPush, type ImPushDeliveryResult } from "@pipa/connectors";
 import {
   DynamicModelsRegistry,
   FAKE_MODEL_REF,
-  MemoryStorage,
-  PipaFocusRuntime,
+  createRuntimeHost,
+  McpClientManager,
+  RuntimeRunner,
+  type ProjectSession,
+  type RuntimeContext,
+  type RuntimeRegistry,
   type RuntimeModelRef,
   type RuntimeModels,
-  type RuntimeStorage,
 } from "@pipa/runtime";
-import { openBunPiStorage } from "@pipa/runtime/bun";
 import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
 
 export interface LocalOrchestratorOptions {
   /** SQLite 文件路径（传 ":memory:" 用于纯内存测试） */
@@ -79,13 +80,18 @@ interface ProjectUnit {
   projectId: string;
   alarmHost: MemoryAlarmHost;
   schedules: AlarmMultiplexer;
-  runtime: PipaFocusRuntime;
+  runtime: ProjectSession;
 }
 
 export class PipaLocalOrchestrator {
   private readonly opts: LocalOrchestratorOptions;
   private readonly now: () => number;
   private readonly units = new Map<string, ProjectUnit>();
+  private readonly alarms = new Map<string, Pick<ProjectUnit, "alarmHost" | "schedules">>();
+  private readonly openProjectSession: (id: string) => Promise<ProjectSession>;
+  readonly registry: RuntimeRegistry;
+  readonly runner: RuntimeRunner;
+  readonly mcp: McpClientManager;
   private readonly dynamicModels = new DynamicModelsRegistry();
   private readonly bbListeners = new Set<
     (entry: BbEntrySummary, event: DomainEvent) => Promise<void> | void
@@ -216,6 +222,12 @@ export class PipaLocalOrchestrator {
           await listener(gate);
         }
         if (!gate.taskId) return;
+        if (gate.focusId.startsWith("run:")) {
+          return this.runner.resumeGate(gate.focusId.slice(4), gate.id, {
+            decision: gate.status === "approved" ? "approved" : "rejected",
+            verifiedPayload, resolution: gate.resolution ?? undefined,
+          });
+        }
         const unit = await this.getOrOpenProject(gate.projectId);
         await unit.runtime.signalGate(gate.taskId, gate.id, {
           decision: gate.status === "approved" ? "approved" : "rejected",
@@ -224,6 +236,16 @@ export class PipaLocalOrchestrator {
         });
       },
     });
+    this.mcp = new McpClientManager({
+      agents: this.agents, receipts: this.receipts, blobs: this.blobs, bb: this.bb, fetchImpl: opts.fetchImpl,
+    });
+    const host = createRuntimeHost({
+      agents: this.agents, mcp: this.mcp, piDir: opts.piDir,
+      context: id => this.runtimeContext(id),
+    });
+    this.registry = host.registry;
+    this.openProjectSession = host.openProjectSession;
+    this.runner = new RuntimeRunner(this);
   }
 
   private async dispatchPush(msg: PushNotification, channelIds?: readonly string[]): Promise<void> {
@@ -370,9 +392,19 @@ export class PipaLocalOrchestrator {
     const existing = this.units.get(projectId);
     if (existing) return existing;
 
+    const { schedules, alarmHost } = this.projectAlarms(projectId);
+    const runtime = await this.openProjectSession(projectId);
+    const unit = { projectId, alarmHost, schedules, runtime };
+    this.units.set(projectId, unit);
+    await schedules.armNext();
+    return unit;
+  }
+
+  private projectAlarms(projectId: string) {
+    const current = this.alarms.get(projectId);
+    if (current) return current;
     const target = `project:${projectId}`;
     const alarmHost = new MemoryAlarmHost();
-    let unitRef: ProjectUnit | null = null;
 
     const schedules = new AlarmMultiplexer({
       target,
@@ -387,7 +419,7 @@ export class PipaLocalOrchestrator {
       },
       onFire: async (meta, event: DomainEvent) => {
         await this.opts.onScheduleFired?.(projectId, meta);
-        if (!unitRef) return;
+        const unitRef = await this.getOrOpenProject(projectId);
         const totalTag = meta.estimatedTotal
           ? `${meta.runIndex}/${meta.estimatedTotal}`
           : `${meta.runIndex}`;
@@ -400,16 +432,16 @@ export class PipaLocalOrchestrator {
       },
     });
 
-    const storage: RuntimeStorage = this.opts.piDir
-      ? await openBunPiStorage(join(this.opts.piDir, `project-${projectId}.sqlite`), {
-          prefix: "pi_",
-        })
-      : new MemoryStorage();
+    const alarms = { schedules, alarmHost };
+    this.alarms.set(projectId, alarms);
+    return alarms;
+  }
 
-    const runtime = await PipaFocusRuntime.open({
-      projectId,
-      target,
-      storage,
+  private runtimeContext(projectId: string): RuntimeContext {
+    const { schedules } = this.projectAlarms(projectId);
+    return {
+      projectId, target: `project:${projectId}`,
+      dispatch: request => this.runner.run({ ...request, workerOnly: true }),
       models: this.opts.modelsForProject
         ? this.opts.modelsForProject(projectId)
         : this.dynamicModels.models,
@@ -453,23 +485,7 @@ export class PipaLocalOrchestrator {
       },
       now: this.now,
       executeExternalAction: this.opts.executeExternalAction,
-    });
-
-    const proj = await this.workspace.getProject(projectId);
-    await runtime.ensureRootFocus({
-      kind: "project_lead",
-      projectId,
-      objective: `负责项目 ${proj?.title ?? projectId}`,
-      mountUris: proj ? [proj.charterUri] : [],
-      allowedTools: [],
-      maxCostUsd: 5,
-      timezone: this.opts.defaultTimezone ?? "Asia/Shanghai",
-    });
-
-    unitRef = { projectId, alarmHost, schedules, runtime };
-    this.units.set(projectId, unitRef);
-    await schedules.armNext();
-    return unitRef;
+    };
   }
 
   /**
@@ -509,6 +525,7 @@ export class PipaLocalOrchestrator {
   }
 
   async close(): Promise<void> {
+    await this.runner.close();
     for (const unit of this.units.values()) {
       await unit.runtime.close();
     }

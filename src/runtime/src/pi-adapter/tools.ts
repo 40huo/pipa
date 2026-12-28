@@ -16,6 +16,7 @@ import {
   checkCommandSafety,
   normalizeBbUri,
   type ActionGateService,
+  type AgentConfigService,
   type AlarmMultiplexer,
   type ExecutionReceiptService,
   type TaskRunService,
@@ -33,9 +34,22 @@ import {
 } from "@earendil-works/pi-durable";
 import { arr, lit, num, obj, opt, str, union, unknown } from "@earendil-works/pi-schema";
 import { FocusMetaDoc, GateDecisionSignal } from "./signals.ts";
+import type { CompiledRunSpec } from "../spi.ts";
+import { mcpPayload, type McpClientManager } from "../mcp-client.ts";
+import type { RunRequest } from "../runner.ts";
+import type { TaskRun } from "@pipa/protocol";
 import { maybeSpillOutput } from "./spill.ts";
 
+export interface RoleRunContext {
+  spec: CompiledRunSpec;
+  agents: AgentConfigService;
+  mcp: McpClientManager;
+  onArtifact: (uri: string) => void;
+}
+
 export interface PipaToolsDeps {
+  run?: RoleRunContext;
+  dispatch?: (request: RunRequest) => Promise<TaskRun>;
   projectId: string;
   target: string; // 'hub' | 'project:<id>'
   bb: UnifiedBlackboard;
@@ -94,6 +108,8 @@ export function createPipaTools(deps: PipaToolsDeps): {
   byName: Map<string, ToolRegistration<any, any, any>>;
 } {
   const originTarget = deps.target;
+  const run = deps.run;
+  const gateFocus = (id: string) => run ? `run:${run.spec.runId}` : id;
 
   // 1. bb_read（带 8KB Auto-Spill）
   const bbRead = defineTool({
@@ -175,6 +191,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
         );
       }
 
+      run?.onArtifact(res.entry.uri);
       return textResult(
         JSON.stringify({
           ok: true,
@@ -229,6 +246,15 @@ export function createPipaTools(deps: PipaToolsDeps): {
         return textResult("Worker 不可再次派生子 Focus，请将拆分建议写回文档交由项目主管决策。", true);
       }
 
+      if (deps.dispatch && !api.checkpoint) {
+        const result = await deps.dispatch({
+          roleId: "researcher", projectId: deps.projectId, taskId: args.task_id,
+          inputText: args.objective, maxCostUsd: args.max_cost_usd, signal: ctx.abortSignal,
+          idempotencyKey: `spawn:${deps.projectId}:${api.taskId}:${api.callId}`,
+        });
+        return textResult(JSON.stringify({ task_id: result.taskId, run_id: result.id, result: result.summary,
+          status: result.status }), result.status !== "done");
+      }
       const checkpoint = api.checkpoint as
         | { childConvId: ConversationId; signalKey: string; taskId: string | null; runId: string | null }
         | undefined;
@@ -276,7 +302,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
       }
 
       const requestedTools = (args.tools ?? DEFAULT_WORKER_TOOLS).filter(
-        (t) => t !== "spawn_focus" && t !== "cancel_focus" && t !== "notify" && t !== "schedule",
+        (t) => DEFAULT_WORKER_TOOLS.includes(t) || t === "http_request",
       );
       const selectedTools = requestedTools
         .map((name) => registryToolsMap.get(name))
@@ -428,6 +454,9 @@ export function createPipaTools(deps: PipaToolsDeps): {
     }),
     async execute(args, api, ctx) {
       const meta = await readFocusMeta(api, ctx);
+      if (meta?.kind === "worker" && (args.action !== "update" || !run?.spec.taskId || args.id !== run.spec.taskId)) {
+        return textResult("Worker 只能更新本次派发的任务", true);
+      }
       try {
         if (args.action === "create") {
           if (!args.title) return textResult("创建任务必须提供 title。", true);
@@ -637,7 +666,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
       };
       const gate: ActionGate = await deps.gates.create({
         projectId: deps.projectId,
-        focusId: meta?.focusId || String(api.conversationId),
+        focusId: gateFocus(meta?.focusId || String(api.conversationId)),
         taskId: String(api.taskId),
         kind: "approve",
         title: args.action,
@@ -668,6 +697,9 @@ export function createPipaTools(deps: PipaToolsDeps): {
     }),
     async execute(args, api, ctx) {
       const method = (args.method ?? "GET").toUpperCase();
+      if (run && !run.spec.role.policy.allowExternalActions && method !== "GET" && method !== "HEAD") {
+        return textResult("角色未获外部写入授权", true);
+      }
       const parsedUrl = new URL(args.url);
       if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
         return textResult(`仅允许 http/https 协议：${args.url}`, true);
@@ -694,6 +726,8 @@ export function createPipaTools(deps: PipaToolsDeps): {
         }
         const doFetch = deps.fetchImpl ?? fetch;
         const resp = await doFetch(locked.url, {
+          signal: ctx.abortSignal,
+          redirect: "error",
           method: locked.method,
           headers: mergedHeaders,
           body: locked.method === "GET" || locked.method === "HEAD" ? undefined : locked.body,
@@ -756,7 +790,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
       };
       const gate = await deps.gates.create({
         projectId: deps.projectId,
-        focusId: meta?.focusId || String(api.conversationId),
+        focusId: gateFocus(meta?.focusId || String(api.conversationId)),
         taskId: String(api.taskId),
         kind: "approve",
         title: `HTTP ${method} ${parsedUrl.hostname}`,
@@ -781,6 +815,10 @@ export function createPipaTools(deps: PipaToolsDeps): {
       timeout_ms: opt(num({ description: "可选超时毫秒（默认 30000）" })),
     }),
     async execute(args, api, ctx) {
+      if (run && (!run.spec.role.policy.allowShell ||
+          (args.cwd && !run.spec.role.policy.allowedWorkdirs.includes(args.cwd)))) {
+        return textResult("角色未获此工作目录的命令执行权限", true);
+      }
       const check = checkCommandSafety(args.cmd);
       if (!check.ok) {
         return textResult(`命令被安全基线拦截：${check.reason}`, true);
@@ -821,8 +859,77 @@ export function createPipaTools(deps: PipaToolsDeps): {
     httpRequest,
     sandboxExec,
   ];
-  const registryToolsMap = new Map(all.map((t) => [t.name, t]));
-  return { all, byName: registryToolsMap };
+  if (run) {
+    const { spec, agents, mcp } = run;
+    const skillRead = defineTool({
+      name: "skill_read",
+      description: "按目录中的 slug 读取当前角色绑定的按需技能。",
+      replay: "safe",
+      parameters: obj({ slug: str() }),
+      async execute(args) {
+        const ref = spec.role.skills.find(s => s.slug === args.slug && s.injectMode === "on_demand");
+        const skill = ref && await agents.getSkill(ref.id);
+        if (!skill?.enabled || skill.slug !== args.slug) return textResult("技能不可用或未绑定", true);
+        return textResult(skill.contentMd);
+      },
+    });
+    all.push(skillRead);
+    if (spec.role.kind === "concierge" && deps.dispatch) {
+      const dispatch = deps.dispatch;
+      all.push(defineTool({
+        name: "dispatch_task",
+        description: "选用目录中的 Worker 角色执行任务，返回执行留档和摘要。",
+        parameters: obj({ role_id: str(), objective: str(), task_id: opt(str()) }),
+        async execute(args, api, ctx) {
+          const role = await agents.getRole(args.role_id);
+          if (!role?.enabled || role.kind !== "worker") return textResult("只能派发给启用的 Worker 角色", true);
+          const result = await dispatch({
+            projectId: deps.projectId, roleId: role.id, taskId: args.task_id, inputText: args.objective,
+            idempotencyKey: `dispatch:${spec.runId}:${api.taskId}:${api.callId}`, signal: ctx.abortSignal,
+          });
+          return textResult(JSON.stringify(result), result.status !== "done");
+        },
+      }));
+    }
+    for (const binding of spec.role.mcpTools) {
+      all.push(defineTool({
+        name: binding.name,
+        description: `MCP 工具 ${binding.tool}，把参数对象放入 args。${binding.requireGate ? "调用需要人工审批。" : ""}`,
+        parameters: obj({ args: opt(unknown()) }),
+        async execute(args, api, ctx) {
+          if (args.args != null && (typeof args.args !== "object" || Array.isArray(args.args))) {
+            return textResult("MCP 参数需为对象", true);
+          }
+          const call = { binding, runId: spec.runId, args: (args.args ?? {}) as Record<string, unknown> };
+          const checkpoint = api.checkpoint as { gateId: string } | undefined;
+          if (binding.requireGate) {
+            if (!spec.role.policy.allowExternalActions) return textResult("角色未获外部写入授权", true);
+            if (!checkpoint) {
+              const gate = await deps.gates.create({
+                projectId: deps.projectId, focusId: gateFocus(String(api.conversationId)),
+                taskId: String(api.taskId), kind: "approve", title: binding.name,
+                preview: JSON.stringify(call.args), payload: mcpPayload(call),
+              });
+              return { kind: "sleep" as const, checkpoint: { gateId: gate.id }, signals: [GateDecisionSignal.key(gate.id)] };
+            }
+            const sig = await api.readSignal(GateDecisionSignal, checkpoint.gateId, ctx);
+            if (sig?.kind !== "value" || sig.value.decision !== "approved") return textResult("MCP 请求未通过审批", true);
+          }
+          try {
+            const result = await mcp.callTool({ ...call, gateId: checkpoint?.gateId, signal: ctx.abortSignal });
+            if (result.spillUri) run.onArtifact(result.spillUri);
+            return textResult(result.text, result.isError);
+          } catch (err) {
+            return textResult(err instanceof Error ? err.message : "MCP 调用失败", true);
+          }
+        },
+      }));
+    }
+  }
+  const enabled = run ? new Set([...run.spec.role.builtinTools, ...run.spec.role.mcpTools.map(t => t.name)]) : null;
+  const selected = enabled ? all.filter(t => enabled.has(t.name)) : all;
+  const registryToolsMap = new Map(selected.map((t) => [t.name, t]));
+  return { all: selected, byName: registryToolsMap };
 }
 
 export function defaultToolsForKind(kind: FocusKind): string[] {

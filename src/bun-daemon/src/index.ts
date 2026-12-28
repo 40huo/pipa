@@ -226,6 +226,17 @@ export function createBunDaemonApp(
         }
 
         // 角色与技能只接受声明式定义。配置命令或发起执行须来自已鉴权的控制面。
+        case "runtimes.list":
+          return ok(await orch.registry.healthCheck());
+        case "roles.run":
+          if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再运行角色", 403);
+          return ok(await mutate(() => orch.runner.run({
+            roleId: String(p.roleId ?? ""), projectId: String(p.projectId ?? "personal-ops"),
+            taskId: typeof p.taskId === "string" ? p.taskId : undefined,
+            resumeSessionId: typeof p.resumeSessionId === "string" ? p.resumeSessionId : undefined,
+            inputText: String(p.inputText ?? ""), idempotencyKey: req.clientMutationId ?? req.id,
+            signal: c.req.raw.signal,
+          })));
         case "roles.list":
           return ok(await orch.agents.listRoles());
         case "roles.get":

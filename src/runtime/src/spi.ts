@@ -1,0 +1,69 @@
+import type { AgentRole, FocusStreamChunk, TaskRunUsage } from "@pipa/protocol";
+
+export interface RuntimeCapabilities {
+  durablePause: boolean;
+  streaming: boolean;
+  supportsMcpAttach: boolean;
+  supportsSteer: boolean;
+  supportsCancel: boolean;
+}
+
+export interface McpToolBinding {
+  serverId: string;
+  revision: string;
+  tool: string;
+  name: string;
+  requireGate: boolean;
+}
+
+// 适配器只能拿到本轮可用的工具与引用，凭证、MCP 启动参数、按需技能正文均留在控制面。
+export interface CompiledRoleProfile extends Omit<AgentRole, "skillIds" | "mcpServerIds"> {
+  skills: Array<{ id: string; slug: string; injectMode: "always" | "on_demand" }>;
+  mcpTools: McpToolBinding[];
+  readonlyPrefixes: string[];
+}
+
+export interface CompiledRunSpec {
+  runId: string;
+  taskId?: string;
+  projectId: string;
+  role: CompiledRoleProfile;
+  inputText: string;
+  triggerHeader?: string;
+  idempotencyKey: string;
+  resumeSessionId?: string;
+  workspaceDir?: string;
+  maxDurationMs: number;
+  maxCostUsd: number;
+}
+
+// usage 是本轮累计值，避免流式重放重复计费。流必须以唯一的终态事件结束。
+export type RuntimeEvent =
+  | FocusStreamChunk
+  | { kind: "usage"; usage: TaskRunUsage }
+  | { kind: "artifact"; uri: string }
+  | { kind: "finished"; status: "done" | "failed" | "cancelled"; text: string };
+
+export interface GateDecisionPayload {
+  decision: "approved" | "rejected";
+  verifiedPayload: unknown;
+  resolution?: string;
+}
+
+export interface AgentRunHandle {
+  readonly runId: string;
+  readonly sessionId: string;
+  events(): AsyncIterable<RuntimeEvent>;
+  steer?(text: string): Promise<void>;
+  resumeGate?(gateId: string, decision: GateDecisionPayload): Promise<void>;
+  cancel(reason: string): Promise<void>;
+}
+
+export interface AgentRuntimeAdapter {
+  readonly id: string;
+  readonly kind: "pi-durable" | "acp" | "remote-node";
+  readonly capabilities: RuntimeCapabilities;
+  healthCheck(): Promise<{ ok: boolean; version?: string; detail?: string }>;
+  startRun(spec: CompiledRunSpec): Promise<AgentRunHandle>;
+  close(): Promise<void>;
+}
