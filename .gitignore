@@ -19,6 +19,8 @@ web-dist/
 
 # agent 本地工作目录
 .zcode/
+.multica/daemon_task_context.json
+.multica/project/resources.json
 
 # 缓存
 .tmp*/

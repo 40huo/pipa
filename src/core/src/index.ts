@@ -60,7 +60,7 @@ export {
   verifyBearerAuth,
   type SecretRule,
 } from "./security.ts";
-export { deduplicateTaskOutcomes, TaskRunService } from "./task-runs.ts";
+export { deduplicateTaskOutcomes, TaskRunService, type RunIntent } from "./task-runs.ts";
 export {
   TeachRecorderService,
   type TeachStep,
@@ -71,3 +71,5 @@ export {
   slugify,
   WorkspaceService,
 } from "./workspace.ts";
+export { AgentConfigService, type StoredMcpServer } from "./agent-config.ts";
+export { AgentPackageService, portableRole, portableSkill } from "./agent-package.ts";

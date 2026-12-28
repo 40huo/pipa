@@ -1,4 +1,15 @@
-// @pipa/runtime 唯一公开出口（100% 运行时无关，Cloudflare Workers 与 Bun 通用）
+// 宿主仅依赖统一执行契约。旧项目会话使用兼容入口，底层存储由适配器持有。
+import { PiDurableAdapter, type PiDurableOptions } from "./adapters/pi-durable/index.ts";
+import { RuntimeRegistry } from "./registry.ts";
+
+export function createRuntimeHost(options: PiDurableOptions) {
+  const builtin = new PiDurableAdapter(options);
+  return {
+    registry: new RuntimeRegistry(builtin),
+    openConciergeSession: () => builtin.openConciergeSession(),
+  };
+}
+
 export {
   createScriptedTestModels,
   FAKE_MODEL_REF,
@@ -28,3 +39,16 @@ export {
   type Storage as RuntimeStorage,
 } from "@earendil-works/pi-durable";
 export type { Models as RuntimeModels } from "@earendil-works/pi-ai";
+export type * from "./spi.ts";
+export type { AcpRuntimeAdapter } from "./adapters/acp/index.ts";
+export type { RemoteNodeAdapter } from "./adapters/remote-node/index.ts";
+export {
+  PiDurableAdapter,
+  type ConciergeSession,
+  type RuntimeContext,
+  type ProjectSession,
+} from "./adapters/pi-durable/index.ts";
+export { RoleCompiler, allowedBuiltins } from "./role-compiler.ts";
+export { RuntimeRegistry } from "./registry.ts";
+export { RuntimeRunner, type RunRequest } from "./runner.ts";
+export { McpClientManager, mcpPayload, type McpCall } from "./mcp-client.ts";

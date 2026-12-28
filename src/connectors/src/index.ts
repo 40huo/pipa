@@ -10,9 +10,15 @@ export {
   type IngressResult,
 } from "./ingress.ts";
 export {
+  normalizeDingtalkEvent,
+  normalizeFeishuEvent,
   normalizeGenericWebhook,
   normalizeTelegramUpdate,
   signHmacSha256,
+  verifyDingtalkTimestampSign,
+  verifyFeishuSignature,
+  verifyFeishuToken,
   verifyHmacSha256,
   type ExternalSignal,
+  type ImReplyTarget,
 } from "./webhooks.ts";

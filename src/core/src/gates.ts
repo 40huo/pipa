@@ -134,6 +134,12 @@ export class ActionGateService {
           ts,
         ],
       },
+      {
+        sql: `UPDATE tasks SET status='waiting', updated_at=?
+              WHERE status='doing' AND id IN
+              (SELECT task_id FROM task_runs WHERE id=? AND status='running')`,
+        params: [ts, input.focusId.startsWith("run:") ? input.focusId.slice(4) : null],
+      },
     ]);
 
     const gate = (await this.get(id))!;
@@ -152,6 +158,14 @@ export class ActionGateService {
   async get(id: string): Promise<ActionGate | null> {
     const row = await this.db.first<GateRow>(`SELECT * FROM action_gates WHERE id = ?`, [id]);
     return row ? rowToGate(row) : null;
+  }
+
+  async resolvedForRun(runId: string): Promise<ActionGate[]> {
+    const rows = await this.db.query<GateRow>(
+      "SELECT * FROM action_gates WHERE focus_id=? AND status IN ('approved','rejected')",
+      [`run:${runId}`],
+    );
+    return rows.map(rowToGate);
   }
 
   async listPending(): Promise<ActionGate[]> {
@@ -249,6 +263,14 @@ export class ActionGateService {
               SET status = ?, resolution = ?, resolved_at = ?
               WHERE id = ? AND status = 'pending' AND payload_hash = ?`,
         params: [input.decision, input.resolution ?? null, ts, input.gateId, input.payloadHash],
+      },
+      {
+        // 一轮可能并发请求多项审批，最后一项决议提交后才解除等待。
+        sql: `UPDATE tasks SET status='doing', updated_at=?
+              WHERE changes()=1 AND status='waiting' AND id IN
+              (SELECT task_id FROM task_runs WHERE id=? AND status='running')
+              AND NOT EXISTS (SELECT 1 FROM action_gates WHERE focus_id=? AND status='pending')`,
+        params: [ts, existing.focusId.startsWith("run:") ? existing.focusId.slice(4) : null, existing.focusId],
       },
     ]);
 

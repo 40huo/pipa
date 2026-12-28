@@ -15,11 +15,28 @@ describe("Milestone 0 端到端闭环：跨项目黑板联动 + BTC 夜间定时
     const projectBWakes: string[] = [];
 
     const orch = await PipaLocalOrchestrator.open({
-      modelsForProject: (projectId) => {
-        if (projectId === "proj-a") {
-          return createScriptedTestModels((ctx) => {
-            const last = lastNonSystem(ctx.messages);
-            if (last?.role === "user") {
+      modelsForProject: () =>
+        createScriptedTestModels((ctx) => {
+          const last = lastNonSystem(ctx.messages);
+          if (last?.role === "user") {
+            const text = typeof last.content === "string" ? last.content : "";
+            if (text.includes("先订阅")) {
+              return {
+                toolCalls: [
+                  {
+                    id: "b-sub",
+                    name: "watch_bb",
+                    arguments: {
+                      action: "subscribe",
+                      project_id: "proj-b",
+                      pattern: "tag:pricing",
+                      reason: "紧盯竞品定价调整方案",
+                    },
+                  },
+                ],
+              };
+            }
+            if (text.includes("记录最新的 Q4 竞品定价")) {
               return {
                 toolCalls: [
                   {
@@ -34,48 +51,30 @@ describe("Milestone 0 端到端闭环：跨项目黑板联动 + BTC 夜间定时
                 ],
               };
             }
-            return { text: "已将 Q4 竞品定价写入统一黑板。" };
-          });
-        }
-
-        // Project B：收到跨项目黑板变更通知后，主动读黑板并更新自己的脉冲摘要
-        return createScriptedTestModels((ctx) => {
-          const last = lastNonSystem(ctx.messages);
-          if (last?.role === "user") {
-            const text = typeof last.content === "string" ? last.content : "";
-            if (text.includes("先订阅")) {
+            if (text.includes("跨项目文档变更") && text.includes("project:proj-b")) {
+              projectBWakes.push(text);
               return {
                 toolCalls: [
                   {
-                    id: "b-sub",
-                    name: "watch_bb",
-                    arguments: { action: "subscribe", pattern: "tag:pricing", reason: "紧盯竞品定价调整方案" },
+                    id: "b-read",
+                    name: "bb_read",
+                    arguments: { uri: "bb://knowledge/q4-pricing.md" },
+                  },
+                  {
+                    id: "b-pulse",
+                    name: "manage_project",
+                    arguments: {
+                      action: "update",
+                      id: "proj-b",
+                      pulse_text: "已感知竞品 Q4 降价 20%，正在重算我方定价方案",
+                    },
                   },
                 ],
               };
             }
-            projectBWakes.push(text);
-            return {
-              toolCalls: [
-                {
-                  id: "b-read",
-                  name: "bb_read",
-                  arguments: { uri: "bb://knowledge/q4-pricing.md" },
-                },
-                {
-                  id: "b-pulse",
-                  name: "manage_project",
-                  arguments: {
-                    action: "update",
-                    pulse_text: "已感知竞品 Q4 降价 20%，正在重算我方定价方案",
-                  },
-                },
-              ],
-            };
           }
-          return { text: "已同步更新定价策略。" };
-        });
-      },
+          return { text: "已处理完毕。" };
+        }),
     });
 
     await orch.workspace.createProject({ id: "proj-a", slug: "proj-a", title: "竞品情报" });

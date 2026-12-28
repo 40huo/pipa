@@ -1,4 +1,5 @@
-// PiPa v3 单文件 SQLite (WAL) 8 组核心 Schema（支持幂等初始化与从 v2 平滑增量迁移）
+// PiPa v3 单文件 SQLite (WAL) 9 组核心 Schema（支持幂等初始化与从 v2 平滑增量迁移）
+import { seedRoles } from "./agent-config.ts";
 import type { UnifiedDB } from "@pipa/platform";
 
 export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
@@ -30,7 +31,9 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id),
     title TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'open',
+    status TEXT NOT NULL DEFAULT 'todo',
+    role_id TEXT,
+    note TEXT NOT NULL DEFAULT '',
     doc_uri TEXT NOT NULL,
     request_text TEXT NOT NULL DEFAULT '',
     outcome_at INTEGER,
@@ -44,6 +47,10 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     task_id TEXT NOT NULL REFERENCES tasks(id),
     project_id TEXT NOT NULL REFERENCES projects(id),
     focus_id TEXT NOT NULL DEFAULT '',
+    role_id TEXT,
+    runtime_id TEXT NOT NULL DEFAULT 'pi-durable',
+    node_id TEXT NOT NULL DEFAULT 'server',
+    session_id TEXT,
     status TEXT NOT NULL,
     request_text TEXT NOT NULL DEFAULT '',
     artifact_uris_json TEXT NOT NULL DEFAULT '[]',
@@ -187,6 +194,7 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     id TEXT PRIMARY KEY,
     target TEXT NOT NULL,
     task_id TEXT REFERENCES tasks(id),
+    role_id TEXT,
     title TEXT NOT NULL,
     kind TEXT NOT NULL,
     expr TEXT NOT NULL,
@@ -321,12 +329,50 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     is_default INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
   )`,
+
+  // 9. 角色可删除，账本只留标识快照，不做级联删除。
+  `CREATE TABLE IF NOT EXISTS agent_roles (
+    id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('concierge','worker')),
+    description TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
+    is_builtin INTEGER NOT NULL DEFAULT 0, system_prompt TEXT NOT NULL DEFAULT '',
+    runtime_id TEXT NOT NULL DEFAULT 'pi-durable', execution_target TEXT NOT NULL DEFAULT 'server',
+    model_ref TEXT, thinking_level TEXT NOT NULL DEFAULT 'off',
+    builtin_tools_json TEXT NOT NULL DEFAULT '[]', skill_ids_json TEXT NOT NULL DEFAULT '[]',
+    mcp_server_ids_json TEXT NOT NULL DEFAULT '[]', policy_json TEXT NOT NULL DEFAULT '{}'
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_one_concierge ON agent_roles(kind) WHERE kind = 'concierge'`,
+  `CREATE TABLE IF NOT EXISTS skills (
+    id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '', content_md TEXT NOT NULL,
+    inject_mode TEXT NOT NULL DEFAULT 'on_demand' CHECK(inject_mode IN ('always','on_demand')),
+    source_uri TEXT, enabled INTEGER NOT NULL DEFAULT 1
+  )`,
+  `CREATE TABLE IF NOT EXISTS mcp_servers (
+    id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+    transport TEXT NOT NULL CHECK(transport IN ('stdio','http')),
+    command TEXT, args_json TEXT NOT NULL DEFAULT '[]', url TEXT,
+    env_enc TEXT NOT NULL DEFAULT '', headers_enc TEXT NOT NULL DEFAULT '',
+    tool_allowlist_json TEXT NOT NULL DEFAULT '[]', require_gate_tools_json TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1, revision TEXT NOT NULL
+  )`,
 ];
 
 export const CORE_MIGRATION_SQL = `${CORE_MIGRATION_STATEMENTS.join(";\n\n")};\n`;
 
 /** 兼容已存在的 v2 数据库：按需补齐 v3 新增列 */
 const V3_COLUMN_UPGRADES: ReadonlyArray<{ table: string; column: string; alterSql: string }> = [
+  ...[
+    ["tasks", "role_id", "TEXT"],
+    ["tasks", "note", "TEXT NOT NULL DEFAULT ''"],
+    ["schedules", "role_id", "TEXT"],
+    ["task_runs", "role_id", "TEXT"],
+    ["task_runs", "runtime_id", "TEXT NOT NULL DEFAULT 'pi-durable'"],
+    ["task_runs", "node_id", "TEXT NOT NULL DEFAULT 'server'"],
+    ["task_runs", "session_id", "TEXT"],
+  ].map(([table, column, type]) => ({
+    table, column, alterSql: `ALTER TABLE ${table} ADD COLUMN ${column} ${type}`,
+  })),
   {
     table: "projects",
     column: "goal_revision",
@@ -395,8 +441,13 @@ async function ensureColumns(db: UnifiedDB): Promise<void> {
   }
 }
 
-/** 幂等初始化 PiPa v3 核心 8 组表（兼容从 v2 平滑升级） */
+/** 幂等初始化 PiPa v3 核心 9 组表（兼容从 v2 平滑升级） */
 export async function applyCoreMigrations(db: UnifiedDB): Promise<void> {
   await db.batch(CORE_MIGRATION_STATEMENTS.map((sql) => ({ sql })));
   await ensureColumns(db);
+  await db.batch([
+    { sql: `UPDATE tasks SET status = 'todo' WHERE status = 'open'` },
+    { sql: `UPDATE tasks SET status = 'doing' WHERE status = 'running'` },
+    ...seedRoles(),
+  ]);
 }

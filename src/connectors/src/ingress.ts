@@ -18,7 +18,12 @@ export interface ExternalIngressOptions {
   bb: UnifiedBlackboard;
   workspace: WorkspaceService;
   now?: () => number;
-  onDispatch: (projectId: string, event: DomainEvent, inboxUri: string) => Promise<void>;
+  onDispatch: (
+    projectId: string,
+    event: DomainEvent,
+    inboxUri: string,
+    signal: ExternalSignal,
+  ) => Promise<void>;
 }
 
 export class ExternalIngressService {
@@ -127,7 +132,7 @@ export class ExternalIngressService {
       payload,
       createdAt: ts,
     };
-    await this.opts.onDispatch(targetProjectId, event, inboxUri);
+    await this.opts.onDispatch(targetProjectId, event, inboxUri, signal);
 
     // 3. 全部关键步骤完成后再落盘幂等提交记录
     await this.opts.db.run(

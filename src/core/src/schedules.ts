@@ -21,6 +21,7 @@ interface ScheduleRow {
   id: string;
   target: string;
   task_id: string | null;
+  role_id: string | null;
   title: string;
   kind: ScheduleKind;
   expr: string;
@@ -47,6 +48,7 @@ function rowToSchedule(r: ScheduleRow): ScheduleRecord {
     id: r.id,
     target: r.target,
     taskId: r.task_id,
+    roleId: r.role_id ?? null,
     title: r.title,
     kind: r.kind,
     expr: r.expr,
@@ -311,15 +313,16 @@ export class AlarmMultiplexer {
 
     await this.opts.db.run(
       `INSERT INTO schedules (
-        id, target, task_id, title, kind, expr, timezone,
+        id, target, task_id, role_id, title, kind, expr, timezone,
         start_at, end_at, active_window, max_runs, runs_count,
         next_fire_at, last_fired_at, misfire_policy, grace_sec,
         script_uri, wake_prompt, status, created_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         this.opts.target,
         spec.taskId ?? null,
+        spec.roleId ?? null,
         spec.title,
         spec.kind,
         spec.expr,
@@ -456,6 +459,8 @@ export class AlarmMultiplexer {
       const eventId = ulid();
       const meta: ScheduleFireMeta = {
         scheduleId: sched.id,
+        taskId: sched.taskId,
+        roleId: sched.roleId,
         title: sched.title,
         scheduledFor,
         firedAt: currentMs,
