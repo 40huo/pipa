@@ -1,8 +1,32 @@
 # pipa 架构设计
 
-> **基于 pi 的个人 Agent：定时采集 → 晨报筛选 → 看板派发 → 角色化执行 → 知识落库 → 日报反思**
+> **面向个人常驻 VPS 的 AI 管家**
 >
-> 版本 v0.6.15 · 状态：开发中 · [变更历史](CHANGELOG.md)
+> 版本 v3.2 Stage A · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
+
+## 当前实现（v3.2 Stage A）
+
+Bun 控制面以现有 SQLite WAL 保存业务事实。第 9 组表管理角色、技能与 MCP 服务。启动时迁移旧任务状态，并在同一事务内播种四个内置角色和一次性标记。删除或编辑后重启保留用户选择。任务的 `role_id` 与运行记录中的角色、运行时、节点、会话标识均保留历史引用。
+
+- `PipaLocalOrchestrator.runner.run` 是角色执行入口。`RoleCompiler` 合并生效口径、项目活简报、角色提示和显式绑定的技能。`always` 注入全文，`on_demand` 只给目录，按需经 `skill_read` 读取。工具按角色白名单和派工上限取交集，空清单不回退。仅总管家可调用 `dispatch_task`，子执行在服务端再次校验 Worker 身份。Agent 更新任务最高到 `in_review`，不能删档。`WorkspaceService.writeAgentDoc` 统一规范 URI、检查只读前缀、合并手改段落并按版本写入。
+- `RuntimeRunner` 在调用适配器之前写入 `task_runs` 和启动事件，以幂等键确定执行 ID。终态以条件更新锁定，超时、取消、超额与异常断流都要留档。费用上限按已报告用量执行，最后一笔模型调用可能越过预算。`PiDurableAdapter` 使用原有 pi-durable 存储。配置 `piDir` 时同一任务可复用同角色会话，冷启动按会话、权限指纹和剩余时限恢复未结束的本机执行。审批中断后按原执行 ID 接回，缺失存储或权限不符时记录失败。
+- `McpClientManager` 用 [MCP 2025-06-18 传输协议](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) 的 stdio 与 Streamable HTTP 对接显式白名单。首次调用才握手，默认 30 秒超时、空闲 60 秒回收。模型以 `mcp__<服务 slug>__<工具名>` 传入 `args` 对象。超过 8192 字节的结果经 Auto-Spill 落盘。`requireGateTools` 内的工具还要求 `allowExternalActions`，审批绑定执行、服务版本、工具和参数。回执为 `unknown_halt` 时禁止自动重发。外部命令和 MCP 服务须由人信任，白名单与最小环境不提供 OS 隔离。
+- 命令参数和 URL 只用于非敏感配置。凭证只放 `env`、`headers`，非空时必须用 `PIPA_MASTER_SECRET` 加密。RPC 读取仅提供凭证存在标志，切换命令、参数或端点时清除旧凭证。开源包采用字段白名单，排除 MCP 连接与密钥、源 URI、工作目录和机器级授权。自由文本含常见凭证格式时拒绝打包，分享前仍需审阅正文。
+
+### Stage B 接入点
+
+| 接口 | 契约 |
+|---|---|
+| `roles`、`skills`、`mcp` | 各支持 `.list`、`.get`、`.upsert`、`.delete`。新增省略 `id`，修改传 `id` 与变更字段。类型见 `src/protocol/src/agents.ts`。 |
+| `agents.export` / `agents.import` | 按 `roleId` 或 `skillIds` 返回 `{roleYaml?, skills: string[]}`。每个技能为带 YAML 文件头的 Markdown。导入新建并重映射绑定，重复 slug 回滚整包，角色初始停用。 |
+| `roles.run` / `runtimes.list` | 前者接受 `roleId`、`inputText` 和可选的 `projectId`、`taskId`、`resumeSessionId`。客户端写操作传稳定的 `clientMutationId`。未指定任务时自动建档。后者返回已注册运行时的能力和健康状态。运行角色、写 MCP 配置需开启主密钥鉴权。 |
+| `tasks.create` / `tasks.update` | 支持 `roleId`、`note`，旧 `open/running` 输入归一为 `todo/doing`。执行等待审批时任务为 `waiting`，结束待人确认。 |
+
+旧项目对话、订阅和日程仍经兼容会话运行。全局常驻总管家和工作台迁移属于 Stage B。ACP 与远端节点目前只有契约和注册入口，实际桥接与离线补送属于 Stage C。
+
+---
+
+## 历史架构（v0.6.15，以下仅供旧版本参考）
 
 **标注约定**：✅ 已在本机实测；⏳ 尚未验证。日期和证据见附录 C。
 

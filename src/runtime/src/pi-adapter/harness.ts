@@ -1,5 +1,5 @@
 // @pipa/runtime 核心封装：围绕 pi-durable 的单点防腐层 PipaFocusRuntime（PiPa v3）
-import type { FocusSpec, FocusStreamChunk } from "@pipa/protocol";
+import type { FocusSpec, FocusStreamChunk, TaskRunUsage } from "@pipa/protocol";
 import type { BlobStore, MessagingHost, SandboxHost, SecretProxy } from "@pipa/platform";
 import {
   formatActiveRulesForPrompt,
@@ -28,11 +28,15 @@ import {
   type Storage,
   type TaskId,
   type Wake,
+  type UsageState,
+  MemoryStorage,
 } from "@earendil-works/pi-durable";
 import { FocusMetaDoc, GateDecisionSignal, type GateDecisionValue } from "./signals.ts";
-import { createPipaTools, defaultToolsForKind } from "./tools.ts";
+import { createPipaTools, defaultToolsForKind, type PipaToolsDeps } from "./tools.ts";
 
 export interface PipaFocusRuntimeOptions {
+  run?: PipaToolsDeps["run"];
+  dispatch?: PipaToolsDeps["dispatch"];
   projectId: string;
   target: string; // 'hub' | 'project:<id>'
   storage: Storage;
@@ -101,7 +105,41 @@ function extractAssistantText(
   return extractAssistantBlocks(modelMessages).text;
 }
 
+function usageTotals(state: UsageState): Required<TaskRunUsage> {
+  const sum = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+  for (const value of [...Object.values(state.models), ...Object.values(state.tools)]) {
+    sum.inputTokens += value.input;
+    sum.outputTokens += value.output;
+    sum.costUsd += value.cost.total;
+  }
+  return sum;
+}
+
 export class PipaFocusRuntime {
+  static memoryStorage() { return new MemoryStorage(); }
+
+  async abort() {
+    await (await this.harness.root(BACKGROUND_CONTEXT)).abort(BACKGROUND_CONTEXT);
+  }
+
+  async usage() {
+    return usageTotals(await this.harness.usage(BACKGROUND_CONTEXT));
+  }
+
+  // 同一会话续聊以当前累计值为基线，同一执行崩溃恢复则复用首次记录的基线。
+  async usageBase(runId: string) {
+    const current = await this.usage();
+    const conv = await this.harness.root(BACKGROUND_CONTEXT);
+    return conv.commit(async tx => {
+      const meta = await tx.doc(FocusMetaDoc, conv.id);
+      if (meta.accountingRun !== runId) {
+        meta.accountingRun = runId;
+        meta.usageBase = current;
+      }
+      return { ...meta.usageBase };
+    }, BACKGROUND_CONTEXT);
+  }
+
   private readonly opts: PipaFocusRuntimeOptions;
   private readonly defaultTimezone: string;
   private readonly toolsByName: Map<string, ReturnType<typeof createPipaTools>["all"][number]>;
@@ -128,6 +166,8 @@ export class PipaFocusRuntime {
     let harnessRef: Harness | null = null;
 
     const tools = createPipaTools({
+      run: opts.run,
+      dispatch: opts.dispatch,
       projectId: opts.projectId,
       target: opts.target,
       bb: opts.bb,
@@ -165,7 +205,7 @@ export class PipaFocusRuntime {
               const nowHeader = formatLocalWallClock(now(), tz);
               const projId = meta?.projectId || opts.projectId;
               const lines = [
-                AI_NATIVE_SYSTEM_GUIDE,
+                opts.run ? opts.run.spec.role.systemPrompt : AI_NATIVE_SYSTEM_GUIDE,
                 "",
                 `[NOW] ${nowHeader}`,
                 `[FOCUS] kind=${meta?.kind || "project_lead"} project=${projId} max_cost=$${meta?.maxCostUsd ?? 5}`,
@@ -173,7 +213,7 @@ export class PipaFocusRuntime {
               ];
 
               // 强制注入当前项目生效的两级汇报与审阅口径（global + project:<id>）
-              if (opts.reviewRules) {
+              if (!opts.run && opts.reviewRules) {
                 const activeRules = await opts.reviewRules.listEffectiveActive([projId]);
                 const ruleBlock = formatActiveRulesForPrompt(activeRules);
                 if (ruleBlock) {
@@ -226,16 +266,17 @@ export class PipaFocusRuntime {
 
   async ensureRootFocus(spec: Omit<FocusSpec, "id">): Promise<Conversation> {
     const toolNames =
-      spec.allowedTools.length > 0 ? spec.allowedTools : defaultToolsForKind(spec.kind);
+      this.opts.run || spec.allowedTools.length > 0 ? spec.allowedTools : defaultToolsForKind(spec.kind);
     const selectedTools = toolNames
       .map((n) => this.toolsByName.get(n))
       .filter((t): t is NonNullable<typeof t> => Boolean(t));
 
+    const agent = {
+      model: this.modelBox.current, tools: selectedTools,
+      thinkingLevel: this.opts.run?.spec.role.thinkingLevel,
+    };
     const conv = await this.harness.root(BACKGROUND_CONTEXT, {
-      agent: {
-        model: this.modelBox.current,
-        tools: selectedTools,
-      },
+      agent,
       init: async (tx, convId) => {
         const doc = await tx.doc(FocusMetaDoc, convId);
         doc.focusId = String(convId);
@@ -250,6 +291,17 @@ export class PipaFocusRuntime {
         doc.timezone = spec.timezone ?? this.defaultTimezone;
       },
     });
+    if (this.opts.run?.spec.resumeSessionId) {
+      // 续聊可收窄权限，不能继续使用上轮持久化的工具集或模型。
+      await conv.commit(async tx => {
+        await configure(tx, conv.id, agent);
+        const doc = await tx.doc(FocusMetaDoc, conv.id);
+        doc.allowedTools = [...toolNames];
+        doc.readonlyPrefixes = [...(spec.readonlyPrefixes ?? [])];
+        doc.maxCostUsd = spec.maxCostUsd;
+        if (!this.opts.run?.spec.recovering) doc.lastTrigger = "";
+      }, BACKGROUND_CONTEXT);
+    }
     return conv;
   }
 
@@ -335,6 +387,7 @@ export class PipaFocusRuntime {
   async watchFocus(
     focusId: string | undefined,
     onChunk: (chunk: FocusStreamChunk) => void,
+    onUsage?: (usage: Required<TaskRunUsage>) => void,
   ): Promise<() => Promise<void>> {
     const conv = focusId
       ? (await this.harness.conversation(toConversationId(focusId), BACKGROUND_CONTEXT)) ??
@@ -361,6 +414,8 @@ export class PipaFocusRuntime {
       if (call.kind !== "value") return;
       const view = call.value;
       const live = view.docs["pi.live"] as LiveState | undefined;
+      const usage = view.docs["pi.usage"] as UsageState | undefined;
+      if (usage && onUsage) onUsage(usageTotals(usage));
 
       if (!initialized) {
         initialized = true;

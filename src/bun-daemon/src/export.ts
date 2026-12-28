@@ -1,4 +1,5 @@
 // 一键数据主权导出包：纯 Markdown + 完整结构化 JSON 归档（支持 JSON 与零依赖 .tar.gz 压缩包）
+import { portableRole, portableSkill } from "@pipa/core";
 import type { PipaLocalOrchestrator } from "./orchestrator.ts";
 
 export interface ExportBundlePayload {
@@ -6,6 +7,8 @@ export interface ExportBundlePayload {
   exportedAt: string;
   projects: unknown[];
   tasks: unknown[];
+  roles: unknown[];
+  skills: unknown[];
   taskRuns: unknown[];
   docs: Array<{
     uri: string;
@@ -85,6 +88,8 @@ export async function buildExportBundle(orch: PipaLocalOrchestrator): Promise<Ex
     exportedAt: new Date().toISOString(),
     projects,
     tasks,
+    roles: (await orch.agents.listRoles()).map(r => ({ id: r.id, ...portableRole(r), skillIds: r.skillIds })),
+    skills: (await orch.agents.listSkills()).map(s => ({ id: s.id, ...portableSkill(s) })),
     taskRuns,
     docs,
     docRevisions,
