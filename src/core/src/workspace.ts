@@ -11,11 +11,15 @@ import type {
   ReviewRule,
   ScheduleRecord,
   Task,
+  TaskListFilter,
   TaskStatus,
+  TaskStatusInput,
+  BbWriteInput,
 } from "@pipa/protocol";
 import type { UnifiedDB } from "@pipa/platform";
 import { ulid } from "ulid";
-import type { UnifiedBlackboard } from "./blackboard.ts";
+import { retireRetries } from "./task-runs.ts";
+import { normalizeBbUri, type UnifiedBlackboard } from "./blackboard.ts";
 
 interface ProjectRow {
   id: string;
@@ -32,7 +36,9 @@ interface TaskRow {
   id: string;
   project_id: string;
   title: string;
-  status: TaskStatus;
+  status: TaskStatusInput;
+  role_id: string | null;
+  note: string;
   doc_uri: string;
   request_text: string;
   outcome_at: number | null;
@@ -53,12 +59,23 @@ function rowToProject(r: ProjectRow): Project {
   };
 }
 
+function taskStatus(status: TaskStatusInput): TaskStatus {
+  if (status === "open") return "todo";
+  if (status === "running") return "doing";
+  if (!["todo", "doing", "waiting", "in_review", "done", "cancelled"].includes(status)) {
+    throw new Error("无效任务状态");
+  }
+  return status;
+}
+
 function rowToTask(r: TaskRow): Task {
   return {
     id: r.id,
     projectId: r.project_id,
     title: r.title,
-    status: r.status,
+    status: taskStatus(r.status),
+    roleId: r.role_id,
+    note: r.note,
     docUri: r.doc_uri,
     requestText: r.request_text ?? "",
     outcomeAt: r.outcome_at ?? null,
@@ -281,6 +298,31 @@ export class WorkspaceService {
     return this.getProject(id);
   }
 
+  /** 工具和后续 Bridge 共用同一入口。先规范化再检查前缀，合并与落盘间由版本锁保护。 */
+  async writeAgentDoc(input: BbWriteInput, target?: string, readonlyPrefixes: readonly string[] = []) {
+    const uri = normalizeBbUri(input.uri);
+    for (const prefix of ["bb://profile/policies.yaml", ...readonlyPrefixes]) {
+      if (uri.startsWith(prefix)) throw new Error(`FORBIDDEN_AGENT_WRITE：物理只读保护，禁止写入 ${prefix}`);
+    }
+    const write = { ...input, uri };
+    let preservedSections: string[] = [];
+    if (uri.endsWith("/charter.md") || uri.startsWith("bb://plans/")) {
+      const cur = (await this.bb.read(uri))?.entry;
+      write.expectedRev ??= cur?.rev ?? 0;
+      if (cur) {
+        // 后续多轮 Agent 写入也不能抹掉最后一次人工决定。
+        const human = await this.db.first(
+          "SELECT 1 FROM bb_revisions WHERE uri=? AND updated_by='human' LIMIT 1", [uri],
+        );
+        const merged = mergeCharterWithHumanPriority(cur.body, input.body, human ? "human" : cur.updatedBy);
+        write.body = merged.merged;
+        write.projectId = cur.projectId;
+        preservedSections = merged.preservedSections;
+      }
+    }
+    return { result: await this.bb.write(write, target), preservedSections };
+  }
+
   /** 更新项目活简报：人类写入时直接落盘并可递增 goal_revision；Agent 写入时自动保护人工锁定段落 */
   async updateProjectCharter(input: {
     projectId: string;
@@ -293,33 +335,16 @@ export class WorkspaceService {
     const proj = await this.getProject(input.projectId);
     if (!proj) throw new Error(`未找到项目：${input.projectId}`);
 
-    const existing = await this.bb.read(proj.charterUri);
-    let finalBody = input.body;
-    let preservedSections: string[] = [];
-
-    if (existing && input.actor !== "human") {
-      const merged = mergeCharterWithHumanPriority(
-        existing.entry.body,
-        input.body,
-        existing.entry.updatedBy,
-      );
-      finalBody = merged.merged;
-      preservedSections = merged.preservedSections;
-    }
-
-    const res = await this.bb.write(
-      {
-        uri: proj.charterUri,
-        title: `${proj.title} · 项目简报`,
-        body: finalBody,
-        tags: ["charter", `project:${proj.slug}`],
-        projectId: proj.id,
-        docKind: "charter",
-        updatedBy: input.updatedBy ?? input.actor,
-        message: input.message ?? (input.actor === "human" ? "人工修订项目简报" : "更新项目活简报"),
-      },
-      `project:${proj.id}`,
-    );
+    const write: BbWriteInput = {
+      uri: proj.charterUri, title: `${proj.title} · 项目简报`, body: input.body,
+      tags: ["charter", `project:${proj.slug}`], projectId: proj.id, docKind: "charter",
+      updatedBy: input.updatedBy ?? input.actor,
+      message: input.message ?? (input.actor === "human" ? "人工修订项目简报" : "更新项目活简报"),
+    };
+    const target = `project:${proj.id}`;
+    const { result: res, preservedSections } = input.actor === "human"
+      ? { result: await this.bb.write(write, target), preservedSections: [] }
+      : await this.writeAgentDoc(write, target);
     if (!res.ok) {
       throw new Error(`更新项目简报发生版本冲突（latestRev=${res.latestRev}）`);
     }
@@ -362,7 +387,9 @@ export class WorkspaceService {
     id?: string;
     projectId: string;
     title: string;
-    status?: TaskStatus;
+    status?: TaskStatusInput;
+    roleId?: string | null;
+    note?: string;
     docUri?: string;
     briefMd?: string;
     requestText?: string;
@@ -375,18 +402,24 @@ export class WorkspaceService {
     }
     const id = input.id ?? ulid();
     const proj = await this.getProject(input.projectId);
-    const docUri =
-      input.docUri ??
-      (proj ? `bb://projects/${proj.slug}/tasks/${id}.md` : `bb://tasks/${id}.md`);
+    if (!proj) throw new Error("任务所属项目不存在");
+    const detailUri = `bb://projects/${proj.slug}/tasks/${id}.md`;
+    const docUri = normalizeBbUri(input.docUri ?? detailUri);
+    // 创建任务时附带的正文不能借用其他文档 URI 绕过写入守卫。
+    if (input.actor === "agent" && input.briefMd && docUri !== detailUri) {
+      throw new Error("FORBIDDEN_AGENT_WRITE：任务正文只能写入新任务的默认文档");
+    }
     const ts = this.now();
     await this.db.run(
-      `INSERT INTO tasks (id, project_id, title, status, doc_uri, request_text, outcome_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO tasks (id, project_id, title, status, role_id, note, doc_uri, request_text, outcome_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         input.projectId,
         input.title,
-        input.status ?? "open",
+        taskStatus(input.status ?? "todo"),
+        input.roleId ?? null,
+        input.note ?? "",
         docUri,
         input.requestText ?? "",
         input.outcomeAt ?? null,
@@ -415,7 +448,9 @@ export class WorkspaceService {
     id: string,
     patch: {
       title?: string;
-      status?: TaskStatus;
+      status?: TaskStatusInput;
+      roleId?: string | null;
+      note?: string;
       docUri?: string;
       requestText?: string;
       outcomeAt?: number | null;
@@ -424,34 +459,45 @@ export class WorkspaceService {
   ): Promise<Task | null> {
     const cur = await this.getTask(id);
     if (!cur) return null;
-    const nextStatus = patch.status ?? cur.status;
+    const nextStatus = taskStatus(patch.status ?? cur.status);
     if (nextStatus === "done" && actor !== "human") {
       throw new Error(
         "FORBIDDEN_AGENT_DONE：物理安全边界规定 `done` 永远归人拍板，Agent 最多将任务推进至 `in_review`",
       );
     }
     const ts = this.now();
-    await this.db.run(
-      `UPDATE tasks
-       SET title = ?, status = ?, doc_uri = ?, request_text = ?, outcome_at = ?, updated_at = ?
-       WHERE id = ?`,
-      [
-        patch.title ?? cur.title,
-        nextStatus,
-        patch.docUri ?? cur.docUri,
-        patch.requestText ?? cur.requestText,
-        patch.outcomeAt !== undefined ? patch.outcomeAt : cur.outcomeAt,
-        ts,
-        id,
-      ],
-    );
-    if (nextStatus === "done" || nextStatus === "cancelled") {
-      await this.db.run(
-        `UPDATE schedules SET status = 'completed', next_fire_at = NULL, updated_at = ?
-         WHERE task_id = ? AND status = 'active'`,
-        [ts, id],
-      );
-    }
+    const nextOutcomeAt =
+      patch.outcomeAt !== undefined
+        ? patch.outcomeAt
+        : nextStatus === "done" && actor === "human" && cur.outcomeAt === null
+          ? ts
+          : cur.outcomeAt;
+    const closed = nextStatus === "done" || nextStatus === "cancelled";
+    const roleId = patch.roleId !== undefined ? patch.roleId : cur.roleId;
+    await this.db.batch([
+      {
+        sql: `UPDATE tasks
+              SET title = ?, status = ?, role_id = ?, note = ?, doc_uri = ?, request_text = ?, outcome_at = ?, updated_at = ?
+              WHERE id = ?`,
+        params: [
+          patch.title ?? cur.title,
+          nextStatus,
+          roleId,
+          patch.note ?? cur.note,
+          patch.docUri ?? cur.docUri,
+          patch.requestText ?? cur.requestText,
+          nextOutcomeAt,
+          ts,
+          id,
+        ],
+      },
+      ...(closed || roleId !== cur.roleId ? retireRetries(id, ts) : []),
+      ...(closed ? [{
+        sql: `UPDATE schedules SET status = 'completed', next_fire_at = NULL, updated_at = ?
+              WHERE task_id = ? AND status = 'active'`,
+        params: [ts, id],
+      }] : []),
+    ]);
     return this.getTask(id);
   }
 
@@ -470,22 +516,44 @@ export class WorkspaceService {
     return row ? rowToTask(row) : null;
   }
 
-  async listTasks(projectId?: string): Promise<Task[]> {
-    const rows = projectId
-      ? await this.db.query<TaskRow>(
-          `SELECT * FROM tasks WHERE project_id = ? ORDER BY updated_at DESC`,
-          [projectId],
-        )
-      : await this.db.query<TaskRow>(`SELECT * FROM tasks ORDER BY updated_at DESC`);
+  async listTasks(filter?: string | TaskListFilter): Promise<Task[]> {
+    const f: TaskListFilter = typeof filter === "string" ? { projectId: filter } : (filter ?? {});
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
+    if (f.projectId) {
+      clauses.push("project_id = ?");
+      params.push(f.projectId);
+    }
+    if (f.roleId) {
+      clauses.push("role_id = ?");
+      params.push(f.roleId);
+    }
+    if (f.status !== undefined) {
+      const list = (Array.isArray(f.status) ? f.status : [f.status]).map(taskStatus);
+      if (list.length === 0) return [];
+      clauses.push(`status IN (${list.map(() => "?").join(",")})`);
+      params.push(...list);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limitSql =
+      typeof f.limit === "number" && Number.isFinite(f.limit)
+        ? `LIMIT ${Math.max(1, Math.min(1000, Math.trunc(f.limit)))}`
+        : "";
+    const rows = await this.db.query<TaskRow>(
+      `SELECT * FROM tasks ${where} ORDER BY updated_at DESC ${limitSql}`,
+      params,
+    );
     return rows.map(rowToTask);
   }
 
-  /** Now 首页单次快照查询：汇聚待审报告、Action Gate、口径提议卡、漏档告警与待核实回执 */
+  /** Now 首页单次快照查询：汇聚待确认任务、待审报告、Action Gate、口径提议卡、漏档告警与待核实回执 */
   async nowSnapshot(): Promise<NowSnapshot> {
     const [
       evHead,
       bbHead,
       projects,
+      pendingTasks,
       gateRows,
       schedRows,
       reportRows,
@@ -495,6 +563,7 @@ export class WorkspaceService {
       this.db.first<{ seq: number | null }>(`SELECT MAX(seq) AS seq FROM events`),
       this.db.first<{ value: number }>(`SELECT value FROM meta_counters WHERE key = 'bb_seq'`),
       this.listProjects("active"),
+      this.listTasks({ status: ["waiting", "in_review"], limit: 50 }),
       this.db.query<Record<string, unknown>>(
         `SELECT * FROM action_gates WHERE status = 'pending' ORDER BY created_at DESC`,
       ),
@@ -579,6 +648,7 @@ export class WorkspaceService {
       headEventSeq: evHead?.seq ?? 0,
       headBbSeq: bbHead?.value ?? 0,
       projects,
+      pendingTasks,
       gates: gateRows.map((r) => ({
         id: String(r.id),
         projectId: String(r.project_id),
@@ -600,6 +670,7 @@ export class WorkspaceService {
         id: String(r.id),
         target: String(r.target),
         taskId: r.task_id ? String(r.task_id) : null,
+        roleId: r.role_id ? String(r.role_id) : null,
         title: String(r.title),
         kind: r.kind as ScheduleRecord["kind"],
         expr: String(r.expr),

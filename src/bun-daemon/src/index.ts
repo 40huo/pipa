@@ -10,22 +10,29 @@ import type {
   RpcResponse,
   ScheduleSpec,
   TaskRunStatus,
-  TaskStatus,
+  TaskStatusInput,
+  AgentPackage,
 } from "@pipa/protocol";
 import {
   IdempotencyConflictError,
+  sha256Hex,
   TeachRecorderService,
   verifyBearerAuth,
 } from "@pipa/core";
 import {
   ExternalIngressService,
+  normalizeDingtalkEvent,
+  normalizeFeishuEvent,
   normalizeGenericWebhook,
   normalizeTelegramUpdate,
   sendImPush,
+  verifyDingtalkTimestampSign,
+  verifyFeishuSignature,
+  verifyFeishuToken,
   verifyHmacSha256,
 } from "@pipa/connectors";
 import { BunSandboxHost } from "@pipa/platform/bun";
-import { probeLlmProvider } from "@pipa/runtime";
+import { parseAcpConfig, probeLlmProvider } from "@pipa/runtime";
 import type { Server, WebSocketHandler } from "bun";
 import { Hono } from "hono";
 import { lstat, mkdir, realpath } from "node:fs/promises";
@@ -36,6 +43,9 @@ import { BunDaemonWsHub, type DaemonWsData } from "./ws-hub.ts";
 
 export interface BunDaemonAppOptions {
   masterSecret?: string;
+  feishuVerificationToken?: string;
+  feishuEncryptKey?: string;
+  dingtalkSecret?: string;
   telegramSecret?: string;
   webhookSecret?: string;
   defaultModelLabel?: string;
@@ -94,20 +104,20 @@ export function createBunDaemonApp(
     db: orch.db,
     bb: orch.bb,
     workspace: orch.workspace,
-    onDispatch: async (projectId, event, inboxUri) => {
-      const unit = await orch.getOrOpenProject(projectId);
-      await unit.runtime.enqueue({
-        idempotencyKey: event.idempotencyKey ?? event.id,
-        text: `[外部输入] 已落盘文档 ${inboxUri}\n${JSON.stringify(event.payload)}`,
-        triggerHeader: `${event.type} uri=${inboxUri}`,
-        wait: false,
-      });
+    onDispatch: async (projectId, event, inboxUri, signal) => {
+      await orch.handleImInbound(projectId, event, inboxUri, signal);
     },
   });
 
   app.get("/health", (c) =>
-    c.json({ ok: true, runtime: "bun-daemon", version: "3.0.0-alpha.0" }),
+    c.json({ ok: !orch.isDraining(), runtime: "bun-daemon", version: "3.2" }),
   );
+
+  // 生产级健康探针：汇总 DB / Scheduler / Outbox / 在线节点状态，停机排水态返回 503
+  app.get("/healthz", async (c) => {
+    const report = await orch.healthReport();
+    return c.json(report, report.ok ? 200 : 503);
+  });
 
   // 一键数据主权导出包（.tar.gz 含纯 Markdown 树 + JSON 账本，或 ?format=json）
   app.get("/api/export", async (c) => {
@@ -148,17 +158,22 @@ export function createBunDaemonApp(
     }
     const req = (await c.req.json()) as RpcRequest;
     const ok = (result: unknown) => c.json({ id: req.id, ok: true, result } satisfies RpcResponse);
-    const fail = (code: string, message: string, status: 400 | 403 | 409 = 400) =>
+    const fail = (code: string, message: string, status: 400 | 403 | 409 | 503 = 400) =>
       c.json({ id: req.id, ok: false, error: { code, message } } satisfies RpcResponse, status);
     const p = req.params ?? {};
 
-    // 所有写 RPC 统一经过持久化 clientMutationId 幂等去重层
+    // 所有写 RPC 统一经过持久化 clientMutationId 幂等去重层；优雅停机期间停接新写单
     const mutate = async <T>(fn: () => Promise<T>): Promise<T> => {
+      if (orch.isDraining()) {
+        throw new Error("SERVICE_DRAINING：服务正在优雅停机，已停止接收新操作");
+      }
       const { result } = await orch.idempotency.run(req.clientMutationId, req.method, p, fn);
       return result;
     };
 
     try {
+      if (req.method.startsWith("runner.nodes.") && !opts.masterSecret)
+        return fail("FORBIDDEN", "节点管理需要启用主密钥鉴权", 403);
       switch (req.method) {
         // === Now 首页快照 ===
         case "now.snapshot":
@@ -202,38 +217,152 @@ export function createBunDaemonApp(
               }),
             ),
           );
+        // === 全局唯一总管家 Concierge ===
+        case "concierge.status":
+          return ok(await orch.getConciergeStatus());
+        case "concierge.send":
+          return ok(
+            await mutate(async () => {
+              const concierge = await orch.getConcierge();
+              const rawText = String(p.text ?? "");
+              const ctxProject =
+                typeof p.projectId === "string" && p.projectId && p.projectId !== "concierge"
+                  ? p.projectId
+                  : undefined;
+              const text = ctxProject ? `[项目上下文: ${ctxProject}] ${rawText}` : rawText;
+              return concierge.runtime.enqueue({
+                idempotencyKey: req.clientMutationId ?? req.id,
+                text,
+                triggerHeader: ctxProject ? `human.msg project=${ctxProject}` : "human.msg",
+                mode: p.mode === "steer" ? "steer" : "queue",
+                wait: Boolean(p.wait),
+              });
+            }),
+          );
+        case "concierge.messages": {
+          const concierge = await orch.getConcierge();
+          return ok({
+            messages: await concierge.runtime.listMessages(undefined, Number(p.limit ?? 50)),
+          });
+        }
+
         case "projects.send":
           return ok(
             await mutate(async () => {
               const projectId = String(p.projectId ?? "personal-ops");
-              const unit = await orch.getOrOpenProject(projectId);
-              return unit.runtime.enqueue({
+              const concierge = await orch.getConcierge();
+              const rawText = String(p.text ?? "");
+              const text =
+                projectId && projectId !== "concierge"
+                  ? `[项目上下文: ${projectId}] ${rawText}`
+                  : rawText;
+              return concierge.runtime.enqueue({
                 idempotencyKey: req.clientMutationId ?? req.id,
-                text: String(p.text ?? ""),
-                triggerHeader: "human.msg",
+                text,
+                triggerHeader: `human.msg project=${projectId}`,
                 mode: p.mode === "steer" ? "steer" : "queue",
                 wait: Boolean(p.wait),
               });
             }),
           );
         case "projects.messages": {
-          const projectId = String(p.projectId ?? "personal-ops");
-          const unit = await orch.getOrOpenProject(projectId);
+          const concierge = await orch.getConcierge();
           return ok({
-            messages: await unit.runtime.listMessages(undefined, Number(p.limit ?? 50)),
+            messages: await concierge.runtime.listMessages(undefined, Number(p.limit ?? 50)),
           });
         }
 
-        // === Tasks & TaskRuns（L1 强制不可变留档） ===
+        // 角色与技能只接受声明式定义。配置命令或发起执行须来自已鉴权的控制面。
+        case "runner.nodes.register":
+          if (p.tokenHash === await sha256Hex(opts.masterSecret!)) return fail("FORBIDDEN", "节点必须使用独立令牌", 403);
+          return ok(await mutate(() => orch.nodes.register(String(p.id ?? ""), String(p.name ?? p.id ?? ""), String(p.tokenHash ?? ""))));
+        case "runner.nodes.list":
+          return ok(await orch.nodes.list());
+        case "runner.nodes.get":
+          return ok((await orch.nodes.list(String(p.id ?? "")))[0] ?? null);
+        case "runner.nodes.revoke":
+          return ok(await mutate(() => orch.nodes.revoke(String(p.id ?? ""))));
+        case "runtimes.list":
+          return ok(await orch.registry.healthCheck());
+        case "roles.run":
+          if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再运行角色", 403);
+          return ok(await mutate(() => orch.runner.run({
+            roleId: String(p.roleId ?? ""), projectId: String(p.projectId ?? "personal-ops"),
+            taskId: typeof p.taskId === "string" ? p.taskId : undefined,
+            workspaceDir: typeof p.workspaceDir === "string" ? p.workspaceDir : undefined,
+            resumeSessionId: typeof p.resumeSessionId === "string" ? p.resumeSessionId : undefined,
+            inputText: String(p.inputText ?? ""), idempotencyKey: req.clientMutationId ?? req.id,
+            signal: c.req.raw.signal,
+          })));
+        case "roles.list":
+          return ok(await orch.agents.listRoles());
+        case "roles.get":
+          return ok(await orch.agents.getRole(String(p.id)));
+        case "roles.upsert":
+          return ok(
+            await mutate(async () => {
+              const saved = await orch.agents.upsertRole(p);
+              if (saved.kind === "concierge") await orch.reloadConciergeConfig();
+              return saved;
+            }),
+          );
+        case "roles.delete":
+          return ok(
+            await mutate(async () => {
+              const deleted = await orch.agents.deleteRole(String(p.id));
+              if (deleted) await orch.reloadConciergeConfig();
+              return deleted;
+            }),
+          );
+        case "skills.list":
+          return ok(await orch.agents.listSkills());
+        case "skills.get":
+          return ok(await orch.agents.getSkill(String(p.id)));
+        case "skills.upsert":
+          return ok(await mutate(() => orch.agents.upsertSkill(p)));
+        case "skills.delete":
+          return ok(await mutate(() => orch.agents.deleteSkill(String(p.id))));
+        case "mcp.list":
+          return ok(await orch.agents.listMcpServers());
+        case "mcp.get":
+          return ok(await orch.agents.getMcpServer(String(p.id)));
+        case "mcp.upsert":
+          if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再配置 MCP", 403);
+          return ok(await mutate(() => orch.agents.upsertMcpServer(p)));
+        case "mcp.delete":
+          if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再删除 MCP", 403);
+          return ok(await mutate(() => orch.agents.deleteMcpServer(String(p.id))));
+        case "agents.export":
+          return ok(await orch.packages.exportPackage(p));
+        case "agents.import":
+          return ok(await mutate(() => orch.packages.importPackage(p as unknown as AgentPackage)));
+
+        // === Tasks & TaskRuns（L1 强制不可变留档 + 轻量任务流） ===
         case "tasks.list":
-          return ok(await orch.workspace.listTasks(p.projectId ? String(p.projectId) : undefined));
+          return ok(
+            await orch.workspace.listTasks({
+              projectId: p.projectId ? String(p.projectId) : undefined,
+              roleId: p.roleId ? String(p.roleId) : undefined,
+              status: p.status as TaskStatusInput | TaskStatusInput[] | undefined,
+              limit: typeof p.limit === "number" ? p.limit : undefined,
+            }),
+          );
+        case "tasks.get": {
+          const id = String(p.id ?? "");
+          const task = await orch.workspace.getTask(id);
+          if (!task) return ok(null);
+          const runs = await orch.taskRuns.listRuns({ taskId: id });
+          return ok({ task, runs });
+        }
         case "tasks.create":
           return ok(
             await mutate(() =>
               orch.workspace.createTask({
                 projectId: String(p.projectId ?? "personal-ops"),
                 title: String(p.title ?? ""),
-                status: p.status as TaskStatus | undefined,
+                status: p.status as TaskStatusInput | undefined,
+                roleId: typeof p.roleId === "string" || p.roleId === null ? p.roleId : undefined,
+                note: typeof p.note === "string" ? p.note : undefined,
                 briefMd: p.briefMd ? String(p.briefMd) : undefined,
                 requestText: p.requestText ? String(p.requestText) : undefined,
                 outcomeAt: typeof p.outcomeAt === "number" ? p.outcomeAt : undefined,
@@ -244,12 +373,48 @@ export function createBunDaemonApp(
           );
         case "tasks.update":
           return ok(
-            await mutate(() =>
-              orch.workspace.updateTask(
+            await mutate(async () => {
+              const task = await orch.workspace.updateTask(
                 String(p.id ?? ""),
                 {
                   title: p.title ? String(p.title) : undefined,
-                  status: p.status as TaskStatus | undefined,
+                  status: p.status as TaskStatusInput | undefined,
+                  roleId: typeof p.roleId === "string" || p.roleId === null ? p.roleId : undefined,
+                  note: typeof p.note === "string" ? p.note : undefined,
+                  requestText: typeof p.requestText === "string" ? p.requestText : undefined,
+                  outcomeAt: typeof p.outcomeAt === "number" ? p.outcomeAt : undefined,
+                },
+                p.actor === "agent" ? "agent" : "human",
+              );
+              if (task?.status === "cancelled") {
+                for (const run of await orch.taskRuns.listRuns({ taskId: task.id, status: "running" }))
+                  orch.runner.cancel(run.id);
+              }
+              return task;
+            }),
+          );
+        case "tasks.rerun":
+          if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再重跑任务", 403);
+          return ok(
+            await mutate(() =>
+              orch.rerunTask({
+                taskId: String(p.id ?? p.taskId ?? ""),
+                roleId: typeof p.roleId === "string" || p.roleId === null ? p.roleId : undefined,
+                note: typeof p.note === "string" ? p.note : undefined,
+                instruction: typeof p.instruction === "string" ? p.instruction : undefined,
+                idempotencyKey: req.clientMutationId ?? req.id,
+                signal: c.req.raw.signal,
+              }),
+            ),
+          );
+        case "tasks.complete":
+          return ok(
+            await mutate(() =>
+              orch.workspace.updateTask(
+                String(p.id ?? p.taskId ?? ""),
+                {
+                  status: "done",
+                  note: typeof p.note === "string" ? p.note : undefined,
                   outcomeAt: typeof p.outcomeAt === "number" ? p.outcomeAt : undefined,
                 },
                 p.actor === "agent" ? "agent" : "human",
@@ -323,8 +488,8 @@ export function createBunDaemonApp(
           return ok(await orch.bb.read(String(p.uri ?? "")));
         case "bb.put":
           return ok(
-            await mutate(() =>
-              orch.bb.write({
+            await mutate(async () => {
+              const write = {
                 uri: String(p.uri ?? ""),
                 body: String(p.body ?? ""),
                 title: p.title ? String(p.title) : undefined,
@@ -341,9 +506,12 @@ export function createBunDaemonApp(
                   | "scratch"
                   | undefined,
                 message: p.message ? String(p.message) : undefined,
-                updatedBy: p.updatedBy ? String(p.updatedBy) : "human",
-              }),
-            ),
+                updatedBy: p.actor === "agent" ? "agent" : String(p.updatedBy ?? "human"),
+              };
+              return p.actor === "agent"
+                ? (await orch.workspace.writeAgentDoc(write)).result
+                : orch.bb.write(write);
+            }),
           );
         case "bb.delete":
           return ok(
@@ -544,6 +712,9 @@ export function createBunDaemonApp(
             }),
           );
         case "schedules.runNow": {
+          if (orch.isDraining()) {
+            return fail("SERVICE_DRAINING", "服务正在优雅停机，已停止触发日程", 503);
+          }
           const projectId = String(p.projectId ?? "personal-ops");
           const unit = await orch.getOrOpenProject(projectId);
           return ok({ fired: await unit.schedules.onAlarm(Date.now()) });
@@ -718,11 +889,56 @@ export function createBunDaemonApp(
         return fail(err.code, err.message, 409);
       }
       const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("SERVICE_DRAINING")) {
+        return fail("SERVICE_DRAINING", msg, 503);
+      }
       if (msg.startsWith("FORBIDDEN_")) {
         return fail("FORBIDDEN", msg, 403);
       }
       return fail("RPC_ERROR", msg);
     }
+  });
+
+  app.post("/hooks/feishu", async (c) => {
+    const rawBody = await c.req.text();
+    let payload: unknown;
+    try {
+      payload = JSON.parse(rawBody);
+    } catch {
+      return c.json({ ok: false, error: "INVALID_JSON" }, 400);
+    }
+    if (opts.feishuEncryptKey) {
+      const okSig = await verifyFeishuSignature(
+        c.req.header("x-lark-request-timestamp"),
+        c.req.header("x-lark-request-nonce"),
+        rawBody,
+        c.req.header("x-lark-signature"),
+        opts.feishuEncryptKey,
+      );
+      if (!okSig) return c.json({ ok: false, error: "INVALID_FEISHU_SIGNATURE" }, 401);
+    }
+    if (opts.feishuVerificationToken && !verifyFeishuToken(payload, opts.feishuVerificationToken)) {
+      return c.json({ ok: false, error: "INVALID_FEISHU_TOKEN" }, 401);
+    }
+    const parsed = normalizeFeishuEvent(payload);
+    if (parsed.challenge) return c.json({ challenge: parsed.challenge });
+    if (!parsed.signal) return c.json({ ok: true, ignored: true });
+    return c.json({ ok: true, ...(await ingress.ingestSignal(parsed.signal)) });
+  });
+
+  app.post("/hooks/dingtalk", async (c) => {
+    if (opts.dingtalkSecret) {
+      const okSig = await verifyDingtalkTimestampSign(
+        c.req.header("timestamp"),
+        c.req.header("sign"),
+        opts.dingtalkSecret,
+      );
+      if (!okSig) return c.json({ ok: false, error: "INVALID_DINGTALK_SIGNATURE" }, 401);
+    }
+    const payload = await c.req.json();
+    const signal = normalizeDingtalkEvent(payload);
+    if (!signal) return c.json({ ok: true, ignored: true });
+    return c.json({ ok: true, ...(await ingress.ingestSignal(signal)) });
   });
 
   app.post("/hooks/telegram", async (c) => {
@@ -811,8 +1027,15 @@ export function createBunDaemonServer(
 
   const app = createBunDaemonApp(orch, opts);
 
-  const fetch = (req: Request, server: Server<DaemonWsData>) => {
+  const fetch = async (req: Request, server: Server<DaemonWsData>) => {
     const url = new URL(req.url);
+    if (url.pathname === "/ws/runner") {
+      const nodeId = opts.masterSecret && await orch.nodes.authenticate(req);
+      if (!nodeId) return new Response("无效节点凭证", { status: 401 });
+      const data: DaemonWsData = { kind: "runner", nodeId, watches: new Map(), seq: 0 };
+      if (server.upgrade(req, { data })) return;
+      return new Response("WebSocket Upgrade Required", { status: 426 });
+    }
     if (url.pathname === "/ws") {
       const token =
         req.headers.get("authorization") ??
@@ -832,11 +1055,12 @@ export function createBunDaemonServer(
   };
 
   const websocket: WebSocketHandler<DaemonWsData> = {
-    open: (ws) => hub.onOpen(ws),
+    open: (ws) => ws.data.kind === "runner" ? orch.nodes.open(ws) : hub.onOpen(ws),
     message: (ws, msg) => {
+      if (ws.data.kind === "runner") return void orch.nodes.message(ws, msg);
       void hub.onMessage(ws, msg);
     },
-    close: (ws) => hub.onClose(ws),
+    close: (ws) => ws.data.kind === "runner" ? orch.nodes.disconnect(ws) : hub.onClose(ws),
   };
 
   return { app, hub, fetch, websocket };
@@ -844,6 +1068,7 @@ export function createBunDaemonServer(
 
 export { BunDaemonWsHub, type DaemonWsData } from "./ws-hub.ts";
 export { buildExportBundle, buildExportTarGz } from "./export.ts";
+export { backupSqliteFile, backupSqliteOnline, type BackupResult } from "./backup.ts";
 
 if (import.meta.main) {
   const dataDir = process.env.PIPA_DATA_DIR || join(process.cwd(), ".pipa-v3-data");
@@ -852,7 +1077,10 @@ if (import.meta.main) {
   await mkdir(piDir, { recursive: true });
   await mkdir(sandboxDir, { recursive: true });
 
+  const acpFile = process.env.PIPA_ACP_CONFIG;
+  if (acpFile && !process.env.PIPA_MASTER_SECRET) throw new Error("启用 ACP 前请配置主密钥");
   const orch = await PipaLocalOrchestrator.open({
+    acp: acpFile ? await parseAcpConfig(Bun.YAML.parse(await Bun.file(acpFile).text()), process.env) : undefined,
     dbPath: join(dataDir, "pipa.sqlite"),
     piDir,
     sandbox: new BunSandboxHost({ workspaceRoot: sandboxDir }),
@@ -860,23 +1088,51 @@ if (import.meta.main) {
   });
   const srv = createBunDaemonServer(orch, {
     masterSecret: process.env.PIPA_MASTER_SECRET,
+    feishuVerificationToken: process.env.PIPA_FEISHU_VERIFICATION_TOKEN,
+    feishuEncryptKey: process.env.PIPA_FEISHU_ENCRYPT_KEY,
+    dingtalkSecret: process.env.PIPA_DINGTALK_SECRET,
     telegramSecret: process.env.PIPA_TELEGRAM_SECRET,
     webhookSecret: process.env.PIPA_WEBHOOK_SECRET,
   });
   const timer = setInterval(() => {
-    void orch.tickAlarms();
+    if (!orch.isDraining()) void orch.tickAlarms();
   }, 30_000);
   timer.unref?.();
 
   const port = Number(process.env.PIPA_PORT ?? 7421);
+  const host = process.env.PIPA_HOST || "127.0.0.1";
   const status = orch.getModelStatus();
-  Bun.serve<DaemonWsData>({
-    hostname: "127.0.0.1",
+  const server = Bun.serve<DaemonWsData>({
+    hostname: host,
     port,
     fetch: srv.fetch,
     websocket: srv.websocket,
   });
+
+  // SIGTERM / SIGINT 优雅停机：停接新单 -> 等在途回复与执行 -> 刷盘 WAL 与 Outbox -> 安全退出
+  let shuttingDown = false;
+  const shutdown = (sig: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`PiPa v3.2 received ${sig}, starting graceful shutdown...`);
+    orch.beginDrain();
+    clearInterval(timer);
+    void (async () => {
+      try {
+        server.stop(false);
+        await orch.gracefulShutdown({ timeoutMs: Number(process.env.PIPA_SHUTDOWN_TIMEOUT_MS ?? 15_000) });
+        console.log("PiPa v3.2 graceful shutdown completed.");
+        process.exit(0);
+      } catch (err) {
+        console.error("PiPa v3.2 shutdown error:", err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    })();
+  };
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
+
   console.log(
-    `PiPa v3 daemon listening on http://127.0.0.1:${port} (ws: /ws, export: /api/export, model: ${status.defaultModel})`,
+    `PiPa v3.2 daemon listening on http://${host}:${port} (healthz: /healthz, ws: /ws, runner: /ws/runner, export: /api/export, model: ${status.defaultModel})`,
   );
 }

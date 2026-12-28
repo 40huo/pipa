@@ -1,14 +1,30 @@
-// PiPa v3 极简 3 页 Document-First Web 工作台主壳（Docs 默认主视图 / Now 今日待决 / Projects & Automation）
-import type { NowSnapshot } from "@pipa/protocol";
+// PiPa v3.2 Web 工作台主壳（基于 UIArc Pro 组件体系与语义令牌）
+// 全局总管家常驻入口 + 4 克制视图：今日待决（Now）· 轻量任务（Tasks）· 知识与汇报（Docs 默认）· 配置工作台（Studio）
+import type { AgentRole, ClientFrame, LlmConfigSnapshot, NowSnapshot } from "@pipa/protocol";
 import {
   BellDot,
   BookOpen,
+  CheckSquare,
   KeyRound,
-  Layers,
+  SlidersHorizontal,
+  Sparkles,
   Wifi,
   WifiOff,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Badge } from "./components/arc/badge/badge.tsx";
+import { Button } from "./components/arc/button/button.tsx";
+import { Dialog, DialogContent } from "./components/arc/dialog/dialog.tsx";
+import { Kbd } from "./components/arc/kbd/kbd.tsx";
+import { ArcProvider } from "./components/arc/lib/arc-provider.tsx";
+import { ThemeSwitch, type Theme } from "./components/arc/theme-switch/theme-switch.tsx";
+import {
+  ConciergeDrawer,
+  type ConciergeLiveState,
+  EMPTY_CONCIERGE_LIVE,
+  reduceConciergeStream,
+} from "./components/ConciergeDrawer.tsx";
+import { ONBOARDING_STORAGE_KEY, OnboardingDialog } from "./components/OnboardingDialog.tsx";
 import {
   connectDaemonWs,
   getStoredToken,
@@ -18,28 +34,103 @@ import {
 } from "./lib/rpc.ts";
 import { DocsPage } from "./pages/DocsPage.tsx";
 import { NowPage } from "./pages/NowPage.tsx";
-import { ProjectsAutomationPage } from "./pages/ProjectsAutomationPage.tsx";
+import { StudioPage } from "./pages/StudioPage.tsx";
+import { TasksPage } from "./pages/TasksPage.tsx";
 
-type PageKey = "docs" | "now" | "automation";
+type PageKey = "now" | "tasks" | "docs" | "studio";
+
+const THEME_STORAGE_KEY = "pipa_v3_theme";
 
 export function App() {
-  // Document-First：知识与档案库（Docs）为默认主视图
+  // Document-First：知识与汇报（Docs）保持默认主视图
   const [page, setPage] = useState<PageKey>("docs");
   const [selectedDocUri, setSelectedDocUri] = useState<string | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [taskProjectFilter, setTaskProjectFilter] = useState("");
+  const [refreshKey, setRefreshKey] = useState(0);
+
   const [snapshot, setSnapshot] = useState<NowSnapshot | null>(null);
+  const [roles, setRoles] = useState<AgentRole[]>([]);
   const [loadingSnap, setLoadingSnap] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
 
+  // 全局总管家常驻抽屉与实时流状态
+  const [conciergeOpen, setConciergeOpen] = useState(false);
+  const [conciergeProjectId, setConciergeProjectId] = useState("");
+  const [conciergeDraft, setConciergeDraft] = useState("");
+  const [conciergeLive, setConciergeLive] = useState<ConciergeLiveState>(EMPTY_CONCIERGE_LIVE);
+
+  // 主题状态（挂载后读取 localStorage，确保首帧无环境依赖）
+  const [theme, setTheme] = useState<Theme>("light");
+
+  // 访问令牌弹层与首次启动引导
   const [authNeeded, setAuthNeeded] = useState(false);
-  const [tokenInput, setTokenInput] = useState(getStoredToken());
+  const [tokenInput, setTokenInput] = useState("");
   const [showAuthModal, setShowAuthModal] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState(false);
+  const onboardingCheckedRef = useRef(false);
+
+  const wsRef = useRef<{ send: (frame: ClientFrame) => void; close: () => void } | null>(null);
+
+  useEffect(() => {
+    setTokenInput(getStoredToken());
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      const next: Theme =
+        saved === "dark" || saved === "light"
+          ? saved
+          : window.matchMedia("(prefers-color-scheme: dark)").matches
+            ? "dark"
+            : "light";
+      setTheme(next);
+      document.documentElement.dataset.theme = next;
+    } catch {
+      // 忽略存储限制
+    }
+  }, []);
+
+  const handleThemeChange = (next: Theme) => {
+    setTheme(next);
+    document.documentElement.dataset.theme = next;
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      // 忽略存储限制
+    }
+  };
+
+  const refreshRoles = useCallback(async () => {
+    try {
+      const list = await rpcCall<AgentRole[]>("roles.list");
+      setRoles(list);
+    } catch {
+      // 鉴权失败交由 refreshSnapshot 统一拉起令牌弹层
+    }
+  }, []);
 
   const refreshSnapshot = useCallback(async () => {
     setLoadingSnap(true);
     try {
-      const snap = await rpcCall<NowSnapshot>("now.snapshot");
+      const [snap, roleList] = await Promise.all([
+        rpcCall<NowSnapshot>("now.snapshot"),
+        rpcCall<AgentRole[]>("roles.list"),
+      ]);
       setSnapshot(snap);
+      setRoles(roleList);
       setAuthNeeded(false);
+      setRefreshKey((k) => k + 1);
+      if (!onboardingCheckedRef.current) {
+        onboardingCheckedRef.current = true;
+        try {
+          const done = localStorage.getItem(ONBOARDING_STORAGE_KEY);
+          if (!done) {
+            const llm = await rpcCall<LlmConfigSnapshot>("llm.list");
+            if (llm.providers.length === 0) setShowOnboarding(true);
+          }
+        } catch {
+          // 忽略引导状态读取失败，不阻塞主界面
+        }
+      }
     } catch (err) {
       if (err instanceof RpcError && err.status === 401) {
         setAuthNeeded(true);
@@ -54,11 +145,25 @@ export function App() {
     void refreshSnapshot();
   }, [refreshSnapshot]);
 
+  // 单一共享 WS 连接：订阅全局总管家流与领域变更增量
   useEffect(() => {
     if (authNeeded) return;
     const conn = connectDaemonWs({
-      onStatus: setWsConnected,
+      onStatus: (connected) => {
+        setWsConnected(connected);
+        if (connected) {
+          conn.send({
+            type: "watch.focus",
+            projectId: "concierge",
+            focusId: "concierge",
+          });
+        }
+      },
       onFrame: (frame) => {
+        if (frame.type === "focus.stream") {
+          setConciergeLive((prev) => reduceConciergeStream(prev, frame.chunk));
+          return;
+        }
         if (
           frame.type === "gate.created" ||
           frame.type === "gate.resolved" ||
@@ -69,18 +174,41 @@ export function App() {
         }
       },
     });
-    return () => conn.close();
+    wsRef.current = conn;
+    return () => {
+      wsRef.current = null;
+      conn.close();
+    };
   }, [authNeeded, refreshSnapshot]);
 
+  const pendingTaskCount = snapshot?.pendingTasks?.length ?? 0;
   const nowBadge =
+    pendingTaskCount +
     (snapshot?.pendingReports.length ?? 0) +
     (snapshot?.gates.length ?? 0) +
     (snapshot?.proposedRules.length ?? 0) +
-    (snapshot?.unknownReceipts.length ?? 0);
+    (snapshot?.unknownReceipts.length ?? 0) +
+    (snapshot?.auditAlerts.length ?? 0);
 
   const handleOpenDoc = (uri: string) => {
     setSelectedDocUri(uri);
     setPage("docs");
+  };
+
+  const handleOpenTask = (taskId: string) => {
+    setSelectedTaskId(taskId);
+    setPage("tasks");
+  };
+
+  const handleOpenProjectTasks = (projectId: string) => {
+    setTaskProjectFilter(projectId);
+    setPage("tasks");
+  };
+
+  const handleAskConcierge = (opts?: { projectId?: string; draft?: string }) => {
+    setConciergeProjectId(opts?.projectId ?? "");
+    setConciergeDraft(opts?.draft ?? "");
+    setConciergeOpen(true);
   };
 
   const handleSaveToken = () => {
@@ -90,184 +218,257 @@ export function App() {
     void refreshSnapshot();
   };
 
+  const navItems: Array<{
+    key: PageKey;
+    label: string;
+    shortLabel: string;
+    icon: typeof BookOpen;
+    badge?: number;
+  }> = [
+    { key: "now", label: "今日待决", shortLabel: "待决", icon: BellDot, badge: nowBadge },
+    {
+      key: "tasks",
+      label: "轻量任务",
+      shortLabel: "任务",
+      icon: CheckSquare,
+      badge: pendingTaskCount,
+    },
+    { key: "docs", label: "知识与汇报", shortLabel: "文档", icon: BookOpen },
+    { key: "studio", label: "配置工作台", shortLabel: "工作台", icon: SlidersHorizontal },
+  ];
+
+  const conciergeBusy =
+    conciergeLive.streamState === "running" || conciergeLive.streamState === "waiting_gate";
+
   return (
-    <div className="min-h-screen bg-stone-50 text-stone-900">
-      {/* 极简 3 页顶部导航栏 */}
-      <header className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-stone-200 bg-white/95 px-4 backdrop-blur">
-        <div className="flex items-center gap-5">
-          <div className="flex items-center gap-2">
-            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-stone-900 text-xs font-bold text-amber-400">
-              P3
-            </span>
-            <span className="text-sm font-semibold tracking-tight text-stone-900">PiPa v3</span>
-          </div>
-
-          <nav className="hidden items-center gap-1 sm:flex">
-            <button
-              type="button"
-              onClick={() => setPage("docs")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-                page === "docs"
-                  ? "bg-stone-900 text-white"
-                  : "text-stone-600 hover:bg-stone-100 hover:text-stone-900"
-              }`}
-            >
-              <BookOpen className="h-3.5 w-3.5" />
-              知识与档案库
-            </button>
-            <button
-              type="button"
-              onClick={() => setPage("now")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-                page === "now"
-                  ? "bg-stone-900 text-white"
-                  : "text-stone-600 hover:bg-stone-100 hover:text-stone-900"
-              }`}
-            >
-              <BellDot className="h-3.5 w-3.5" />
-              今日待决
-              {nowBadge > 0 && (
-                <span className="rounded-full bg-rose-500 px-1.5 py-0.2 text-[10px] font-semibold text-white">
-                  {nowBadge}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => setPage("automation")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-                page === "automation"
-                  ? "bg-stone-900 text-white"
-                  : "text-stone-600 hover:bg-stone-100 hover:text-stone-900"
-              }`}
-            >
-              <Layers className="h-3.5 w-3.5" />
-              项目与自动化
-            </button>
-          </nav>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <span
-            title={wsConnected ? "实时流已连接" : "离线或重连中"}
-            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] ${
-              wsConnected
-                ? "bg-emerald-50 text-emerald-700"
-                : "bg-stone-100 text-stone-500"
-            }`}
-          >
-            {wsConnected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
-            <span className="hidden md:inline">{wsConnected ? "已连接" : "重连中"}</span>
-          </span>
-          <button
-            type="button"
-            title="访问令牌设置"
-            onClick={() => setShowAuthModal(true)}
-            className="rounded-lg border border-stone-200 p-1.5 text-stone-600 hover:bg-stone-100"
-          >
-            <KeyRound className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </header>
-
-      {/* 主视图（移动端预留底部导航高度） */}
-      <div className="pb-14 sm:pb-0">
-        {page === "docs" && (
-          <DocsPage
-            selectedUri={selectedDocUri}
-            onSelectUri={setSelectedDocUri}
-            onDataChanged={() => void refreshSnapshot()}
-          />
-        )}
-        {page === "now" && (
-          <NowPage
-            snapshot={snapshot}
-            loading={loadingSnap}
-            onRefresh={refreshSnapshot}
-            onOpenDoc={handleOpenDoc}
-          />
-        )}
-        {page === "automation" && (
-          <ProjectsAutomationPage
-            onOpenDoc={handleOpenDoc}
-            onDataChanged={() => void refreshSnapshot()}
-          />
-        )}
-      </div>
-
-      {/* 移动端底部 3 页切换栏 */}
-      <nav className="fixed inset-x-0 bottom-0 z-30 flex h-14 border-t border-stone-200 bg-white sm:hidden">
-        <button
-          type="button"
-          onClick={() => setPage("docs")}
-          className={`flex flex-1 flex-col items-center justify-center gap-0.5 text-[11px] ${
-            page === "docs" ? "font-semibold text-stone-900" : "text-stone-500"
-          }`}
-        >
-          <BookOpen className="h-4 w-4" />
-          档案库
-        </button>
-        <button
-          type="button"
-          onClick={() => setPage("now")}
-          className={`relative flex flex-1 flex-col items-center justify-center gap-0.5 text-[11px] ${
-            page === "now" ? "font-semibold text-stone-900" : "text-stone-500"
-          }`}
-        >
-          <BellDot className="h-4 w-4" />
-          今日待决
-          {nowBadge > 0 && (
-            <span className="absolute top-1.5 right-6 rounded-full bg-rose-500 px-1 text-[9px] text-white">
-              {nowBadge}
-            </span>
-          )}
-        </button>
-        <button
-          type="button"
-          onClick={() => setPage("automation")}
-          className={`flex flex-1 flex-col items-center justify-center gap-0.5 text-[11px] ${
-            page === "automation" ? "font-semibold text-stone-900" : "text-stone-500"
-          }`}
-        >
-          <Layers className="h-4 w-4" />
-          项目配置
-        </button>
-      </nav>
-
-      {/* 访问令牌弹层 */}
-      {showAuthModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-          <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl">
-            <h3 className="text-sm font-semibold text-stone-900">访问令牌（PIPA_MASTER_SECRET）</h3>
-            <p className="mt-1 text-xs text-stone-500">
-              如 VPS 后端开启了鉴权，请在此填入 Bearer 令牌（仅存于本机浏览器 localStorage）。
-            </p>
-            <input
-              type="password"
-              value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
-              placeholder="留空表示无鉴权模式"
-              className="mt-3 w-full rounded-lg border border-stone-200 px-3 py-2 text-xs"
-            />
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowAuthModal(false)}
-                className="rounded-lg border border-stone-200 px-3 py-1.5 text-xs text-stone-600"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                onClick={handleSaveToken}
-                className="rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-medium text-white"
-              >
-                保存并重连
-              </button>
+    <ArcProvider>
+      <div className="min-h-screen bg-[var(--background)] text-[var(--foreground)]">
+        {/* 顶部 4 视图导航 + 全局总管家常驻入口 */}
+        <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--surface)]/95 px-4 backdrop-blur">
+          <div className="flex min-w-0 items-center gap-4">
+            <div className="flex shrink-0 items-center gap-2">
+              <span className="flex h-7 w-7 items-center justify-center rounded-[var(--radius-control)] bg-[var(--accent)] text-[12px] font-medium text-[var(--accent-foreground)]">
+                P3
+              </span>
+              <span className="text-[14px] font-medium text-[var(--foreground)]">PiPa</span>
             </div>
+
+            <nav aria-label="主导航" className="hidden items-center gap-1 md:flex">
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const active = page === item.key;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    aria-current={active ? "page" : undefined}
+                    onClick={() => setPage(item.key)}
+                    className={`inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-control)] px-3 text-[13px] font-medium transition-colors ${
+                      active
+                        ? "bg-[var(--accent-subtle)] text-[var(--accent)]"
+                        : "text-[var(--text-secondary)] hover:bg-[var(--surface-muted)] hover:text-[var(--foreground)]"
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    <span>{item.label}</span>
+                    {item.badge !== undefined && item.badge > 0 && (
+                      <Badge
+                        size="sm"
+                        tone={item.key === "now" ? "danger" : "warning"}
+                      >
+                        <span className="pipa-num">{item.badge}</span>
+                      </Badge>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
           </div>
+
+          {/* 右侧：全局总管家常驻呼出 + 连接状态 + 主题切换 + 令牌 */}
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              variant={conciergeOpen || conciergeBusy ? "primary" : "secondary"}
+              size="sm"
+              onClick={() => setConciergeOpen((v) => !v)}
+              aria-label="打开全局总管家对话"
+            >
+              <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+              <span>总管家</span>
+              {conciergeBusy && (
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
+              )}
+              <span className="hidden sm:inline-flex">
+                <Kbd
+                  keys="mod+j"
+                  size="sm"
+                  listen
+                  onTrigger={() => setConciergeOpen((v) => !v)}
+                />
+              </span>
+            </Button>
+
+            <Badge
+              size="sm"
+              tone={wsConnected ? "success" : "neutral"}
+              title={wsConnected ? "实时流已连接" : "重连中"}
+              className="hidden sm:inline-flex"
+            >
+              {wsConnected ? (
+                <Wifi className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+              ) : (
+                <WifiOff className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+              )}
+              <span className="hidden lg:inline">{wsConnected ? "已连接" : "重连中"}</span>
+            </Badge>
+
+            <ThemeSwitch
+              theme={theme}
+              onThemeChange={handleThemeChange}
+              iconOnly
+              label="切换亮暗主题"
+            />
+
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-label="配置访问令牌"
+              onClick={() => setShowAuthModal(true)}
+            >
+              <KeyRound className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+            </Button>
+          </div>
+        </header>
+
+        {/* 主内容视图 */}
+        <div className="pb-16 md:pb-0">
+          {page === "now" && (
+            <NowPage
+              snapshot={snapshot}
+              roles={roles}
+              loading={loadingSnap}
+              onRefresh={refreshSnapshot}
+              onOpenDoc={handleOpenDoc}
+              onOpenTask={handleOpenTask}
+            />
+          )}
+          {page === "tasks" && (
+            <TasksPage
+              projects={snapshot?.projects ?? []}
+              roles={roles}
+              selectedTaskId={selectedTaskId}
+              initialProjectFilter={taskProjectFilter}
+              refreshKey={refreshKey}
+              onSelectTask={setSelectedTaskId}
+              onOpenDoc={handleOpenDoc}
+              onDataChanged={() => void refreshSnapshot()}
+            />
+          )}
+          {page === "docs" && (
+            <DocsPage
+              selectedUri={selectedDocUri}
+              onSelectUri={setSelectedDocUri}
+              onDataChanged={() => void refreshSnapshot()}
+            />
+          )}
+          {page === "studio" && (
+            <StudioPage
+              roles={roles}
+              onRolesChanged={refreshRoles}
+              onOpenDoc={handleOpenDoc}
+              onOpenProjectTasks={handleOpenProjectTasks}
+              onAskConcierge={handleAskConcierge}
+              onDataChanged={() => void refreshSnapshot()}
+            />
+          )}
         </div>
-      )}
-    </div>
+
+        {/* 移动端底部 4 视图导航 */}
+        <nav
+          aria-label="移动端主导航"
+          className="fixed inset-x-0 bottom-0 z-30 flex h-14 border-t border-[var(--border)] bg-[var(--surface)] md:hidden"
+        >
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = page === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                aria-current={active ? "page" : undefined}
+                onClick={() => setPage(item.key)}
+                className={`relative flex flex-1 flex-col items-center justify-center gap-0.5 text-[11px] ${
+                  active
+                    ? "font-medium text-[var(--accent)]"
+                    : "text-[var(--text-secondary)]"
+                }`}
+              >
+                <Icon className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                <span>{item.shortLabel}</span>
+                {item.badge !== undefined && item.badge > 0 && (
+                  <span className="pipa-num absolute top-1.5 right-4 rounded-full bg-[var(--danger)] px-1 text-[9px] text-white">
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* 全局总管家常驻抽屉 */}
+        <ConciergeDrawer
+          open={conciergeOpen}
+          onClose={() => setConciergeOpen(false)}
+          projects={snapshot?.projects ?? []}
+          initialProjectId={conciergeProjectId}
+          initialDraft={conciergeDraft}
+          live={conciergeLive}
+          onResetLive={() => setConciergeLive(EMPTY_CONCIERGE_LIVE)}
+          onOpenDoc={handleOpenDoc}
+          onOpenTasks={() => setPage("tasks")}
+          onDataChanged={() => void refreshSnapshot()}
+        />
+
+        {/* 首次启动 3 步引导流 */}
+        <OnboardingDialog
+          open={showOnboarding}
+          roles={roles}
+          onClose={() => setShowOnboarding(false)}
+          onModelSaved={() => void refreshSnapshot()}
+          onCompleted={(opts) => {
+            setShowOnboarding(false);
+            if (opts?.openConcierge) {
+              handleAskConcierge({ draft: opts.draft });
+            }
+          }}
+        />
+
+        {/* 访问令牌设置弹层（Arc Dialog） */}
+        <Dialog open={showAuthModal} onOpenChange={setShowAuthModal}>
+          <DialogContent
+            title="访问令牌（PIPA_MASTER_SECRET）"
+            description="如后端开启了主密钥鉴权，请填入 Bearer 令牌（仅存于本机浏览器 localStorage）。"
+          >
+            <div className="space-y-4">
+              <input
+                type="password"
+                value={tokenInput}
+                onChange={(e) => setTokenInput(e.target.value)}
+                placeholder="留空表示无鉴权模式"
+                className="pipa-field w-full"
+              />
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" size="sm" onClick={() => setShowAuthModal(false)}>
+                  取消
+                </Button>
+                <Button variant="primary" size="sm" onClick={handleSaveToken}>
+                  保存并重连
+                </Button>
+              </div>
+            </div>
+          </DialogContent>
+        </Dialog>
+      </div>
+    </ArcProvider>
   );
 }

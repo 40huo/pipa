@@ -1,20 +1,26 @@
-// 单机自托管 Bun 编排器（PiPa v3）：
-// - 冷启动自动发现并调度所有活跃日程（无需人工先打开项目）
-// - 事务级 Outbox 崩溃重启自动补送
-// - 全量挂载 TaskRun 留档、划词审阅、可配置级联汇报周期、口径库、三段式回执与 IM Webhook 推送
+// 单机自托管 Bun 编排器（PiPa v3.2）：
+// - 收敛为 1 个全局常驻 concierge 会话 + 按需派发自定义 worker 角色；Project 回归纯粹的知识/活简报/口径容器
+// - 定时日程支持绑定 role_id 直派 Worker 或唤醒全局总管家；冷启动自动发现并调度所有活跃日程
+// - 事务级 Outbox 崩溃重启自动补送；飞书/钉钉/Telegram 入站双向路由至全局总管家
 import type {
   ActionGate,
+  AgentRole,
   BbEntrySummary,
+  ConciergeStatus,
   DomainEvent,
   OutboxRecord,
   PushNotification,
   ScheduleFireMeta,
   Subscription,
+  TaskDetail,
+  TaskRun,
 } from "@pipa/protocol";
 import type { BlobStore, SandboxHost, SecretProxy } from "@pipa/platform";
 import { BunSqliteDB, MemoryAlarmHost, MemoryBlobStore } from "@pipa/platform/bun";
 import {
   ActionGateService,
+  AgentConfigService,
+  AgentPackageService,
   AlarmMultiplexer,
   applyCoreMigrations,
   DocCommentService,
@@ -29,19 +35,32 @@ import {
   UnifiedBlackboard,
   WorkspaceService,
 } from "@pipa/core";
-import { broadcastImPush, type ImPushDeliveryResult } from "@pipa/connectors";
 import {
+  broadcastImPush,
+  sendImPush,
+  type ExternalSignal,
+  type ImPushDeliveryResult,
+} from "@pipa/connectors";
+import {
+  AcpRuntimeAdapter,
+  McpBridge,
+  type AcpConfig,
+  allowedBuiltins,
   DynamicModelsRegistry,
   FAKE_MODEL_REF,
-  MemoryStorage,
-  PipaFocusRuntime,
+  createRuntimeHost,
+  McpClientManager,
+  parseModelRef,
+  RuntimeRunner,
+  type ConciergeSession,
+  type RuntimeContext,
+  type RuntimeRegistry,
   type RuntimeModelRef,
   type RuntimeModels,
-  type RuntimeStorage,
 } from "@pipa/runtime";
-import { openBunPiStorage } from "@pipa/runtime/bun";
+import { RunnerHub } from "./runner-hub.ts";
 import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
+import { backupSqliteOnline, type BackupResult } from "./backup.ts";
 
 export interface LocalOrchestratorOptions {
   /** SQLite 文件路径（传 ":memory:" 用于纯内存测试） */
@@ -55,6 +74,8 @@ export interface LocalOrchestratorOptions {
   now?: () => number;
   defaultTimezone?: string;
   masterSecret?: string;
+  acp?: AcpConfig;
+  gateWaitMs?: number;
   /** 启动时自动补送未投递的 Outbox（默认 true） */
   autoDrainOnOpen?: boolean;
   /** 仅测试用：将定时唤醒和订阅扇出延迟到 Outbox，模拟投递前崩溃 */
@@ -77,13 +98,33 @@ interface ProjectUnit {
   projectId: string;
   alarmHost: MemoryAlarmHost;
   schedules: AlarmMultiplexer;
-  runtime: PipaFocusRuntime;
+  runtime: ConciergeSession;
+}
+
+interface ConciergeUnit {
+  roleId: string;
+  roleName: string;
+  sessionId: string;
+  runtime: ConciergeSession;
 }
 
 export class PipaLocalOrchestrator {
   private readonly opts: LocalOrchestratorOptions;
   private readonly now: () => number;
-  private readonly units = new Map<string, ProjectUnit>();
+  private concierge: ConciergeUnit | null = null;
+  private conciergeOpening: Promise<ConciergeUnit> | null = null;
+  private readonly alarms = new Map<string, Pick<ProjectUnit, "alarmHost" | "schedules">>();
+  private readonly pendingReplies = new Set<Promise<void>>();
+  private readonly startedAt = Date.now();
+  private draining = false;
+  private closed = false;
+  private shutdownPromise: Promise<void> | null = null;
+  private readonly openConciergeSession: () => Promise<ConciergeUnit>;
+  readonly registry: RuntimeRegistry;
+  readonly bridge: McpBridge;
+  readonly nodes: RunnerHub;
+  readonly runner: RuntimeRunner;
+  readonly mcp: McpClientManager;
   private readonly dynamicModels = new DynamicModelsRegistry();
   private readonly bbListeners = new Set<
     (entry: BbEntrySummary, event: DomainEvent) => Promise<void> | void
@@ -97,6 +138,8 @@ export class PipaLocalOrchestrator {
   readonly idempotency: MutationIdempotencyService;
   readonly bb: UnifiedBlackboard;
   readonly workspace: WorkspaceService;
+  readonly agents: AgentConfigService;
+  readonly packages: AgentPackageService;
   readonly taskRuns: TaskRunService;
   readonly comments: DocCommentService;
   readonly rules: ReviewRuleService;
@@ -166,6 +209,8 @@ export class PipaLocalOrchestrator {
     });
 
     this.workspace = new WorkspaceService(this.db, this.bb, this.now);
+    this.agents = new AgentConfigService(db, opts.masterSecret);
+    this.packages = new AgentPackageService(this.agents);
     this.taskRuns = new TaskRunService(this.db, this.now);
     this.comments = new DocCommentService(this.db, this.now);
     this.rules = new ReviewRuleService(this.db, this.now);
@@ -209,15 +254,64 @@ export class PipaLocalOrchestrator {
         for (const listener of this.gateResolvedListeners) {
           await listener(gate);
         }
-        if (!gate.taskId) return;
-        const unit = await this.getOrOpenProject(gate.projectId);
-        await unit.runtime.signalGate(gate.taskId, gate.id, {
+        if (!gate.taskId) {
+          if (gate.focusId.startsWith("run:")) {
+            this.bridge.resolved(gate);
+            this.wakeRetries();
+          }
+          return;
+        }
+        if (gate.focusId.startsWith("run:")) {
+          return this.runner.resumeGate(gate.focusId.slice(4), gate.id, {
+            decision: gate.status === "approved" ? "approved" : "rejected",
+            verifiedPayload, resolution: gate.resolution ?? undefined,
+          });
+        }
+        const concierge = await this.getConcierge();
+        await concierge.runtime.signalGate(gate.taskId, gate.id, {
           decision: gate.status === "approved" ? "approved" : "rejected",
           verifiedPayload,
           resolution: gate.resolution ?? undefined,
         });
       },
     });
+    this.mcp = new McpClientManager({
+      agents: this.agents, receipts: this.receipts, blobs: this.blobs, bb: this.bb, fetchImpl: opts.fetchImpl,
+    });
+    const host = createRuntimeHost({
+      agents: this.agents, mcp: this.mcp, piDir: opts.piDir,
+      context: id => this.runtimeContext(id),
+    });
+    this.registry = host.registry;
+    this.openConciergeSession = host.openConciergeSession;
+    if (opts.acp) {
+      for (const id of Object.keys(opts.acp.runtimes))
+        this.registry.registerAcp(new AcpRuntimeAdapter(id as `acp:${string}`, opts.acp));
+    }
+    this.bridge = new McpBridge(this, opts.gateWaitMs);
+    this.nodes = new RunnerHub(this.db, this.registry, this.now, () => this.wakeRetries());
+    this.runner = new RuntimeRunner(this);
+  }
+
+  // 只唤醒续跑记录，避免递归投递尚在执行的日程。终态后再检查一次，覆盖“刚断线就重连”。
+  private wakeRetries() {
+    if (this.opts.deferDeliveryToOutbox) return;
+    const delivery = this.outbox.drain((item) => this.deliverOutboxItem(item), this.now(), 50, "runtime.retry")
+      .then(() => {}, () => console.warn("执行补跑暂未投递，等待下轮检查"))
+      .finally(() => this.pendingReplies.delete(delivery));
+    this.pendingReplies.add(delivery);
+  }
+
+  onDeferred(run: TaskRun, target: string, gateId?: string) {
+    this.wakeRetries();
+    if (!gateId && target !== "server") {
+      const notification = this.dispatchPush({
+        title: "任务等待执行节点上线", body: `${target} · ${run.taskId}，重连后将自动补跑`,
+        urgency: "normal", projectId: run.projectId,
+      }).catch(() => console.warn("等待节点提醒发送失败，任务已进入待办"))
+        .finally(() => this.pendingReplies.delete(notification));
+      this.pendingReplies.add(notification);
+    }
   }
 
   private async dispatchPush(msg: PushNotification, channelIds?: readonly string[]): Promise<void> {
@@ -246,31 +340,63 @@ export class PipaLocalOrchestrator {
   ): Promise<void> {
     if (!sub.target.startsWith("project:")) return;
     const targetProjectId = sub.target.slice("project:".length);
-    const unit = await this.getOrOpenProject(targetProjectId);
-    await unit.runtime.enqueue({
+    const concierge = await this.getConcierge();
+    await concierge.runtime.enqueue({
       idempotencyKey: `${eventId}:${targetProjectId}`,
-      text: `[跨项目文档变更] 订阅原因：${sub.reason || sub.pattern}\n${JSON.stringify(eventPayload)}`,
-      triggerHeader: `bb.written uri=${String(eventPayload.uri ?? "")}`,
+      text: `[跨项目文档变更] 目标项目：project:${targetProjectId}，订阅原因：${sub.reason || sub.pattern}\n${JSON.stringify(eventPayload)}`,
+      triggerHeader: `bb.written uri=${String(eventPayload.uri ?? "")} target=project:${targetProjectId}`,
+      wait: false,
+    });
+  }
+
+  private async deliverScheduleWake(
+    projectId: string,
+    meta: ScheduleFireMeta,
+    event: DomainEvent,
+  ): Promise<void> {
+    await this.opts.onScheduleFired?.(projectId, meta);
+    const totalTag = meta.estimatedTotal
+      ? `${meta.runIndex}/${meta.estimatedTotal}`
+      : `${meta.runIndex}`;
+    const triggerHeader = `schedule.fired id=${meta.scheduleId} project=${projectId} run=${totalTag} is_final=${meta.isFinal}`;
+    const idemKey = event.idempotencyKey ?? event.id;
+
+    // 日程绑定非 concierge 角色时直接经 RuntimeRunner 派发对应 Worker，不打扰总管家会话
+    if (meta.roleId && meta.roleId !== "concierge") {
+      const role = await this.resolveRole(meta.roleId);
+      if (!role?.enabled || role.kind !== "worker") {
+        throw new Error(`日程绑定的 Worker 角色不可用：${meta.roleId}`);
+      }
+      await this.runner.run({
+        roleId: role.id,
+        workerOnly: true,
+        projectId,
+        taskId: meta.taskId ?? undefined,
+        inputText: meta.wakePrompt,
+        triggerHeader,
+        idempotencyKey: idemKey,
+      });
+      return;
+    }
+
+    const concierge = await this.getConcierge();
+    await concierge.runtime.enqueue({
+      idempotencyKey: idemKey,
+      text: meta.wakePrompt,
+      triggerHeader,
       wait: false,
     });
   }
 
   private async deliverOutboxItem(item: OutboxRecord): Promise<void> {
+    if (item.eventType === "runtime.retry") {
+      return this.runner.retry(String(item.payload.runId), typeof item.payload.gateId === "string" ? item.payload.gateId : undefined);
+    }
     if (item.eventType === "schedule.fired") {
       if (!item.target.startsWith("project:")) return;
       const projectId = item.target.slice("project:".length);
       const payload = item.payload as { meta: ScheduleFireMeta; event: DomainEvent };
-      const unit = await this.getOrOpenProject(projectId);
-      await this.opts.onScheduleFired?.(projectId, payload.meta);
-      const totalTag = payload.meta.estimatedTotal
-        ? `${payload.meta.runIndex}/${payload.meta.estimatedTotal}`
-        : `${payload.meta.runIndex}`;
-      await unit.runtime.enqueue({
-        idempotencyKey: payload.event.idempotencyKey ?? payload.event.id,
-        text: payload.meta.wakePrompt,
-        triggerHeader: `schedule.fired id=${payload.meta.scheduleId} run=${totalTag} is_final=${payload.meta.isFinal}`,
-        wait: false,
-      });
+      await this.deliverScheduleWake(projectId, payload.meta, payload.event);
       return;
     }
 
@@ -313,9 +439,11 @@ export class PipaLocalOrchestrator {
     const db = new BunSqliteDB(opts.dbPath ?? ":memory:");
     await applyCoreMigrations(db);
     const orch = new PipaLocalOrchestrator(opts, db);
+    await orch.nodes.resetPresence();
     await orch.workspace.ensureEvergreenProject();
     await orch.reports.ensureDefaultCadences();
     await orch.reloadLlmProviders();
+    await orch.runner.recover(orch.now());
     // 冷启动自动发现并武装所有活跃日程（无人打开项目也能准时触发）
     await orch.discoverActiveSchedules();
     if (opts.autoDrainOnOpen !== false && !opts.deferDeliveryToOutbox) {
@@ -324,7 +452,7 @@ export class PipaLocalOrchestrator {
     return orch;
   }
 
-  /** 冷启动自动发现 SQLite 中所有存在活跃日程的项目，逐一打开并武装闹钟 */
+  /** 冷启动自动发现 SQLite 中所有存在活跃日程的项目，逐一武装闹钟（无需启动每项目常驻主管会话） */
   async discoverActiveSchedules(): Promise<string[]> {
     const rows = await this.db.query<{ target: string }>(
       `SELECT DISTINCT target FROM schedules
@@ -334,19 +462,85 @@ export class PipaLocalOrchestrator {
     for (const row of rows) {
       if (!row.target.startsWith("project:")) continue;
       const projectId = row.target.slice("project:".length);
-      await this.getOrOpenProject(projectId);
+      const alarms = this.projectAlarms(projectId);
+      await alarms.schedules.armNext();
       opened.push(projectId);
     }
     return opened;
   }
 
+  async resolveRole(roleIdOrSlug: string): Promise<AgentRole | null> {
+    const direct = await this.agents.getRole(roleIdOrSlug);
+    if (direct) return direct;
+    const all = await this.agents.listRoles();
+    return all.find((r) => r.slug === roleIdOrSlug) ?? null;
+  }
+
+  /** 获取全局唯一总管家持久会话（懒初始化，并发安全） */
+  async getConcierge(): Promise<ConciergeUnit> {
+    if (this.concierge) return this.concierge;
+    if (!this.conciergeOpening) {
+      this.conciergeOpening = this.openConciergeSession()
+        .then((unit) => {
+          this.concierge = unit;
+          return unit;
+        })
+        .finally(() => {
+          this.conciergeOpening = null;
+        });
+    }
+    return this.conciergeOpening;
+  }
+
+  /** 当角色配置发生变更时热同步全局总管家会话（禁用或删除则关闭现有会话） */
+  async reloadConciergeConfig(): Promise<void> {
+    if (!this.concierge) return;
+    const role = (await this.agents.listRoles()).find((r) => r.kind === "concierge");
+    if (!role || !role.enabled) {
+      const old = this.concierge;
+      this.concierge = null;
+      await old.runtime.close();
+      return;
+    }
+    const model = role.modelRef
+      ? parseModelRef(role.modelRef)
+      : this.opts.modelsForProject
+        ? (this.opts.defaultModel ?? FAKE_MODEL_REF)
+        : this.dynamicModels.getActiveModelRef();
+    this.concierge.roleId = role.id;
+    this.concierge.roleName = role.name;
+    await this.concierge.runtime.updateConciergeConfig({
+      systemPrompt: role.systemPrompt,
+      allowedTools: allowedBuiltins(role),
+      model,
+      thinkingLevel: role.thinkingLevel,
+      maxCostUsd: role.policy.maxCostUsd,
+    });
+  }
+
+  async getConciergeStatus(): Promise<ConciergeStatus> {
+    const unit = await this.getConcierge();
+    const modelStatus = this.getModelStatus();
+    const workers = (await this.agents.listRoles())
+      .filter((r) => r.enabled && r.kind === "worker")
+      .map((r) => ({ id: r.id, slug: r.slug, name: r.name, description: r.description }));
+    return {
+      roleId: unit.roleId,
+      roleName: unit.roleName,
+      sessionId: unit.sessionId,
+      model: modelStatus.defaultModel,
+      hasRealModel: modelStatus.hasRealModel,
+      availableWorkerRoles: workers,
+    };
+  }
+
   async reloadLlmProviders(): Promise<void> {
     const records = await this.llmConfig.listStored();
     const activeRef = this.dynamicModels.syncProviders(records);
-    if (this.opts.modelsForProject) return;
-    for (const unit of this.units.values()) {
-      await unit.runtime.setDefaultModel(activeRef);
-    }
+    if (this.opts.modelsForProject || !this.concierge) return;
+    const role = await this.agents.getRole(this.concierge.roleId);
+    if (role?.modelRef) return;
+    await this.concierge.runtime.setDefaultModel(activeRef);
   }
 
   getModelStatus(): { defaultModel: string; hasRealModel: boolean } {
@@ -360,13 +554,182 @@ export class PipaLocalOrchestrator {
     };
   }
 
+  /** 打开项目的轻量日程多路复用器，共享全局唯一总管家会话（不新建每项目持久会话） */
   async getOrOpenProject(projectId: string): Promise<ProjectUnit> {
-    const existing = this.units.get(projectId);
-    if (existing) return existing;
+    const alarms = this.projectAlarms(projectId);
+    await alarms.schedules.armNext();
+    const concierge = await this.getConcierge();
+    return { projectId, ...alarms, runtime: concierge.runtime };
+  }
 
+  /** 将入站 IM / Webhook 消息统一路由至全局总管家，并在 IM 通道有配置时异步双向回推回复 */
+  async handleImInbound(
+    projectId: string,
+    event: DomainEvent,
+    inboxUri: string,
+    signal: ExternalSignal,
+  ): Promise<void> {
+    const concierge = await this.getConcierge();
+    const text = [
+      `[外部输入] 来源：${signal.source} · 发送者：${signal.sender} · 归类提示：project=${projectId} · 文档：${inboxUri}`,
+      "",
+      signal.body,
+    ].join("\n");
+    const triggerHeader = `${event.type} source=${signal.source} project=${projectId} uri=${inboxUri}`;
+    const idempotencyKey = event.idempotencyKey ?? event.id;
+
+    if (!signal.replyTarget) {
+      await concierge.runtime.enqueue({
+        idempotencyKey,
+        text,
+        triggerHeader,
+        wait: false,
+      });
+      return;
+    }
+
+    const replyTask = (async () => {
+      try {
+        const settled = await concierge.runtime.enqueue({
+          idempotencyKey,
+          text,
+          triggerHeader,
+          wait: true,
+        });
+        if (settled.status === "done" && settled.answerText?.trim()) {
+          await this.replyToIm(signal, settled.answerText.trim());
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await this.opts.onPush?.({
+          title: `IM 双向回复失败（${signal.source}）`,
+          body: msg,
+          urgency: "normal",
+          projectId,
+        });
+      }
+    })();
+    this.pendingReplies.add(replyTask);
+    void replyTask.finally(() => {
+      this.pendingReplies.delete(replyTask);
+    });
+  }
+
+  /** 仅通过本机已配置的 im_channels 双向回推总管家回复，绝不盲调入站载荷中的未受信 URL */
+  async replyToIm(signal: ExternalSignal, text: string): Promise<ImPushDeliveryResult | null> {
+    const target = signal.replyTarget;
+    if (!target) return null;
+    const channels = await this.imChannels.listStored(true);
+    const sameKind = channels.filter((c) => c.kind === target.channelKind);
+    if (sameKind.length === 0) return null;
+    const matched =
+      (target.chatId ? sameKind.find((c) => c.chatId && c.chatId === target.chatId) : undefined) ??
+      sameKind[0]!;
+    const channelToSend =
+      !matched.chatId && target.chatId ? { ...matched, chatId: target.chatId } : matched;
+    const result = await sendImPush(
+      channelToSend,
+      {
+        title: "PiPa 总管家回复",
+        body: text,
+        urgency: "normal",
+      },
+      this.opts.fetchImpl,
+      this.now(),
+    );
+    await this.opts.onImPushResults?.([result]);
+    await this.db.run(
+      `INSERT INTO events (id, type, target, payload, created_at)
+       VALUES (?, 'focus.done', 'hub', ?, ?)`,
+      [
+        `im-reply-${this.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        JSON.stringify({
+          kind: "im.reply",
+          source: signal.source,
+          channelId: matched.id,
+          ok: result.ok,
+        }),
+        this.now(),
+      ],
+    );
+    return result;
+  }
+
+  /**
+   * 轻量任务退回/换角重跑（三要素交接：原需求 + 交付文档 + 人工备注与上轮执行摘要）：
+   * - 保留原 taskId，不新建重复任务；每次重跑追加一条不可变 task_run，完工停留在 in_review
+   */
+  async rerunTask(input: {
+    taskId: string;
+    roleId?: string | null;
+    note?: string;
+    instruction?: string;
+    idempotencyKey: string;
+    signal?: AbortSignal;
+  }): Promise<TaskDetail> {
+    const cur = await this.workspace.getTask(input.taskId);
+    if (!cur) throw new Error(`未找到任务：${input.taskId}`);
+    if (cur.status === "done" || cur.status === "cancelled") {
+      throw new Error(`任务已处于终态（${cur.status}），不可直接重跑`);
+    }
+    const targetRoleRef = input.roleId ?? cur.roleId ?? "researcher";
+    const role = await this.resolveRole(targetRoleRef);
+    if (!role?.enabled || role.kind !== "worker") {
+      throw new Error(`重跑角色不存在、已停用或不是 Worker 角色：${targetRoleRef}`);
+    }
+
+    const updatedNote = input.note !== undefined ? input.note : cur.note;
+    await this.workspace.updateTask(
+      cur.id,
+      { roleId: role.id, note: updatedNote, status: "doing" },
+      "human",
+    );
+
+    const priorRuns = await this.taskRuns.listRuns({ taskId: cur.id });
+    const lastRun = priorRuns.at(-1);
+    const handoffLines = [
+      `## 任务需求`,
+      cur.requestText || cur.title,
+      `关联交付文档：${cur.docUri}`,
+    ];
+    if (updatedNote) {
+      handoffLines.push("", "## 人工备注 / 退回意见", updatedNote);
+    }
+    if (input.instruction?.trim()) {
+      handoffLines.push("", "## 本轮补充指令", input.instruction.trim());
+    }
+    if (lastRun) {
+      handoffLines.push(
+        "",
+        `## 上一轮执行参考（run=${lastRun.id}, role=${lastRun.roleId ?? "unknown"}, status=${lastRun.status}）`,
+        lastRun.summary || "（无摘要）",
+      );
+      if (lastRun.artifactUris.length > 0) {
+        handoffLines.push(`产物：${lastRun.artifactUris.join(", ")}`);
+      }
+    }
+
+    await this.runner.run({
+      roleId: role.id,
+      workerOnly: true,
+      projectId: cur.projectId,
+      taskId: cur.id,
+      inputText: handoffLines.join("\n"),
+      triggerHeader: "task.rerun",
+      idempotencyKey: input.idempotencyKey,
+      signal: input.signal,
+    });
+
+    const task = (await this.workspace.getTask(cur.id))!;
+    const runs = await this.taskRuns.listRuns({ taskId: cur.id });
+    return { task, runs };
+  }
+
+  private projectAlarms(projectId: string) {
+    const current = this.alarms.get(projectId);
+    if (current) return current;
     const target = `project:${projectId}`;
     const alarmHost = new MemoryAlarmHost();
-    let unitRef: ProjectUnit | null = null;
 
     const schedules = new AlarmMultiplexer({
       target,
@@ -380,30 +743,22 @@ export class PipaLocalOrchestrator {
         return res?.entry.body ?? null;
       },
       onFire: async (meta, event: DomainEvent) => {
-        await this.opts.onScheduleFired?.(projectId, meta);
-        if (!unitRef) return;
-        const totalTag = meta.estimatedTotal
-          ? `${meta.runIndex}/${meta.estimatedTotal}`
-          : `${meta.runIndex}`;
-        await unitRef.runtime.enqueue({
-          idempotencyKey: event.idempotencyKey ?? event.id,
-          text: meta.wakePrompt,
-          triggerHeader: `schedule.fired id=${meta.scheduleId} run=${totalTag} is_final=${meta.isFinal}`,
-          wait: false,
-        });
+        await this.deliverScheduleWake(projectId, meta, event);
       },
     });
 
-    const storage: RuntimeStorage = this.opts.piDir
-      ? await openBunPiStorage(join(this.opts.piDir, `project-${projectId}.sqlite`), {
-          prefix: "pi_",
-        })
-      : new MemoryStorage();
+    const alarms = { schedules, alarmHost };
+    this.alarms.set(projectId, alarms);
+    return alarms;
+  }
 
-    const runtime = await PipaFocusRuntime.open({
-      projectId,
-      target,
-      storage,
+  private runtimeContext(projectId: string): RuntimeContext {
+    const { schedules } = this.projectAlarms(projectId);
+    return {
+      projectId, target: `project:${projectId}`,
+      dispatch: request => this.runner.run({ ...request, workerOnly: true }),
+      resolveRole: (id) => this.resolveRole(id),
+      getSchedulesForProject: (pid) => this.projectAlarms(pid).schedules,
       models: this.opts.modelsForProject
         ? this.opts.modelsForProject(projectId)
         : this.dynamicModels.models,
@@ -447,23 +802,7 @@ export class PipaLocalOrchestrator {
       },
       now: this.now,
       executeExternalAction: this.opts.executeExternalAction,
-    });
-
-    const proj = await this.workspace.getProject(projectId);
-    await runtime.ensureRootFocus({
-      kind: "project_lead",
-      projectId,
-      objective: `负责项目 ${proj?.title ?? projectId}`,
-      mountUris: proj ? [proj.charterUri] : [],
-      allowedTools: [],
-      maxCostUsd: 5,
-      timezone: this.opts.defaultTimezone ?? "Asia/Shanghai",
-    });
-
-    unitRef = { projectId, alarmHost, schedules, runtime };
-    this.units.set(projectId, unitRef);
-    await schedules.armNext();
-    return unitRef;
+    };
   }
 
   /**
@@ -479,14 +818,12 @@ export class PipaLocalOrchestrator {
     for (const row of dueTargets) {
       if (!row.target.startsWith("project:")) continue;
       const pid = row.target.slice("project:".length);
-      if (!this.units.has(pid)) {
-        await this.getOrOpenProject(pid);
-      }
+      this.projectAlarms(pid);
     }
 
     const all: ScheduleFireMeta[] = [];
-    for (const unit of this.units.values()) {
-      const fired = await unit.schedules.onAlarm(currentMs);
+    for (const alarm of this.alarms.values()) {
+      const fired = await alarm.schedules.onAlarm(currentMs);
       all.push(...fired);
     }
 
@@ -497,16 +834,140 @@ export class PipaLocalOrchestrator {
   }
 
   async waitAllIdle(): Promise<void> {
-    for (const unit of this.units.values()) {
-      await unit.runtime.waitForIdle();
+    if (this.concierge) {
+      await this.concierge.runtime.waitForIdle();
+    }
+    if (this.pendingReplies.size > 0) {
+      await Promise.allSettled([...this.pendingReplies]);
+      if (this.concierge) {
+        await this.concierge.runtime.waitForIdle();
+      }
     }
   }
 
-  async close(): Promise<void> {
-    for (const unit of this.units.values()) {
-      await unit.runtime.close();
+  /** 标记服务进入优雅停机排水态（停接新单，/healthz 返回 503） */
+  beginDrain(): void {
+    this.draining = true;
+  }
+
+  isDraining(): boolean {
+    return this.draining;
+  }
+
+  /** 对当前在线 SQLite WAL 数据库执行 VACUUM INTO 热备并校验完整性 */
+  async backup(destPath: string): Promise<BackupResult> {
+    return backupSqliteOnline(this.db, destPath);
+  }
+
+  /** 汇总 DB / Scheduler / Outbox / 在线节点健康状态（不泄露令牌、路径或敏感信息） */
+  async healthReport(): Promise<{
+    ok: boolean;
+    status: "ok" | "draining" | "degraded";
+    runtime: "bun-daemon";
+    version: string;
+    uptimeSec: number;
+    draining: boolean;
+    db: { ok: boolean; journalMode?: string; error?: string };
+    scheduler: { activeCount: number; nextFireAt: number | null; running: boolean };
+    outbox: { pending: number; failed: number };
+    nodes: { online: number; offline: number; revoked: number; total: number };
+  }> {
+    let dbStatus: { ok: boolean; journalMode?: string; error?: string };
+    let scheduler = { activeCount: 0, nextFireAt: null as number | null, running: !this.draining && !this.closed };
+    let outbox = { pending: 0, failed: 0 };
+    let nodes = { online: 0, offline: 0, revoked: 0, total: 0 };
+
+    try {
+      const probe = await this.db.first<{ journal_mode?: string }>("PRAGMA journal_mode");
+      dbStatus = { ok: true, journalMode: probe?.journal_mode ?? "unknown" };
+
+      const [schedRow, outboxRows, nodeList] = await Promise.all([
+        this.db.first<{ cnt: number; next_fire: number | null }>(
+          `SELECT COUNT(*) AS cnt, MIN(next_fire_at) AS next_fire
+           FROM schedules WHERE status = 'active'`,
+        ),
+        this.db.query<{ status: string; cnt: number }>(
+          `SELECT status, COUNT(*) AS cnt FROM outbox WHERE status IN ('pending', 'failed') GROUP BY status`,
+        ),
+        this.nodes.list(),
+      ]);
+
+      scheduler = {
+        activeCount: Number(schedRow?.cnt ?? 0),
+        nextFireAt: schedRow?.next_fire ?? null,
+        running: !this.draining && !this.closed,
+      };
+      for (const r of outboxRows) {
+        if (r.status === "pending") outbox.pending = Number(r.cnt);
+        if (r.status === "failed") outbox.failed = Number(r.cnt);
+      }
+      nodes.total = nodeList.length;
+      for (const n of nodeList) {
+        if (n.status === "online") nodes.online += 1;
+        else if (n.status === "revoked") nodes.revoked += 1;
+        else nodes.offline += 1;
+      }
+    } catch (err) {
+      dbStatus = { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
-    this.units.clear();
-    this.db.close();
+
+    const status = !dbStatus.ok ? "degraded" : this.draining || this.closed ? "draining" : "ok";
+    return {
+      ok: status === "ok",
+      status,
+      runtime: "bun-daemon",
+      version: "3.2",
+      uptimeSec: Math.max(0, Math.floor((Date.now() - this.startedAt) / 1000)),
+      draining: this.draining || this.closed,
+      db: dbStatus,
+      scheduler,
+      outbox,
+      nodes,
+    };
+  }
+
+  /**
+   * 优雅停机：停接新单 -> 等待在途 IM 回复（受 timeoutMs 约束）-> 关闭执行器/节点/总管家 -> WAL 检查点落盘 -> 关闭 DB
+   */
+  async gracefulShutdown(opts: { timeoutMs?: number } = {}): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise;
+    this.draining = true;
+    const timeoutMs = opts.timeoutMs ?? 15_000;
+    this.shutdownPromise = (async () => {
+      if (this.pendingReplies.size > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          Promise.allSettled([...this.pendingReplies]),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, timeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+      }
+      await this.runner.close();
+      this.nodes.close();
+      if (this.concierge) {
+        await this.concierge.runtime.close();
+        this.concierge = null;
+      }
+      this.alarms.clear();
+      if (!this.closed) {
+        try {
+          if (this.opts.dbPath && this.opts.dbPath !== ":memory:") {
+            this.db.raw.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+          }
+        } catch {
+          // 停机阶段 checkpoint 异常不阻塞 DB 安全关闭
+        }
+        this.closed = true;
+        this.db.close();
+      }
+    })();
+    return this.shutdownPromise;
+  }
+
+  async close(): Promise<void> {
+    await this.gracefulShutdown({ timeoutMs: 2_000 });
   }
 }

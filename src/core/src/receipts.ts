@@ -10,6 +10,7 @@ import type {
 } from "@pipa/protocol";
 import type { UnifiedDB } from "@pipa/platform";
 import { ulid } from "ulid";
+import { hashPayload } from "./crypto.ts";
 
 interface ReceiptRow {
   id: string;
@@ -119,7 +120,8 @@ export class ExecutionReceiptService {
     if (gate.status !== "approved") {
       throw new Error(`RECEIPT_GATE_NOT_APPROVED：门控 ${input.gateId} 当前状态为 ${gate.status}，拒绝执行`);
     }
-    if (gate.payload_hash !== input.expectedPayloadHash) {
+    const verifiedPayload = JSON.parse(gate.payload_json);
+    if (gate.payload_hash !== input.expectedPayloadHash || await hashPayload(verifiedPayload) !== gate.payload_hash) {
       throw new Error("RECEIPT_HASH_MISMATCH：执行器二次核验 payload_hash 不匹配，拒绝执行");
     }
 
@@ -166,7 +168,6 @@ export class ExecutionReceiptService {
       return { receipt: winner, executedNow: false };
     }
 
-    const verifiedPayload = JSON.parse(gate.payload_json);
     let outcome: ExternalDeliveryOutcome;
     try {
       outcome = await input.executor(verifiedPayload);

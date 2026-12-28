@@ -1,0 +1,22 @@
+[Unit]
+Description=PiPa v3.2 Optional Remote Runner Node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pipa-runner
+Group=pipa-runner
+WorkingDirectory=/opt/pipa
+ExecStart=/usr/local/bin/bun /opt/pipa/src/bun-daemon/src/cli.ts runner /etc/pipa/runner.yaml
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+# 远端节点不应访问控制面主数据或主密钥
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

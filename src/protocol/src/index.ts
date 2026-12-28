@@ -138,9 +138,15 @@ export interface Project {
   updatedAt: number;
 }
 
-export type TaskStatus = "open" | "running" | "waiting" | "in_review" | "done" | "cancelled";
+export type * from "./agents.ts";
+
+export type TaskStatus = "todo" | "doing" | "waiting" | "in_review" | "done" | "cancelled";
+
+export type TaskStatusInput = TaskStatus | "open" | "running";
 
 export interface Task {
+  roleId: string | null;
+  note: string;
   id: string;
   projectId: string;
   title: string;
@@ -167,6 +173,10 @@ export interface TaskRunUsage {
 }
 
 export interface TaskRun {
+  roleId: string | null;
+  runtimeId: string;
+  nodeId: string;
+  sessionId: string | null;
   id: string;
   taskId: string;
   projectId: string;
@@ -339,6 +349,27 @@ export type ScheduleKind = "at" | "every" | "cron" | "idle";
 export type ScheduleStatus = "active" | "paused" | "completed" | "cancelled";
 export type MisfirePolicy = "skip" | "fire_once_late";
 
+export interface TaskDetail {
+  task: Task;
+  runs: TaskRun[];
+}
+
+export interface TaskListFilter {
+  projectId?: string;
+  roleId?: string;
+  status?: TaskStatusInput | TaskStatusInput[];
+  limit?: number;
+}
+
+export interface ConciergeStatus {
+  roleId: string;
+  roleName: string;
+  sessionId: string;
+  model: string;
+  hasRealModel: boolean;
+  availableWorkerRoles: Array<{ id: string; slug: string; name: string; description: string }>;
+}
+
 export interface ScheduleSpec {
   title: string;
   kind: ScheduleKind;
@@ -358,6 +389,8 @@ export interface ScheduleSpec {
   /** 可选 0-Token 预检脚本黑板 URI */
   scriptUri?: string;
   taskId?: string;
+  /** 可选绑定的 Worker 角色 ID；省略或为 concierge 时唤醒全局总管家 */
+  roleId?: string | null;
   wakePrompt: string;
 }
 
@@ -365,6 +398,7 @@ export interface ScheduleRecord {
   id: string;
   target: string; // 'hub' | 'project:<id>'
   taskId: string | null;
+  roleId: string | null;
   title: string;
   kind: ScheduleKind;
   expr: string;
@@ -388,6 +422,8 @@ export interface ScheduleRecord {
 
 export interface ScheduleFireMeta {
   scheduleId: string;
+  taskId?: string | null;
+  roleId?: string | null;
   title: string;
   scheduledFor: number;
   firedAt: number;
@@ -479,6 +515,7 @@ export type DomainEventType =
   | "focus.done"
   | "gate.created"
   | "gate.resolved"
+  | "task_run.started"
   | "task_run.recorded"
   | "report.generated"
   | "report.approved"
@@ -577,6 +614,7 @@ export interface NowSnapshot {
   headEventSeq: number;
   headBbSeq: number;
   projects: Project[];
+  pendingTasks: Task[];
   gates: ActionGate[];
   activeSchedules: ScheduleRecord[];
   pendingReports: ReportRecord[];

@@ -1,0 +1,284 @@
+import {
+  constantTimeEqual,
+  hashPayload,
+  normalizeBbUri,
+  type ActionGateService,
+  type TaskRunService,
+} from "@pipa/core";
+import type { BlobStore } from "@pipa/platform";
+import { maybeSpillOutput } from "./pi-adapter/spill.ts";
+import type { ActionGate } from "@pipa/protocol";
+import { mcpPayload, type McpClientManager } from "./mcp-client.ts";
+import type { RoleCompilerDeps } from "./role-compiler.ts";
+import type { CompiledRunSpec, RunBridge } from "./spi.ts";
+
+interface BridgeDeps extends RoleCompilerDeps {
+  taskRuns: TaskRunService;
+  gates: ActionGateService;
+  mcp: McpClientManager;
+  blobs: BlobStore;
+}
+
+type Args = Record<string, unknown>;
+function object(value: unknown): Args {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("需要对象参数");
+  return value as Args;
+}
+function string(value: unknown) {
+  if (typeof value !== "string" || !value.trim()) throw new Error("缺少必填文本");
+  return value;
+}
+
+const schemas: Record<string, Record<string, string>> = {
+  bb_read: { uri: "string", offset: "integer?", limit: "integer?" },
+  bb_search: { query: "string" },
+  bb_write: { uri: "string", body: "string", expectedRev: "integer?" },
+  submit_artifact: { uri: "string" },
+  request_gate: { title: "string", payload: "object" },
+  skill_read: { slug: "string" },
+};
+
+function describe(name: string) {
+  const fields = Object.entries(schemas[name] ?? { args: "object" });
+  return {
+    name,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: Object.fromEntries(fields.map(([k, v]) => [k, { type: v.replace("?", "") }])),
+      required: fields.filter(([, v]) => !v.endsWith("?")).map(([k]) => k),
+    },
+  };
+}
+
+// 每次执行一个闭包。外部只能给出工具参数，角色、任务、作用域、审计身份全由控制面锁定。
+export class McpBridge {
+  private readonly deps: BridgeDeps;
+  private readonly waitMs: number;
+  private readonly waiting = new Map<string, (gate: ActionGate) => void>();
+
+  constructor(deps: BridgeDeps, waitMs = 30_000) {
+    this.deps = deps;
+    this.waitMs = waitMs;
+  }
+
+  resolved(gate: ActionGate) {
+    this.waiting.get(gate.id)?.(gate);
+  }
+
+  async approved(id: string, projectId: string) {
+    const gate = await this.deps.gates.get(id);
+    if (!gate || gate.status !== "approved" || gate.projectId !== projectId) return;
+    const payload = JSON.parse(gate.payloadJson);
+    if (
+      (await hashPayload(payload)) !== gate.payloadHash ||
+      (await this.deps.workspace.getProject(projectId))?.goalRevision !== gate.goalRevision
+    )
+      return;
+    return { gate, payload };
+  }
+
+  open(
+    spec: CompiledRunSpec,
+    signal: AbortSignal,
+    pause: (gateId: string) => void,
+    approval?: ActionGate,
+  ): RunBridge & { close(): void } {
+    const { runId, projectId, role } = spec;
+    const { bb, workspace, taskRuns, gates, agents, mcp, blobs } = this.deps;
+    const token = crypto.randomUUID() + crypto.randomUUID();
+    const expires = performance.now() + spec.maxDurationMs;
+    const lifetime = new AbortController();
+    const stop = AbortSignal.any([lifetime.signal, signal]);
+    const names = new Set(role.builtinTools.filter((t) => Object.hasOwn(schemas, t)));
+    if (names.has("bb_write")) names.add("submit_artifact");
+    if (role.policy.allowExternalActions && role.builtinTools.includes("external_action"))
+      names.add("request_gate");
+    for (const binding of role.mcpTools) names.add(binding.name);
+    const pending = new Map<string, { hash: string; result: Promise<unknown> }>();
+    let gateOpen = false;
+
+    const confirm = async (title: string, payload: unknown) => {
+      if (gateOpen) throw new Error("已有待决审批，请等待处理");
+      gateOpen = true;
+      const id = crypto.randomUUID();
+      const answer = Promise.withResolvers<ActionGate | undefined>();
+      const cancel = () => answer.resolve(undefined);
+      this.waiting.set(id, answer.resolve);
+      stop.addEventListener("abort", cancel, { once: true });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await gates.create({
+          id,
+          projectId,
+          focusId: `run:${runId}`,
+          kind: "approve",
+          title,
+          preview: JSON.stringify(payload),
+          payload,
+        });
+        stop.throwIfAborted();
+        timer = setTimeout(cancel, Math.min(this.waitMs, Math.max(0, (expires - performance.now()) / 2)));
+        const gate = await answer.promise;
+        stop.throwIfAborted();
+        if (!gate) {
+          pause(id);
+          throw new Error("已暂停，等待审批后续跑");
+        }
+        if (gate.status !== "approved")
+          return { gateId: id, decision: "rejected", resolution: gate.resolution };
+        const locked = await this.approved(id, projectId);
+        if (!locked || locked.gate.payloadHash !== (await hashPayload(payload)))
+          throw new Error("审批已失效");
+        return {
+          gateId: id,
+          decision: "approved",
+          verifiedPayload: locked.payload,
+          resolution: gate.resolution,
+        };
+      } finally {
+        clearTimeout(timer);
+        stop.removeEventListener("abort", cancel);
+        this.waiting.delete(id);
+        gateOpen = false;
+      }
+    };
+
+    const call = async (name: string, a: Args) => {
+      if (!names.has(name)) throw new Error("角色未授权该工具");
+      const fields = describe(name).inputSchema.properties;
+      if (Object.keys(a).some((k) => !Object.hasOwn(fields, k))) throw new Error("工具参数越权");
+      stop.throwIfAborted();
+      switch (name) {
+        case "bb_read": {
+          for (const n of [a.offset, a.limit])
+            if (n !== undefined && (!Number.isSafeInteger(n) || Number(n) < 0)) throw new Error("无效行号");
+          return (
+            (
+              await bb.read(string(a.uri), {
+                offset: a.offset as number | undefined,
+                limit: a.limit as number | undefined,
+              })
+            )?.entry ?? null
+          );
+        }
+        case "bb_search":
+          return bb.search({ query: string(a.query) });
+        case "bb_write": {
+          const expectedRev = a.expectedRev;
+          if (expectedRev !== undefined && (!Number.isSafeInteger(expectedRev) || Number(expectedRev) < 0))
+            throw new Error("无效文档版本");
+          const { result, preservedSections } = await workspace.writeAgentDoc(
+            {
+              uri: string(a.uri),
+              body: string(a.body),
+              expectedRev: expectedRev as number | undefined,
+              projectId,
+              updatedBy: `run:${runId}`,
+            },
+            `project:${projectId}`,
+            role.readonlyPrefixes,
+          );
+          if (!result.ok) throw new Error("文档版本冲突，请重读后再试");
+          return { uri: result.entry.uri, rev: result.entry.rev, preservedSections };
+        }
+        case "submit_artifact": {
+          const uri = normalizeBbUri(string(a.uri));
+          const entry = (await bb.read(uri))?.entry;
+          if (!entry || entry.projectId !== projectId) throw new Error("产物不存在或不属于当前项目");
+          stop.throwIfAborted();
+          await taskRuns.recordArtifact(runId, uri);
+          return { uri };
+        }
+        case "skill_read": {
+          const ref = role.skills.find((s) => s.slug === a.slug && s.injectMode === "on_demand");
+          const skill = ref && (await agents.getSkill(ref.id));
+          if (!skill?.enabled) throw new Error("技能未授权");
+          return skill.contentMd;
+        }
+        case "request_gate":
+          return confirm(string(a.title), { runId, payload: object(a.payload) });
+      }
+      const binding = role.mcpTools.find((b) => b.name === name);
+      if (!binding) throw new Error("工具未绑定");
+      const request = { binding, args: object(a.args), runId, signal: stop };
+      if (!binding.requireGate) return mcp.callTool(request);
+      // 续跑仅能消费原审批锁定的同一动作。回执按原 gateId 互斥，未知结果不重发。
+      if (approval) {
+        const original = { ...request, runId: approval.focusId.slice(4) };
+        if (approval.payloadHash === (await hashPayload(mcpPayload(original))))
+          return mcp.callTool({ ...original, gateId: approval.id });
+      }
+      const decision = await confirm(name, mcpPayload(request));
+      if (decision.decision !== "approved") return decision;
+      return mcp.callTool({ ...request, gateId: decision.gateId });
+    };
+
+    const invoke = async (rpc: Args) => {
+      const id = rpc.id;
+      let result: unknown;
+      try {
+        if (rpc.method === "initialize") {
+          const version = object(rpc.params).protocolVersion;
+          result = {
+            protocolVersion: ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"].includes(
+              String(version),
+            )
+              ? version
+              : "2025-06-18",
+            serverInfo: { name: "pipa", version: "3.2" },
+            capabilities: { tools: {} },
+          };
+        } else if (rpc.method === "ping") result = {};
+        else if (rpc.method === "tools/list") result = { tools: [...names].map(describe) };
+        else if (rpc.method === "tools/call") {
+          const params = object(rpc.params);
+          const name = string(params.name);
+          const value = await call(name, object(params.arguments ?? {}));
+          const output = JSON.stringify(value);
+          const spill = ["bb_read", "bb_search", "skill_read"].includes(name)
+            ? await maybeSpillOutput(output, { bb, blobs, updatedBy: `run:${runId}` })
+            : undefined;
+          if (spill?.spillUri) await taskRuns.recordArtifact(runId, spill.spillUri);
+          const isError = name.startsWith("mcp__") && object(value).isError === true;
+          result = { isError, content: [{ type: "text", text: spill?.text ?? output }] };
+        } else return { jsonrpc: "2.0", id, error: { code: -32601, message: "不支持此方法" } };
+      } catch (error) {
+        result = {
+          isError: true,
+          content: [{ type: "text", text: error instanceof Error ? error.message : "工具调用失败" }],
+        };
+      }
+      return { jsonrpc: "2.0", id, result };
+    };
+    return {
+      token,
+      close: () => lifetime.abort(),
+      async request(secret, body) {
+        if (
+          !constantTimeEqual(secret, token) ||
+          stop.aborted ||
+          performance.now() >= expires ||
+          (await taskRuns.getRun(runId))?.status !== "running"
+        )
+          throw new Error("运行令牌无效");
+        const rpc = object(body);
+        if (JSON.stringify(rpc).includes(token)) throw new Error("禁止转发本轮令牌");
+        if (rpc.jsonrpc !== "2.0") throw new Error("无效 MCP 请求");
+        if (rpc.id === undefined) return null;
+        if (typeof rpc.id !== "string" && !Number.isSafeInteger(rpc.id)) throw new Error("无效 MCP 编号");
+        // 只对有副作用的调用去重。SDK 初始化或重连可能重新使用握手编号。
+        if (rpc.method !== "tools/call") return invoke(rpc);
+        const key = JSON.stringify(rpc.id);
+        const hash = await hashPayload(rpc);
+        const existing = pending.get(key);
+        if (existing && existing.hash !== hash) throw new Error("MCP 请求编号冲突");
+        if (existing) return existing.result;
+        if (pending.size >= 1024) throw new Error("单轮工具调用次数过多");
+        const result = invoke(rpc);
+        pending.set(key, { hash, result });
+        return result;
+      },
+    };
+  }
+}

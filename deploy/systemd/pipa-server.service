@@ -1,0 +1,26 @@
+[Unit]
+Description=PiPa v3.2 Personal AI Control Plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pipa
+Group=pipa
+WorkingDirectory=/opt/pipa
+EnvironmentFile=/etc/pipa/pipa.env
+ExecStart=/usr/local/bin/bun /opt/pipa/src/bun-daemon/src/index.ts
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# 最小权限与目录加固
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/pipa
+
+[Install]
+WantedBy=multi-user.target

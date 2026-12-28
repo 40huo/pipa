@@ -1,5 +1,5 @@
 // @pipa/runtime 核心封装：围绕 pi-durable 的单点防腐层 PipaFocusRuntime（PiPa v3）
-import type { FocusSpec, FocusStreamChunk } from "@pipa/protocol";
+import type { FocusSpec, FocusStreamChunk, TaskRunUsage } from "@pipa/protocol";
 import type { BlobStore, MessagingHost, SandboxHost, SecretProxy } from "@pipa/platform";
 import {
   formatActiveRulesForPrompt,
@@ -28,11 +28,21 @@ import {
   type Storage,
   type TaskId,
   type Wake,
+  type UsageState,
+  MemoryStorage,
 } from "@earendil-works/pi-durable";
 import { FocusMetaDoc, GateDecisionSignal, type GateDecisionValue } from "./signals.ts";
-import { createPipaTools, defaultToolsForKind } from "./tools.ts";
+import { createPipaTools, defaultToolsForKind, type PipaToolsDeps } from "./tools.ts";
 
 export interface PipaFocusRuntimeOptions {
+  run?: PipaToolsDeps["run"];
+  dispatch?: PipaToolsDeps["dispatch"];
+  resolveRole?: PipaToolsDeps["resolveRole"];
+  getSchedulesForProject?: PipaToolsDeps["getSchedulesForProject"];
+  /** 全局总管家自定义提示词（来自 agent_roles.system_prompt） */
+  conciergePrompt?: string;
+  /** 动态读取启用中的 Worker 角色目录，供总管家选角路由 */
+  listWorkerRoles?: () => Promise<Array<{ id: string; slug: string; name: string; description: string }>>;
   projectId: string;
   target: string; // 'hub' | 'project:<id>'
   storage: Storage;
@@ -101,11 +111,46 @@ function extractAssistantText(
   return extractAssistantBlocks(modelMessages).text;
 }
 
+function usageTotals(state: UsageState): Required<TaskRunUsage> {
+  const sum = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+  for (const value of [...Object.values(state.models), ...Object.values(state.tools)]) {
+    sum.inputTokens += value.input;
+    sum.outputTokens += value.output;
+    sum.costUsd += value.cost.total;
+  }
+  return sum;
+}
+
 export class PipaFocusRuntime {
+  static memoryStorage() { return new MemoryStorage(); }
+
+  async abort() {
+    await (await this.harness.root(BACKGROUND_CONTEXT)).abort(BACKGROUND_CONTEXT);
+  }
+
+  async usage() {
+    return usageTotals(await this.harness.usage(BACKGROUND_CONTEXT));
+  }
+
+  // 同一会话续聊以当前累计值为基线，同一执行崩溃恢复则复用首次记录的基线。
+  async usageBase(runId: string) {
+    const current = await this.usage();
+    const conv = await this.harness.root(BACKGROUND_CONTEXT);
+    return conv.commit(async tx => {
+      const meta = await tx.doc(FocusMetaDoc, conv.id);
+      if (meta.accountingRun !== runId) {
+        meta.accountingRun = runId;
+        meta.usageBase = current;
+      }
+      return { ...meta.usageBase };
+    }, BACKGROUND_CONTEXT);
+  }
+
   private readonly opts: PipaFocusRuntimeOptions;
   private readonly defaultTimezone: string;
   private readonly toolsByName: Map<string, ReturnType<typeof createPipaTools>["all"][number]>;
   private readonly modelBox: { current: ModelRef };
+  private readonly conciergeBox: { prompt: string };
   readonly harness: Harness;
 
   private constructor(
@@ -113,11 +158,13 @@ export class PipaFocusRuntime {
     harness: Harness,
     toolsByName: Map<string, ReturnType<typeof createPipaTools>["all"][number]>,
     modelBox: { current: ModelRef },
+    conciergeBox: { prompt: string },
   ) {
     this.opts = opts;
     this.harness = harness;
     this.toolsByName = toolsByName;
     this.modelBox = modelBox;
+    this.conciergeBox = conciergeBox;
     this.defaultTimezone = opts.defaultTimezone ?? "Asia/Shanghai";
   }
 
@@ -125,9 +172,14 @@ export class PipaFocusRuntime {
     const now = opts.now ?? (() => Date.now());
     const defaultTimezone = opts.defaultTimezone ?? "Asia/Shanghai";
     const modelBox = { current: opts.defaultModel };
+    const conciergeBox = { prompt: opts.conciergePrompt ?? "" };
     let harnessRef: Harness | null = null;
 
     const tools = createPipaTools({
+      run: opts.run,
+      dispatch: opts.dispatch,
+      resolveRole: opts.resolveRole,
+      getSchedulesForProject: opts.getSchedulesForProject,
       projectId: opts.projectId,
       target: opts.target,
       bb: opts.bb,
@@ -165,16 +217,44 @@ export class PipaFocusRuntime {
               const nowHeader = formatLocalWallClock(now(), tz);
               const projId = meta?.projectId || opts.projectId;
               const lines = [
-                AI_NATIVE_SYSTEM_GUIDE,
+                opts.run
+                  ? opts.run.spec.role.systemPrompt
+                  : meta?.kind === "concierge" && conciergeBox.prompt
+                    ? `${conciergeBox.prompt}\n\n${AI_NATIVE_SYSTEM_GUIDE}`
+                    : AI_NATIVE_SYSTEM_GUIDE,
                 "",
                 `[NOW] ${nowHeader}`,
                 `[FOCUS] kind=${meta?.kind || "project_lead"} project=${projId} max_cost=$${meta?.maxCostUsd ?? 5}`,
                 meta?.lastTrigger ? `[TRIGGER] ${meta.lastTrigger}` : `[TRIGGER] direct`,
               ];
 
+              // 全局总管家动态注入项目列表与可派发 Worker 角色目录（零额外工具调用即可选角与归类）
+              let activeProjectIds: string[] = [projId];
+              if (!opts.run && meta?.kind === "concierge") {
+                const projects = await opts.workspace.listProjects("active");
+                if (projects.length > 0) {
+                  activeProjectIds = projects.map((p) => p.id);
+                  lines.push(
+                    "",
+                    "## 当前活跃项目",
+                    ...projects.map((p) => `- ${p.id} · ${p.slug} · ${p.title}`),
+                  );
+                }
+                if (opts.listWorkerRoles) {
+                  const workers = await opts.listWorkerRoles();
+                  if (workers.length > 0) {
+                    lines.push(
+                      "",
+                      "## 可派发的 Worker 角色",
+                      ...workers.map((w) => `- ${w.id} (${w.slug}) · ${w.name}：${w.description}`),
+                    );
+                  }
+                }
+              }
+
               // 强制注入当前项目生效的两级汇报与审阅口径（global + project:<id>）
-              if (opts.reviewRules) {
-                const activeRules = await opts.reviewRules.listEffectiveActive([projId]);
+              if (!opts.run && opts.reviewRules) {
+                const activeRules = await opts.reviewRules.listEffectiveActive(activeProjectIds);
                 const ruleBlock = formatActiveRulesForPrompt(activeRules);
                 if (ruleBlock) {
                   lines.push("", ruleBlock);
@@ -213,7 +293,7 @@ export class PipaFocusRuntime {
       BACKGROUND_CONTEXT,
     );
     harnessRef = harness;
-    return new PipaFocusRuntime(opts, harness, tools.byName, modelBox);
+    return new PipaFocusRuntime(opts, harness, tools.byName, modelBox, conciergeBox);
   }
 
   async setDefaultModel(model: ModelRef): Promise<void> {
@@ -224,18 +304,51 @@ export class PipaFocusRuntime {
     }, BACKGROUND_CONTEXT);
   }
 
+  async updateConciergeConfig(patch: {
+    systemPrompt?: string;
+    allowedTools?: string[];
+    model?: ModelRef;
+    thinkingLevel?: "off" | "low" | "medium" | "high";
+    maxCostUsd?: number;
+  }): Promise<void> {
+    if (patch.systemPrompt !== undefined) this.conciergeBox.prompt = patch.systemPrompt;
+    if (patch.model) this.modelBox.current = patch.model;
+    const conv = await this.harness.root(BACKGROUND_CONTEXT);
+    await conv.commit(async (tx) => {
+      const agentPatch: {
+        model?: ModelRef;
+        tools?: ReturnType<typeof createPipaTools>["all"];
+        thinkingLevel?: "off" | "low" | "medium" | "high";
+      } = {};
+      if (patch.model) agentPatch.model = patch.model;
+      if (patch.thinkingLevel) agentPatch.thinkingLevel = patch.thinkingLevel;
+      if (patch.allowedTools) {
+        agentPatch.tools = patch.allowedTools
+          .map((n) => this.toolsByName.get(n))
+          .filter((t): t is NonNullable<typeof t> => Boolean(t));
+      }
+      if (Object.keys(agentPatch).length > 0) {
+        await configure(tx, conv.id, agentPatch);
+      }
+      const doc = await tx.doc(FocusMetaDoc, conv.id);
+      if (patch.allowedTools) doc.allowedTools = [...patch.allowedTools];
+      if (patch.maxCostUsd !== undefined) doc.maxCostUsd = patch.maxCostUsd;
+    }, BACKGROUND_CONTEXT);
+  }
+
   async ensureRootFocus(spec: Omit<FocusSpec, "id">): Promise<Conversation> {
     const toolNames =
-      spec.allowedTools.length > 0 ? spec.allowedTools : defaultToolsForKind(spec.kind);
+      this.opts.run || spec.allowedTools.length > 0 ? spec.allowedTools : defaultToolsForKind(spec.kind);
     const selectedTools = toolNames
       .map((n) => this.toolsByName.get(n))
       .filter((t): t is NonNullable<typeof t> => Boolean(t));
 
+    const agent = {
+      model: this.modelBox.current, tools: selectedTools,
+      thinkingLevel: this.opts.run?.spec.role.thinkingLevel,
+    };
     const conv = await this.harness.root(BACKGROUND_CONTEXT, {
-      agent: {
-        model: this.modelBox.current,
-        tools: selectedTools,
-      },
+      agent,
       init: async (tx, convId) => {
         const doc = await tx.doc(FocusMetaDoc, convId);
         doc.focusId = String(convId);
@@ -250,6 +363,19 @@ export class PipaFocusRuntime {
         doc.timezone = spec.timezone ?? this.defaultTimezone;
       },
     });
+    if (this.opts.run?.spec.resumeSessionId || spec.kind === "concierge") {
+      // 续聊或重启恢复总管家时按最新角色权限配置，避免沿用旧工具集或模型。
+      await conv.commit(async tx => {
+        await configure(tx, conv.id, agent);
+        const doc = await tx.doc(FocusMetaDoc, conv.id);
+        doc.allowedTools = [...toolNames];
+        doc.readonlyPrefixes = [...(spec.readonlyPrefixes ?? ["bb://profile/policies.yaml"])];
+        doc.maxCostUsd = spec.maxCostUsd;
+        if (this.opts.run?.spec.resumeSessionId && !this.opts.run?.spec.recovering) {
+          doc.lastTrigger = "";
+        }
+      }, BACKGROUND_CONTEXT);
+    }
     return conv;
   }
 
@@ -335,6 +461,7 @@ export class PipaFocusRuntime {
   async watchFocus(
     focusId: string | undefined,
     onChunk: (chunk: FocusStreamChunk) => void,
+    onUsage?: (usage: Required<TaskRunUsage>) => void,
   ): Promise<() => Promise<void>> {
     const conv = focusId
       ? (await this.harness.conversation(toConversationId(focusId), BACKGROUND_CONTEXT)) ??
@@ -361,6 +488,8 @@ export class PipaFocusRuntime {
       if (call.kind !== "value") return;
       const view = call.value;
       const live = view.docs["pi.live"] as LiveState | undefined;
+      const usage = view.docs["pi.usage"] as UsageState | undefined;
+      if (usage && onUsage) onUsage(usageTotals(usage));
 
       if (!initialized) {
         initialized = true;

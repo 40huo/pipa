@@ -10,8 +10,11 @@ web-dist/
 .pipa-v3-data/
 .env
 .env.*
+!.env.example
 *.local
 .mcp.json
+runner.yaml
+acp.yaml
 
 # 日志与系统文件
 *.log
@@ -19,6 +22,8 @@ web-dist/
 
 # agent 本地工作目录
 .zcode/
+.multica/daemon_task_context.json
+.multica/project/resources.json
 
 # 缓存
 .tmp*/

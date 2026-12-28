@@ -1,18 +1,60 @@
 services:
-  pipa-daemon:
+  pipa-server:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
-    container_name: pipa-v3-daemon
+    container_name: pipa-v3-server
     restart: unless-stopped
+    stop_grace_period: 30s
     ports:
+      # 默认仅绑宿主机回环；公网请通过下方 Caddy / Nginx / Tailscale / Cloudflare Tunnel 接入
       - "127.0.0.1:7421:7421"
     environment:
       PIPA_DATA_DIR: "/app/.pipa-v3-data"
-      PIPA_MASTER_SECRET: "${PIPA_MASTER_SECRET:-}"
+      PIPA_HOST: "0.0.0.0"
       PIPA_PORT: "7421"
+      PIPA_MASTER_SECRET: "${PIPA_MASTER_SECRET:-}"
+      PIPA_FEISHU_VERIFICATION_TOKEN: "${PIPA_FEISHU_VERIFICATION_TOKEN:-}"
+      PIPA_FEISHU_ENCRYPT_KEY: "${PIPA_FEISHU_ENCRYPT_KEY:-}"
+      PIPA_DINGTALK_SECRET: "${PIPA_DINGTALK_SECRET:-}"
+      PIPA_TELEGRAM_SECRET: "${PIPA_TELEGRAM_SECRET:-}"
+      PIPA_WEBHOOK_SECRET: "${PIPA_WEBHOOK_SECRET:-}"
+      PIPA_SHUTDOWN_TIMEOUT_MS: "${PIPA_SHUTDOWN_TIMEOUT_MS:-15000}"
     volumes:
       - pipa_v3_data:/app/.pipa-v3-data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bun",
+          "-e",
+          "const r = await fetch('http://127.0.0.1:7421/healthz'); process.exit(r.ok ? 0 : 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # 可选：启用自动 HTTPS 反代（docker compose --profile caddy up -d）
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["caddy"]
+    restart: unless-stopped
+    depends_on:
+      pipa-server:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      PIPA_DOMAIN: "${PIPA_DOMAIN:-pipa.example.org}"
+      PIPA_UPSTREAM: "pipa-server:7421"
+    volumes:
+      - ../caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
 
 volumes:
   pipa_v3_data:
+  caddy_data:
+  caddy_config:

@@ -7,13 +7,53 @@ import type {
   TaskRunUsage,
 } from "@pipa/protocol";
 import type { UnifiedDB } from "@pipa/platform";
+import { buildOutboxInsertStatement } from "./outbox.ts";
 import { ulid } from "ulid";
+
+// 启动事件只存幂等及权限指纹和资源上限，供控制面冷启动时核对，绝不复制 Prompt 或凭证。
+export interface RunIntent {
+  requestHash: string;
+  policyHash: string;
+  maxDurationMs: number;
+  maxCostUsd: number;
+  toolLimit?: string[];
+  workspaceDir?: string;
+  triggerHeader?: string;
+  gateId?: string;
+}
+
+// 队列初筛和真正插入都检查同一条件，覆盖编译角色期间发生的人工取消、改派或新一轮执行。
+const retryable = `SELECT 1 FROM task_runs r JOIN tasks t ON t.id=r.task_id
+  WHERE r.id=? AND r.status='retried' AND t.status='waiting' AND t.role_id=r.role_id
+  AND NOT EXISTS (SELECT 1 FROM task_runs n WHERE n.task_id=t.id AND n.rowid>r.rowid)`;
+
+// 人工撤单、改派或手动开启新一轮时，旧的续跑通知与待决审批一起收尾，避免随后重新打开任务误触发。
+export function retireRetries(taskId: string, ts: number) {
+  const runs = `SELECT id FROM task_runs WHERE task_id=? AND status='retried'`;
+  return [
+    {
+      sql: `UPDATE action_gates SET status='expired', resolved_at=?
+            WHERE status='pending' AND focus_id IN (SELECT 'run:'||id FROM (${runs}))`,
+      params: [ts, taskId],
+    },
+    {
+      sql: `UPDATE outbox SET status='delivered', delivered_at=?
+            WHERE status='pending' AND event_type='runtime.retry'
+            AND idempotency_key IN (SELECT 'runtime.retry:'||id FROM (${runs}))`,
+      params: [ts, taskId],
+    },
+  ];
+}
 
 interface TaskRunRow {
   id: string;
   task_id: string;
   project_id: string;
   focus_id: string;
+  role_id: string | null;
+  runtime_id: string;
+  node_id: string;
+  session_id: string | null;
   status: TaskRunStatus;
   request_text: string;
   artifact_uris_json: string;
@@ -39,6 +79,10 @@ function rowToTaskRun(r: TaskRunRow): TaskRun {
     taskId: r.task_id,
     projectId: r.project_id,
     focusId: r.focus_id,
+    roleId: r.role_id,
+    runtimeId: r.runtime_id,
+    nodeId: r.node_id,
+    sessionId: r.session_id,
     status: r.status,
     requestText: r.request_text,
     artifactUris: safeParseJson<string[]>(r.artifact_uris_json, []),
@@ -96,9 +140,15 @@ export class TaskRunService {
   /** 开始一次任务执行：强制落盘 running 记录并同步任务状态 */
   async startRun(input: {
     id?: string;
+    intent?: RunIntent;
+    retryOf?: string;
     taskId: string;
     projectId: string;
     focusId?: string;
+    roleId?: string;
+    runtimeId?: string;
+    nodeId?: string;
+    sessionId?: string;
     requestText: string;
     outcomeAt?: number;
     startedAt?: number;
@@ -107,31 +157,75 @@ export class TaskRunService {
     const startedAt = input.startedAt ?? this.now();
     const outcomeAt = input.outcomeAt ?? startedAt;
 
-    await this.db.batch([
+    const task = await this.db.first<{ project_id: string }>("SELECT project_id FROM tasks WHERE id=?", [input.taskId]);
+    if (task?.project_id !== input.projectId) throw new Error("任务不存在或不属于当前项目");
+    const result = await this.db.batch([
       {
         sql: `INSERT INTO task_runs (
-          id, task_id, project_id, focus_id, status, request_text,
+          id, task_id, project_id, focus_id, role_id, runtime_id, node_id, session_id, status, request_text,
           artifact_uris_json, evidence_refs_json, summary,
           outcome_at, started_at, ended_at, usage_json
-        ) VALUES (?, ?, ?, ?, 'running', ?, '[]', '[]', '', ?, ?, NULL, '{}')`,
+        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, '[]', '[]', '', ?, ?, NULL, '{}'
+          WHERE ? IS NULL OR EXISTS (${retryable} AND r.task_id=? AND r.role_id=?)`,
         params: [
           id,
           input.taskId,
           input.projectId,
           input.focusId ?? "",
+          input.roleId ?? null,
+          input.runtimeId ?? "pi-durable",
+          input.nodeId ?? "server",
+          input.sessionId ?? null,
           input.requestText,
           outcomeAt,
           startedAt,
+          input.retryOf ?? null, input.retryOf ?? null, input.taskId, input.roleId ?? null,
         ],
       },
       {
-        sql: `UPDATE tasks SET status = CASE WHEN status = 'open' THEN 'running' ELSE status END, updated_at = ?
-              WHERE id = ?`,
-        params: [startedAt, input.taskId],
+        sql: `UPDATE tasks SET status = CASE WHEN status IN ('open','todo','running','waiting','in_review')
+                    THEN 'doing' ELSE status END, role_id=COALESCE(?,role_id), updated_at = ?
+              WHERE id = ? AND changes()=1`,
+        params: [input.roleId ?? null, startedAt, input.taskId],
       },
+      ...(input.intent ? [{
+        sql: `INSERT INTO events (id,type,target,idempotency_key,payload,created_at)
+              SELECT ?, 'task_run.started', ?, ?, ?, ? WHERE changes()=1`,
+        params: [ulid(), `project:${input.projectId}`, `run:${id}`, JSON.stringify(input.intent), startedAt],
+      }] : []),
+      ...(input.retryOf ? [] : retireRetries(input.taskId, startedAt)),
     ]);
 
+    if (!result[0]?.changes) throw new Error("任务已取消、改派或重新执行");
     return (await this.getRun(id))!;
+  }
+
+  async intent(runId: string): Promise<RunIntent | null> {
+    const row = await this.db.first<{ payload: string }>(
+      "SELECT payload FROM events WHERE type='task_run.started' AND idempotency_key=?", [`run:${runId}`],
+    );
+    return row ? JSON.parse(row.payload) : null;
+  }
+
+  // 仅最近一次暂停的任务能补跑。人的取消、改派与新一轮手动执行优先。
+  async canRetry(id: string) {
+    return !!(await this.db.first(retryable, [id]));
+  }
+
+  async recordArtifact(id: string, uri: string) {
+    await this.db.run(
+      `UPDATE task_runs SET artifact_uris_json=json_insert(artifact_uris_json,'$[#]',?)
+       WHERE id=? AND status='running' AND NOT EXISTS (SELECT 1 FROM json_each(artifact_uris_json) WHERE value=?)`,
+      [uri, id, uri],
+    );
+  }
+
+  async bindSession(id: string, sessionId: string) {
+    const bound = await this.db.run(
+      "UPDATE task_runs SET session_id=? WHERE id=? AND status='running' AND (session_id IS NULL OR session_id=?)",
+      [sessionId, id, sessionId],
+    );
+    if (!bound.changes) throw new Error("执行已结束或会话标识不匹配");
   }
 
   /** 完结一次任务执行：强制留档 done / failed / cancelled / retried；绝不将 task 自动标为 done */
@@ -145,26 +239,30 @@ export class TaskRunService {
       outcomeAt?: number;
       endedAt?: number;
       usage?: TaskRunUsage;
+      retry?: { target: string; gateId?: string; workdir?: string };
     },
   ): Promise<TaskRun> {
     const existing = await this.getRun(runId);
     if (!existing) {
       throw new Error(`未找到任务执行记录：${runId}`);
     }
+    if (existing.status !== "running") return existing;
+    if (!["done", "failed", "cancelled", "retried"].includes(input.status)) throw new Error("无效执行终态");
     const endedAt = input.endedAt ?? this.now();
     const outcomeAt = input.outcomeAt ?? existing.outcomeAt ?? endedAt;
-    const artifacts = input.artifactUris ?? existing.artifactUris;
+    const artifacts = [...new Set([...existing.artifactUris, ...(input.artifactUris ?? [])])];
     const evidenceRefs = input.evidenceRefs ?? existing.evidenceRefs;
     const summary = input.summary ?? existing.summary;
     const usage = input.usage ?? existing.usage;
     const eventId = ulid();
+    const retry = input.status === "retried" ? input.retry : undefined;
 
     await this.db.batch([
       {
         sql: `UPDATE task_runs
               SET status = ?, summary = ?, artifact_uris_json = ?, evidence_refs_json = ?,
                   outcome_at = ?, ended_at = ?, usage_json = ?
-              WHERE id = ?`,
+              WHERE id = ? AND status = 'running'`,
         params: [
           input.status,
           summary,
@@ -177,20 +275,8 @@ export class TaskRunService {
         ],
       },
       {
-        // 执行完成最高仅将任务推到 in_review（done 永远归人拍板）
-        sql: `UPDATE tasks
-              SET status = CASE
-                    WHEN ? = 'done' AND status IN ('open', 'running', 'waiting') THEN 'in_review'
-                    ELSE status
-                  END,
-                  outcome_at = CASE WHEN ? = 'done' THEN ? ELSE outcome_at END,
-                  updated_at = ?
-              WHERE id = ?`,
-        params: [input.status, input.status, outcomeAt, endedAt, existing.taskId],
-      },
-      {
         sql: `INSERT INTO events (id, type, target, payload, created_at)
-              VALUES (?, 'task_run.recorded', ?, ?, ?)`,
+              SELECT ?, 'task_run.recorded', ?, ?, ? WHERE changes()=1`,
         params: [
           eventId,
           `project:${existing.projectId}`,
@@ -204,6 +290,30 @@ export class TaskRunService {
           endedAt,
         ],
       },
+      {
+        // 仅首次终态转换会插入事件。人已关闭的任务和后来的执行不受迟到回调影响。
+        sql: `UPDATE tasks SET status=CASE WHEN ?='done' THEN 'in_review' ELSE 'waiting' END,
+                    outcome_at=CASE WHEN ?='done' THEN ? ELSE outcome_at END, updated_at=?
+              WHERE id=? AND changes()=1 AND status IN ('todo','doing','waiting')
+              AND (? IS NULL OR role_id=?)
+              AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id=tasks.id
+                AND rowid > (SELECT rowid FROM task_runs WHERE id=?))`,
+        params: [input.status, input.status, outcomeAt, endedAt, existing.taskId, existing.roleId, existing.roleId, runId],
+      },
+      ...(retry ? [buildOutboxInsertStatement({
+        idempotencyKey: `runtime.retry:${runId}`,
+        eventType: "runtime.retry",
+        target: retry.target,
+        payload: { runId, gateId: retry.gateId, runtimeId: existing.runtimeId, workdir: retry.workdir },
+        createdAt: endedAt,
+        whereClause: "changes()=1",
+      })] : []),
+      {
+        sql: `UPDATE action_gates SET status='expired', resolved_at=?
+              WHERE focus_id=? AND status='pending'
+              AND NOT (id=? AND EXISTS (SELECT 1 FROM outbox WHERE idempotency_key=? AND status='pending'))`,
+        params: [endedAt, `run:${runId}`, retry?.gateId ?? "", `runtime.retry:${runId}`],
+      },
     ]);
 
     return (await this.getRun(runId))!;
@@ -215,6 +325,10 @@ export class TaskRunService {
     taskId: string;
     projectId: string;
     focusId?: string;
+    roleId?: string;
+    runtimeId?: string;
+    nodeId?: string;
+    sessionId?: string;
     status: TaskRunStatus;
     requestText: string;
     artifactUris?: string[];
@@ -230,6 +344,7 @@ export class TaskRunService {
       taskId: input.taskId,
       projectId: input.projectId,
       focusId: input.focusId,
+      roleId: input.roleId, runtimeId: input.runtimeId, nodeId: input.nodeId, sessionId: input.sessionId,
       requestText: input.requestText,
       outcomeAt: input.outcomeAt,
       startedAt: input.startedAt,

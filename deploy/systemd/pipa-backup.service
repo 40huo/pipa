@@ -1,0 +1,17 @@
+[Unit]
+Description=PiPa v3.2 SQLite WAL Online Backup (VACUUM INTO)
+After=pipa-server.service
+
+[Service]
+Type=oneshot
+User=pipa
+Group=pipa
+WorkingDirectory=/opt/pipa
+EnvironmentFile=/etc/pipa/pipa.env
+Environment=BACKUP_DIR=/var/lib/pipa/backups
+Environment=KEEP_DAYS=14
+ExecStart=/opt/pipa/deploy/scripts/backup.sh
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pipa

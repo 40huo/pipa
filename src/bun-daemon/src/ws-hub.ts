@@ -11,7 +11,8 @@ import type { ServerWebSocket } from "bun";
 import type { PipaLocalOrchestrator } from "./orchestrator.ts";
 
 export interface DaemonWsData {
-  kind: "client";
+  kind: "client" | "runner";
+  nodeId?: string;
   watches: Map<string, () => Promise<void>>;
   seq: number;
 }
@@ -74,24 +75,29 @@ export class BunDaemonWsHub {
           clientData.watches.delete(key);
           await prev();
         }
-        const unit = await this.orch.getOrOpenProject(frame.projectId);
-        const stop = await unit.runtime.watchFocus(frame.focusId, (chunk) => {
-          if (!this.clients.has(ws)) return;
-          clientData.seq += 1;
-          try {
-            ws.send(
-              JSON.stringify({
-                type: "focus.stream",
-                projectId: frame.projectId,
-                focusId: frame.focusId ?? "root",
-                seq: clientData.seq,
-                chunk,
-              } satisfies ServerFrame),
-            );
-          } catch {
-            // 连接已关闭时忽略发送错误，由 close 回调统一释放 watch
-          }
-        });
+        const concierge = await this.orch.getConcierge();
+        const stop = await concierge.runtime.watchFocus(
+          frame.focusId && frame.focusId !== "concierge" && frame.focusId !== "root"
+            ? frame.focusId
+            : undefined,
+          (chunk) => {
+            if (!this.clients.has(ws)) return;
+            clientData.seq += 1;
+            try {
+              ws.send(
+                JSON.stringify({
+                  type: "focus.stream",
+                  projectId: frame.projectId,
+                  focusId: frame.focusId ?? "concierge",
+                  seq: clientData.seq,
+                  chunk,
+                } satisfies ServerFrame),
+              );
+            } catch {
+              // 连接已关闭时忽略发送错误，由 close 回调统一释放 watch
+            }
+          },
+        );
         clientData.watches.set(key, stop);
         return;
       }
@@ -105,9 +111,12 @@ export class BunDaemonWsHub {
         return;
       }
       case "steer": {
-        const unit = await this.orch.getOrOpenProject(frame.projectId);
-        await unit.runtime.enqueue({
-          focusId: frame.focusId && frame.focusId !== "root" ? frame.focusId : undefined,
+        const concierge = await this.orch.getConcierge();
+        await concierge.runtime.enqueue({
+          focusId:
+            frame.focusId && frame.focusId !== "root" && frame.focusId !== "concierge"
+              ? frame.focusId
+              : undefined,
           idempotencyKey: `steer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           text: frame.text,
           triggerHeader: "human.steer",
