@@ -11,9 +11,20 @@
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
     "erasableSyntaxOnly": true,
-    "isolatedModules": true,
-    "jsx": "react-jsx"
+    "isolatedModules": true
   },
-  "include": ["src", "tests"],
-  "exclude": ["src/desktop"]
+  "include": [
+    "src/protocol/src/**/*.ts",
+    "src/platform/src/**/*.ts",
+    "src/core/src/**/*.ts",
+    "src/core/tests/**/*.ts",
+    "src/runtime/src/**/*.ts",
+    "src/runtime/tests/**/*.ts",
+    "src/connectors/src/**/*.ts",
+    "src/connectors/tests/**/*.ts",
+    "src/bun-daemon/src/**/*.ts",
+    "src/bun-daemon/tests/**/*.ts",
+    "src/edge/src/**/*.ts",
+    "src/edge/tests/**/*.ts"
+  ]
 }

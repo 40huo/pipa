@@ -5,11 +5,11 @@
 ## 1. 创建云端资源（D1 统一黑板 + R2 产物桶）
 
 ```bash
-cd apps/cf-worker
+cd src/cf-worker
 
 # 创建用户级统一 SQLite 黑板数据库
 bunx wrangler d1 create pipa-user-blackboard
-# 将输出的 database_id 填入 apps/cf-worker/wrangler.toml
+# 将输出的 database_id 填入 src/cf-worker/wrangler.toml
 
 # 创建产物与 8KB Auto-Spill 对象桶
 bunx wrangler r2 bucket create pipa-artifacts
@@ -50,15 +50,12 @@ bunx wrangler deploy
 - **全端 RPC & WS**：`POST /rpc`、`GET /ws`、`GET /edge/ws`（携带 `Authorization: Bearer <MASTER_SECRET>`）
 - **专属代理邮箱（Pipa Mail）**：在 Cloudflare Dashboard → Email Routing 中将 `*@agent.yourdomain.com` 指向本 Worker；发送给 `tokyo-trip@agent.yourdomain.com` 会自动直达对应项目主管。
 
-## 5. 启动全端原生前端（NSH + TSX 一套代码）
+## 5. 启动 Pure Go 原生桌面端（Lobe MyGo）
 
 ```bash
-# macOS 原生 AppKit 窗口
-bun run v2:app:dev
+# 运行原生桌面客户端
+bun run app:dev
 
-# 浏览器 Web 端
-bun run v2:app:web
-
-# 构建发布包
-bun run v2:app:build
+# 构建零 CGO 单二进制桌面应用
+bun run app:build
 ```

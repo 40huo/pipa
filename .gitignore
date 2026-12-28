@@ -1,12 +1,12 @@
 # 依赖
 node_modules/
-web/node_modules/
 
 # 构建产物
 dist/
-web-dist/
+src/app/pipa-desktop
 
-# 密钥与本机配置
+# 运行时数据与密钥
+.pipa-v2-data/
 .env
 .env.*
 *.local
@@ -16,14 +16,9 @@ web-dist/
 *.log
 .DS_Store
 
-# agent 本地工作目录（研究笔记、计划，不属于代码库）
+# agent 本地工作目录
 .zcode/
 
 # 缓存
 .tmp*/
-
-# NSH macOS App 构建产物
-src/desktop/.nsh/
-src/desktop/target/
-src/desktop/ext/*/target/
-src/desktop/out/
+src/cf-worker/.wrangler/

@@ -1,8 +1,8 @@
 {
   "name": "@pipaio/pipa",
-  "version": "0.1.5",
+  "version": "2.0.0-alpha.0",
   "type": "module",
-  "description": "pipa：基于 pi 的个人 agent，原生 TUI 与 macOS App 共用本机后台服务。",
+  "description": "pipa v2：AI-Native、黑板与事件驱动的个人超级 Agent 操作系统（Pure Go Lobe MyGo 桌面端 + Cloudflare/Bun 双栖内核）。",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/40huo/pipa.git"
@@ -11,59 +11,30 @@
   "bugs": {
     "url": "https://github.com/40huo/pipa/issues"
   },
-  "bin": {
-    "pipa": "dist/cli.js"
-  },
-  "files": [
-    "dist",
-    "template",
-    "web-dist"
-  ],
-  "publishConfig": {
-    "access": "public"
-  },
   "engines": {
     "bun": ">=1.3.0"
   },
   "workspaces": [
-    "web",
-    "packages/*",
-    "apps/*"
+    "src/protocol",
+    "src/platform",
+    "src/core",
+    "src/runtime",
+    "src/connectors",
+    "src/bun-daemon",
+    "src/cf-worker",
+    "src/edge"
   ],
   "scripts": {
-    "v2:check": "tsc -p tsconfig.v2.json --noEmit && bun run --cwd apps/cf-worker check && cd apps/app && nsh check",
-    "v2:test": "bun test ./packages/core/tests/blackboard.test.ts ./packages/core/tests/schedules.test.ts ./packages/core/tests/security.test.ts ./packages/core/tests/teach.test.ts ./packages/core/tests/llm-config.test.ts ./packages/connectors/tests/connectors.test.ts ./packages/runtime/tests/focus-runtime.test.ts ./packages/runtime/tests/m1-tools.test.ts ./apps/edge/tests/edge-and-vault-sync.test.ts ./apps/bun-daemon/tests/e2e.test.ts ./apps/bun-daemon/tests/dogfood-ws-edge.test.ts ./apps/bun-daemon/tests/overnight-resilience.test.ts && cd apps/app && nsh test",
-    "v2:app:dev": "cd apps/app && nsh dev",
-    "v2:app:web": "cd apps/app && nsh run --target web",
-    "v2:app:build": "cd apps/app && nsh build",
-    "v2:dev:cf": "bun run --cwd apps/cf-worker dev",
-    "v2:dev:bun": "bun run --cwd apps/bun-daemon dev",
-    "v2:edge": "bun apps/edge/src/cli.ts",
-    "start": "bun src/main.ts",
-    "dev": "bun --hot src/main.ts",
-    "tui": "bun src/cli.ts",
-    "cli": "bun src/cli.ts",
-    "dev:web": "bun run --cwd web dev",
-    "dev:desktop": "cd src/desktop && nsh dev",
-    "dev:desktop:tui": "cd src/desktop && nsh run --target tui",
-    "check:desktop": "cd src/desktop && nsh check && ../../node_modules/.bin/tsc --noEmit",
-    "test:desktop": "cd src/desktop && nsh test",
-    "test:desktop:tui": "bun tests/fixtures/run-desktop-tui-smoke.ts",
-    "test:desktop:smoke": "bun tests/fixtures/run-desktop-smoke.ts --target macos",
-    "check": "tsc --noEmit && bun run --cwd web typecheck",
-    "build:web": "bun run --cwd web build",
-    "build:cli": "bun build src/cli.ts --outfile dist/cli.js --target bun --packages=external && chmod +x dist/cli.js",
-    "build": "bun run build:web && bun run build:cli",
-    "prepublishOnly": "bun run build && bun check && bun test",
-    "test": "bun test"
-  },
-  "dependencies": {
-    "@earendil-works/pi-ai": "1.6.1",
-    "@earendil-works/pi-coding-agent": "1.6.1",
-    "@earendil-works/pi-tui": "1.6.1",
-    "croner": "11.0.1",
-    "hono": "4.13.21",
-    "typebox": "1.4.7"
+    "dev:bun": "bun run --cwd src/bun-daemon dev",
+    "dev:cf": "bun run --cwd src/cf-worker dev",
+    "edge": "bun src/edge/src/cli.ts",
+    "app:dev": "cd src/app && CGO_ENABLED=0 go run .",
+    "app:build": "cd src/app && CGO_ENABLED=0 go build -o ../../dist/pipa-desktop .",
+    "app:check": "cd src/app && CGO_ENABLED=0 go vet ./...",
+    "app:test": "cd src/app && CGO_ENABLED=0 go test -count=1 ./...",
+    "check": "tsc -p tsconfig.json --noEmit && bun run --cwd src/cf-worker check && bun run app:check",
+    "test:backend": "bun test ./src/core/tests ./src/connectors/tests ./src/runtime/tests ./src/edge/tests ./src/bun-daemon/tests",
+    "test": "bun run test:backend && bun run app:test"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",
