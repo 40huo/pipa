@@ -169,6 +169,11 @@ describe("Milestone 0 端到端闭环：跨项目黑板联动 + BTC 夜间定时
                 if_version: "new",
               },
             },
+            {
+              id: `btc-end-${tickNum}`,
+              name: "no_reply_needed",
+              arguments: { reason: "nothing_to_add" },
+            },
           ];
           if (tickNum === 2) {
             calls.push({
@@ -195,7 +200,16 @@ describe("Milestone 0 端到端闭环：跨项目黑板联动 + BTC 夜间定时
         }),
     });
 
+    // 本用例覆盖旧版 notify critical/normal 分级推送语义：显式为测试角色开启 notify
+    const cRole = await orch.agents.getRole("concierge");
+    if (cRole) {
+      await orch.agents.upsertRole({
+        id: cRole.id,
+        builtinTools: [...new Set([...cRole.builtinTools, "notify"])],
+      });
+    }
     const unit = await orch.getOrOpenProject("personal-ops");
+    await orch.recordUserActivity(fakeNow);
     await unit.runtime.enqueue({
       idempotencyKey: "user-btc",
       text: "今晚3点开始到明早10点，每小时监控btc走势并汇报",
@@ -206,6 +220,9 @@ describe("Milestone 0 端到端闭环：跨项目黑板联动 + BTC 夜间定时
     const startMs = Date.parse("2026-12-12T03:00:00+08:00");
     for (let i = 0; i < 8; i++) {
       fakeNow = startMs + i * 3_600_000;
+      if (i === 1 || i === 7) {
+        await orch.recordUserActivity(fakeNow);
+      }
       await orch.tickAlarms(fakeNow);
       await orch.waitAllIdle();
     }

@@ -1,0 +1,640 @@
+// 总管家显式沉默、结构化消息投影、三态在场感知与三类防打扰唤醒状态机（PiPa v3.3 Phase 3）
+import type {
+  ActorKind,
+  ConciergeMessageCategory,
+  ConciergeMessageItem,
+  ConciergeMessageKind,
+  ConciergeNextWakeHint,
+  PresenceState,
+  PushNotification,
+  SilentReason,
+  WakeKind,
+} from "@pipa/protocol";
+import type { UnifiedDB } from "@pipa/platform";
+import { ulid } from "ulid";
+import { buildOutboxInsertStatement } from "./outbox.ts";
+
+export const ACTIVE_THRESHOLD_MS = 60_000;
+export const AWAY_THRESHOLD_MS = 30 * 60_000;
+export const QUIET_WINDOW_MS = 2 * 60_000;
+export const TIME_LIMIT_HOLD_MS = 10 * 60_000;
+export const MAX_POST_MESSAGE_BYTES = 8192;
+
+export const SILENT_REASONS: readonly SilentReason[] = [
+  "nothing_to_add",
+  "not_for_me",
+  "asked_to_be_quiet",
+  "holding_updates",
+];
+
+export const MESSAGE_CATEGORIES: readonly ConciergeMessageCategory[] = [
+  "needs_you",
+  "finished",
+  "failed",
+  "general",
+];
+
+export interface AggregatedPresenceContext {
+  anyVisible: boolean;
+  conciergeOpen: boolean;
+  activeView: "now" | "docs" | "tasks" | "studio" | null;
+  activeUri: string | null;
+  activeTaskId: string | null;
+}
+
+export interface ConciergeWakeSnapshot {
+  presenceState: PresenceState;
+  lastUserActivityAt: number | null;
+  sessionTurnCount: number;
+  holdingUpdatesCount: number;
+  holdingSince: number | null;
+  quietDeadlineAt: number | null;
+  timeLimitDeadlineAt: number | null;
+  wakeSeq: number;
+  nextWakeHint: ConciergeNextWakeHint | null;
+  lastSilentReason: SilentReason | null;
+  lastSilentAt: number | null;
+  lastSilentUserInitiated: boolean;
+}
+
+export interface HeldUpdateRecord {
+  id: string;
+  sourceKind: string;
+  sourceRef: string;
+  taskId: string | null;
+  summary: string;
+  severity: "info" | "needs_you" | "finished" | "failed";
+  createdAt: number;
+  flushedAt: number | null;
+}
+
+export interface ConciergeStateOptions {
+  now?: () => number;
+  activeThresholdMs?: number;
+  awayThresholdMs?: number;
+  quietWindowMs?: number;
+  timeLimitHoldMs?: number;
+}
+
+export type CriticalBypassKind = "action_gate" | "unknown_halt";
+
+interface WakeStateRow {
+  id: string;
+  last_user_activity_at: number | null;
+  session_turn_count: number;
+  holding_since: number | null;
+  quiet_deadline_at: number | null;
+  time_limit_deadline_at: number | null;
+  wake_seq: number;
+  last_silent_reason: SilentReason | null;
+  last_silent_at: number | null;
+  last_silent_user_initiated: number;
+  updated_at: number;
+}
+
+interface ConciergeMessageRow {
+  id: string;
+  origin_message_id: string | null;
+  role: "user" | "assistant" | "system";
+  kind: ConciergeMessageKind;
+  category: ConciergeMessageCategory | null;
+  silent_reason: SilentReason | null;
+  body: string;
+  attached_outputs_json: string;
+  notify: number;
+  is_user_initiated: number;
+  turn_id: string | null;
+  created_at: number;
+}
+
+interface HeldUpdateRow {
+  id: string;
+  source_kind: string;
+  source_ref: string;
+  task_id: string | null;
+  summary: string;
+  severity: "info" | "needs_you" | "finished" | "failed";
+  created_at: number;
+  flushed_at: number | null;
+}
+
+function safeStringArray(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function rowToMessage(r: ConciergeMessageRow): ConciergeMessageItem {
+  return {
+    id: r.id,
+    role: r.role,
+    text: r.body,
+    createdAt: r.created_at,
+    kind: r.kind,
+    ...(r.category ? { category: r.category } : {}),
+    ...(r.silent_reason ? { silentReason: r.silent_reason } : {}),
+    ...(r.attached_outputs_json && r.attached_outputs_json !== "[]"
+      ? { attachedOutputs: safeStringArray(r.attached_outputs_json) }
+      : {}),
+    notify: Boolean(r.notify),
+    originMessageId: r.origin_message_id ?? null,
+    isUserInitiated: Boolean(r.is_user_initiated),
+  };
+}
+
+function rowToHeld(r: HeldUpdateRow): HeldUpdateRecord {
+  return {
+    id: r.id,
+    sourceKind: r.source_kind,
+    sourceRef: r.source_ref,
+    taskId: r.task_id ?? null,
+    summary: r.summary,
+    severity: r.severity,
+    createdAt: r.created_at,
+    flushedAt: r.flushed_at ?? null,
+  };
+}
+
+export class ConciergeStateService {
+  private readonly db: UnifiedDB;
+  private readonly now: () => number;
+  private readonly activeThresholdMs: number;
+  private readonly awayThresholdMs: number;
+  private readonly quietWindowMs: number;
+  private readonly timeLimitHoldMs: number;
+  private viewContext: AggregatedPresenceContext = {
+    anyVisible: false,
+    conciergeOpen: false,
+    activeView: null,
+    activeUri: null,
+    activeTaskId: null,
+  };
+
+  constructor(db: UnifiedDB, opts: ConciergeStateOptions = {}) {
+    this.db = db;
+    this.now = opts.now ?? (() => Date.now());
+    this.activeThresholdMs = opts.activeThresholdMs ?? ACTIVE_THRESHOLD_MS;
+    this.awayThresholdMs = opts.awayThresholdMs ?? AWAY_THRESHOLD_MS;
+    this.quietWindowMs = opts.quietWindowMs ?? QUIET_WINDOW_MS;
+    this.timeLimitHoldMs = opts.timeLimitHoldMs ?? TIME_LIMIT_HOLD_MS;
+  }
+
+  computePresenceState(lastUserActivityAt: number | null, nowMs = this.now()): PresenceState {
+    if (lastUserActivityAt === null || lastUserActivityAt === undefined) return "away";
+    const idleMs = Math.max(0, nowMs - lastUserActivityAt);
+    if (idleMs < this.activeThresholdMs) return "active";
+    if (idleMs <= this.awayThresholdMs) return "present";
+    return "away";
+  }
+
+  /** 更新聚合后的前端视角上下文（绝不刷新 last_user_activity_at，防止标签页挂着永不进入 Away） */
+  setViewContext(ctx: AggregatedPresenceContext): void {
+    this.viewContext = { ...ctx };
+  }
+
+  getViewContext(): AggregatedPresenceContext {
+    return { ...this.viewContext };
+  }
+
+  /** 落实 bypass_critical：Away 时普通进展/完工/一般 needs_human 全暂缓，仅 ActionGate 待批与 unknown_halt 穿透提醒 */
+  shouldDeliverPushNow(
+    presenceState: PresenceState,
+    msg: PushNotification,
+    bypassKind?: CriticalBypassKind,
+  ): boolean {
+    if (msg.urgency === "silent") return false;
+    if (presenceState !== "away") return true;
+    return Boolean(msg.gateId) || bypassKind === "action_gate" || bypassKind === "unknown_halt";
+  }
+
+  private async ensureSingleton(): Promise<WakeStateRow> {
+    await this.db.run(
+      `INSERT OR IGNORE INTO concierge_wake_state (id, updated_at) VALUES ('singleton', 0)`,
+    );
+    return (await this.db.first<WakeStateRow>(
+      `SELECT * FROM concierge_wake_state WHERE id = 'singleton'`,
+    ))!;
+  }
+
+  async getSnapshot(nowMs = this.now()): Promise<ConciergeWakeSnapshot> {
+    const [row, countRow] = await Promise.all([
+      this.ensureSingleton(),
+      this.db.first<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM concierge_held_updates WHERE flushed_at IS NULL`,
+      ),
+    ]);
+    const holdingUpdatesCount = Number(countRow?.cnt ?? 0);
+    const presenceState = this.computePresenceState(row.last_user_activity_at, nowMs);
+
+    let nextWakeHint: ConciergeNextWakeHint | null = null;
+    if (holdingUpdatesCount > 0) {
+      if (presenceState === "away") {
+        nextWakeHint =
+          row.time_limit_deadline_at != null
+            ? { kind: "time_limit", scheduledAt: row.time_limit_deadline_at }
+            : { kind: "catch_up" };
+      } else if (row.quiet_deadline_at != null && row.time_limit_deadline_at != null) {
+        nextWakeHint =
+          row.time_limit_deadline_at <= row.quiet_deadline_at
+            ? { kind: "time_limit", scheduledAt: row.time_limit_deadline_at }
+            : { kind: "quiet", scheduledAt: row.quiet_deadline_at };
+      } else if (row.quiet_deadline_at != null) {
+        nextWakeHint = { kind: "quiet", scheduledAt: row.quiet_deadline_at };
+      } else if (row.time_limit_deadline_at != null) {
+        nextWakeHint = { kind: "time_limit", scheduledAt: row.time_limit_deadline_at };
+      }
+    }
+
+    return {
+      presenceState,
+      lastUserActivityAt: row.last_user_activity_at ?? null,
+      sessionTurnCount: row.session_turn_count,
+      holdingUpdatesCount,
+      holdingSince: row.holding_since ?? null,
+      quietDeadlineAt: row.quiet_deadline_at ?? null,
+      timeLimitDeadlineAt: row.time_limit_deadline_at ?? null,
+      wakeSeq: row.wake_seq,
+      nextWakeHint,
+      lastSilentReason: row.last_silent_reason ?? null,
+      lastSilentAt: row.last_silent_at ?? null,
+      lastSilentUserInitiated: Boolean(row.last_silent_user_initiated),
+    };
+  }
+
+  /** 记录真实人工操作；若由 Away 回归且存在暂存进展，单飞触发 Catch-up Wake（不重置 time_limit_deadline） */
+  async recordUserActivity(
+    nowMs = this.now(),
+  ): Promise<{ snapshot: ConciergeWakeSnapshot; triggeredWake: WakeKind | null }> {
+    const prev = await this.ensureSingleton();
+    const wasAway = this.computePresenceState(prev.last_user_activity_at, nowMs) === "away";
+    const heldRow = await this.db.first<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM concierge_held_updates WHERE flushed_at IS NULL`,
+    );
+    const holdingCount = Number(heldRow?.cnt ?? 0);
+
+    let triggeredWake: WakeKind | null = null;
+    if (wasAway && holdingCount > 0) {
+      const nextSeq = prev.wake_seq + 1;
+      const res = await this.db.batch([
+        {
+          sql: `UPDATE concierge_wake_state
+                SET last_user_activity_at = ?, wake_seq = ?, quiet_deadline_at = NULL,
+                    time_limit_deadline_at = NULL, updated_at = ?
+                WHERE id = 'singleton' AND wake_seq = ?`,
+          params: [nowMs, nextSeq, nowMs, prev.wake_seq],
+        },
+        buildOutboxInsertStatement({
+          idempotencyKey: `wake:catch_up:${nextSeq}`,
+          eventType: "concierge.wake",
+          target: "hub",
+          payload: {
+            kind: "catch_up" satisfies WakeKind,
+            wakeSeq: nextSeq,
+            holdingCount,
+            triggeredAt: nowMs,
+          },
+          createdAt: nowMs,
+          whereClause: `changes() = 1`,
+        }),
+      ]);
+      if ((res[0]?.changes ?? 0) === 1) {
+        triggeredWake = "catch_up";
+      } else {
+        await this.db.run(
+          `UPDATE concierge_wake_state SET last_user_activity_at = ?, updated_at = ? WHERE id = 'singleton'`,
+          [nowMs, nowMs],
+        );
+      }
+    } else if (holdingCount > 0) {
+      await this.db.run(
+        `UPDATE concierge_wake_state
+         SET last_user_activity_at = ?, quiet_deadline_at = ?, updated_at = ?
+         WHERE id = 'singleton'`,
+        [nowMs, nowMs + this.quietWindowMs, nowMs],
+      );
+    } else {
+      await this.db.run(
+        `UPDATE concierge_wake_state SET last_user_activity_at = ?, updated_at = ? WHERE id = 'singleton'`,
+        [nowMs, nowMs],
+      );
+    }
+
+    return { snapshot: await this.getSnapshot(nowMs), triggeredWake };
+  }
+
+  async incrementTurnCount(nowMs = this.now()): Promise<number> {
+    await this.ensureSingleton();
+    await this.db.run(
+      `UPDATE concierge_wake_state SET session_turn_count = session_turn_count + 1, updated_at = ? WHERE id = 'singleton'`,
+      [nowMs],
+    );
+    const row = await this.db.first<{ session_turn_count: number }>(
+      `SELECT session_turn_count FROM concierge_wake_state WHERE id = 'singleton'`,
+    );
+    return row?.session_turn_count ?? 0;
+  }
+
+  async appendMessage(input: {
+    id?: string;
+    originMessageId?: string | null;
+    role: "user" | "assistant" | "system";
+    kind?: ConciergeMessageKind;
+    category?: ConciergeMessageCategory | null;
+    silentReason?: SilentReason | null;
+    body: string;
+    attachedOutputs?: string[];
+    notify?: boolean;
+    isUserInitiated?: boolean;
+    turnId?: string | null;
+    createdAt?: number;
+  }): Promise<ConciergeMessageItem> {
+    const id = input.id ?? `cm_${ulid()}`;
+    const createdAt = input.createdAt ?? this.now();
+    await this.db.run(
+      `INSERT INTO concierge_messages (
+         id, origin_message_id, role, kind, category, silent_reason,
+         body, attached_outputs_json, notify, is_user_initiated, turn_id, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        input.originMessageId ?? null,
+        input.role,
+        input.kind ?? "message",
+        input.category ?? null,
+        input.silentReason ?? null,
+        input.body,
+        JSON.stringify(input.attachedOutputs ?? []),
+        input.notify ? 1 : 0,
+        input.isUserInitiated ? 1 : 0,
+        input.turnId ?? null,
+        createdAt,
+      ],
+    );
+    const row = (await this.db.first<ConciergeMessageRow>(
+      `SELECT * FROM concierge_messages WHERE id = ?`,
+      [id],
+    ))!;
+    return rowToMessage(row);
+  }
+
+  async listMessages(limit = 50): Promise<ConciergeMessageItem[]> {
+    const capped = Math.max(1, Math.min(500, Math.trunc(limit)));
+    const rows = await this.db.query<ConciergeMessageRow>(
+      `SELECT * FROM (
+         SELECT *, rowid AS _rid FROM concierge_messages ORDER BY created_at DESC, rowid DESC LIMIT ?
+       ) ORDER BY created_at ASC, _rid ASC`,
+      [capped],
+    );
+    return rows.map(rowToMessage);
+  }
+
+  async deleteMessage(id: string, actor: ActorKind): Promise<never> {
+    if (actor !== "human") {
+      throw new Error(`FORBIDDEN_AGENT_DELETE：物理安全边界禁止 Agent 删除总管家消息（id=${id}）`);
+    }
+    throw new Error(`IMMUTABLE_ARCHIVE：concierge_messages 为不可变账本，禁止物理删除（id=${id}）`);
+  }
+
+  /** 幂等入队暂存进展，武装 Quiet / Time Limit 截止线（绝不重置已有的 holding_since / time_limit_deadline_at） */
+  async enqueueHeldUpdate(input: {
+    sourceKind: string;
+    sourceRef: string;
+    taskId?: string | null;
+    summary: string;
+    severity?: "info" | "needs_you" | "finished" | "failed";
+    nowMs?: number;
+  }): Promise<{ inserted: boolean; snapshot: ConciergeWakeSnapshot }> {
+    const nowMs = input.nowMs ?? this.now();
+    await this.ensureSingleton();
+    const trimmed = input.summary.trim().slice(0, 500) || "后台有新进展";
+    const res = await this.db.batch([
+      {
+        sql: `INSERT OR IGNORE INTO concierge_held_updates (
+                id, source_kind, source_ref, task_id, summary, severity, created_at, flushed_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
+        params: [
+          `hu_${ulid()}`,
+          input.sourceKind,
+          input.sourceRef,
+          input.taskId ?? null,
+          trimmed,
+          input.severity ?? "info",
+          nowMs,
+        ],
+      },
+      {
+        sql: `UPDATE concierge_wake_state
+              SET holding_since = COALESCE(holding_since, ?),
+                  quiet_deadline_at = ?,
+                  time_limit_deadline_at = COALESCE(time_limit_deadline_at, ?),
+                  updated_at = ?
+              WHERE id = 'singleton'`,
+        params: [nowMs, nowMs + this.quietWindowMs, nowMs + this.timeLimitHoldMs, nowMs],
+      },
+    ]);
+    return {
+      inserted: (res[0]?.changes ?? 0) === 1,
+      snapshot: await this.getSnapshot(nowMs),
+    };
+  }
+
+  async recordSilentAck(input: {
+    reason: SilentReason;
+    isUserInitiated: boolean;
+    originMessageId?: string | null;
+    turnId?: string | null;
+    heldUpdate?: {
+      sourceKind: string;
+      sourceRef: string;
+      taskId?: string | null;
+      summary: string;
+      severity?: "info" | "needs_you" | "finished" | "failed";
+    };
+    nowMs?: number;
+  }): Promise<{ snapshot: ConciergeWakeSnapshot; message: ConciergeMessageItem | null }> {
+    if (!SILENT_REASONS.includes(input.reason)) {
+      throw new Error(`INVALID_SILENT_REASON：不支持的静默原因 ${String(input.reason)}`);
+    }
+    const nowMs = input.nowMs ?? this.now();
+    await this.ensureSingleton();
+
+    if (input.reason === "holding_updates" && input.heldUpdate) {
+      await this.enqueueHeldUpdate({ ...input.heldUpdate, nowMs });
+    }
+
+    await this.db.run(
+      `UPDATE concierge_wake_state
+       SET last_silent_reason = ?, last_silent_at = ?, last_silent_user_initiated = ?, updated_at = ?
+       WHERE id = 'singleton'`,
+      [input.reason, nowMs, input.isUserInitiated ? 1 : 0, nowMs],
+    );
+
+    let message: ConciergeMessageItem | null = null;
+    if (input.isUserInitiated) {
+      message = await this.appendMessage({
+        role: "system",
+        kind: "silent_ack",
+        silentReason: input.reason,
+        originMessageId: input.originMessageId ?? null,
+        turnId: input.turnId ?? null,
+        body: "",
+        notify: false,
+        isUserInitiated: true,
+        createdAt: nowMs,
+      });
+    }
+
+    return { snapshot: await this.getSnapshot(nowMs), message };
+  }
+
+  async listUnflushedUpdates(limit = 50): Promise<HeldUpdateRecord[]> {
+    const rows = await this.db.query<HeldUpdateRow>(
+      `SELECT * FROM concierge_held_updates WHERE flushed_at IS NULL ORDER BY created_at ASC LIMIT ?`,
+      [Math.max(1, Math.min(200, limit))],
+    );
+    return rows.map(rowToHeld);
+  }
+
+  async markUpdatesFlushed(ids: readonly string[], nowMs = this.now()): Promise<number> {
+    if (ids.length === 0) return 0;
+    const placeholders = ids.map(() => "?").join(",");
+    const [res] = await this.db.batch([
+      {
+        sql: `UPDATE concierge_held_updates SET flushed_at = ? WHERE id IN (${placeholders}) AND flushed_at IS NULL`,
+        params: [nowMs, ...ids],
+      },
+      {
+        sql: `UPDATE concierge_wake_state
+              SET holding_since = CASE
+                    WHEN EXISTS (SELECT 1 FROM concierge_held_updates WHERE flushed_at IS NULL)
+                      THEN holding_since
+                    ELSE NULL
+                  END,
+                  quiet_deadline_at = CASE
+                    WHEN EXISTS (SELECT 1 FROM concierge_held_updates WHERE flushed_at IS NULL)
+                      THEN quiet_deadline_at
+                    ELSE NULL
+                  END,
+                  time_limit_deadline_at = CASE
+                    WHEN EXISTS (SELECT 1 FROM concierge_held_updates WHERE flushed_at IS NULL)
+                      THEN time_limit_deadline_at
+                    ELSE NULL
+                  END,
+                  updated_at = ?
+              WHERE id = 'singleton'`,
+        params: [nowMs],
+      },
+    ]);
+    return res?.changes ?? 0;
+  }
+
+  /** tickAlarms 调用：单飞 CAS（wake_seq）检查并入队 Quiet Wake / Time Limit Wake 至 Outbox */
+  async checkAndEnqueueDueWake(
+    nowMs = this.now(),
+  ): Promise<{ kind: WakeKind; wakeSeq: number; holdingCount: number } | null> {
+    const snap = await this.getSnapshot(nowMs);
+    if (snap.holdingUpdatesCount === 0) return null;
+
+    let kind: WakeKind | null = null;
+    if (snap.timeLimitDeadlineAt !== null && nowMs >= snap.timeLimitDeadlineAt) {
+      kind = "time_limit";
+    } else if (
+      snap.presenceState !== "away" &&
+      snap.quietDeadlineAt !== null &&
+      nowMs >= snap.quietDeadlineAt
+    ) {
+      kind = "quiet";
+    }
+    if (!kind) return null;
+
+    const nextSeq = snap.wakeSeq + 1;
+    const res = await this.db.batch([
+      {
+        sql: `UPDATE concierge_wake_state
+              SET wake_seq = ?, quiet_deadline_at = NULL, time_limit_deadline_at = NULL, updated_at = ?
+              WHERE id = 'singleton' AND wake_seq = ?`,
+        params: [nextSeq, nowMs, snap.wakeSeq],
+      },
+      buildOutboxInsertStatement({
+        idempotencyKey: `wake:${kind}:${nextSeq}`,
+        eventType: "concierge.wake",
+        target: "hub",
+        payload: {
+          kind,
+          wakeSeq: nextSeq,
+          holdingCount: snap.holdingUpdatesCount,
+          triggeredAt: nowMs,
+        },
+        createdAt: nowMs,
+        whereClause: `changes() = 1`,
+      }),
+    ]);
+    if ((res[0]?.changes ?? 0) !== 1) return null;
+    return { kind, wakeSeq: nextSeq, holdingCount: snap.holdingUpdatesCount };
+  }
+
+  /** 手动立即查看暂存进展（队列空时零副作用返回 flushed: 0，绝不调 LLM） */
+  async triggerManualFlush(
+    nowMs = this.now(),
+  ): Promise<{ flushed: number; wakeEnqueued: boolean; wakeKind?: WakeKind; wakeSeq?: number }> {
+    const snap = await this.getSnapshot(nowMs);
+    if (snap.holdingUpdatesCount === 0) {
+      return { flushed: 0, wakeEnqueued: false };
+    }
+    const nextSeq = snap.wakeSeq + 1;
+    const res = await this.db.batch([
+      {
+        sql: `UPDATE concierge_wake_state
+              SET wake_seq = ?, quiet_deadline_at = NULL, time_limit_deadline_at = NULL, updated_at = ?
+              WHERE id = 'singleton' AND wake_seq = ?`,
+        params: [nextSeq, nowMs, snap.wakeSeq],
+      },
+      buildOutboxInsertStatement({
+        idempotencyKey: `wake:catch_up:${nextSeq}`,
+        eventType: "concierge.wake",
+        target: "hub",
+        payload: {
+          kind: "catch_up" satisfies WakeKind,
+          wakeSeq: nextSeq,
+          holdingCount: snap.holdingUpdatesCount,
+          triggeredAt: nowMs,
+        },
+        createdAt: nowMs,
+        whereClause: `changes() = 1`,
+      }),
+    ]);
+    if ((res[0]?.changes ?? 0) !== 1) {
+      return { flushed: 0, wakeEnqueued: false };
+    }
+    return {
+      flushed: snap.holdingUpdatesCount,
+      wakeEnqueued: true,
+      wakeKind: "catch_up",
+      wakeSeq: nextSeq,
+    };
+  }
+
+  /** 生成注入 pipa-frame 的轻量在场与视角上下文行 */
+  async formatPresenceHeader(nowMs = this.now()): Promise<string> {
+    const snap = await this.getSnapshot(nowMs);
+    const idleSec =
+      snap.lastUserActivityAt !== null
+        ? Math.max(0, Math.floor((nowMs - snap.lastUserActivityAt) / 1000))
+        : "unknown";
+    const parts = [
+      `state=${snap.presenceState}`,
+      `idle=${idleSec}${typeof idleSec === "number" ? "s" : ""}`,
+      `session_turns=${snap.sessionTurnCount}`,
+      `holding=${snap.holdingUpdatesCount}`,
+    ];
+    const ctx = this.viewContext;
+    if (ctx.activeView) parts.push(`active_view=${ctx.activeView}`);
+    if (ctx.activeUri) parts.push(`active_uri=${ctx.activeUri}`);
+    if (ctx.activeTaskId) parts.push(`active_task=${ctx.activeTaskId}`);
+    if (ctx.conciergeOpen) parts.push(`concierge_open=true`);
+    return `[PRESENCE] ${parts.join(" ")}`;
+  }
+}

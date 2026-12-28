@@ -98,3 +98,18 @@ export {
   type OriginMessage,
   type OriginMessageRecordInput,
 } from "./origin-messages.ts";
+export {
+  ACTIVE_THRESHOLD_MS,
+  AWAY_THRESHOLD_MS,
+  ConciergeStateService,
+  MAX_POST_MESSAGE_BYTES,
+  MESSAGE_CATEGORIES,
+  QUIET_WINDOW_MS,
+  SILENT_REASONS,
+  TIME_LIMIT_HOLD_MS,
+  type AggregatedPresenceContext,
+  type ConciergeStateOptions,
+  type ConciergeWakeSnapshot,
+  type CriticalBypassKind,
+  type HeldUpdateRecord,
+} from "./concierge-state.ts";

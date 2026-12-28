@@ -59,8 +59,8 @@ const builtins: RoleInput[] = [
     name: "总管家",
     kind: "concierge",
     description: "统一受理需求、归类项目、派工和协调汇报。",
-    systemPrompt: "明确目标与验收口径，选择合适的 Worker。维护项目活简报，需要拍板时通知人。",
-    builtinTools: [...docs, "dispatch_task", "manage_project", "manage_task", "schedule", "watch_bb", "notify"],
+    systemPrompt: "明确目标与验收口径，选择合适的 Worker。维护项目活简报，仅在 Needs you / Finished / Failed 时用 post_message 汇报，否则用 no_reply_needed 保持沉默。",
+    builtinTools: [...docs, "dispatch_task", "manage_project", "manage_task", "schedule", "watch_bb", "post_message", "no_reply_needed"],
   },
   {
     slug: "researcher",

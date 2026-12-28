@@ -223,6 +223,7 @@ export function createBunDaemonApp(
         case "concierge.send":
           return ok(
             await mutate(async () => {
+              await orch.recordUserActivity();
               const concierge = await orch.getConcierge();
               const rawText = String(p.text ?? "");
               const ctxProject =
@@ -244,6 +245,7 @@ export function createBunDaemonApp(
                 text,
                 triggerHeader: ctxProject ? `human.msg project=${ctxProject}` : "human.msg",
                 originMessageId: origin.id,
+                userInitiated: true,
                 mode: p.mode === "steer" ? "steer" : "queue",
                 wait: Boolean(p.wait),
               });
@@ -255,10 +257,18 @@ export function createBunDaemonApp(
             messages: await concierge.runtime.listMessages(undefined, Number(p.limit ?? 50)),
           });
         }
+        case "concierge.flushHolding":
+          return ok(
+            await mutate(async () => {
+              await orch.recordUserActivity();
+              return orch.flushHolding();
+            }),
+          );
 
         case "projects.send":
           return ok(
             await mutate(async () => {
+              await orch.recordUserActivity();
               const projectId = String(p.projectId ?? "personal-ops");
               const concierge = await orch.getConcierge();
               const rawText = String(p.text ?? "");
@@ -280,6 +290,7 @@ export function createBunDaemonApp(
                 text,
                 triggerHeader: `human.msg project=${projectId}`,
                 originMessageId: origin.id,
+                userInitiated: true,
                 mode: p.mode === "steer" ? "steer" : "queue",
                 wait: Boolean(p.wait),
               });
@@ -419,21 +430,23 @@ export function createBunDaemonApp(
         case "tasks.rerun":
           if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再重跑任务", 403);
           return ok(
-            await mutate(() =>
-              orch.rerunTask({
+            await mutate(async () => {
+              await orch.recordUserActivity();
+              return orch.rerunTask({
                 taskId: String(p.id ?? p.taskId ?? ""),
                 roleId: typeof p.roleId === "string" || p.roleId === null ? p.roleId : undefined,
                 note: typeof p.note === "string" ? p.note : undefined,
                 instruction: typeof p.instruction === "string" ? p.instruction : undefined,
                 idempotencyKey: req.clientMutationId ?? req.id,
                 signal: c.req.raw.signal,
-              }),
-            ),
+              });
+            }),
           );
         case "tasks.complete":
           return ok(
-            await mutate(() =>
-              orch.workspace.updateTask(
+            await mutate(async () => {
+              if (p.actor !== "agent") await orch.recordUserActivity();
+              return orch.workspace.updateTask(
                 String(p.id ?? p.taskId ?? ""),
                 {
                   status: "done",
@@ -441,8 +454,8 @@ export function createBunDaemonApp(
                   outcomeAt: typeof p.outcomeAt === "number" ? p.outcomeAt : undefined,
                 },
                 p.actor === "agent" ? "agent" : "human",
-              ),
-            ),
+              );
+            }),
           );
         case "tasks.delete":
           return ok(
@@ -513,6 +526,7 @@ export function createBunDaemonApp(
         case "bb.put":
           return ok(
             await mutate(async () => {
+              if (p.actor !== "agent") await orch.recordUserActivity();
               const write = {
                 uri: String(p.uri ?? ""),
                 body: String(p.body ?? ""),
@@ -754,8 +768,9 @@ export function createBunDaemonApp(
           return ok(await orch.gates.listPending());
         case "gates.resolve":
           return ok(
-            await mutate(() =>
-              orch.gates.resolve({
+            await mutate(async () => {
+              await orch.recordUserActivity();
+              return orch.gates.resolve({
                 gateId: String(p.gateId ?? ""),
                 payloadHash: String(p.payloadHash ?? ""),
                 decision: p.decision === "approved" ? "approved" : "rejected",
@@ -764,8 +779,8 @@ export function createBunDaemonApp(
                   typeof p.expectedGoalRevision === "number"
                     ? p.expectedGoalRevision
                     : undefined,
-              }),
-            ),
+              });
+            }),
           );
         case "receipts.list":
           return ok(
@@ -1047,6 +1062,9 @@ export function createBunDaemonServer(
     },
     onPush: (msg) => {
       hub.broadcastNotification(msg);
+    },
+    onConciergeState: (state) => {
+      hub.broadcastConciergeState(state);
     },
   });
 

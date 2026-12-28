@@ -6,14 +6,19 @@ import type {
   ActionGate,
   AgentRole,
   BbEntrySummary,
+  ConciergeNextWakeHint,
   ConciergeStatus,
   DomainEvent,
+  ExecutionReceipt,
   OutboxRecord,
+  PresenceState,
   PushNotification,
   ScheduleFireMeta,
+  SilentReason,
   Subscription,
   TaskDetail,
   TaskRun,
+  WakeKind,
 } from "@pipa/protocol";
 import type { BlobStore, SandboxHost, SecretProxy } from "@pipa/platform";
 import { BunSqliteDB, MemoryAlarmHost, MemoryBlobStore } from "@pipa/platform/bun";
@@ -23,6 +28,10 @@ import {
   AgentPackageService,
   AlarmMultiplexer,
   applyCoreMigrations,
+  ConciergeStateService,
+  type AggregatedPresenceContext,
+  type ConciergeStateOptions,
+  type CriticalBypassKind,
   DocCommentService,
   ExecutionReceiptService,
   ImChannelService,
@@ -90,6 +99,7 @@ export interface LocalOrchestratorOptions {
   onBbWritten?: (entry: BbEntrySummary, event: DomainEvent) => Promise<void> | void;
   onGateCreated?: (gate: ActionGate) => Promise<void> | void;
   onGateResolved?: (gate: ActionGate) => Promise<void> | void;
+  conciergeStateOptions?: Omit<ConciergeStateOptions, "now">;
   executeExternalAction?: (payload: {
     action: string;
     params: Record<string, unknown>;
@@ -134,6 +144,16 @@ export class PipaLocalOrchestrator {
   private readonly gateCreatedListeners = new Set<(gate: ActionGate) => Promise<void> | void>();
   private readonly gateResolvedListeners = new Set<(gate: ActionGate) => Promise<void> | void>();
   private readonly pushListeners = new Set<(msg: PushNotification) => Promise<void> | void>();
+  private readonly conciergeStateListeners = new Set<
+    (payload: {
+      presenceState: PresenceState;
+      holdingUpdatesCount: number;
+      nextWakeHint: ConciergeNextWakeHint | null;
+      lastSilentReason: SilentReason | null;
+      lastSilentAt: number | null;
+      lastSilentUserInitiated: boolean;
+    }) => Promise<void> | void
+  >();
   readonly db: BunSqliteDB;
   readonly blobs: BlobStore;
   readonly outbox: OutboxService;
@@ -141,6 +161,7 @@ export class PipaLocalOrchestrator {
   readonly bb: UnifiedBlackboard;
   readonly workspace: WorkspaceService;
   readonly originMessages: OriginMessageService;
+  readonly conciergeState: ConciergeStateService;
   readonly agents: AgentConfigService;
   readonly packages: AgentPackageService;
   readonly taskRuns: TaskRunService;
@@ -213,6 +234,10 @@ export class PipaLocalOrchestrator {
 
     this.workspace = new WorkspaceService(this.db, this.bb, this.now);
     this.originMessages = new OriginMessageService(this.db, this.now);
+    this.conciergeState = new ConciergeStateService(this.db, {
+      ...opts.conciergeStateOptions,
+      now: this.now,
+    });
     this.agents = new AgentConfigService(db, opts.masterSecret);
     this.packages = new AgentPackageService(this.agents);
     this.taskRuns = new TaskRunService(this.db, this.now);
@@ -252,7 +277,7 @@ export class PipaLocalOrchestrator {
         }
       },
       onPush: async (msg) => {
-        await this.dispatchPush(msg);
+        await this.dispatchPush(msg, undefined, { bypassKind: "action_gate" });
       },
       onResolved: async (gate, verifiedPayload) => {
         for (const listener of this.gateResolvedListeners) {
@@ -318,13 +343,35 @@ export class PipaLocalOrchestrator {
     }
   }
 
-  private async dispatchPush(msg: PushNotification, channelIds?: readonly string[]): Promise<void> {
+  private async dispatchPush(
+    msg: PushNotification,
+    channelIds?: readonly string[],
+    opts?: { bypassKind?: CriticalBypassKind },
+  ): Promise<void> {
+    if (msg.urgency === "silent") {
+      this.pushedNotifications.push(msg);
+      await this.opts.onPush?.(msg);
+      for (const listener of this.pushListeners) {
+        await listener(msg);
+      }
+      return;
+    }
+    const snap = await this.conciergeState.getSnapshot(this.now());
+    if (!this.conciergeState.shouldDeliverPushNow(snap.presenceState, msg, opts?.bypassKind)) {
+      await this.conciergeState.enqueueHeldUpdate({
+        sourceKind: "deferred_push",
+        sourceRef: `push:${this.now()}:${msg.title}:${msg.body.slice(0, 48)}`,
+        summary: `${msg.title}：${msg.body}`.slice(0, 500),
+        severity: "info",
+      });
+      await this.emitConciergeState();
+      return;
+    }
     this.pushedNotifications.push(msg);
     await this.opts.onPush?.(msg);
     for (const listener of this.pushListeners) {
       await listener(msg);
     }
-    if (msg.urgency === "silent") return;
     const channels = await this.imChannels.listStored(true);
     if (channels.length === 0) return;
     const results = await broadcastImPush(channels, msg, {
@@ -335,6 +382,59 @@ export class PipaLocalOrchestrator {
     if (results.length > 0) {
       await this.opts.onImPushResults?.(results);
     }
+  }
+
+  /** 对 unknown_halt 外部回执显式触发穿透 Away 静默的安全提醒 */
+  async notifyUnknownHalt(receipt: ExecutionReceipt): Promise<void> {
+    await this.dispatchPush(
+      {
+        title: `外部动作回执未知（已止血 0 重发）：${receipt.action}`,
+        body: `gate=${receipt.gateId} receipt=${receipt.id}，请前往 Now 人工核实。`,
+        urgency: "critical",
+        gateId: receipt.gateId,
+        payloadHash: receipt.payloadHash,
+      },
+      undefined,
+      { bypassKind: "unknown_halt" },
+    );
+  }
+
+  async emitConciergeState(): Promise<void> {
+    if (this.conciergeStateListeners.size === 0) return;
+    const snap = await this.conciergeState.getSnapshot(this.now());
+    const payload = {
+      presenceState: snap.presenceState,
+      holdingUpdatesCount: snap.holdingUpdatesCount,
+      nextWakeHint: snap.nextWakeHint,
+      lastSilentReason: snap.lastSilentReason,
+      lastSilentAt: snap.lastSilentAt,
+      lastSilentUserInitiated: snap.lastSilentUserInitiated,
+    };
+    for (const listener of this.conciergeStateListeners) {
+      await listener(payload);
+    }
+  }
+
+  setPresenceContext(ctx: AggregatedPresenceContext): void {
+    this.conciergeState.setViewContext(ctx);
+  }
+
+  async recordUserActivity(nowMs = this.now()) {
+    const res = await this.conciergeState.recordUserActivity(nowMs);
+    if (res.triggeredWake === "catch_up" && !this.opts.deferDeliveryToOutbox) {
+      await this.drainOutbox(nowMs);
+    }
+    await this.emitConciergeState();
+    return res;
+  }
+
+  async flushHolding(nowMs = this.now()) {
+    const res = await this.conciergeState.triggerManualFlush(nowMs);
+    if (res.wakeEnqueued && !this.opts.deferDeliveryToOutbox) {
+      await this.drainOutbox(nowMs);
+    }
+    await this.emitConciergeState();
+    return res;
   }
 
   private async deliverSubscriptionWake(
@@ -417,6 +517,35 @@ export class PipaLocalOrchestrator {
       );
       return;
     }
+
+    if (item.eventType === "concierge.wake") {
+      const payload = item.payload as { kind: WakeKind; wakeSeq: number; holdingCount?: number };
+      const updates = await this.conciergeState.listUnflushedUpdates(50);
+      if (updates.length === 0) return;
+      const concierge = await this.getConcierge();
+      const lines = [
+        payload.kind === "catch_up"
+          ? `[回归汇总唤醒] 用户已回归，请合并汇报以下 ${updates.length} 条暂存进展：`
+          : payload.kind === "time_limit"
+            ? `[超时兜底唤醒] 暂存进展已达 10 分钟上限，请合并汇报以下 ${updates.length} 条进展：`
+            : `[静默期合并唤醒] 用户已停言，请合并汇报以下 ${updates.length} 条暂存进展：`,
+        ...updates.map((u, idx) => `${idx + 1}. [${u.sourceKind}] ${u.summary}`),
+      ];
+      await concierge.runtime.enqueue({
+        idempotencyKey: item.idempotencyKey,
+        text: lines.join("\n"),
+        triggerHeader: `wake.${payload.kind} seq=${payload.wakeSeq} count=${updates.length}`,
+        userInitiated: false,
+        turnKind: payload.kind === "catch_up" ? "catch_up_digest" : "message",
+        wait: false,
+      });
+      await this.conciergeState.markUpdatesFlushed(
+        updates.map((u) => u.id),
+        this.now(),
+      );
+      await this.emitConciergeState();
+      return;
+    }
   }
 
   /** 补送所有未投递的 Outbox 记录（崩溃重启后自动恢复，不丢任何定时唤醒或跨项目联动） */
@@ -429,11 +558,20 @@ export class PipaLocalOrchestrator {
     onGateCreated?: (gate: ActionGate) => Promise<void> | void;
     onGateResolved?: (gate: ActionGate) => Promise<void> | void;
     onPush?: (msg: PushNotification) => Promise<void> | void;
+    onConciergeState?: (payload: {
+      presenceState: PresenceState;
+      holdingUpdatesCount: number;
+      nextWakeHint: ConciergeNextWakeHint | null;
+      lastSilentReason: SilentReason | null;
+      lastSilentAt: number | null;
+      lastSilentUserInitiated: boolean;
+    }) => Promise<void> | void;
   }): void {
     if (listeners.onBbWritten) this.bbListeners.add(listeners.onBbWritten);
     if (listeners.onGateCreated) this.gateCreatedListeners.add(listeners.onGateCreated);
     if (listeners.onGateResolved) this.gateResolvedListeners.add(listeners.onGateResolved);
     if (listeners.onPush) this.pushListeners.add(listeners.onPush);
+    if (listeners.onConciergeState) this.conciergeStateListeners.add(listeners.onConciergeState);
   }
 
   static async open(opts: LocalOrchestratorOptions = {}): Promise<PipaLocalOrchestrator> {
@@ -525,16 +663,23 @@ export class PipaLocalOrchestrator {
   async getConciergeStatus(): Promise<ConciergeStatus> {
     const unit = await this.getConcierge();
     const modelStatus = this.getModelStatus();
-    const workers = (await this.agents.listRoles())
-      .filter((r) => r.enabled && r.kind === "worker")
-      .map((r) => ({ id: r.id, slug: r.slug, name: r.name, description: r.description }));
+    const [workers, wake] = await Promise.all([
+      this.agents.listRoles(),
+      this.conciergeState.getSnapshot(this.now()),
+    ]);
     return {
       roleId: unit.roleId,
       roleName: unit.roleName,
       sessionId: unit.sessionId,
       model: modelStatus.defaultModel,
       hasRealModel: modelStatus.hasRealModel,
-      availableWorkerRoles: workers,
+      availableWorkerRoles: workers
+        .filter((r) => r.enabled && r.kind === "worker")
+        .map((r) => ({ id: r.id, slug: r.slug, name: r.name, description: r.description })),
+      presenceState: wake.presenceState,
+      lastUserActivityAt: wake.lastUserActivityAt,
+      holdingUpdatesCount: wake.holdingUpdatesCount,
+      nextWakeHint: wake.nextWakeHint,
     };
   }
 
@@ -593,6 +738,9 @@ export class PipaLocalOrchestrator {
       idempotencyKey: `origin:${idempotencyKey}`,
       createdAt: event.createdAt,
     });
+    if (actorKind === "human") {
+      await this.recordUserActivity(this.now());
+    }
 
     if (!signal.replyTarget) {
       await concierge.runtime.enqueue({
@@ -600,6 +748,7 @@ export class PipaLocalOrchestrator {
         text,
         triggerHeader,
         originMessageId: origin.id,
+        userInitiated: actorKind === "human",
         wait: false,
       });
       return;
@@ -612,6 +761,7 @@ export class PipaLocalOrchestrator {
           text,
           triggerHeader,
           originMessageId: origin.id,
+          userInitiated: actorKind === "human",
           wait: true,
         });
         if (settled.status === "done" && settled.answerText?.trim()) {
@@ -791,6 +941,26 @@ export class PipaLocalOrchestrator {
       bb: this.bb,
       workspace: this.workspace,
       originMessages: this.originMessages,
+      conciergeState: this.conciergeState,
+      onConciergeStateChanged: () => {
+        void this.emitConciergeState();
+      },
+      onImplicitReply: async ({ turnId, text }) => {
+        await this.db.run(
+          `INSERT INTO events (id, type, target, payload, created_at)
+           VALUES (?, 'focus.done', 'hub', ?, ?)`,
+          [
+            `implicit-${this.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            JSON.stringify({
+              kind: "concierge.implicit_reply",
+              warning: true,
+              turnId,
+              length: text.length,
+            }),
+            this.now(),
+          ],
+        );
+      },
       schedules,
       gates: this.gates,
       taskRuns: this.taskRuns,
@@ -848,6 +1018,12 @@ export class PipaLocalOrchestrator {
     for (const alarm of this.alarms.values()) {
       const fired = await alarm.schedules.onAlarm(currentMs);
       all.push(...fired);
+    }
+
+    // 检查 Quiet Wake / Time Limit Wake 单飞入队 Outbox
+    const woke = await this.conciergeState.checkAndEnqueueDueWake(currentMs);
+    if (woke) {
+      await this.emitConciergeState();
     }
 
     if (!this.opts.deferDeliveryToOutbox) {

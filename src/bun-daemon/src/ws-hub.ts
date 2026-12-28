@@ -4,17 +4,31 @@ import type {
   ActionGateStatus,
   BbEntrySummary,
   ClientFrame,
+  ConciergeNextWakeHint,
+  PresenceState,
   PushNotification,
   ServerFrame,
+  SilentReason,
 } from "@pipa/protocol";
 import type { ServerWebSocket } from "bun";
 import type { PipaLocalOrchestrator } from "./orchestrator.ts";
+
+interface TabPresence {
+  activeView: "now" | "docs" | "tasks" | "studio";
+  activeUri: string | null;
+  activeTaskId: string | null;
+  conciergeOpen: boolean;
+  visible: boolean;
+  deviceId?: string;
+  updatedAt: number;
+}
 
 export interface DaemonWsData {
   kind: "client" | "runner";
   nodeId?: string;
   watches: Map<string, () => Promise<void>>;
   seq: number;
+  presence?: TabPresence;
 }
 
 export class BunDaemonWsHub {
@@ -110,7 +124,22 @@ export class BunDaemonWsHub {
         }
         return;
       }
+      case "presence.context": {
+        clientData.presence = {
+          activeView: frame.activeView,
+          activeUri: frame.activeUri ?? null,
+          activeTaskId: frame.activeTaskId ?? null,
+          conciergeOpen: Boolean(frame.conciergeOpen),
+          visible: Boolean(frame.visible),
+          deviceId: frame.deviceId,
+          updatedAt: Date.now(),
+        };
+        // 绝不因被动 presence.context 刷新 last_user_activity_at，防止标签页挂着永不进入 Away
+        this.recomputePresenceContext();
+        return;
+      }
       case "steer": {
+        await this.orch.recordUserActivity();
         const concierge = await this.orch.getConcierge();
         const idempotencyKey = `steer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const origin = await this.orch.originMessages.record({
@@ -131,6 +160,7 @@ export class BunDaemonWsHub {
           text: frame.text,
           triggerHeader: "human.steer",
           originMessageId: origin.id,
+          userInitiated: true,
           mode: "steer",
           wait: false,
         });
@@ -145,6 +175,37 @@ export class BunDaemonWsHub {
       void stop();
     }
     ws.data.watches.clear();
+    this.recomputePresenceContext();
+  }
+
+  private recomputePresenceContext(): void {
+    const tabs: TabPresence[] = [];
+    for (const ws of this.clients) {
+      if (ws.data.kind === "client" && ws.data.presence) {
+        tabs.push(ws.data.presence);
+      }
+    }
+    if (tabs.length === 0) {
+      this.orch.setPresenceContext({
+        anyVisible: false,
+        conciergeOpen: false,
+        activeView: null,
+        activeUri: null,
+        activeTaskId: null,
+      });
+      return;
+    }
+    const visibleTabs = tabs.filter((t) => t.visible);
+    const preferred = (visibleTabs.length > 0 ? visibleTabs : tabs).sort(
+      (a, b) => b.updatedAt - a.updatedAt,
+    )[0]!;
+    this.orch.setPresenceContext({
+      anyVisible: visibleTabs.length > 0,
+      conciergeOpen: visibleTabs.some((t) => t.conciergeOpen),
+      activeView: preferred.activeView,
+      activeUri: preferred.activeUri,
+      activeTaskId: preferred.activeTaskId,
+    });
   }
 
   broadcastClient(frame: ServerFrame): void {
@@ -176,5 +237,26 @@ export class BunDaemonWsHub {
 
   broadcastNotification(notification: PushNotification): void {
     this.broadcastClient({ type: "notification", notification });
+  }
+
+  broadcastConciergeState(state: {
+    presenceState: PresenceState;
+    holdingUpdatesCount: number;
+    nextWakeHint?: ConciergeNextWakeHint | null;
+    lastSilentReason?: SilentReason | null;
+    lastSilentAt?: number | null;
+    lastSilentUserInitiated?: boolean;
+  }): void {
+    this.broadcastClient({
+      type: "concierge.state",
+      presenceState: state.presenceState,
+      holdingUpdatesCount: state.holdingUpdatesCount,
+      ...(state.nextWakeHint !== undefined ? { nextWakeHint: state.nextWakeHint } : {}),
+      ...(state.lastSilentReason !== undefined ? { lastSilentReason: state.lastSilentReason } : {}),
+      ...(state.lastSilentAt !== undefined ? { lastSilentAt: state.lastSilentAt } : {}),
+      ...(state.lastSilentUserInitiated !== undefined
+        ? { lastSilentUserInitiated: state.lastSilentUserInitiated }
+        : {}),
+    });
   }
 }

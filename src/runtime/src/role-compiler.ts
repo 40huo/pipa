@@ -20,7 +20,7 @@ const worker = new Set([
   "notify",
   "manage_task",
 ]);
-const concierge = new Set(["dispatch_task", "manage_project", "schedule", "watch_bb"]);
+const concierge = new Set(["dispatch_task", "manage_project", "schedule", "watch_bb", "post_message", "no_reply_needed"]);
 
 export function allowedBuiltins(role: AgentRole): string[] {
   return role.builtinTools.filter(

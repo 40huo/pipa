@@ -1,11 +1,12 @@
 // @pipa/runtime 核心封装：围绕 pi-durable 的单点防腐层 PipaFocusRuntime（PiPa v3）
-import type { FocusSpec, FocusStreamChunk, TaskRunUsage } from "@pipa/protocol";
+import type { ConciergeMessageItem, FocusSpec, FocusStreamChunk, TaskRunUsage } from "@pipa/protocol";
 import type { BlobStore, MessagingHost, SandboxHost, SecretProxy } from "@pipa/platform";
 import {
   formatActiveRulesForPrompt,
   formatLocalWallClock,
   type ActionGateService,
   type AlarmMultiplexer,
+  type ConciergeStateService,
   type ExecutionReceiptService,
   type OriginMessageService,
   type ReviewRuleService,
@@ -53,6 +54,9 @@ export interface PipaFocusRuntimeOptions {
   bb: UnifiedBlackboard;
   workspace: WorkspaceService;
   originMessages?: OriginMessageService;
+  conciergeState?: ConciergeStateService;
+  onConciergeStateChanged?: () => void;
+  onImplicitReply?: (info: { turnId: string; text: string }) => Promise<void> | void;
   schedules: AlarmMultiplexer;
   gates: ActionGateService;
   taskRuns?: TaskRunService;
@@ -155,6 +159,7 @@ export class PipaFocusRuntime {
   private readonly toolsByName: Map<string, ReturnType<typeof createPipaTools>["all"][number]>;
   private readonly modelBox: { current: ModelRef };
   private readonly conciergeBox: { prompt: string };
+  private readonly pendingFinalizers = new Set<Promise<void>>();
   readonly harness: Harness;
 
   private constructor(
@@ -189,6 +194,8 @@ export class PipaFocusRuntime {
       bb: opts.bb,
       workspace: opts.workspace,
       originMessages: opts.originMessages,
+      conciergeState: opts.conciergeState,
+      onConciergeStateChanged: opts.onConciergeStateChanged,
       schedules: opts.schedules,
       gates: opts.gates,
       taskRuns: opts.taskRuns,
@@ -232,6 +239,9 @@ export class PipaFocusRuntime {
                 `[FOCUS] kind=${meta?.kind || "project_lead"} project=${projId} max_cost=$${meta?.maxCostUsd ?? 5}`,
                 meta?.lastTrigger ? `[TRIGGER] ${meta.lastTrigger}` : `[TRIGGER] direct`,
                 ...(meta?.activeOriginMessageId ? [`[ORIGIN] ${meta.activeOriginMessageId}`] : []),
+                ...(meta?.kind === "concierge" && opts.conciergeState
+                  ? [await opts.conciergeState.formatPresenceHeader(now())]
+                  : []),
               ];
 
               // 全局总管家动态注入项目列表与可派发 Worker 角色目录（零额外工具调用即可选角与归类）
@@ -391,6 +401,8 @@ export class PipaFocusRuntime {
     text: string;
     triggerHeader?: string;
     originMessageId?: string | null;
+    userInitiated?: boolean;
+    turnKind?: "message" | "catch_up_digest";
     mode?: "queue" | "steer";
     wait?: boolean;
   }): Promise<{ submissionId: string; status?: "done" | "unanswered"; answerText?: string }> {
@@ -399,14 +411,37 @@ export class PipaFocusRuntime {
         (await this.harness.root(BACKGROUND_CONTEXT))
       : await this.harness.root(BACKGROUND_CONTEXT);
 
-    if (input.triggerHeader || input.originMessageId !== undefined) {
-      await conv.commit(async (tx) => {
-        const doc = await tx.doc(FocusMetaDoc, conv.id);
-        if (input.triggerHeader) doc.lastTrigger = input.triggerHeader;
-        if (input.originMessageId !== undefined) {
-          doc.activeOriginMessageId = input.originMessageId ?? "";
-        }
-      }, BACKGROUND_CONTEXT);
+    const userInitiated = input.userInitiated ?? Boolean(input.triggerHeader?.startsWith("human."));
+    const turnId = input.idempotencyKey;
+    let isConcierge = false;
+
+    await conv.commit(async (tx) => {
+      const doc = await tx.doc(FocusMetaDoc, conv.id);
+      isConcierge = !this.opts.run && doc.kind === "concierge";
+      if (input.triggerHeader) doc.lastTrigger = input.triggerHeader;
+      if (input.originMessageId !== undefined) {
+        doc.activeOriginMessageId = input.originMessageId ?? "";
+      }
+      if (isConcierge) {
+        doc.activeTurnId = turnId;
+        doc.activeTurnUserInitiated = userInitiated;
+        doc.activeTurnExplicitEnd = false;
+        doc.activeTurnKind = input.turnKind ?? "message";
+      }
+    }, BACKGROUND_CONTEXT);
+
+    if (isConcierge && this.opts.conciergeState) {
+      await this.opts.conciergeState.incrementTurnCount();
+      if (userInitiated) {
+        await this.opts.conciergeState.appendMessage({
+          role: "user",
+          kind: "message",
+          body: input.text,
+          originMessageId: input.originMessageId ?? null,
+          isUserInitiated: true,
+          turnId,
+        });
+      }
     }
 
     const sub = await conv.submit(
@@ -419,23 +454,83 @@ export class PipaFocusRuntime {
       BACKGROUND_CONTEXT,
     );
 
+    const finalizeTurn = async (): Promise<{
+      status: "done" | "unanswered";
+      answerText?: string;
+    }> => {
+      const settled = await sub.wait(BACKGROUND_CONTEXT);
+      let answerText: string | undefined;
+      if (settled.status === "done" && settled.answer) {
+        const page = await conv.entries({}, 10, undefined, BACKGROUND_CONTEXT);
+        const ans = page.items.find((e) => e.id === settled.answer);
+        if (ans) {
+          answerText = extractAssistantText(ans.model);
+        }
+      }
+      if (isConcierge && settled.status === "done" && this.opts.conciergeState) {
+        let explicitEnd = false;
+        await conv.commit(async (tx) => {
+          const doc = await tx.doc(FocusMetaDoc, conv.id);
+          explicitEnd =
+            Boolean(doc.activeTurnExplicitEnd) &&
+            (!doc.activeTurnId || doc.activeTurnId === turnId);
+        }, BACKGROUND_CONTEXT);
+        if (!explicitEnd) {
+          if (userInitiated) {
+            if (answerText?.trim()) {
+              await this.opts.conciergeState.appendMessage({
+                role: "assistant",
+                kind: input.turnKind ?? "message",
+                category: "general",
+                body: answerText.trim(),
+                notify: false,
+                originMessageId: input.originMessageId ?? null,
+                isUserInitiated: true,
+                turnId,
+              });
+            }
+            await this.opts.onImplicitReply?.({ turnId, text: answerText ?? "" });
+          } else if (input.triggerHeader?.startsWith("wake.")) {
+            // 防止 wake.* 汇总轮次未显式终结时再次回填入 holding_updates 触发无限自唤醒风暴
+            await this.opts.onImplicitReply?.({
+              turnId,
+              text: `[wake_implicit_end] ${answerText ?? ""}`,
+            });
+          } else {
+            await this.opts.conciergeState.recordSilentAck({
+              reason: "holding_updates",
+              isUserInitiated: false,
+              originMessageId: input.originMessageId ?? null,
+              turnId,
+              heldUpdate: {
+                sourceKind: "background",
+                sourceRef: turnId,
+                summary: (answerText?.trim() || input.triggerHeader || "后台有新进展").slice(0, 500),
+              },
+            });
+          }
+          this.opts.onConciergeStateChanged?.();
+        }
+      }
+      return { status: settled.status, answerText };
+    };
+
     if (!input.wait) {
+      if (isConcierge && this.opts.conciergeState) {
+        const p = finalizeTurn()
+          .then(() => {})
+          .catch(() => {})
+          .finally(() => this.pendingFinalizers.delete(p));
+        this.pendingFinalizers.add(p);
+      }
       return { submissionId: String(sub.id) };
     }
 
-    const settled = await sub.wait(BACKGROUND_CONTEXT);
-    let answerText: string | undefined;
-    if (settled.status === "done" && settled.answer) {
-      const page = await conv.entries({}, 10, undefined, BACKGROUND_CONTEXT);
-      const ans = page.items.find((e) => e.id === settled.answer);
-      if (ans) {
-        answerText = extractAssistantText(ans.model);
-      }
-    }
+    const done = await finalizeTurn();
     return {
       submissionId: String(sub.id),
-      status: settled.status,
-      answerText,
+      status: done.status,
+      answerText: done.answerText,
     };
   }
 
@@ -609,16 +704,17 @@ export class PipaFocusRuntime {
     };
   }
 
-  async listMessages(
-    focusId?: string,
-    limit = 50,
-  ): Promise<Array<{ id: string; role: "user" | "assistant"; text: string; createdAt: number }>> {
+  async listMessages(focusId?: string, limit = 50): Promise<ConciergeMessageItem[]> {
+    if (!focusId && !this.opts.run && this.opts.conciergeState) {
+      const structured = await this.opts.conciergeState.listMessages(limit);
+      if (structured.length > 0) return structured;
+    }
     const conv = focusId
       ? (await this.harness.conversation(toConversationId(focusId), BACKGROUND_CONTEXT)) ??
         (await this.harness.root(BACKGROUND_CONTEXT))
       : await this.harness.root(BACKGROUND_CONTEXT);
     const page = await conv.entries({ order: "ascending" }, limit, undefined, BACKGROUND_CONTEXT);
-    const out: Array<{ id: string; role: "user" | "assistant"; text: string; createdAt: number }> = [];
+    const out: ConciergeMessageItem[] = [];
     for (const entry of page.items) {
       if (!entry.model) continue;
       for (const m of entry.model) {
@@ -633,12 +729,12 @@ export class PipaFocusRuntime {
                     .join("\n")
                 : "";
           const ts = (m as { timestamp?: number }).timestamp ?? this.opts.now?.() ?? Date.now();
-          if (text) out.push({ id: String(entry.id), role: "user", text, createdAt: ts });
+          if (text) out.push({ id: String(entry.id), role: "user", text, createdAt: ts, kind: "message" });
         } else if (m.role === "assistant") {
           const text = extractAssistantText([m]);
           const ts = (m as { timestamp?: number }).timestamp ?? this.opts.now?.() ?? Date.now();
           if (text) {
-            out.push({ id: String(entry.id), role: "assistant", text, createdAt: ts });
+            out.push({ id: String(entry.id), role: "assistant", text, createdAt: ts, kind: "message" });
           }
         }
       }
@@ -648,9 +744,15 @@ export class PipaFocusRuntime {
 
   async waitForIdle(): Promise<void> {
     await this.harness.waitForIdle(BACKGROUND_CONTEXT);
+    if (this.pendingFinalizers.size > 0) {
+      await Promise.allSettled([...this.pendingFinalizers]);
+    }
   }
 
   async close(): Promise<void> {
     await this.harness.close(BACKGROUND_CONTEXT);
+    if (this.pendingFinalizers.size > 0) {
+      await Promise.allSettled([...this.pendingFinalizers]);
+    }
   }
 }

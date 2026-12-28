@@ -132,6 +132,8 @@ test("离线任务等待，在线取消优先，中途掉线再经 Outbox 补跑
   let runner: ReturnType<typeof startRunner> | undefined;
   const frames: string[] = [];
   try {
+    // 模拟用户处于活跃状态派单至离线节点（Away 时非 Gate/unknown_halt 推送按 bypass_critical 暂缓）
+    await orch.recordUserActivity();
     const offline = await orch.runner.run(request);
     expect(offline).toMatchObject({ nodeId: id, status: "retried" });
     expect(offline.summary).toContain("等待目标节点上线");
