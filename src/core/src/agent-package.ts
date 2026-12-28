@@ -5,7 +5,17 @@ import type { AgentConfigService } from "./agent-config.ts";
 export function portableRole(r: AgentRole) {
   const { slug, name, description, kind, systemPrompt, builtinTools, thinkingLevel } = r;
   const { maxRunMinutes, maxCostUsd } = r.policy;
-  return { slug, name, description, kind, systemPrompt, builtinTools, thinkingLevel, maxRunMinutes, maxCostUsd };
+  return {
+    slug,
+    name,
+    description,
+    kind,
+    systemPrompt,
+    builtinTools,
+    thinkingLevel,
+    maxRunMinutes,
+    maxCostUsd,
+  };
 }
 
 export function portableSkill(s: Skill) {
@@ -15,7 +25,11 @@ export function portableSkill(s: Skill) {
 
 // 自由文本也可能误粘贴凭证，拒绝携带常见凭证的包，报错不回显原文。
 function checkText(text: string) {
-  if (/-----BEGIN [\w ]*PRIVATE KEY-----|\bBearer\s+\S+|\bsk-[\w-]{12,}|\b(?:api[_-]?key|password|token|secret|authorization)\s*[:=]\s*\S+|https?:\/\/[^/\s]+:[^/\s]+@/i.test(text)) {
+  if (
+    /-----BEGIN [\w ]*PRIVATE KEY-----|\bBearer\s+\S+|\bsk-[\w-]{12,}|\b(?:api[_-]?key|password|token|secret|authorization)\s*[:=]\s*\S+|https?:\/\/[^/\s]+:[^/\s]+@/i.test(
+      text,
+    )
+  ) {
     throw new Error("角色或技能正文疑含凭证，请移除后再分享");
   }
 }
@@ -34,7 +48,13 @@ function skillFromMd(md: string): SkillInput {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/.exec(md);
   if (!match) throw new Error("技能需要 SKILL.md 格式的 YAML 文件头和 Markdown 正文");
   const { slug, name, description, injectMode, inject_mode } = parseYaml(match[1]);
-  return { slug: slug ?? name, name, description, injectMode: injectMode ?? inject_mode, contentMd: match[2] } as SkillInput;
+  return {
+    slug: slug ?? name,
+    name,
+    description,
+    injectMode: injectMode ?? inject_mode,
+    contentMd: match[2],
+  } as SkillInput;
 }
 
 export class AgentPackageService {
@@ -63,7 +83,11 @@ export class AgentPackageService {
 
   async importPackage(input: AgentPackage) {
     const { roleYaml, skills = [] } = input;
-    if (!Array.isArray(skills) || (!roleYaml && !skills.length) || skills.some(v => typeof v !== "string")) {
+    if (
+      !Array.isArray(skills) ||
+      (!roleYaml && !skills.length) ||
+      skills.some((v) => typeof v !== "string")
+    ) {
       throw new Error("角色包需要角色 YAML 或技能 Markdown 列表");
     }
     checkText([roleYaml, ...skills].join("\n"));
@@ -72,9 +96,13 @@ export class AgentPackageService {
       const r = parseYaml(roleYaml);
       // 导入不能替换已有角色或授权命令、外部写、节点或本地凭证。启用交给人。
       role = {
-        slug: r.slug, name: r.name, kind: r.kind, description: r.description,
+        slug: r.slug,
+        name: r.name,
+        kind: r.kind,
+        description: r.description,
         systemPrompt: r.systemPrompt ?? r.system_prompt,
-        builtinTools: r.builtinTools ?? r.builtin_tools, thinkingLevel: r.thinkingLevel ?? r.thinking_level,
+        builtinTools: r.builtinTools ?? r.builtin_tools,
+        thinkingLevel: r.thinkingLevel ?? r.thinking_level,
         policy: { maxRunMinutes: r.maxRunMinutes, maxCostUsd: r.maxCostUsd },
         enabled: false,
       } as RoleInput;

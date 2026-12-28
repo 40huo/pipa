@@ -1,31 +1,87 @@
 import type { SqlStatement, UnifiedDB } from "@pipa/platform";
 import type {
-  AgentRole, McpServer, McpServerInput, RoleInput, RolePolicy, Skill, SkillInput,
+  AgentRole,
+  McpServer,
+  McpServerInput,
+  RoleInput,
+  RolePolicy,
+  Skill,
+  SkillInput,
 } from "@pipa/protocol";
 import { ulid } from "ulid";
 import { decryptSecret, encryptSecret } from "./secret-store.ts";
 
-type Row = Record<string, string>;
+interface ConfigRow {
+  id: string;
+  slug: string;
+  name: string;
+  enabled: number;
+}
+
+interface RoleRow extends ConfigRow {
+  kind: AgentRole["kind"];
+  description: string;
+  is_builtin: number;
+  system_prompt: string;
+  runtime_id: AgentRole["runtimeId"];
+  execution_target: AgentRole["executionTarget"];
+  model_ref: string | null;
+  thinking_level: AgentRole["thinkingLevel"];
+  builtin_tools_json: string;
+  skill_ids_json: string;
+  mcp_server_ids_json: string;
+  policy_json: string;
+}
+
+interface SkillRow extends ConfigRow {
+  description: string;
+  content_md: string;
+  inject_mode: Skill["injectMode"];
+  source_uri: string | null;
+}
+
+interface McpRow extends ConfigRow {
+  command: string | null;
+  transport: McpServer["transport"];
+  args_json: string;
+  url: string | null;
+  env_enc: string;
+  headers_enc: string;
+  tool_allowlist_json: string;
+  require_gate_tools_json: string;
+  revision: string;
+}
+
 const docs = ["bb_read", "bb_write", "bb_search"];
 const builtins: RoleInput[] = [
   {
-    slug: "concierge", name: "总管家", kind: "concierge",
+    slug: "concierge",
+    name: "总管家",
+    kind: "concierge",
     description: "统一受理需求、归类项目、派工和协调汇报。",
     systemPrompt: "明确目标与验收口径，选择合适的 Worker。维护项目活简报，需要拍板时通知人。",
     builtinTools: [...docs, "dispatch_task", "manage_project", "manage_task", "schedule", "notify"],
   },
   {
-    slug: "researcher", name: "调研分析员", description: "搜集资料，交叉核验证据。",
+    slug: "researcher",
+    name: "调研分析员",
+    description: "搜集资料，交叉核验证据。",
     systemPrompt: "只读采集资料，将结论、来源和待核实事项写入任务交付文档。",
     builtinTools: [...docs, "http_request"],
   },
   {
-    slug: "writer", name: "写作与汇报专员", description: "润色文档、整理活简报和起草周期汇报。",
-    systemPrompt: "遵守全局和项目审阅口径，保留引用、人工决定和证据链。", builtinTools: docs,
+    slug: "writer",
+    name: "写作与汇报专员",
+    description: "润色文档、整理活简报和起草周期汇报。",
+    systemPrompt: "遵守全局和项目审阅口径，保留引用、人工决定和证据链。",
+    builtinTools: docs,
   },
   {
-    slug: "monitor", name: "巡检采集员", description: "执行定时巡检与轻量采集。",
-    systemPrompt: "记录可复核的数据，仅在异常时通知人。", builtinTools: [...docs, "http_request", "notify"],
+    slug: "monitor",
+    name: "巡检采集员",
+    description: "执行定时巡检与轻量采集。",
+    systemPrompt: "记录可复核的数据，仅在异常时通知人。",
+    builtinTools: [...docs, "http_request", "notify"],
   },
 ];
 
@@ -43,7 +99,7 @@ function flag(value: unknown): boolean {
 
 function strings(value: unknown): string[] {
   if (!Array.isArray(value)) throw new Error("配置项必须是字符串列表");
-  return value.map(v => string(v, true));
+  return value.map((v) => string(v, true));
 }
 
 function slug(value: unknown): string {
@@ -54,14 +110,23 @@ function slug(value: unknown): string {
 
 function policy(p: Partial<RolePolicy> = {}): RolePolicy {
   const maxRunMinutes = p.maxRunMinutes ?? 30;
+  // setTimeout 接收有符号 32 位毫秒数，溢出会被当作极短的超时。
+  const timerLimit = 2 ** 31 - 1;
   const maxCostUsd = p.maxCostUsd ?? 5;
-  if (!Number.isFinite(maxRunMinutes) || maxRunMinutes <= 0 || maxRunMinutes > 35_000 ||
-      !Number.isFinite(maxCostUsd) || maxCostUsd <= 0) throw new Error("执行时限或费用上限无效");
+  if (
+    !Number.isFinite(maxRunMinutes) ||
+    maxRunMinutes <= 0 ||
+    maxRunMinutes * 60_000 > timerLimit ||
+    !Number.isFinite(maxCostUsd) ||
+    maxCostUsd <= 0
+  )
+    throw new Error("执行时限或费用上限无效");
   return {
     allowShell: flag(p.allowShell ?? false),
     allowedWorkdirs: strings(p.allowedWorkdirs ?? []),
     allowExternalActions: flag(p.allowExternalActions ?? false),
-    maxRunMinutes, maxCostUsd,
+    maxRunMinutes,
+    maxCostUsd,
   };
 }
 
@@ -71,16 +136,28 @@ function buildRole(input: RoleInput, old?: AgentRole): AgentRole {
   const runtimeId = r.runtimeId ?? "pi-durable";
   const executionTarget = r.executionTarget ?? "server";
   const thinkingLevel = r.thinkingLevel ?? "off";
-  if ((kind !== "worker" && kind !== "concierge") ||
-      !/^(pi-durable|acp:[\w-]+)$/.test(string(runtimeId)) ||
-      !/^(server|node:[\w-]+|any_online_node)$/.test(string(executionTarget)) ||
-      !["off", "low", "medium", "high"].includes(thinkingLevel)) throw new Error("无效角色类型、引擎、执行目标或思考等级");
-  if (r.modelRef != null && !/^[^/\s]+\/\S+$/.test(string(r.modelRef))) throw new Error("模型标识应为 provider/modelId");
+  if (
+    (kind !== "worker" && kind !== "concierge") ||
+    !/^(pi-durable|acp:[\w-]+)$/.test(string(runtimeId)) ||
+    !/^(server|node:[\w-]+|any_online_node)$/.test(string(executionTarget)) ||
+    !["off", "low", "medium", "high"].includes(thinkingLevel)
+  )
+    throw new Error("无效角色类型、引擎、执行目标或思考等级");
+  if (r.modelRef != null && !/^[^/\s]+\/\S+$/.test(string(r.modelRef)))
+    throw new Error("模型标识应为 provider/modelId");
   return {
-    id: old?.id ?? ulid(), slug: slug(r.slug), name: string(r.name, true), kind,
-    description: string(r.description ?? ""), enabled: flag(r.enabled ?? true),
-    isBuiltin: old?.isBuiltin ?? false, systemPrompt: string(r.systemPrompt ?? ""),
-    runtimeId, executionTarget, modelRef: r.modelRef ?? null, thinkingLevel,
+    id: old?.id ?? ulid(),
+    slug: slug(r.slug),
+    name: string(r.name, true),
+    kind,
+    description: string(r.description ?? ""),
+    enabled: flag(r.enabled ?? true),
+    isBuiltin: old?.isBuiltin ?? false,
+    systemPrompt: string(r.systemPrompt ?? ""),
+    runtimeId,
+    executionTarget,
+    modelRef: r.modelRef ?? null,
+    thinkingLevel,
     builtinTools: [...new Set(strings(r.builtinTools ?? []))],
     skillIds: [...new Set(strings(r.skillIds ?? []))],
     mcpServerIds: [...new Set(strings(r.mcpServerIds ?? []))],
@@ -88,26 +165,53 @@ function buildRole(input: RoleInput, old?: AgentRole): AgentRole {
   };
 }
 
-function roleRow(r: Row): AgentRole {
+function roleRow(r: RoleRow): AgentRole {
   return {
-    id: r.id, slug: r.slug, name: r.name, kind: r.kind as AgentRole["kind"],
-    description: r.description, enabled: !!r.enabled, isBuiltin: !!r.is_builtin,
-    systemPrompt: r.system_prompt, runtimeId: r.runtime_id as AgentRole["runtimeId"],
-    executionTarget: r.execution_target as AgentRole["executionTarget"],
-    modelRef: r.model_ref, thinkingLevel: r.thinking_level as AgentRole["thinkingLevel"],
-    builtinTools: JSON.parse(r.builtin_tools_json), skillIds: JSON.parse(r.skill_ids_json),
-    mcpServerIds: JSON.parse(r.mcp_server_ids_json), policy: policy(JSON.parse(r.policy_json)),
+    id: r.id,
+    slug: r.slug,
+    name: r.name,
+    kind: r.kind,
+    description: r.description,
+    enabled: !!r.enabled,
+    isBuiltin: !!r.is_builtin,
+    systemPrompt: r.system_prompt,
+    runtimeId: r.runtime_id,
+    executionTarget: r.execution_target,
+    modelRef: r.model_ref,
+    thinkingLevel: r.thinking_level,
+    builtinTools: JSON.parse(r.builtin_tools_json),
+    skillIds: JSON.parse(r.skill_ids_json),
+    mcpServerIds: JSON.parse(r.mcp_server_ids_json),
+    policy: policy(JSON.parse(r.policy_json)),
   };
 }
 
 function roleStatement(r: AgentRole, mode: "seed" | "insert" | "update"): SqlStatement {
-  const params = [r.slug, r.name, r.kind, r.description, Number(r.enabled), Number(r.isBuiltin),
-    r.systemPrompt, r.runtimeId, r.executionTarget, r.modelRef, r.thinkingLevel,
-    JSON.stringify(r.builtinTools), JSON.stringify(r.skillIds), JSON.stringify(r.mcpServerIds),
-    JSON.stringify(r.policy), r.id];
-  const columns = "slug,name,kind,description,enabled,is_builtin,system_prompt,runtime_id,execution_target,model_ref,thinking_level,builtin_tools_json,skill_ids_json,mcp_server_ids_json,policy_json";
+  const params = [
+    r.slug,
+    r.name,
+    r.kind,
+    r.description,
+    Number(r.enabled),
+    Number(r.isBuiltin),
+    r.systemPrompt,
+    r.runtimeId,
+    r.executionTarget,
+    r.modelRef,
+    r.thinkingLevel,
+    JSON.stringify(r.builtinTools),
+    JSON.stringify(r.skillIds),
+    JSON.stringify(r.mcpServerIds),
+    JSON.stringify(r.policy),
+    r.id,
+  ];
+  const columns =
+    "slug,name,kind,description,enabled,is_builtin,system_prompt,runtime_id,execution_target,model_ref,thinking_level,builtin_tools_json,skill_ids_json,mcp_server_ids_json,policy_json";
   if (mode === "update") {
-    return { sql: `UPDATE agent_roles SET (${columns}) = (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) WHERE id=?`, params };
+    return {
+      sql: `UPDATE agent_roles SET (${columns}) = (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) WHERE id=?`,
+      params,
+    };
   }
   return {
     sql: `INSERT ${mode === "seed" ? "OR IGNORE" : ""} INTO agent_roles (${columns},id)
@@ -120,15 +224,21 @@ function roleStatement(r: AgentRole, mode: "seed" | "insert" | "update"): SqlSta
 // 标志和四个角色同事务提交，用户删改后重启不会复原。
 export function seedRoles(): SqlStatement[] {
   return [
-    ...builtins.map(r => roleStatement({ ...buildRole(r), id: r.slug!, isBuiltin: true }, "seed")),
+    ...builtins.map((r) => roleStatement({ ...buildRole(r), id: r.slug!, isBuiltin: true }, "seed")),
     { sql: "INSERT OR IGNORE INTO meta_counters (key,value) VALUES ('roles_seeded',1)" },
   ];
 }
 
-function skillRow(r: Row): Skill {
+function skillRow(r: SkillRow): Skill {
   return {
-    id: r.id, slug: r.slug, name: r.name, description: r.description, contentMd: r.content_md,
-    injectMode: r.inject_mode as Skill["injectMode"], sourceUri: r.source_uri, enabled: !!r.enabled,
+    id: r.id,
+    slug: r.slug,
+    name: r.name,
+    description: r.description,
+    contentMd: r.content_md,
+    injectMode: r.inject_mode,
+    sourceUri: r.source_uri,
+    enabled: !!r.enabled,
   };
 }
 
@@ -136,9 +246,14 @@ function buildSkill(r: SkillInput): Skill {
   const injectMode = r.injectMode ?? "on_demand";
   if (injectMode !== "always" && injectMode !== "on_demand") throw new Error("无效技能注入方式");
   return {
-    id: r.id ?? ulid(), slug: slug(r.slug), name: string(r.name, true),
-    description: string(r.description ?? ""), contentMd: string(r.contentMd, true),
-    injectMode, sourceUri: r.sourceUri == null ? null : string(r.sourceUri), enabled: flag(r.enabled ?? true),
+    id: r.id ?? ulid(),
+    slug: slug(r.slug),
+    name: string(r.name, true),
+    description: string(r.description ?? ""),
+    contentMd: string(r.contentMd, true),
+    injectMode,
+    sourceUri: r.sourceUri == null ? null : string(r.sourceUri),
+    enabled: flag(r.enabled ?? true),
   };
 }
 
@@ -151,12 +266,21 @@ function skillStatement(r: Skill, update = false): SqlStatement {
   };
 }
 
-function mcpRow(r: Row): McpServer {
+function mcpRow(r: McpRow): McpServer {
   return {
-    id: r.id, slug: r.slug, name: r.name, transport: r.transport as McpServer["transport"],
-    command: r.command, args: JSON.parse(r.args_json), url: r.url,
-    hasEnv: !!r.env_enc, hasHeaders: !!r.headers_enc, toolAllowlist: JSON.parse(r.tool_allowlist_json),
-    requireGateTools: JSON.parse(r.require_gate_tools_json), enabled: !!r.enabled, revision: r.revision,
+    id: r.id,
+    slug: r.slug,
+    name: r.name,
+    transport: r.transport,
+    command: r.command,
+    args: JSON.parse(r.args_json),
+    url: r.url,
+    hasEnv: !!r.env_enc,
+    hasHeaders: !!r.headers_enc,
+    toolAllowlist: JSON.parse(r.tool_allowlist_json),
+    requireGateTools: JSON.parse(r.require_gate_tools_json),
+    enabled: !!r.enabled,
+    revision: r.revision,
   };
 }
 
@@ -172,11 +296,11 @@ export class AgentConfigService {
   }
 
   async listRoles() {
-    return (await this.db.query<Row>("SELECT * FROM agent_roles ORDER BY slug")).map(roleRow);
+    return (await this.db.query<RoleRow>("SELECT * FROM agent_roles ORDER BY slug")).map(roleRow);
   }
 
   async getRole(id: string) {
-    const row = await this.db.first<Row>("SELECT * FROM agent_roles WHERE id=?", [id]);
+    const row = await this.db.first<RoleRow>("SELECT * FROM agent_roles WHERE id=?", [id]);
     return row ? roleRow(row) : null;
   }
 
@@ -184,6 +308,15 @@ export class AgentConfigService {
     const old = input.id ? await this.getRole(input.id) : null;
     if (input.id && !old) throw new Error("待修改的角色不存在");
     const role = buildRole(input, old ?? undefined);
+    if (
+      (input.skillIds || input.mcpServerIds) &&
+      (await this.db.first(
+        `SELECT 1 FROM json_each(?) WHERE value NOT IN (SELECT id FROM skills)
+       UNION ALL SELECT 1 FROM json_each(?) WHERE value NOT IN (SELECT id FROM mcp_servers) LIMIT 1`,
+        [JSON.stringify(role.skillIds), JSON.stringify(role.mcpServerIds)],
+      ))
+    )
+      throw new Error("角色绑定的技能或 MCP 服务不存在");
     const stmt = roleStatement(role, old ? "update" : "insert");
     await this.db.run(stmt.sql, stmt.params);
     return role;
@@ -194,11 +327,11 @@ export class AgentConfigService {
   }
 
   async listSkills() {
-    return (await this.db.query<Row>("SELECT * FROM skills ORDER BY slug")).map(skillRow);
+    return (await this.db.query<SkillRow>("SELECT * FROM skills ORDER BY slug")).map(skillRow);
   }
 
   async getSkill(id: string) {
-    const row = await this.db.first<Row>("SELECT * FROM skills WHERE id=?", [id]);
+    const row = await this.db.first<SkillRow>("SELECT * FROM skills WHERE id=?", [id]);
     return row ? skillRow(row) : null;
   }
 
@@ -211,30 +344,44 @@ export class AgentConfigService {
     return skill;
   }
 
-  async deleteSkill(id: string) {
-    return (await this.db.run("DELETE FROM skills WHERE id=?", [id])).changes > 0;
+  private async removeBinding(table: "skills" | "mcp_servers", id: string) {
+    const column = table === "skills" ? "skill_ids_json" : "mcp_server_ids_json";
+    const [removed] = await this.db.batch([
+      { sql: `DELETE FROM ${table} WHERE id=?`, params: [id] },
+      {
+        sql: `UPDATE agent_roles SET ${column} = (
+                SELECT json_group_array(value) FROM json_each(${column}) WHERE value != ?
+              ) WHERE EXISTS (SELECT 1 FROM json_each(${column}) WHERE value=?)`,
+        params: [id, id],
+      },
+    ]);
+    return removed!.changes > 0;
+  }
+
+  deleteSkill(id: string) {
+    return this.removeBinding("skills", id);
   }
 
   async importDefinitions(inputs: SkillInput[], role?: RoleInput) {
-    const skills = inputs.map(s => buildSkill({ ...s, id: undefined }));
-    const statements = skills.map(s => skillStatement(s));
-    const created = role && buildRole({ ...role, skillIds: skills.map(s => s.id), mcpServerIds: [] });
+    const skills = inputs.map((s) => buildSkill({ ...s, id: undefined }));
+    const statements = skills.map((s) => skillStatement(s));
+    const created = role && buildRole({ ...role, skillIds: skills.map((s) => s.id), mcpServerIds: [] });
     if (created) statements.push(roleStatement(created, "insert"));
     await this.db.batch(statements);
     return { role: created, skills };
   }
 
   async listMcpServers() {
-    return (await this.db.query<Row>("SELECT * FROM mcp_servers ORDER BY slug")).map(mcpRow);
+    return (await this.db.query<McpRow>("SELECT * FROM mcp_servers ORDER BY slug")).map(mcpRow);
   }
 
   async getMcpServer(id: string) {
-    const row = await this.db.first<Row>("SELECT * FROM mcp_servers WHERE id=?", [id]);
+    const row = await this.db.first<McpRow>("SELECT * FROM mcp_servers WHERE id=?", [id]);
     return row ? mcpRow(row) : null;
   }
 
   async getStoredMcpServer(id: string): Promise<StoredMcpServer> {
-    const row = await this.db.first<Row>("SELECT * FROM mcp_servers WHERE id=?", [id]);
+    const row = await this.db.first<McpRow>("SELECT * FROM mcp_servers WHERE id=?", [id]);
     if (!row?.enabled) throw new Error("MCP 服务不存在或已停用");
     const open = async (raw: string) => {
       if (!raw) return {};
@@ -245,7 +392,9 @@ export class AgentConfigService {
   }
 
   async upsertMcpServer(input: McpServerInput) {
-    const row = input.id ? await this.db.first<Row>("SELECT * FROM mcp_servers WHERE id=?", [input.id]) : null;
+    const row = input.id
+      ? await this.db.first<McpRow>("SELECT * FROM mcp_servers WHERE id=?", [input.id])
+      : null;
     if (input.id && !row) throw new Error("待修改的 MCP 服务不存在");
     const old = row && mcpRow(row);
     const r = { ...old, ...input };
@@ -261,36 +410,51 @@ export class AgentConfigService {
     }
     const allow = [...new Set(strings(r.toolAllowlist ?? []))];
     const gated = [...new Set(strings(r.requireGateTools ?? []))];
-    if (allow.some(t => !/^[\w.-]{1,128}$/.test(t)) || gated.some(t => !allow.includes(t))) {
+    if (allow.some((t) => !/^[\w.-]{1,128}$/.test(t)) || gated.some((t) => !allow.includes(t))) {
       throw new Error("工具名无效或需审批的工具未列入白名单");
     }
-    const sameEndpoint = old && old.command === command && old.url === url &&
-      JSON.stringify(old.args) === JSON.stringify(args);
+    const sameEndpoint =
+      old && old.command === command && old.url === url && JSON.stringify(old.args) === JSON.stringify(args);
     const seal = async (value: unknown, previous?: string) => {
-      if (value === undefined) return sameEndpoint ? previous ?? "" : "";
+      if (value === undefined) return sameEndpoint ? (previous ?? "") : "";
       if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("凭证必须是键值表");
       if (Object.keys(value).length === 0) return "";
       for (const [key, v] of Object.entries(value)) {
-        if (!/^[\w-]+$/.test(key) || typeof v !== "string" || /[\r\n\0]/.test(v)) throw new Error("MCP 凭证格式错误");
+        if (!/^[\w-]+$/.test(key) || typeof v !== "string" || /[\r\n\0]/.test(v))
+          throw new Error("MCP 凭证格式错误");
       }
       if (!this.secret) throw new Error("请先设置 PIPA_MASTER_SECRET 再保存 MCP 凭证");
       return encryptSecret(JSON.stringify(value), this.secret);
     };
     const id = old?.id ?? ulid();
-    const params = [slug(r.slug), string(r.name, true), r.transport, command, JSON.stringify(args), url,
-      await seal(input.env, row?.env_enc), await seal(input.headers, row?.headers_enc),
-      JSON.stringify(allow), JSON.stringify(gated), Number(flag(r.enabled ?? true)), ulid(), id];
-    const saved = await this.db.run(row
-      ? `UPDATE mcp_servers SET slug=?,name=?,transport=?,command=?,args_json=?,url=?,env_enc=?,headers_enc=?,
+    const params = [
+      slug(r.slug),
+      string(r.name, true),
+      r.transport,
+      command,
+      JSON.stringify(args),
+      url,
+      await seal(input.env, row?.env_enc),
+      await seal(input.headers, row?.headers_enc),
+      JSON.stringify(allow),
+      JSON.stringify(gated),
+      Number(flag(r.enabled ?? true)),
+      ulid(),
+      id,
+    ];
+    const saved = await this.db.run(
+      row
+        ? `UPDATE mcp_servers SET slug=?,name=?,transport=?,command=?,args_json=?,url=?,env_enc=?,headers_enc=?,
          tool_allowlist_json=?,require_gate_tools_json=?,enabled=?,revision=? WHERE id=? AND revision=?`
-      : `INSERT INTO mcp_servers (slug,name,transport,command,args_json,url,env_enc,headers_enc,
+        : `INSERT INTO mcp_servers (slug,name,transport,command,args_json,url,env_enc,headers_enc,
          tool_allowlist_json,require_gate_tools_json,enabled,revision,id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      row ? [...params, row.revision] : params);
+      row ? [...params, row.revision] : params,
+    );
     if (!saved.changes) throw new Error("MCP 配置已变更，请刷新后重试");
     return (await this.getMcpServer(id))!;
   }
 
-  async deleteMcpServer(id: string) {
-    return (await this.db.run("DELETE FROM mcp_servers WHERE id=?", [id])).changes > 0;
+  deleteMcpServer(id: string) {
+    return this.removeBinding("mcp_servers", id);
   }
 }

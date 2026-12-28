@@ -1,4 +1,4 @@
-import { hashPayload, type TaskRunService } from "@pipa/core";
+import { hashPayload, type RunIntent, type TaskRunService } from "@pipa/core";
 import type { TaskRun, TaskRunUsage } from "@pipa/protocol";
 import type { RuntimeRegistry } from "./registry.ts";
 import { RoleCompiler, type RoleCompilerDeps } from "./role-compiler.ts";
@@ -7,6 +7,7 @@ import type { AgentRunHandle, CompiledRunSpec, GateDecisionPayload, RuntimeEvent
 export interface RunRequest {
   roleId: string;
   workerOnly?: boolean;
+  toolLimit?: string[];
   projectId: string;
   taskId?: string;
   inputText: string;
@@ -35,6 +36,7 @@ interface ActiveRun {
   handle?: AgentRunHandle;
   result: Promise<TaskRun>;
   hash: string;
+  ready: () => void;
 }
 
 export class RuntimeRunner {
@@ -50,7 +52,8 @@ export class RuntimeRunner {
 
   async run(input: RunRequest): Promise<TaskRun> {
     const { signal, onEvent, ...params } = input;
-    if (!input.idempotencyKey?.trim() || !input.inputText?.trim()) throw new Error("执行需要幂等键和任务说明");
+    if (!input.idempotencyKey?.trim() || !input.inputText?.trim())
+      throw new Error("执行需要幂等键和任务说明");
     const runId = await hashPayload(["run", input.idempotencyKey]);
     const hash = await hashPayload(params);
     if (this.closed) throw new Error("运行器已关闭");
@@ -59,36 +62,116 @@ export class RuntimeRunner {
       if (existing.hash !== hash) throw new Error("执行幂等键冲突");
       return existing.result;
     }
-    const abort = new AbortController();
-    const result = this.execute(input, runId, abort).finally(() => this.active.delete(runId));
-    this.active.set(runId, { abort, result, hash });
-    return result;
+    return this.launch(input, runId, hash).result;
   }
 
-  private async execute(input: RunRequest, runId: string, abort: AbortController): Promise<TaskRun> {
+  // 只有本运行器登记过的持久执行才可恢复。先等到适配器已挂载，避免刚开机的审批找不到会话。
+  async recover(now: number): Promise<void> {
+    const { taskRuns } = this.deps;
+    for (const run of await taskRuns.listRuns({ status: "running" })) {
+      const intent = await taskRuns.intent(run.id);
+      if (!intent || this.active.has(run.id)) continue;
+      const remaining = run.startedAt + intent.maxDurationMs - now;
+      if (
+        !run.roleId ||
+        !run.sessionId ||
+        run.runtimeId !== "pi-durable" ||
+        run.nodeId !== "server" ||
+        remaining <= 0
+      ) {
+        await taskRuns.finishRun(run.id, {
+          status: remaining <= 0 ? "cancelled" : "failed",
+          summary: remaining <= 0 ? "执行已超时" : "中断的执行缺少可恢复会话，未重发",
+        });
+        continue;
+      }
+      const entry = this.launch(
+        {
+          taskId: run.taskId,
+          projectId: run.projectId,
+          roleId: run.roleId,
+          inputText: run.requestText,
+          idempotencyKey: run.id,
+          resumeSessionId: run.sessionId,
+          maxDurationMs: remaining,
+          maxCostUsd: intent.maxCostUsd,
+          toolLimit: intent.toolLimit,
+        },
+        run.id,
+        intent.requestHash,
+        intent,
+      );
+      await Promise.race([entry.ready, entry.result]);
+    }
+  }
+
+  private launch(input: RunRequest, runId: string, hash: string, recovery?: RunIntent) {
+    const abort = new AbortController();
+    const ready = Promise.withResolvers<void>();
+    const result = this.execute(input, runId, abort, hash, recovery)
+      .catch((err) => {
+        if (!recovery) throw err;
+        return this.deps.taskRuns.finishRun(runId, { status: "failed", summary: "恢复时配置已失效，未重发" });
+      })
+      .finally(() => this.active.delete(runId));
+    this.active.set(runId, { abort, result, hash, ready: ready.resolve });
+    return { result, ready: ready.promise };
+  }
+
+  private async execute(
+    input: RunRequest,
+    runId: string,
+    abort: AbortController,
+    requestHash: string,
+    recovery?: RunIntent,
+  ): Promise<TaskRun> {
     const { taskRuns, workspace, registry } = this.deps;
     const { projectId, roleId, inputText, triggerHeader, resumeSessionId, workspaceDir } = input;
     const taskId = input.taskId ?? `task-${runId}`;
     const previous = await taskRuns.getRun(runId);
-    if (previous) {
-      if (previous.taskId !== taskId || previous.projectId !== projectId ||
-          previous.requestText !== inputText || previous.roleId !== roleId) throw new Error("执行幂等键冲突");
+    if (previous && !recovery) {
+      if (
+        (await taskRuns.intent(runId))?.requestHash !== requestHash ||
+        previous.taskId !== taskId ||
+        previous.projectId !== projectId ||
+        previous.requestText !== inputText ||
+        previous.roleId !== roleId
+      )
+        throw new Error("执行幂等键冲突");
       return previous;
     }
-    const role = await this.compiler.compile(roleId, projectId);
+    const role = await this.compiler.compile(roleId, projectId, input.toolLimit);
     if (input.workerOnly && role.kind !== "worker") throw new Error("只能派发 Worker 角色");
+    const { kind, policy, runtimeId, executionTarget, builtinTools, skills, mcpTools } = role;
+    const policyHash = await hashPayload({
+      kind,
+      policy,
+      runtimeId,
+      executionTarget,
+      builtinTools,
+      skills,
+      mcpTools,
+    });
+    if (recovery && recovery.policyHash !== policyHash) throw new Error("恢复时角色权限已变化");
     const adapter = registry.resolve(role);
-    if (role.mcpTools.length && !adapter.capabilities.supportsMcpAttach) throw new Error("运行时不支持挂载 MCP");
+    if (role.mcpTools.length && !adapter.capabilities.supportsMcpAttach)
+      throw new Error("运行时不支持挂载 MCP");
     if (workspaceDir && (!role.policy.allowShell || !role.policy.allowedWorkdirs.includes(workspaceDir))) {
       throw new Error("工作目录未获角色授权");
     }
     const maxDurationMs = cap(input.maxDurationMs, role.policy.maxRunMinutes * 60_000);
     const maxCostUsd = cap(input.maxCostUsd, role.policy.maxCostUsd);
     const nodeId = adapter.kind === "remote-node" ? adapter.id.slice(7) : "server";
-    if (resumeSessionId) {
-      const prior = (await taskRuns.listRuns({ taskId })).find(r =>
-        r.projectId === projectId && r.roleId === role.id && r.runtimeId === role.runtimeId &&
-        r.nodeId === nodeId && r.sessionId === resumeSessionId && r.status !== "running");
+    if (resumeSessionId && !recovery) {
+      const prior = (await taskRuns.listRuns({ taskId })).find(
+        (r) =>
+          r.projectId === projectId &&
+          r.roleId === role.id &&
+          r.runtimeId === role.runtimeId &&
+          r.nodeId === nodeId &&
+          r.sessionId === resumeSessionId &&
+          r.status !== "running",
+      );
       if (!prior) throw new Error("禁止跨任务、角色或节点复用会话");
     }
     if (input.taskId) {
@@ -98,19 +181,43 @@ export class RuntimeRunner {
       }
     } else {
       await workspace.createTask({
-        id: taskId, projectId, title: inputText.slice(0, 80), requestText: inputText, roleId, actor: "agent",
+        id: taskId,
+        projectId,
+        title: inputText.slice(0, 80),
+        requestText: inputText,
+        roleId,
+        actor: "agent",
       });
     }
     const spec: CompiledRunSpec = {
-      runId, taskId, projectId, role, inputText, triggerHeader, resumeSessionId, workspaceDir,
-      idempotencyKey: input.idempotencyKey, maxDurationMs, maxCostUsd,
+      runId,
+      taskId,
+      projectId,
+      role,
+      inputText,
+      triggerHeader,
+      resumeSessionId,
+      workspaceDir,
+      idempotencyKey: input.idempotencyKey,
+      maxDurationMs,
+      maxCostUsd,
+      recovering: !!recovery,
     };
-    await taskRuns.startRun({
-      id: runId, projectId, taskId, requestText: inputText, roleId, runtimeId: role.runtimeId, nodeId,
-    });
+    if (!recovery) {
+      await taskRuns.startRun({
+        id: runId,
+        projectId,
+        taskId,
+        requestText: inputText,
+        roleId,
+        runtimeId,
+        nodeId,
+        intent: { requestHash, policyHash, maxDurationMs, maxCostUsd, toolLimit: input.toolLimit },
+      });
+    }
 
     const active = this.active.get(runId)!;
-    const artifacts = new Set<string>();
+    const artifacts = new Set<string>(previous?.artifactUris);
     let usage: TaskRunUsage = {};
     let summary = "";
     let status: "failed" | "cancelled" | "done" = "failed";
@@ -125,7 +232,9 @@ export class RuntimeRunner {
       try {
         await Promise.race([
           handle.cancel(String(signal.reason)),
-          new Promise<void>(resolve => { deadline = setTimeout(resolve, 1000); }),
+          new Promise<never>((_, reject) => {
+            deadline = setTimeout(() => reject(new Error("取消超时")), 1000);
+          }),
         ]);
       } catch {
         summary += "（运行时未确认取消）";
@@ -140,12 +249,14 @@ export class RuntimeRunner {
       active.handle = handle;
       if (handle.runId !== runId || !handle.sessionId) throw new Error("运行时返回了错误的执行或会话标识");
       await taskRuns.bindSession(runId, handle.sessionId);
+      active.ready();
       for await (const event of handle.events()) {
         signal.throwIfAborted();
         if (event.kind === "usage") {
           const u = event.usage;
           const counts = [u.inputTokens, u.outputTokens, u.costUsd];
-          if (counts.some(v => v !== undefined && (!Number.isFinite(v) || v < 0))) throw new Error("无效用量");
+          if (counts.some((v) => v !== undefined && (!Number.isFinite(v) || v < 0)))
+            throw new Error("无效用量");
           usage = {
             inputTokens: Math.max(usage.inputTokens ?? 0, u.inputTokens ?? 0),
             outputTokens: Math.max(usage.outputTokens ?? 0, u.outputTokens ?? 0),
@@ -153,8 +264,10 @@ export class RuntimeRunner {
           };
           if (usage.costUsd! > maxCostUsd) abort.abort("超出执行费用上限");
           signal.throwIfAborted();
-        } else if (event.kind === "artifact") artifacts.add(event.uri);
-        else if (event.kind === "text_delta") summary += event.text;
+        } else if (event.kind === "artifact") {
+          artifacts.add(event.uri);
+          await taskRuns.recordArtifact(runId, event.uri);
+        } else if (event.kind === "text_delta") summary += event.text;
         input.onEvent?.(event);
         if (event.kind === "finished") {
           if (!["done", "cancelled", "failed"].includes(event.status)) throw new Error("无效运行时终态");
@@ -173,7 +286,11 @@ export class RuntimeRunner {
       await Promise.race([consume(), aborted]);
     } catch (err) {
       status = signal.aborted ? "cancelled" : "failed";
-      const reason = signal.aborted ? String(signal.reason) : err instanceof Error ? err.message : "运行时异常";
+      const reason = signal.aborted
+        ? String(signal.reason)
+        : err instanceof Error
+          ? err.message
+          : "运行时异常";
       summary = [summary, reason].filter(Boolean).join("\n");
       if (!signal.aborted) abort.abort(reason);
       if (active.handle) await stop(active.handle);
@@ -198,7 +315,7 @@ export class RuntimeRunner {
     this.closed = true;
     const runs = [...this.active.values()];
     for (const run of runs) run.abort.abort("运行器关闭");
-    await Promise.all(runs.map(r => r.result));
+    await Promise.all(runs.map((r) => r.result));
     await this.deps.registry.close();
   }
 }

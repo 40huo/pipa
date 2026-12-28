@@ -126,6 +126,20 @@ export class PipaFocusRuntime {
     return usageTotals(await this.harness.usage(BACKGROUND_CONTEXT));
   }
 
+  // 同一会话续聊以当前累计值为基线，同一执行崩溃恢复则复用首次记录的基线。
+  async usageBase(runId: string) {
+    const current = await this.usage();
+    const conv = await this.harness.root(BACKGROUND_CONTEXT);
+    return conv.commit(async tx => {
+      const meta = await tx.doc(FocusMetaDoc, conv.id);
+      if (meta.accountingRun !== runId) {
+        meta.accountingRun = runId;
+        meta.usageBase = current;
+      }
+      return { ...meta.usageBase };
+    }, BACKGROUND_CONTEXT);
+  }
+
   private readonly opts: PipaFocusRuntimeOptions;
   private readonly defaultTimezone: string;
   private readonly toolsByName: Map<string, ReturnType<typeof createPipaTools>["all"][number]>;
@@ -285,7 +299,7 @@ export class PipaFocusRuntime {
         doc.allowedTools = [...toolNames];
         doc.readonlyPrefixes = [...(spec.readonlyPrefixes ?? [])];
         doc.maxCostUsd = spec.maxCostUsd;
-        doc.lastTrigger = "";
+        if (!this.opts.run?.spec.recovering) doc.lastTrigger = "";
       }, BACKGROUND_CONTEXT);
     }
     return conv;

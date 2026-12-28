@@ -1,6 +1,9 @@
 import {
-  formatActiveRulesForPrompt, type AgentConfigService, type ReviewRuleService,
-  type UnifiedBlackboard, type WorkspaceService,
+  formatActiveRulesForPrompt,
+  type AgentConfigService,
+  type ReviewRuleService,
+  type UnifiedBlackboard,
+  type WorkspaceService,
 } from "@pipa/core";
 import type { AgentRole } from "@pipa/protocol";
 import type { CompiledRoleProfile, McpToolBinding } from "./spi.ts";
@@ -9,10 +12,12 @@ const worker = new Set(["bb_read", "bb_search", "bb_write", "http_request", "not
 const concierge = new Set(["dispatch_task", "manage_project", "schedule", "watch_bb"]);
 
 export function allowedBuiltins(role: AgentRole): string[] {
-  return role.builtinTools.filter(t =>
-    worker.has(t) || (role.kind === "concierge" && concierge.has(t)) ||
-    (role.policy.allowShell && t === "sandbox_exec") ||
-    (role.policy.allowExternalActions && t === "external_action"),
+  return role.builtinTools.filter(
+    (t) =>
+      worker.has(t) ||
+      (role.kind === "concierge" && concierge.has(t)) ||
+      (role.policy.allowShell && t === "sandbox_exec") ||
+      (role.policy.allowExternalActions && t === "external_action"),
   );
 }
 
@@ -25,16 +30,23 @@ export interface RoleCompilerDeps {
 
 export class RoleCompiler {
   private readonly deps: RoleCompilerDeps;
-  constructor(deps: RoleCompilerDeps) { this.deps = deps; }
+  constructor(deps: RoleCompilerDeps) {
+    this.deps = deps;
+  }
 
-  async compile(roleId: string, projectId: string): Promise<CompiledRoleProfile> {
+  async compile(
+    roleId: string,
+    projectId: string,
+    toolLimit?: readonly string[],
+  ): Promise<CompiledRoleProfile> {
     const { agents, bb, workspace, rules } = this.deps;
     const role = await agents.getRole(roleId);
     if (!role?.enabled) throw new Error("角色不存在或已停用");
     const project = await workspace.getProject(projectId);
     if (!project) throw new Error("项目不存在");
     const charter = await bb.read(project.charterUri);
-    const builtinTools = allowedBuiltins(role);
+    const permitted = (name: string) => !toolLimit || toolLimit.includes(name);
+    const builtinTools = allowedBuiltins(role).filter(permitted);
     const lines = [
       formatActiveRulesForPrompt(await rules.listEffectiveActive([projectId])),
       `## 项目活简报 · ${project.title}
@@ -48,12 +60,13 @@ ${role.systemPrompt}`,
       const skill = await agents.getSkill(id);
       if (!skill?.enabled) continue;
       const { slug, injectMode } = skill;
+      if (injectMode === "on_demand" && !permitted("skill_read")) continue;
       skills.push({ id, slug, injectMode });
       lines.push(`### ${slug} · ${skill.name}
 ${skill.description}`);
       if (injectMode === "always") lines.push(skill.contentMd);
     }
-    if (skills.some(s => s.injectMode === "on_demand")) {
+    if (skills.some((s) => s.injectMode === "on_demand")) {
       builtinTools.push("skill_read");
       lines.push("按需技能请用 skill_read({ slug }) 阅读全文。");
     }
@@ -66,17 +79,23 @@ ${skill.description}`);
         const requireGate = server.requireGateTools.includes(tool);
         if (requireGate && !role.policy.allowExternalActions) continue;
         const name = `mcp__${server.slug}__${tool}`;
-        if (mcpTools.some(t => t.name === name)) throw new Error("MCP 工具名称冲突");
+        if (!permitted(name)) continue;
+        if (mcpTools.some((t) => t.name === name)) throw new Error("MCP 工具名称冲突");
         mcpTools.push({ serverId, tool, name, revision: server.revision, requireGate });
       }
     }
-    if (mcpTools.length) lines.push(`可用 MCP 工具（参数放入 args） ${mcpTools.map(t => t.name).join(", ")}`);
+    if (mcpTools.length)
+      lines.push(`可用 MCP 工具（参数放入 args） ${mcpTools.map((t) => t.name).join(", ")}`);
     if (builtinTools.includes("dispatch_task")) {
-      const roles = (await agents.listRoles()).filter(r => r.enabled && r.kind === "worker");
-      lines.push("可派发的角色", ...roles.map(r => `${r.id} · ${r.name} · ${r.description}`));
+      const roles = (await agents.listRoles()).filter((r) => r.enabled && r.kind === "worker");
+      lines.push("可派发的角色", ...roles.map((r) => `${r.id} · ${r.name} · ${r.description}`));
     }
     return {
-      ...profile, builtinTools, skills, mcpTools, systemPrompt: lines.filter(Boolean).join("\n\n"),
+      ...profile,
+      builtinTools,
+      skills,
+      mcpTools,
+      systemPrompt: lines.filter(Boolean).join("\n\n"),
       readonlyPrefixes: ["bb://profile/policies.yaml", ...(role.kind === "worker" ? ["bb://plans/"] : [])],
     };
   }

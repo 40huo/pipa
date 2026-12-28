@@ -145,6 +145,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
         bb: deps.bb,
         updatedBy: `focus:${meta?.focusId || api.conversationId}`,
       });
+      if (spilled.spillUri) run?.onArtifact(spilled.spillUri);
       return textResult(spilled.text);
     },
   });
@@ -250,6 +251,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
         const result = await deps.dispatch({
           roleId: "researcher", projectId: deps.projectId, taskId: args.task_id,
           inputText: args.objective, maxCostUsd: args.max_cost_usd, signal: ctx.abortSignal,
+          toolLimit: args.tools ?? DEFAULT_WORKER_TOOLS,
           idempotencyKey: `spawn:${deps.projectId}:${api.taskId}:${api.callId}`,
         });
         return textResult(JSON.stringify({ task_id: result.taskId, run_id: result.id, result: result.summary,
@@ -740,6 +742,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
           bb: deps.bb,
           updatedBy: `focus:${meta?.focusId || api.conversationId}`,
         });
+        if (spilled.spillUri) run?.onArtifact(spilled.spillUri);
         return textResult(spilled.text, !resp.ok);
       };
 
@@ -759,7 +762,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
         });
       }
 
-      const checkpoint = api.checkpoint as { gateId: string } | undefined;
+      const checkpoint = api.checkpoint as { gateId: string; payloadHash?: string } | undefined;
       if (checkpoint) {
         const sig = await api.readSignal(GateDecisionSignal, checkpoint.gateId, ctx);
         if (sig?.kind === "value") {
@@ -776,6 +779,19 @@ export function createPipaTools(deps: PipaToolsDeps): {
             body?: string;
             secret_alias?: string;
           };
+          if (deps.receipts && checkpoint.payloadHash) {
+            let response: ReturnType<typeof textResult> | undefined;
+            const { receipt } = await deps.receipts.executeApprovedGate({
+              gateId: checkpoint.gateId, expectedPayloadHash: checkpoint.payloadHash, action: `HTTP ${method}`,
+              executor: async verified => {
+                response = await executeHttp(verified as typeof locked);
+                return response.isError
+                  ? { kind: "failed", error: "HTTP 请求未成功" }
+                  : { kind: "delivered", externalRef: parsedUrl.hostname };
+              },
+            });
+            return response ?? textResult(`外部执行回执 ${receipt.deliveryStatus}，未重发`, receipt.deliveryStatus !== "delivered");
+          }
           return executeHttp(locked);
         }
       }
@@ -799,7 +815,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
       });
       return {
         kind: "sleep" as const,
-        checkpoint: { gateId: gate.id },
+        checkpoint: { gateId: gate.id, payloadHash: gate.payloadHash },
         signals: [GateDecisionSignal.key(gate.id)],
       };
     },
@@ -840,6 +856,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
         bb: deps.bb,
         updatedBy: `focus:${meta?.focusId || api.conversationId}`,
       });
+      if (spilled.spillUri) run?.onArtifact(spilled.spillUri);
       return textResult(spilled.text, res.exitCode !== 0);
     },
   });

@@ -344,6 +344,7 @@ export class PipaLocalOrchestrator {
     await orch.workspace.ensureEvergreenProject();
     await orch.reports.ensureDefaultCadences();
     await orch.reloadLlmProviders();
+    await orch.runner.recover(orch.now());
     // 冷启动自动发现并武装所有活跃日程（无人打开项目也能准时触发）
     await orch.discoverActiveSchedules();
     if (opts.autoDrainOnOpen !== false && !opts.deferDeliveryToOutbox) {

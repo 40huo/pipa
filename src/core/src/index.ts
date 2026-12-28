@@ -60,7 +60,7 @@ export {
   verifyBearerAuth,
   type SecretRule,
 } from "./security.ts";
-export { deduplicateTaskOutcomes, TaskRunService } from "./task-runs.ts";
+export { deduplicateTaskOutcomes, TaskRunService, type RunIntent } from "./task-runs.ts";
 export {
   TeachRecorderService,
   type TeachStep,

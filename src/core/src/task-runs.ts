@@ -9,6 +9,15 @@ import type {
 import type { UnifiedDB } from "@pipa/platform";
 import { ulid } from "ulid";
 
+// 启动事件只存幂等及权限指纹和资源上限，供控制面冷启动时核对，绝不复制 Prompt 或凭证。
+export interface RunIntent {
+  requestHash: string;
+  policyHash: string;
+  maxDurationMs: number;
+  maxCostUsd: number;
+  toolLimit?: string[];
+}
+
 interface TaskRunRow {
   id: string;
   task_id: string;
@@ -104,6 +113,7 @@ export class TaskRunService {
   /** 开始一次任务执行：强制落盘 running 记录并同步任务状态 */
   async startRun(input: {
     id?: string;
+    intent?: RunIntent;
     taskId: string;
     projectId: string;
     focusId?: string;
@@ -148,9 +158,29 @@ export class TaskRunService {
               WHERE id = ?`,
         params: [input.roleId ?? null, startedAt, input.taskId],
       },
+      ...(input.intent ? [{
+        sql: `INSERT INTO events (id,type,target,idempotency_key,payload,created_at)
+              VALUES (?, 'task_run.started', ?, ?, ?, ?)`,
+        params: [ulid(), `project:${input.projectId}`, `run:${id}`, JSON.stringify(input.intent), startedAt],
+      }] : []),
     ]);
 
     return (await this.getRun(id))!;
+  }
+
+  async intent(runId: string): Promise<RunIntent | null> {
+    const row = await this.db.first<{ payload: string }>(
+      "SELECT payload FROM events WHERE type='task_run.started' AND idempotency_key=?", [`run:${runId}`],
+    );
+    return row ? JSON.parse(row.payload) : null;
+  }
+
+  async recordArtifact(id: string, uri: string) {
+    await this.db.run(
+      `UPDATE task_runs SET artifact_uris_json=json_insert(artifact_uris_json,'$[#]',?)
+       WHERE id=? AND status='running' AND NOT EXISTS (SELECT 1 FROM json_each(artifact_uris_json) WHERE value=?)`,
+      [uri, id, uri],
+    );
   }
 
   async bindSession(id: string, sessionId: string) {
@@ -229,6 +259,11 @@ export class TaskRunService {
               AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id=tasks.id
                 AND rowid > (SELECT rowid FROM task_runs WHERE id=?))`,
         params: [input.status, input.status, outcomeAt, endedAt, existing.taskId, runId],
+      },
+      {
+        sql: `UPDATE action_gates SET status='expired', resolved_at=?
+              WHERE focus_id=? AND status='pending'`,
+        params: [endedAt, `run:${runId}`],
       },
     ]);
 

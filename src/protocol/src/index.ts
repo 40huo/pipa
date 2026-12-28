@@ -489,6 +489,7 @@ export type DomainEventType =
   | "focus.done"
   | "gate.created"
   | "gate.resolved"
+  | "task_run.started"
   | "task_run.recorded"
   | "report.generated"
   | "report.approved"

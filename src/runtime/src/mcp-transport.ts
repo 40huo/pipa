@@ -42,7 +42,9 @@ function stdio(server: StoredMcpServer): Transport {
   // 独立 argv + 显式环境。绝不向子进程继承服务端密钥或转发 stderr。
   const child = Bun.spawn([server.command!, ...server.args], {
     env: { PATH: "/usr/local/bin:/usr/bin:/bin", ...server.env },
-    stdin: "pipe", stdout: "pipe", stderr: "ignore",
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "ignore",
   });
   const pending = new Map<number, { resolve: (reply: unknown) => void; reject: (err: Error) => void }>();
   let closed = false;
@@ -73,16 +75,16 @@ function stdio(server: StoredMcpServer): Transport {
     close,
     async send(frame) {
       if (closed) throw new Error("MCP 连接已关闭");
-      const reply = frame.id === undefined ? undefined :
-        new Promise<unknown>((resolve, reject) => pending.set(frame.id!, { resolve, reject }));
+      const reply = frame.id === undefined ? undefined : Promise.withResolvers<unknown>();
+      if (reply) pending.set(frame.id!, reply);
       try {
         child.stdin.write(JSON.stringify(frame) + "\n");
-        await child.stdin.flush();
+        void Promise.resolve(child.stdin.flush()).catch(close);
       } catch {
         close();
         if (!reply) throw new Error("MCP 写入失败");
       }
-      return reply;
+      return reply?.promise;
     },
   };
 }
@@ -94,10 +96,16 @@ function http(server: StoredMcpServer, send: typeof fetch): Transport {
   headers.set("accept", "application/json, text/event-stream");
   headers.set("MCP-Protocol-Version", protocol);
   return {
-    close() { abort.abort(); },
+    close() {
+      abort.abort();
+    },
     async send(frame) {
       const res = await send(server.url!, {
-        method: "POST", redirect: "error", headers, body: JSON.stringify(frame), signal: abort.signal,
+        method: "POST",
+        redirect: "error",
+        headers,
+        body: JSON.stringify(frame),
+        signal: abort.signal,
       });
       if (!res.ok) throw new Error("MCP HTTP 请求失败");
       const session = res.headers.get("MCP-Session-Id");
@@ -135,7 +143,9 @@ export class McpConnection {
 
   private async initialize() {
     const info = await this.request("initialize", {
-      protocolVersion: protocol, capabilities: {}, clientInfo: { name: "pipa", version: "3.2" },
+      protocolVersion: protocol,
+      capabilities: {},
+      clientInfo: { name: "pipa", version: "3.2" },
     });
     if (info.protocolVersion !== protocol) throw new Error("MCP 协议版本不兼容");
     await this.transport.send({ jsonrpc: "2.0", method: "notifications/initialized" });
@@ -151,5 +161,7 @@ export class McpConnection {
     return this.request("tools/call", { name, arguments: args });
   }
 
-  close() { this.transport.close(); }
+  close() {
+    this.transport.close();
+  }
 }

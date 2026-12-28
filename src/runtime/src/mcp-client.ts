@@ -1,5 +1,9 @@
 import {
-  hashPayload, type AgentConfigService, type ExecutionReceiptService, type StoredMcpServer, type UnifiedBlackboard,
+  hashPayload,
+  type AgentConfigService,
+  type ExecutionReceiptService,
+  type StoredMcpServer,
+  type UnifiedBlackboard,
 } from "@pipa/core";
 import type { BlobStore } from "@pipa/platform";
 import { McpConnection } from "./mcp-transport.ts";
@@ -38,7 +42,7 @@ export function mcpPayload({ binding, args, runId }: McpCall) {
 function output(result: Record<string, unknown>, server: StoredMcpServer) {
   const content = result.content;
   if (!Array.isArray(content)) throw new Error("MCP 未返回内容");
-  let text = content.map(c => c?.type === "text" ? c.text : JSON.stringify(c)).join("\n");
+  let text = content.map((c) => (c?.type === "text" ? c.text : JSON.stringify(c))).join("\n");
   if (result.structuredContent) text += "\n" + JSON.stringify(result.structuredContent);
   // 即使服务把请求头或环境变量回显，也不能流入对话、Spill 和回执。
   const values = [...Object.values(server.env), ...Object.values(server.headers)];
@@ -54,9 +58,13 @@ export class McpClientManager {
   private readonly pool = new Map<string, PoolEntry>();
   private closed = false;
 
-  constructor(opts: ManagerOptions) { this.opts = opts; }
+  constructor(opts: ManagerOptions) {
+    this.opts = opts;
+  }
 
-  get connectionCount() { return this.pool.size; }
+  get connectionCount() {
+    return this.pool.size;
+  }
 
   private release(key: string, item: PoolEntry) {
     if (this.pool.get(key) !== item) return;
@@ -69,8 +77,11 @@ export class McpClientManager {
     const { binding, signal } = call;
     const server = await this.opts.agents.getStoredMcpServer(binding.serverId);
     if (this.closed || signal?.aborted) throw new Error("MCP 调用已取消");
-    if (server.revision !== binding.revision || !server.toolAllowlist.includes(binding.tool) ||
-        server.requireGateTools.includes(binding.tool) !== binding.requireGate) {
+    if (
+      server.revision !== binding.revision ||
+      !server.toolAllowlist.includes(binding.tool) ||
+      server.requireGateTools.includes(binding.tool) !== binding.requireGate
+    ) {
       throw new Error("MCP 工具未获授权或配置已变更");
     }
     const key = server.revision;
@@ -88,21 +99,25 @@ export class McpClientManager {
     item.busy++;
     const timeout = AbortSignal.timeout(this.opts.timeoutMs ?? 30_000);
     const abort = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    let rejectAbort: () => void;
-    const cancelled = new Promise<never>((_, reject) => { rejectAbort = () => reject(new Error("取消")); });
-    abort.addEventListener("abort", rejectAbort!, { once: true });
+    const cancelled = Promise.withResolvers<never>();
+    const rejectAbort = () => cancelled.reject(new Error("取消"));
+    abort.addEventListener("abort", rejectAbort, { once: true });
     try {
-      const result = await Promise.race([item.client.call(binding.tool, call.args), cancelled]);
+      const result = await Promise.race([item.client.call(binding.tool, call.args), cancelled.promise]);
       const text = output(result, server);
       const spill = await maybeSpillOutput(text, {
-        blobs: this.opts.blobs, bb: this.opts.bb, updatedBy: `run:${call.runId}`,
+        blobs: this.opts.blobs,
+        bb: this.opts.bb,
+        updatedBy: `run:${call.runId}`,
       });
       return { ...spill, isError: result.isError === true };
     } catch {
       this.release(key, item);
-      throw new Error(timeout.aborted ? "MCP 工具调用超时" : signal?.aborted ? "MCP 调用已取消" : "MCP 调用失败");
+      throw new Error(
+        timeout.aborted ? "MCP 工具调用超时" : signal?.aborted ? "MCP 调用已取消" : "MCP 调用失败",
+      );
     } finally {
-      abort.removeEventListener("abort", rejectAbort!);
+      abort.removeEventListener("abort", rejectAbort);
       if (--item.busy === 0 && this.pool.get(key) === item) {
         item.timer = setTimeout(() => this.release(key, item), this.opts.idleMs ?? 60_000);
         item.timer.unref();
@@ -116,9 +131,10 @@ export class McpClientManager {
     const expectedPayloadHash = await hashPayload(mcpPayload(call));
     let output: Awaited<ReturnType<McpClientManager["invoke"]>> | undefined;
     const { receipt } = await this.opts.receipts.executeApprovedGate({
-      gateId: call.gateId, expectedPayloadHash, action: call.binding.name,
-      executor: async verified => {
-        if (await hashPayload(verified) !== expectedPayloadHash) throw new Error("审批载荷已变更");
+      gateId: call.gateId,
+      expectedPayloadHash,
+      action: call.binding.name,
+      executor: async (verified) => {
         const locked = verified as ReturnType<typeof mcpPayload>;
         output = await this.invoke({ ...call, args: locked.args });
         return output.isError
@@ -126,10 +142,13 @@ export class McpClientManager {
           : { kind: "delivered", externalRef: output.spillUri ?? call.binding.name };
       },
     });
-    return output ?? {
-      text: `外部执行回执 ${receipt.deliveryStatus}，未重发`,
-      isError: receipt.deliveryStatus !== "delivered", spillUri: undefined,
-    };
+    return (
+      output ?? {
+        text: `外部执行回执 ${receipt.deliveryStatus}，未重发`,
+        isError: receipt.deliveryStatus !== "delivered",
+        spillUri: undefined,
+      }
+    );
   }
 
   close() {

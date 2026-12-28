@@ -32,6 +32,7 @@ export interface CompiledRunSpec {
   triggerHeader?: string;
   idempotencyKey: string;
   resumeSessionId?: string;
+  recovering?: boolean;
   workspaceDir?: string;
   maxDurationMs: number;
   maxCostUsd: number;
