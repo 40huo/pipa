@@ -110,8 +110,14 @@ export function createBunDaemonApp(
   });
 
   app.get("/health", (c) =>
-    c.json({ ok: true, runtime: "bun-daemon", version: "3.0.0-alpha.0" }),
+    c.json({ ok: !orch.isDraining(), runtime: "bun-daemon", version: "3.2" }),
   );
+
+  // 生产级健康探针：汇总 DB / Scheduler / Outbox / 在线节点状态，停机排水态返回 503
+  app.get("/healthz", async (c) => {
+    const report = await orch.healthReport();
+    return c.json(report, report.ok ? 200 : 503);
+  });
 
   // 一键数据主权导出包（.tar.gz 含纯 Markdown 树 + JSON 账本，或 ?format=json）
   app.get("/api/export", async (c) => {
@@ -152,12 +158,15 @@ export function createBunDaemonApp(
     }
     const req = (await c.req.json()) as RpcRequest;
     const ok = (result: unknown) => c.json({ id: req.id, ok: true, result } satisfies RpcResponse);
-    const fail = (code: string, message: string, status: 400 | 403 | 409 = 400) =>
+    const fail = (code: string, message: string, status: 400 | 403 | 409 | 503 = 400) =>
       c.json({ id: req.id, ok: false, error: { code, message } } satisfies RpcResponse, status);
     const p = req.params ?? {};
 
-    // 所有写 RPC 统一经过持久化 clientMutationId 幂等去重层
+    // 所有写 RPC 统一经过持久化 clientMutationId 幂等去重层；优雅停机期间停接新写单
     const mutate = async <T>(fn: () => Promise<T>): Promise<T> => {
+      if (orch.isDraining()) {
+        throw new Error("SERVICE_DRAINING：服务正在优雅停机，已停止接收新操作");
+      }
       const { result } = await orch.idempotency.run(req.clientMutationId, req.method, p, fn);
       return result;
     };
@@ -703,6 +712,9 @@ export function createBunDaemonApp(
             }),
           );
         case "schedules.runNow": {
+          if (orch.isDraining()) {
+            return fail("SERVICE_DRAINING", "服务正在优雅停机，已停止触发日程", 503);
+          }
           const projectId = String(p.projectId ?? "personal-ops");
           const unit = await orch.getOrOpenProject(projectId);
           return ok({ fired: await unit.schedules.onAlarm(Date.now()) });
@@ -877,6 +889,9 @@ export function createBunDaemonApp(
         return fail(err.code, err.message, 409);
       }
       const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("SERVICE_DRAINING")) {
+        return fail("SERVICE_DRAINING", msg, 503);
+      }
       if (msg.startsWith("FORBIDDEN_")) {
         return fail("FORBIDDEN", msg, 403);
       }
@@ -1053,6 +1068,7 @@ export function createBunDaemonServer(
 
 export { BunDaemonWsHub, type DaemonWsData } from "./ws-hub.ts";
 export { buildExportBundle, buildExportTarGz } from "./export.ts";
+export { backupSqliteFile, backupSqliteOnline, type BackupResult } from "./backup.ts";
 
 if (import.meta.main) {
   const dataDir = process.env.PIPA_DATA_DIR || join(process.cwd(), ".pipa-v3-data");
@@ -1079,19 +1095,44 @@ if (import.meta.main) {
     webhookSecret: process.env.PIPA_WEBHOOK_SECRET,
   });
   const timer = setInterval(() => {
-    void orch.tickAlarms();
+    if (!orch.isDraining()) void orch.tickAlarms();
   }, 30_000);
   timer.unref?.();
 
   const port = Number(process.env.PIPA_PORT ?? 7421);
+  const host = process.env.PIPA_HOST || "127.0.0.1";
   const status = orch.getModelStatus();
-  Bun.serve<DaemonWsData>({
-    hostname: "127.0.0.1",
+  const server = Bun.serve<DaemonWsData>({
+    hostname: host,
     port,
     fetch: srv.fetch,
     websocket: srv.websocket,
   });
+
+  // SIGTERM / SIGINT 优雅停机：停接新单 -> 等在途回复与执行 -> 刷盘 WAL 与 Outbox -> 安全退出
+  let shuttingDown = false;
+  const shutdown = (sig: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`PiPa v3.2 received ${sig}, starting graceful shutdown...`);
+    orch.beginDrain();
+    clearInterval(timer);
+    void (async () => {
+      try {
+        server.stop(false);
+        await orch.gracefulShutdown({ timeoutMs: Number(process.env.PIPA_SHUTDOWN_TIMEOUT_MS ?? 15_000) });
+        console.log("PiPa v3.2 graceful shutdown completed.");
+        process.exit(0);
+      } catch (err) {
+        console.error("PiPa v3.2 shutdown error:", err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    })();
+  };
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
+
   console.log(
-    `PiPa v3 daemon listening on http://127.0.0.1:${port} (ws: /ws, export: /api/export, model: ${status.defaultModel})`,
+    `PiPa v3.2 daemon listening on http://${host}:${port} (healthz: /healthz, ws: /ws, runner: /ws/runner, export: /api/export, model: ${status.defaultModel})`,
   );
 }

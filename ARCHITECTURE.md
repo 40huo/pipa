@@ -2,9 +2,9 @@
 
 > **面向个人常驻 VPS 的 AI 管家**
 >
-> 版本 v3.2 Stage C · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
+> 版本 v3.2 Stage D · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
 
-## 当前实现（v3.2 Stage C）
+## 当前实现（v3.2 Stage D）
 
 Bun 控制面已收敛为 **1 个全局常驻 `concierge` 持久会话（`concierge.sqlite`）+ 按需派发 `worker` 角色（内置引擎使用 `run-*.sqlite`，也可显式绑定 ACP）**；Project 回归纯粹的知识、活简报与口径容器，不再为每个项目维护常驻 `project_lead` 会话。`schedules` 表增量新增可选 `role_id` 列（未指定或为 `concierge` 时唤醒全局总管家，指定 Worker 角色时经 `RuntimeRunner` 直接派发）。`agent_roles`、`skills`、`mcp_servers` 第 9 组表与 Stage A 物理红线保持不变。
 
@@ -12,6 +12,14 @@ Bun 控制面已收敛为 **1 个全局常驻 `concierge` 持久会话（`concie
 - **跨项目工具与日程直派**：总管家内置 `dispatch_task`（仅限派发启用中的 Worker，派生深度恒为 1）、`manage_task`、`manage_project`、`schedule`（支持可选 `project_id` 与 `role_id`）、`watch_bb` 与 `notify`。冷启动仅武装轻量 `AlarmMultiplexer`，不再预开每项目会话。
 - **IM 入站双向路由**：新增 `/hooks/feishu`（支持 `url_verification` challenge、可选 `feishuVerificationToken` / `feishuEncryptKey` 验签）与 `/hooks/dingtalk`（可选 `dingtalkSecret` HMAC 时间戳加签校验），与 `/hooks/telegram` 及通用 `/hooks/:source` 统一幂等落盘 `bb://inbox/*` 并路由至全局总管家。带回复目标的 IM 消息在总管家完工后**仅经本机已配置的 `im_channels` 异步双向回推**（绝不盲调入站载荷中的未受信 URL），且回推任务纳入 `waitAllIdle()`。
 - **轻量任务流闭环**：支持按 `projectId` / `roleId` / `status`（兼容 `open/running` 归一及数组）筛选；`tasks.rerun` 保留原 `taskId`、落盘备注与目标角色，并按三要素交接（原需求 + `docUri` + 人工备注/补充指令与上轮 `task_run` 摘要）发起新 `TaskRun`；`tasks.complete` 仅允许人类置 `done`（拒绝 Agent 返回 403 `FORBIDDEN_AGENT_DONE`），首次人工完工自动填充 `outcomeAt` 并关闭关联活跃日程。`now.snapshot` 新增 `pendingTasks`（`waiting` / `in_review` 任务）。
+
+### Stage D 运维、部署与开箱体验
+
+- **健康探针 `GET /healthz`**：调用 `orch.healthReport()` 汇总 `db`（WAL 状态）、`scheduler`（活跃日程计数与下次触发时间）、`outbox`（`pending`/`failed`）、`nodes`（通过 `orch.nodes.list()` 汇总 `online`/`offline`/`revoked`/`total`，不泄露令牌摘要或路径）与 `draining`。正常返回 `200`，数据库不可达或停机排水态返回 `503`。原有 `/health` 兼容保留。
+- **优雅停机（`SIGTERM` / `SIGINT`）**：`orch.beginDrain()` 标记排水态，`/healthz` 立即转 `503`，`/rpc` 对写操作与 `schedules.runNow` 返回 `503 SERVICE_DRAINING`（只读查询仍可用）；`orch.gracefulShutdown()` 等待在途回复与执行（受 `PIPA_SHUTDOWN_TIMEOUT_MS` 限制，默认 15s），关闭 `runner` / `nodes` / `concierge`，对磁盘 SQLite 执行 `PRAGMA wal_checkpoint(TRUNCATE)` 后安全关库。
+- **SQLite WAL 在线热备（`VACUUM INTO`）**：新增 `src/bun-daemon/src/backup.ts` 与独立服务端 CLI `src/bun-daemon/src/backup-cli.ts`（`bun run backup -- --db <path> --out <dir-or-file>`，与零 SQLite 依赖的 `pipa runner` CLI 严格隔离），在不中断读写情况下生成一致快照并自动执行 `PRAGMA integrity_check`，拒绝覆盖已存在文件。配套 `deploy/scripts/backup.sh` 与 `systemd` 每日定时器。
+- **部署与反代模板**：完善 `deploy/docker/`（`HEALTHCHECK`、`stop_grace_period: 30s`、可选 `caddy` profile）、`deploy/caddy/Caddyfile`、`deploy/nginx/pipa.conf`（保留 `/ws`、`/ws/runner` WebSocket Upgrade 与 `/hooks/*`，脱敏/关闭鉴权头日志）、`deploy/systemd/` 与 [docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md)（含 Tailscale Serve 与 Cloudflare Tunnel 接入）。
+- **开箱体验与开源文档**：Web 新增 `OnboardingDialog`（基于 UIArc 语义令牌，检测无模型配置时引导完成「连接模型 → 确认内置角色 → 发起总管家首条对话」）；重写精简开源 `README.md`（含无密钥 `role.yaml` / `SKILL.md` 包规范）。
 
 ### Stage C 执行器与节点运维
 

@@ -1,6 +1,6 @@
 // PiPa v3.2 Web 工作台主壳（基于 UIArc Pro 组件体系与语义令牌）
 // 全局总管家常驻入口 + 4 克制视图：今日待决（Now）· 轻量任务（Tasks）· 知识与汇报（Docs 默认）· 配置工作台（Studio）
-import type { AgentRole, ClientFrame, NowSnapshot } from "@pipa/protocol";
+import type { AgentRole, ClientFrame, LlmConfigSnapshot, NowSnapshot } from "@pipa/protocol";
 import {
   BellDot,
   BookOpen,
@@ -24,6 +24,7 @@ import {
   EMPTY_CONCIERGE_LIVE,
   reduceConciergeStream,
 } from "./components/ConciergeDrawer.tsx";
+import { ONBOARDING_STORAGE_KEY, OnboardingDialog } from "./components/OnboardingDialog.tsx";
 import {
   connectDaemonWs,
   getStoredToken,
@@ -62,10 +63,12 @@ export function App() {
   // 主题状态（挂载后读取 localStorage，确保首帧无环境依赖）
   const [theme, setTheme] = useState<Theme>("light");
 
-  // 访问令牌弹层
+  // 访问令牌弹层与首次启动引导
   const [authNeeded, setAuthNeeded] = useState(false);
   const [tokenInput, setTokenInput] = useState("");
   const [showAuthModal, setShowAuthModal] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState(false);
+  const onboardingCheckedRef = useRef(false);
 
   const wsRef = useRef<{ send: (frame: ClientFrame) => void; close: () => void } | null>(null);
 
@@ -116,6 +119,18 @@ export function App() {
       setRoles(roleList);
       setAuthNeeded(false);
       setRefreshKey((k) => k + 1);
+      if (!onboardingCheckedRef.current) {
+        onboardingCheckedRef.current = true;
+        try {
+          const done = localStorage.getItem(ONBOARDING_STORAGE_KEY);
+          if (!done) {
+            const llm = await rpcCall<LlmConfigSnapshot>("llm.list");
+            if (llm.providers.length === 0) setShowOnboarding(true);
+          }
+        } catch {
+          // 忽略引导状态读取失败，不阻塞主界面
+        }
+      }
     } catch (err) {
       if (err instanceof RpcError && err.status === 401) {
         setAuthNeeded(true);
@@ -412,6 +427,20 @@ export function App() {
           onOpenDoc={handleOpenDoc}
           onOpenTasks={() => setPage("tasks")}
           onDataChanged={() => void refreshSnapshot()}
+        />
+
+        {/* 首次启动 3 步引导流 */}
+        <OnboardingDialog
+          open={showOnboarding}
+          roles={roles}
+          onClose={() => setShowOnboarding(false)}
+          onModelSaved={() => void refreshSnapshot()}
+          onCompleted={(opts) => {
+            setShowOnboarding(false);
+            if (opts?.openConcierge) {
+              handleAskConcierge({ draft: opts.draft });
+            }
+          }}
         />
 
         {/* 访问令牌设置弹层（Arc Dialog） */}

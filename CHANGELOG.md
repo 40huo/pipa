@@ -2,6 +2,14 @@
 
 > 架构演进版本独立于 npm 包版本，历史记录中的路径和章节编号以当时为准。
 
+## v3.2 Stage D
+
+- 新增 `GET /healthz` 生产健康探针（汇总 DB WAL、Scheduler、Outbox 与 `orch.nodes.list()` 节点在线/离线/撤销状态，零令牌泄露；异常/停机排水返回 `503`）与 `SIGTERM` / `SIGINT` 优雅停机排水流程（`503 SERVICE_DRAINING` 停接新写单、等待在途任务与 `PRAGMA wal_checkpoint(TRUNCATE)` 刷盘）。
+- 新增 SQLite WAL 在线热备模块 `src/bun-daemon/src/backup.ts`、独立服务端 CLI `src/bun-daemon/src/backup-cli.ts`（`bun run backup -- --db --out`，与零 SQLite 依赖的 `pipa runner` CLI 严格隔离，`VACUUM INTO` + `PRAGMA integrity_check` + 防覆盖）与定时轮转脚本 `deploy/scripts/backup.sh`。
+- 补齐 VPS 部署模板与文档：`deploy/docker/`（健康检查、优雅停机窗口与可选 Caddy 自动 HTTPS）、`deploy/caddy/Caddyfile`、`deploy/nginx/pipa.conf`（保留 `/ws`、`/ws/runner` 与 `/hooks/*` 且防鉴权头落盘日志）、`deploy/systemd/` 守护单元与每日热备定时器、[docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md)（含 Tailscale / Cloudflare Tunnel 接入）。
+- 新增 Web 首次启动 3 步引导流（`OnboardingDialog`，复用 UIArc 语义令牌）并重写精简开源 `README.md`（含无密钥 `role.yaml` / `SKILL.md` 包规范）。
+- 新增 `src/bun-daemon/tests/v32-stage-d.test.ts` 离线回归测试（覆盖 `/healthz`、排水停机恢复、WAL 热备、真实子进程 `SIGTERM` 退出与部署模板完整性）。
+
 ## v3.2 Stage C
 
 - 新增单轮授权的 PiPa MCP Bridge 和 ACP stdio / 本机 WebSocket 适配器。统一守住黑板写入、人工决定、审批和强制留档，长审批经事务 Outbox 续跑。

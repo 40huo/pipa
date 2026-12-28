@@ -60,6 +60,7 @@ import {
 } from "@pipa/runtime";
 import { RunnerHub } from "./runner-hub.ts";
 import { mkdir } from "node:fs/promises";
+import { backupSqliteOnline, type BackupResult } from "./backup.ts";
 
 export interface LocalOrchestratorOptions {
   /** SQLite 文件路径（传 ":memory:" 用于纯内存测试） */
@@ -114,6 +115,10 @@ export class PipaLocalOrchestrator {
   private conciergeOpening: Promise<ConciergeUnit> | null = null;
   private readonly alarms = new Map<string, Pick<ProjectUnit, "alarmHost" | "schedules">>();
   private readonly pendingReplies = new Set<Promise<void>>();
+  private readonly startedAt = Date.now();
+  private draining = false;
+  private closed = false;
+  private shutdownPromise: Promise<void> | null = null;
   private readonly openConciergeSession: () => Promise<ConciergeUnit>;
   readonly registry: RuntimeRegistry;
   readonly bridge: McpBridge;
@@ -840,17 +845,129 @@ export class PipaLocalOrchestrator {
     }
   }
 
+  /** 标记服务进入优雅停机排水态（停接新单，/healthz 返回 503） */
+  beginDrain(): void {
+    this.draining = true;
+  }
+
+  isDraining(): boolean {
+    return this.draining;
+  }
+
+  /** 对当前在线 SQLite WAL 数据库执行 VACUUM INTO 热备并校验完整性 */
+  async backup(destPath: string): Promise<BackupResult> {
+    return backupSqliteOnline(this.db, destPath);
+  }
+
+  /** 汇总 DB / Scheduler / Outbox / 在线节点健康状态（不泄露令牌、路径或敏感信息） */
+  async healthReport(): Promise<{
+    ok: boolean;
+    status: "ok" | "draining" | "degraded";
+    runtime: "bun-daemon";
+    version: string;
+    uptimeSec: number;
+    draining: boolean;
+    db: { ok: boolean; journalMode?: string; error?: string };
+    scheduler: { activeCount: number; nextFireAt: number | null; running: boolean };
+    outbox: { pending: number; failed: number };
+    nodes: { online: number; offline: number; revoked: number; total: number };
+  }> {
+    let dbStatus: { ok: boolean; journalMode?: string; error?: string };
+    let scheduler = { activeCount: 0, nextFireAt: null as number | null, running: !this.draining && !this.closed };
+    let outbox = { pending: 0, failed: 0 };
+    let nodes = { online: 0, offline: 0, revoked: 0, total: 0 };
+
+    try {
+      const probe = await this.db.first<{ journal_mode?: string }>("PRAGMA journal_mode");
+      dbStatus = { ok: true, journalMode: probe?.journal_mode ?? "unknown" };
+
+      const [schedRow, outboxRows, nodeList] = await Promise.all([
+        this.db.first<{ cnt: number; next_fire: number | null }>(
+          `SELECT COUNT(*) AS cnt, MIN(next_fire_at) AS next_fire
+           FROM schedules WHERE status = 'active'`,
+        ),
+        this.db.query<{ status: string; cnt: number }>(
+          `SELECT status, COUNT(*) AS cnt FROM outbox WHERE status IN ('pending', 'failed') GROUP BY status`,
+        ),
+        this.nodes.list(),
+      ]);
+
+      scheduler = {
+        activeCount: Number(schedRow?.cnt ?? 0),
+        nextFireAt: schedRow?.next_fire ?? null,
+        running: !this.draining && !this.closed,
+      };
+      for (const r of outboxRows) {
+        if (r.status === "pending") outbox.pending = Number(r.cnt);
+        if (r.status === "failed") outbox.failed = Number(r.cnt);
+      }
+      nodes.total = nodeList.length;
+      for (const n of nodeList) {
+        if (n.status === "online") nodes.online += 1;
+        else if (n.status === "revoked") nodes.revoked += 1;
+        else nodes.offline += 1;
+      }
+    } catch (err) {
+      dbStatus = { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+
+    const status = !dbStatus.ok ? "degraded" : this.draining || this.closed ? "draining" : "ok";
+    return {
+      ok: status === "ok",
+      status,
+      runtime: "bun-daemon",
+      version: "3.2",
+      uptimeSec: Math.max(0, Math.floor((Date.now() - this.startedAt) / 1000)),
+      draining: this.draining || this.closed,
+      db: dbStatus,
+      scheduler,
+      outbox,
+      nodes,
+    };
+  }
+
+  /**
+   * 优雅停机：停接新单 -> 等待在途 IM 回复（受 timeoutMs 约束）-> 关闭执行器/节点/总管家 -> WAL 检查点落盘 -> 关闭 DB
+   */
+  async gracefulShutdown(opts: { timeoutMs?: number } = {}): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise;
+    this.draining = true;
+    const timeoutMs = opts.timeoutMs ?? 15_000;
+    this.shutdownPromise = (async () => {
+      if (this.pendingReplies.size > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          Promise.allSettled([...this.pendingReplies]),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, timeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+      }
+      await this.runner.close();
+      this.nodes.close();
+      if (this.concierge) {
+        await this.concierge.runtime.close();
+        this.concierge = null;
+      }
+      this.alarms.clear();
+      if (!this.closed) {
+        try {
+          if (this.opts.dbPath && this.opts.dbPath !== ":memory:") {
+            this.db.raw.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+          }
+        } catch {
+          // 停机阶段 checkpoint 异常不阻塞 DB 安全关闭
+        }
+        this.closed = true;
+        this.db.close();
+      }
+    })();
+    return this.shutdownPromise;
+  }
+
   async close(): Promise<void> {
-    await this.runner.close();
-    this.nodes.close();
-    if (this.pendingReplies.size > 0) {
-      await Promise.allSettled([...this.pendingReplies]);
-    }
-    if (this.concierge) {
-      await this.concierge.runtime.close();
-      this.concierge = null;
-    }
-    this.alarms.clear();
-    this.db.close();
+    await this.gracefulShutdown({ timeoutMs: 2_000 });
   }
 }

@@ -1,0 +1,56 @@
+# PiPa v3.2 Caddy HTTPS 反向代理模板
+# - 自动申请/续期 Let's Encrypt 证书
+# - 完整保留 /ws 与 /ws/runner WebSocket Upgrade 及鉴权头
+# - 禁止记录 Authorization / X-Pipa-Node 鉴权头
+
+{$PIPA_DOMAIN:pipa.example.org} {
+	encode zstd gzip
+
+	# 仅记录必要元信息，显式脱敏鉴权头与 URL 查询参数（防 token 落盘日志）
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request>headers>Authorization delete
+				request>headers>X-Pipa-Node delete
+				request>headers>X-Telegram-Bot-Api-Secret-Token delete
+				request>uri query {
+					replace token REDACTED
+				}
+			}
+		}
+	}
+
+	# 远端 pipa runner 出站加密 WSS 隧道（严禁透传浏览器 Origin 伪造，保留 Bearer 与节点 ID）
+	handle /ws/runner {
+		reverse_proxy {$PIPA_UPSTREAM:127.0.0.1:7421} {
+			header_up X-Pipa-Node {http.request.header.X-Pipa-Node}
+			header_up Authorization {http.request.header.Authorization}
+			transport http {
+				read_timeout 3600s
+				write_timeout 3600s
+			}
+		}
+	}
+
+	# 人类 WebSocket 实时流
+	handle /ws {
+		reverse_proxy {$PIPA_UPSTREAM:127.0.0.1:7421} {
+			transport http {
+				read_timeout 3600s
+				write_timeout 3600s
+			}
+		}
+	}
+
+	# IM / Webhook 入站回调（飞书 / 钉钉 / Telegram / 通用 HMAC Webhook）
+	handle /hooks/* {
+		reverse_proxy {$PIPA_UPSTREAM:127.0.0.1:7421}
+	}
+
+	# 健康探针、RPC、数据导出与 Web SPA 静态资源
+	handle {
+		reverse_proxy {$PIPA_UPSTREAM:127.0.0.1:7421}
+	}
+}
