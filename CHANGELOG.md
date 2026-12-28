@@ -2,6 +2,15 @@
 
 > 架构演进版本独立于 npm 包版本，历史记录中的路径和章节编号以当时为准。
 
+## v3.2 Stage B2
+
+- 基于 UIArc Pro 组件库与语义令牌体系（含亮/暗主题切换与中文排版适配）完成 `src/web/` 工作台信息架构与 UI/UX 升级，零改动后端核心逻辑，完整对接 Stage B1 RPC 与 WebSocket 契约。
+- **全局总管家常驻入口（`ConciergeDrawer`）**：顶栏常驻触发与 `⌘J` 快捷键呼出，单共享 `/ws` 连接实时渲染 `AgentStatus`、`ReasoningBlock` 思考轨、`ToolCall` 工具/角色派发卡片、`bb://` 文档直达链接，支持限定项目上下文发送与运行中 `steer` 插话纠偏。
+- **Now 今日待决升级**：新增 `pendingTasks`（`waiting` / `in_review`）任务区，支持角色与项目标签展示、直达文档、打开任务抽屉与人工一键 `done`（`tasks.complete`），完整保留待审汇报、Action Gate、口径提议、未知回执与 0-Token 漏档告警。
+- **Tasks 轻量任务视图**：新增极简列表 / 4 列板（待办 / 执行中含等待 / 待审 / 已完成，可选显示已取消）、按 Project/Role/状态/关键词多维筛选、新建任务弹窗，以及轻量侧栏抽屉（原始需求、`docUri` 跳转、留备注保存、退回/换角重跑 `tasks.rerun`、人工一键 `done`、取消确认与不可变 `TaskRuns` 留档时间线）。
+- **Docs 知识与汇报完整保留**：保持既有 TipTap 块编辑、Markdown 源码切换、中文混合检索、划词批注/口径提议与级联锁版汇报全功能零回退。
+- **Studio 配置工作台**：收口为 4 页签——角色与能力（Runtime SPI 健康探测、Roles / Skills / MCP CRUD 与无密钥 YAML + `SKILL.md` 包导入导出）、项目与日程（支持 `roleId` 选择直派 Worker 或唤醒全局总管家）、级联汇报周期与模型/IM 双向通道/一键数据主权导出。
+
 ## v3.2 Stage B1
 
 - 编排器收敛为全局唯一常驻 `concierge` 持久会话（`concierge.sqlite`）+ 按需派发自定义 `worker` 角色（`run-*.sqlite`），不再为每个项目维护常驻 `project_lead` 会话；`concierge` 角色配置变更实时热同步至活跃会话，停用或删除即拒绝继续受理消息。

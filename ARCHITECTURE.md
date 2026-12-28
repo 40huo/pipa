@@ -2,9 +2,9 @@
 
 > **面向个人常驻 VPS 的 AI 管家**
 >
-> 版本 v3.2 Stage B1 · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
+> 版本 v3.2 Stage B2 · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
 
-## 当前实现（v3.2 Stage B1）
+## 当前实现（v3.2 Stage B2）
 
 Bun 控制面已收敛为 **1 个全局常驻 `concierge` 持久会话（`concierge.sqlite`）+ 按需派发自定义 `worker` 角色（`run-*.sqlite`）**；Project 回归纯粹的知识、活简报与口径容器，不再为每个项目维护常驻 `project_lead` 会话。`schedules` 表增量新增可选 `role_id` 列（未指定或为 `concierge` 时唤醒全局总管家，指定 Worker 角色时经 `RuntimeRunner` 直接派发）。`agent_roles`、`skills`、`mcp_servers` 第 9 组表与 Stage A 物理红线保持不变。
 
@@ -29,7 +29,7 @@ Bun 控制面已收敛为 **1 个全局常驻 `concierge` 持久会话（`concie
 | WS `/ws` | `watch.focus` / `steer` 统一路由至全局 `concierge` 会话（支持 `projectId: "concierge"`，同时兼容原有 `projectId`）。 |
 | `roles` / `skills` / `mcp` / `agents.*` / `runtimes.list` / `roles.run` | 沿用 Stage A 契约（类型见 `src/protocol/src/agents.ts` 与 `src/protocol/src/index.ts`）。 |
 
-Web 工作台（`src/web/`）UI/UX 升级归 Stage B2；ACP 适配器、PiPa MCP Bridge 与远端 `pipa runner` 节点归 Stage C。
+Web 工作台（`src/web/`）已于 Stage B2 基于 **UIArc Pro** 组件体系（`src/web/src/components/arc/` 语义令牌、`Drawer`、`Dialog`、`Tabs`、`SegmentedControl`、`Switch`、`ConfirmPopover`、`ThemeSwitch`、`AgentStatus`、`ReasoningBlock`、`ToolCall` 等）完成 UI/UX 升级，实现「**全局总管家常驻入口（`⌘J` 唤起 + WS `focus.stream` 实时思考/工具/派发流与插话纠偏）** + **Now**（新增 `pendingTasks` 待审/等待中任务一键确认 `done` 与详情跳转）· **Tasks**（极简列表 / 4 列看板 + Project/Role/状态多维筛选 + 轻量抽屉留备注/换角重跑/人工一键 `done` 与不可变 `TaskRuns` 时间线）· **Docs**（完整保留 TipTap 块编辑 + 划词批注 + 级联锁版汇报不回退）· **Studio**（Roles / Skills / MCP / Runtime SPI 探测与无密钥包导入导出 · Projects & Schedules 含 `roleId` · Cadences · Models / IM / 一键导出）」；ACP 适配器、PiPa MCP Bridge 与远端 `pipa runner` 节点归 Stage C。
 
 ---
 
