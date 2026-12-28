@@ -18,6 +18,7 @@ import type {
 } from "@pipa/protocol";
 import type { UnifiedDB } from "@pipa/platform";
 import { ulid } from "ulid";
+import { retireRetries } from "./task-runs.ts";
 import { normalizeBbUri, type UnifiedBlackboard } from "./blackboard.ts";
 
 interface ProjectRow {
@@ -471,29 +472,32 @@ export class WorkspaceService {
         : nextStatus === "done" && actor === "human" && cur.outcomeAt === null
           ? ts
           : cur.outcomeAt;
-    await this.db.run(
-      `UPDATE tasks
-       SET title = ?, status = ?, role_id = ?, note = ?, doc_uri = ?, request_text = ?, outcome_at = ?, updated_at = ?
-       WHERE id = ?`,
-      [
-        patch.title ?? cur.title,
-        nextStatus,
-        patch.roleId !== undefined ? patch.roleId : cur.roleId,
-        patch.note ?? cur.note,
-        patch.docUri ?? cur.docUri,
-        patch.requestText ?? cur.requestText,
-        nextOutcomeAt,
-        ts,
-        id,
-      ],
-    );
-    if (nextStatus === "done" || nextStatus === "cancelled") {
-      await this.db.run(
-        `UPDATE schedules SET status = 'completed', next_fire_at = NULL, updated_at = ?
-         WHERE task_id = ? AND status = 'active'`,
-        [ts, id],
-      );
-    }
+    const closed = nextStatus === "done" || nextStatus === "cancelled";
+    const roleId = patch.roleId !== undefined ? patch.roleId : cur.roleId;
+    await this.db.batch([
+      {
+        sql: `UPDATE tasks
+              SET title = ?, status = ?, role_id = ?, note = ?, doc_uri = ?, request_text = ?, outcome_at = ?, updated_at = ?
+              WHERE id = ?`,
+        params: [
+          patch.title ?? cur.title,
+          nextStatus,
+          roleId,
+          patch.note ?? cur.note,
+          patch.docUri ?? cur.docUri,
+          patch.requestText ?? cur.requestText,
+          nextOutcomeAt,
+          ts,
+          id,
+        ],
+      },
+      ...(closed || roleId !== cur.roleId ? retireRetries(id, ts) : []),
+      ...(closed ? [{
+        sql: `UPDATE schedules SET status = 'completed', next_fire_at = NULL, updated_at = ?
+              WHERE task_id = ? AND status = 'active'`,
+        params: [ts, id],
+      }] : []),
+    ]);
     return this.getTask(id);
   }
 

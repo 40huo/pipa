@@ -7,6 +7,7 @@ import type {
   TaskRunUsage,
 } from "@pipa/protocol";
 import type { UnifiedDB } from "@pipa/platform";
+import { buildOutboxInsertStatement } from "./outbox.ts";
 import { ulid } from "ulid";
 
 // 启动事件只存幂等及权限指纹和资源上限，供控制面冷启动时核对，绝不复制 Prompt 或凭证。
@@ -16,6 +17,32 @@ export interface RunIntent {
   maxDurationMs: number;
   maxCostUsd: number;
   toolLimit?: string[];
+  workspaceDir?: string;
+  triggerHeader?: string;
+  gateId?: string;
+}
+
+// 队列初筛和真正插入都检查同一条件，覆盖编译角色期间发生的人工取消、改派或新一轮执行。
+const retryable = `SELECT 1 FROM task_runs r JOIN tasks t ON t.id=r.task_id
+  WHERE r.id=? AND r.status='retried' AND t.status='waiting' AND t.role_id=r.role_id
+  AND NOT EXISTS (SELECT 1 FROM task_runs n WHERE n.task_id=t.id AND n.rowid>r.rowid)`;
+
+// 人工撤单、改派或手动开启新一轮时，旧的续跑通知与待决审批一起收尾，避免随后重新打开任务误触发。
+export function retireRetries(taskId: string, ts: number) {
+  const runs = `SELECT id FROM task_runs WHERE task_id=? AND status='retried'`;
+  return [
+    {
+      sql: `UPDATE action_gates SET status='expired', resolved_at=?
+            WHERE status='pending' AND focus_id IN (SELECT 'run:'||id FROM (${runs}))`,
+      params: [ts, taskId],
+    },
+    {
+      sql: `UPDATE outbox SET status='delivered', delivered_at=?
+            WHERE status='pending' AND event_type='runtime.retry'
+            AND idempotency_key IN (SELECT 'runtime.retry:'||id FROM (${runs}))`,
+      params: [ts, taskId],
+    },
+  ];
 }
 
 interface TaskRunRow {
@@ -114,6 +141,7 @@ export class TaskRunService {
   async startRun(input: {
     id?: string;
     intent?: RunIntent;
+    retryOf?: string;
     taskId: string;
     projectId: string;
     focusId?: string;
@@ -131,13 +159,14 @@ export class TaskRunService {
 
     const task = await this.db.first<{ project_id: string }>("SELECT project_id FROM tasks WHERE id=?", [input.taskId]);
     if (task?.project_id !== input.projectId) throw new Error("任务不存在或不属于当前项目");
-    await this.db.batch([
+    const result = await this.db.batch([
       {
         sql: `INSERT INTO task_runs (
           id, task_id, project_id, focus_id, role_id, runtime_id, node_id, session_id, status, request_text,
           artifact_uris_json, evidence_refs_json, summary,
           outcome_at, started_at, ended_at, usage_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, '[]', '[]', '', ?, ?, NULL, '{}')`,
+        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, '[]', '[]', '', ?, ?, NULL, '{}'
+          WHERE ? IS NULL OR EXISTS (${retryable} AND r.task_id=? AND r.role_id=?)`,
         params: [
           id,
           input.taskId,
@@ -150,21 +179,24 @@ export class TaskRunService {
           input.requestText,
           outcomeAt,
           startedAt,
+          input.retryOf ?? null, input.retryOf ?? null, input.taskId, input.roleId ?? null,
         ],
       },
       {
         sql: `UPDATE tasks SET status = CASE WHEN status IN ('open','todo','running','waiting','in_review')
                     THEN 'doing' ELSE status END, role_id=COALESCE(?,role_id), updated_at = ?
-              WHERE id = ?`,
+              WHERE id = ? AND changes()=1`,
         params: [input.roleId ?? null, startedAt, input.taskId],
       },
       ...(input.intent ? [{
         sql: `INSERT INTO events (id,type,target,idempotency_key,payload,created_at)
-              VALUES (?, 'task_run.started', ?, ?, ?, ?)`,
+              SELECT ?, 'task_run.started', ?, ?, ?, ? WHERE changes()=1`,
         params: [ulid(), `project:${input.projectId}`, `run:${id}`, JSON.stringify(input.intent), startedAt],
       }] : []),
+      ...(input.retryOf ? [] : retireRetries(input.taskId, startedAt)),
     ]);
 
+    if (!result[0]?.changes) throw new Error("任务已取消、改派或重新执行");
     return (await this.getRun(id))!;
   }
 
@@ -173,6 +205,11 @@ export class TaskRunService {
       "SELECT payload FROM events WHERE type='task_run.started' AND idempotency_key=?", [`run:${runId}`],
     );
     return row ? JSON.parse(row.payload) : null;
+  }
+
+  // 仅最近一次暂停的任务能补跑。人的取消、改派与新一轮手动执行优先。
+  async canRetry(id: string) {
+    return !!(await this.db.first(retryable, [id]));
   }
 
   async recordArtifact(id: string, uri: string) {
@@ -202,6 +239,7 @@ export class TaskRunService {
       outcomeAt?: number;
       endedAt?: number;
       usage?: TaskRunUsage;
+      retry?: { target: string; gateId?: string; workdir?: string };
     },
   ): Promise<TaskRun> {
     const existing = await this.getRun(runId);
@@ -212,11 +250,12 @@ export class TaskRunService {
     if (!["done", "failed", "cancelled", "retried"].includes(input.status)) throw new Error("无效执行终态");
     const endedAt = input.endedAt ?? this.now();
     const outcomeAt = input.outcomeAt ?? existing.outcomeAt ?? endedAt;
-    const artifacts = input.artifactUris ?? existing.artifactUris;
+    const artifacts = [...new Set([...existing.artifactUris, ...(input.artifactUris ?? [])])];
     const evidenceRefs = input.evidenceRefs ?? existing.evidenceRefs;
     const summary = input.summary ?? existing.summary;
     const usage = input.usage ?? existing.usage;
     const eventId = ulid();
+    const retry = input.status === "retried" ? input.retry : undefined;
 
     await this.db.batch([
       {
@@ -256,14 +295,24 @@ export class TaskRunService {
         sql: `UPDATE tasks SET status=CASE WHEN ?='done' THEN 'in_review' ELSE 'waiting' END,
                     outcome_at=CASE WHEN ?='done' THEN ? ELSE outcome_at END, updated_at=?
               WHERE id=? AND changes()=1 AND status IN ('todo','doing','waiting')
+              AND (? IS NULL OR role_id=?)
               AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id=tasks.id
                 AND rowid > (SELECT rowid FROM task_runs WHERE id=?))`,
-        params: [input.status, input.status, outcomeAt, endedAt, existing.taskId, runId],
+        params: [input.status, input.status, outcomeAt, endedAt, existing.taskId, existing.roleId, existing.roleId, runId],
       },
+      ...(retry ? [buildOutboxInsertStatement({
+        idempotencyKey: `runtime.retry:${runId}`,
+        eventType: "runtime.retry",
+        target: retry.target,
+        payload: { runId, gateId: retry.gateId, runtimeId: existing.runtimeId, workdir: retry.workdir },
+        createdAt: endedAt,
+        whereClause: "changes()=1",
+      })] : []),
       {
         sql: `UPDATE action_gates SET status='expired', resolved_at=?
-              WHERE focus_id=? AND status='pending'`,
-        params: [endedAt, `run:${runId}`],
+              WHERE focus_id=? AND status='pending'
+              AND NOT (id=? AND EXISTS (SELECT 1 FROM outbox WHERE idempotency_key=? AND status='pending'))`,
+        params: [endedAt, `run:${runId}`, retry?.gateId ?? "", `runtime.retry:${runId}`],
       },
     ]);
 

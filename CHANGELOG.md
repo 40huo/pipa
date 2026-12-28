@@ -2,6 +2,12 @@
 
 > 架构演进版本独立于 npm 包版本，历史记录中的路径和章节编号以当时为准。
 
+## v3.2 Stage C
+
+- 新增单轮授权的 PiPa MCP Bridge 和 ACP stdio / 本机 WebSocket 适配器。统一守住黑板写入、人工决定、审批和强制留档，长审批经事务 Outbox 续跑。
+- 新增 `runner_nodes`、`RemoteNodeAdapter`、`pipa runner` 与 `runner.nodes.register/list/get/revoke`。独立节点令牌、出站 WSS 心跳和 MCP 隧道配合本机 CLI、环境与目录白名单，离线任务等待重连补跑。
+- `roles.run` 可指定 `workspaceDir` 授权别名，`tasks.update` 取消任务时同时中止活跃执行。补充本地假 ACP 服务、节点断连与审批重启离线回归。配置及探针契约见 [架构说明](ARCHITECTURE.md)。
+
 ## v3.2 Stage B2
 
 - 基于 UIArc Pro 组件库与语义令牌体系（含亮/暗主题切换与中文排版适配）完成 `src/web/` 工作台信息架构与 UI/UX 升级，零改动后端核心逻辑，完整对接 Stage B1 RPC 与 WebSocket 契约。

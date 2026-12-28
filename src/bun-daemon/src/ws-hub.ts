@@ -11,7 +11,8 @@ import type { ServerWebSocket } from "bun";
 import type { PipaLocalOrchestrator } from "./orchestrator.ts";
 
 export interface DaemonWsData {
-  kind: "client";
+  kind: "client" | "runner";
+  nodeId?: string;
   watches: Map<string, () => Promise<void>>;
   seq: number;
 }

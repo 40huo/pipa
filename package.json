@@ -23,7 +23,9 @@
     "src/bun-daemon",
     "src/web"
   ],
+  "bin": { "pipa": "src/bun-daemon/src/cli.ts" },
   "scripts": {
+    "pipa": "bun src/bun-daemon/src/cli.ts",
     "dev": "bun run --cwd src/bun-daemon dev",
     "dev:bun": "bun run --cwd src/bun-daemon dev",
     "dev:web": "bun run --cwd src/web dev",

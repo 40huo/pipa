@@ -40,8 +40,8 @@ export {
 } from "@earendil-works/pi-durable";
 export type { Models as RuntimeModels } from "@earendil-works/pi-ai";
 export type * from "./spi.ts";
-export type { AcpRuntimeAdapter } from "./adapters/acp/index.ts";
-export type { RemoteNodeAdapter } from "./adapters/remote-node/index.ts";
+export { AcpRuntimeAdapter } from "./adapters/acp/index.ts";
+export { RemoteNodeAdapter, NodeOffline } from "./adapters/remote-node/index.ts";
 export {
   PiDurableAdapter,
   type ConciergeSession,
@@ -52,3 +52,5 @@ export { RoleCompiler, allowedBuiltins } from "./role-compiler.ts";
 export { RuntimeRegistry } from "./registry.ts";
 export { RuntimeRunner, type RunRequest } from "./runner.ts";
 export { McpClientManager, mcpPayload, type McpCall } from "./mcp-client.ts";
+export { McpBridge } from "./mcp-bridge.ts";
+export { parseAcpConfig, type AcpConfig } from "./adapters/acp/config.ts";

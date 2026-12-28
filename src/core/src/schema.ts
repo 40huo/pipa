@@ -1,4 +1,4 @@
-// PiPa v3 单文件 SQLite (WAL) 9 组核心 Schema（支持幂等初始化与从 v2 平滑增量迁移）
+// PiPa v3 单文件 SQLite (WAL) 10 组核心 Schema（支持幂等初始化与从 v2 平滑增量迁移）
 import { seedRoles } from "./agent-config.ts";
 import type { UnifiedDB } from "@pipa/platform";
 
@@ -355,6 +355,16 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     env_enc TEXT NOT NULL DEFAULT '', headers_enc TEXT NOT NULL DEFAULT '',
     tool_allowlist_json TEXT NOT NULL DEFAULT '[]', require_gate_tools_json TEXT NOT NULL DEFAULT '[]',
     enabled INTEGER NOT NULL DEFAULT 1, revision TEXT NOT NULL
+  )`,
+  // 10. 仅控制面持有配对摘要，目录、命令与环境变量留在节点。
+  `CREATE TABLE IF NOT EXISTS runner_nodes (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_hash TEXT UNIQUE NOT NULL,
+    capabilities_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'offline' CHECK(status IN ('offline','online','revoked')),
+    last_heartbeat_at INTEGER,
+    revoked_at INTEGER
   )`,
 ];
 

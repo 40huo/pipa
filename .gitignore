@@ -12,6 +12,8 @@ web-dist/
 .env.*
 *.local
 .mcp.json
+runner.yaml
+acp.yaml
 
 # 日志与系统文件
 *.log

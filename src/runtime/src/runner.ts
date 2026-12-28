@@ -1,5 +1,7 @@
 import { hashPayload, type RunIntent, type TaskRunService } from "@pipa/core";
-import type { TaskRun, TaskRunUsage } from "@pipa/protocol";
+import { NodeOffline } from "./adapters/remote-node/index.ts";
+import type { McpBridge } from "./mcp-bridge.ts";
+import type { ActionGate, TaskRun, TaskRunUsage } from "@pipa/protocol";
 import type { RuntimeRegistry } from "./registry.ts";
 import { RoleCompiler, type RoleCompilerDeps } from "./role-compiler.ts";
 import type { AgentRunHandle, CompiledRunSpec, GateDecisionPayload, RuntimeEvent } from "./spi.ts";
@@ -24,6 +26,14 @@ export interface RunRequest {
 interface RunnerDeps extends RoleCompilerDeps {
   taskRuns: TaskRunService;
   registry: RuntimeRegistry;
+  bridge?: McpBridge;
+  onDeferred?: (run: TaskRun, target: string, gateId?: string) => void;
+}
+
+interface Continuation {
+  priorId: string;
+  policyHash: string;
+  approval?: ActionGate;
 }
 
 function cap(value: number | undefined, max: number) {
@@ -50,11 +60,42 @@ export class RuntimeRunner {
     this.compiler = new RoleCompiler(deps);
   }
 
-  async run(input: RunRequest): Promise<TaskRun> {
+  run(input: RunRequest) {
+    return this.submit(input);
+  }
+
+  // Outbox 只引用旧账本，绝不接受客户端传入的“已经批准”参数。
+  async retry(priorId: string, gateId?: string) {
+    const { taskRuns, bridge } = this.deps;
+    if (!(await taskRuns.canRetry(priorId))) return;
+    const prior = await taskRuns.getRun(priorId);
+    const intent = await taskRuns.intent(priorId);
+    if (!prior?.roleId || !intent) return;
+    const approval = gateId ? await bridge?.approved(gateId, prior.projectId) : undefined;
+    if (gateId && !approval) return;
+    if (approval && approval.gate.focusId !== `run:${priorId}` && intent.gateId !== gateId) return;
+    await this.submit(
+      {
+        idempotencyKey: `runtime.retry:${priorId}`,
+        taskId: prior.taskId,
+        roleId: prior.roleId,
+        projectId: prior.projectId,
+        inputText: prior.requestText,
+        toolLimit: intent.toolLimit,
+        triggerHeader: intent.triggerHeader,
+        workspaceDir: intent.workspaceDir,
+        maxDurationMs: intent.maxDurationMs,
+        maxCostUsd: intent.maxCostUsd,
+      },
+      { priorId, policyHash: intent.policyHash, approval: approval?.gate },
+    );
+  }
+
+  private async submit(input: RunRequest, retry?: Continuation): Promise<TaskRun> {
     const { signal, onEvent, ...params } = input;
     if (!input.idempotencyKey?.trim() || !input.inputText?.trim())
       throw new Error("执行需要幂等键和任务说明");
-    const runId = await hashPayload(["run", input.idempotencyKey]);
+    const runId = await hashPayload([retry ? "continuation" : "run", input.idempotencyKey]);
     const hash = await hashPayload(params);
     if (this.closed) throw new Error("运行器已关闭");
     const existing = this.active.get(runId);
@@ -62,7 +103,7 @@ export class RuntimeRunner {
       if (existing.hash !== hash) throw new Error("执行幂等键冲突");
       return existing.result;
     }
-    return this.launch(input, runId, hash).result;
+    return this.launch(input, runId, hash, undefined, retry).result;
   }
 
   // 只有本运行器登记过的持久执行才可恢复。先等到适配器已挂载，避免刚开机的审批找不到会话。
@@ -105,10 +146,10 @@ export class RuntimeRunner {
     }
   }
 
-  private launch(input: RunRequest, runId: string, hash: string, recovery?: RunIntent) {
+  private launch(input: RunRequest, runId: string, hash: string, recovery?: RunIntent, retry?: Continuation) {
     const abort = new AbortController();
     const ready = Promise.withResolvers<void>();
-    const result = this.execute(input, runId, abort, hash, recovery)
+    const result = this.execute(input, runId, abort, hash, recovery, retry)
       .catch((err) => {
         if (!recovery) throw err;
         return this.deps.taskRuns.finishRun(runId, { status: "failed", summary: "恢复时配置已失效，未重发" });
@@ -124,6 +165,7 @@ export class RuntimeRunner {
     abort: AbortController,
     requestHash: string,
     recovery?: RunIntent,
+    retry?: Continuation,
   ): Promise<TaskRun> {
     const { taskRuns, workspace, registry } = this.deps;
     const { projectId, roleId, inputText, triggerHeader, resumeSessionId, workspaceDir } = input;
@@ -153,7 +195,8 @@ export class RuntimeRunner {
       mcpTools,
     });
     if (recovery && recovery.policyHash !== policyHash) throw new Error("恢复时角色权限已变化");
-    const adapter = registry.resolve(role);
+    if (retry && retry.policyHash !== policyHash) throw new Error("补跑时角色权限已变化，请重新派发");
+    const adapter = registry.resolve(role, !!this.deps.bridge, workspaceDir);
     if (role.mcpTools.length && !adapter.capabilities.supportsMcpAttach)
       throw new Error("运行时不支持挂载 MCP");
     if (workspaceDir && (!role.policy.allowShell || !role.policy.allowedWorkdirs.includes(workspaceDir))) {
@@ -194,7 +237,9 @@ export class RuntimeRunner {
       taskId,
       projectId,
       role,
-      inputText,
+      inputText: retry?.approval
+        ? `${inputText}\n\n已批准的 verifiedPayload（仅限原参数）\n${retry.approval.payloadJson}`
+        : inputText,
       triggerHeader,
       resumeSessionId,
       workspaceDir,
@@ -206,13 +251,27 @@ export class RuntimeRunner {
     if (!recovery) {
       await taskRuns.startRun({
         id: runId,
+        retryOf: retry?.priorId,
         projectId,
         taskId,
         requestText: inputText,
         roleId,
         runtimeId,
         nodeId,
-        intent: { requestHash, policyHash, maxDurationMs, maxCostUsd, toolLimit: input.toolLimit },
+        intent: {
+          requestHash,
+          policyHash,
+          maxDurationMs,
+          maxCostUsd,
+          toolLimit: input.toolLimit,
+          ...(runtimeId.startsWith("acp:")
+            ? {
+                workspaceDir,
+                triggerHeader,
+                gateId: retry?.approval?.id,
+              }
+            : {}),
+        },
       });
     }
 
@@ -220,7 +279,9 @@ export class RuntimeRunner {
     const artifacts = new Set<string>(previous?.artifactUris);
     let usage: TaskRunUsage = {};
     let summary = "";
-    let status: "failed" | "cancelled" | "done" = "failed";
+    let status: Exclude<TaskRun["status"], "running"> = "failed";
+    let deferred: { target: string; gateId?: string; workdir?: string } | undefined;
+    let lease: ReturnType<McpBridge["open"]> | undefined;
     const cancel = () => abort.abort("执行已中止");
     const timer = setTimeout(() => abort.abort("执行超时"), maxDurationMs);
     if (input.signal?.aborted) cancel();
@@ -244,7 +305,18 @@ export class RuntimeRunner {
     };
     const consume = async () => {
       signal.throwIfAborted();
-      const handle = await adapter.startRun(spec);
+      if (adapter.kind !== "pi-durable" && this.deps.bridge) {
+        lease = this.deps.bridge.open(
+          spec,
+          signal,
+          (gateId) => {
+            deferred = { target: executionTarget, gateId };
+            abort.abort("等待审批，批准后自动续跑");
+          },
+          retry?.approval,
+        );
+      }
+      const handle = await adapter.startRun(spec, lease ? { signal, bridge: lease } : undefined);
       if (signal.aborted) return stop(handle);
       active.handle = handle;
       if (handle.runId !== runId || !handle.sessionId) throw new Error("运行时返回了错误的执行或会话标识");
@@ -285,20 +357,36 @@ export class RuntimeRunner {
       });
       await Promise.race([consume(), aborted]);
     } catch (err) {
-      status = signal.aborted ? "cancelled" : "failed";
+      if (err instanceof NodeOffline && !signal.aborted) {
+        deferred = { target: executionTarget, gateId: retry?.approval?.id };
+      }
+      status = deferred ? "retried" : signal.aborted ? "cancelled" : "failed";
       const reason = signal.aborted
         ? String(signal.reason)
         : err instanceof Error
           ? err.message
           : "运行时异常";
-      summary = [summary, reason].filter(Boolean).join("\n");
+      summary = [summary, err instanceof NodeOffline ? `${reason}（${executionTarget}）` : reason]
+        .filter(Boolean)
+        .join("\n");
       if (!signal.aborted) abort.abort(reason);
       if (active.handle) await stop(active.handle);
     } finally {
+      lease?.close();
       clearTimeout(timer);
       input.signal?.removeEventListener("abort", cancel);
     }
-    return taskRuns.finishRun(runId, { status, summary, usage, artifactUris: [...artifacts] });
+    if (deferred) deferred.workdir = workspaceDir ?? policy.allowedWorkdirs[0];
+    if (lease) summary = summary.replaceAll(lease.token, "[已隐藏]");
+    const result = await taskRuns.finishRun(runId, {
+      status,
+      summary,
+      usage,
+      artifactUris: [...artifacts],
+      retry: deferred,
+    });
+    if (deferred) this.deps.onDeferred?.(result, deferred.target, deferred.gateId);
+    return result;
   }
 
   cancel(runId: string) {

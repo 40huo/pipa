@@ -15,6 +15,7 @@ import type {
 } from "@pipa/protocol";
 import {
   IdempotencyConflictError,
+  sha256Hex,
   TeachRecorderService,
   verifyBearerAuth,
 } from "@pipa/core";
@@ -31,7 +32,7 @@ import {
   verifyHmacSha256,
 } from "@pipa/connectors";
 import { BunSandboxHost } from "@pipa/platform/bun";
-import { probeLlmProvider } from "@pipa/runtime";
+import { parseAcpConfig, probeLlmProvider } from "@pipa/runtime";
 import type { Server, WebSocketHandler } from "bun";
 import { Hono } from "hono";
 import { lstat, mkdir, realpath } from "node:fs/promises";
@@ -162,6 +163,8 @@ export function createBunDaemonApp(
     };
 
     try {
+      if (req.method.startsWith("runner.nodes.") && !opts.masterSecret)
+        return fail("FORBIDDEN", "节点管理需要启用主密钥鉴权", 403);
       switch (req.method) {
         // === Now 首页快照 ===
         case "now.snapshot":
@@ -261,6 +264,15 @@ export function createBunDaemonApp(
         }
 
         // 角色与技能只接受声明式定义。配置命令或发起执行须来自已鉴权的控制面。
+        case "runner.nodes.register":
+          if (p.tokenHash === await sha256Hex(opts.masterSecret!)) return fail("FORBIDDEN", "节点必须使用独立令牌", 403);
+          return ok(await mutate(() => orch.nodes.register(String(p.id ?? ""), String(p.name ?? p.id ?? ""), String(p.tokenHash ?? ""))));
+        case "runner.nodes.list":
+          return ok(await orch.nodes.list());
+        case "runner.nodes.get":
+          return ok((await orch.nodes.list(String(p.id ?? "")))[0] ?? null);
+        case "runner.nodes.revoke":
+          return ok(await mutate(() => orch.nodes.revoke(String(p.id ?? ""))));
         case "runtimes.list":
           return ok(await orch.registry.healthCheck());
         case "roles.run":
@@ -268,6 +280,7 @@ export function createBunDaemonApp(
           return ok(await mutate(() => orch.runner.run({
             roleId: String(p.roleId ?? ""), projectId: String(p.projectId ?? "personal-ops"),
             taskId: typeof p.taskId === "string" ? p.taskId : undefined,
+            workspaceDir: typeof p.workspaceDir === "string" ? p.workspaceDir : undefined,
             resumeSessionId: typeof p.resumeSessionId === "string" ? p.resumeSessionId : undefined,
             inputText: String(p.inputText ?? ""), idempotencyKey: req.clientMutationId ?? req.id,
             signal: c.req.raw.signal,
@@ -351,8 +364,8 @@ export function createBunDaemonApp(
           );
         case "tasks.update":
           return ok(
-            await mutate(() =>
-              orch.workspace.updateTask(
+            await mutate(async () => {
+              const task = await orch.workspace.updateTask(
                 String(p.id ?? ""),
                 {
                   title: p.title ? String(p.title) : undefined,
@@ -363,8 +376,13 @@ export function createBunDaemonApp(
                   outcomeAt: typeof p.outcomeAt === "number" ? p.outcomeAt : undefined,
                 },
                 p.actor === "agent" ? "agent" : "human",
-              ),
-            ),
+              );
+              if (task?.status === "cancelled") {
+                for (const run of await orch.taskRuns.listRuns({ taskId: task.id, status: "running" }))
+                  orch.runner.cancel(run.id);
+              }
+              return task;
+            }),
           );
         case "tasks.rerun":
           if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再重跑任务", 403);
@@ -994,8 +1012,15 @@ export function createBunDaemonServer(
 
   const app = createBunDaemonApp(orch, opts);
 
-  const fetch = (req: Request, server: Server<DaemonWsData>) => {
+  const fetch = async (req: Request, server: Server<DaemonWsData>) => {
     const url = new URL(req.url);
+    if (url.pathname === "/ws/runner") {
+      const nodeId = opts.masterSecret && await orch.nodes.authenticate(req);
+      if (!nodeId) return new Response("无效节点凭证", { status: 401 });
+      const data: DaemonWsData = { kind: "runner", nodeId, watches: new Map(), seq: 0 };
+      if (server.upgrade(req, { data })) return;
+      return new Response("WebSocket Upgrade Required", { status: 426 });
+    }
     if (url.pathname === "/ws") {
       const token =
         req.headers.get("authorization") ??
@@ -1015,11 +1040,12 @@ export function createBunDaemonServer(
   };
 
   const websocket: WebSocketHandler<DaemonWsData> = {
-    open: (ws) => hub.onOpen(ws),
+    open: (ws) => ws.data.kind === "runner" ? orch.nodes.open(ws) : hub.onOpen(ws),
     message: (ws, msg) => {
+      if (ws.data.kind === "runner") return void orch.nodes.message(ws, msg);
       void hub.onMessage(ws, msg);
     },
-    close: (ws) => hub.onClose(ws),
+    close: (ws) => ws.data.kind === "runner" ? orch.nodes.disconnect(ws) : hub.onClose(ws),
   };
 
   return { app, hub, fetch, websocket };
@@ -1035,7 +1061,10 @@ if (import.meta.main) {
   await mkdir(piDir, { recursive: true });
   await mkdir(sandboxDir, { recursive: true });
 
+  const acpFile = process.env.PIPA_ACP_CONFIG;
+  if (acpFile && !process.env.PIPA_MASTER_SECRET) throw new Error("启用 ACP 前请配置主密钥");
   const orch = await PipaLocalOrchestrator.open({
+    acp: acpFile ? await parseAcpConfig(Bun.YAML.parse(await Bun.file(acpFile).text()), process.env) : undefined,
     dbPath: join(dataDir, "pipa.sqlite"),
     piDir,
     sandbox: new BunSandboxHost({ workspaceRoot: sandboxDir }),

@@ -2,16 +2,58 @@
 
 > **面向个人常驻 VPS 的 AI 管家**
 >
-> 版本 v3.2 Stage B2 · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
+> 版本 v3.2 Stage C · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
 
-## 当前实现（v3.2 Stage B2）
+## 当前实现（v3.2 Stage C）
 
-Bun 控制面已收敛为 **1 个全局常驻 `concierge` 持久会话（`concierge.sqlite`）+ 按需派发自定义 `worker` 角色（`run-*.sqlite`）**；Project 回归纯粹的知识、活简报与口径容器，不再为每个项目维护常驻 `project_lead` 会话。`schedules` 表增量新增可选 `role_id` 列（未指定或为 `concierge` 时唤醒全局总管家，指定 Worker 角色时经 `RuntimeRunner` 直接派发）。`agent_roles`、`skills`、`mcp_servers` 第 9 组表与 Stage A 物理红线保持不变。
+Bun 控制面已收敛为 **1 个全局常驻 `concierge` 持久会话（`concierge.sqlite`）+ 按需派发 `worker` 角色（内置引擎使用 `run-*.sqlite`，也可显式绑定 ACP）**；Project 回归纯粹的知识、活简报与口径容器，不再为每个项目维护常驻 `project_lead` 会话。`schedules` 表增量新增可选 `role_id` 列（未指定或为 `concierge` 时唤醒全局总管家，指定 Worker 角色时经 `RuntimeRunner` 直接派发）。`agent_roles`、`skills`、`mcp_servers` 第 9 组表与 Stage A 物理红线保持不变。
 
 - **全局总管家 `concierge`**：启动时通过 `PiDurableAdapter.openConciergeSession` 按当前启用且 `kind='concierge'` 的角色配置加载（无 Shell；默认无 `external_action`，需人显式启用后仍强制过 `ActionGate`）。每次构建系统提示词时自动注入活跃项目目录、可派发 Worker 目录及全局/活跃项目生效的 `review_rules`。通过 `roles.upsert` / `roles.delete` 修改总管家配置会立即热同步到活跃会话（停用或删除则关闭现有会话并拒绝新消息）。
 - **跨项目工具与日程直派**：总管家内置 `dispatch_task`（仅限派发启用中的 Worker，派生深度恒为 1）、`manage_task`、`manage_project`、`schedule`（支持可选 `project_id` 与 `role_id`）、`watch_bb` 与 `notify`。冷启动仅武装轻量 `AlarmMultiplexer`，不再预开每项目会话。
 - **IM 入站双向路由**：新增 `/hooks/feishu`（支持 `url_verification` challenge、可选 `feishuVerificationToken` / `feishuEncryptKey` 验签）与 `/hooks/dingtalk`（可选 `dingtalkSecret` HMAC 时间戳加签校验），与 `/hooks/telegram` 及通用 `/hooks/:source` 统一幂等落盘 `bb://inbox/*` 并路由至全局总管家。带回复目标的 IM 消息在总管家完工后**仅经本机已配置的 `im_channels` 异步双向回推**（绝不盲调入站载荷中的未受信 URL），且回推任务纳入 `waitAllIdle()`。
 - **轻量任务流闭环**：支持按 `projectId` / `roleId` / `status`（兼容 `open/running` 归一及数组）筛选；`tasks.rerun` 保留原 `taskId`、落盘备注与目标角色，并按三要素交接（原需求 + `docUri` + 人工备注/补充指令与上轮 `task_run` 摘要）发起新 `TaskRun`；`tasks.complete` 仅允许人类置 `done`（拒绝 Agent 返回 403 `FORBIDDEN_AGENT_DONE`），首次人工完工自动填充 `outcomeAt` 并关闭关联活跃日程。`now.snapshot` 新增 `pendingTasks`（`waiting` / `in_review` 任务）。
+
+### Stage C 执行器与节点运维
+
+`RuntimeRunner` 先写入 `task_runs` 的 `running` 记录，再给本次执行签发随机令牌。`AcpRuntimeAdapter` 与 `RemoteNodeAdapter` 共用 [ACP 初始化](https://agentclientprotocol.com/protocol/initialization)、`session/new` 或已有会话的 `session/load`、`session/prompt`、`session/update` 和 `session/cancel`。标准 stdio 使用逐行 JSON-RPC 2.0，本机 WS 兼容通道每帧一个 JSON 对象。服务端按会话归一化文本、思考、工具和可用的累计用量。仅 `end_turn` 表示正常结束。异常、断流、超时和人工取消均保留部分文本、已提交的产物与用量，执行成功时任务停在 `in_review`，只有人能标 `done`。`tasks.update` 将任务取消时同时中止活跃执行。
+
+**授权边界**。外部 CLI 是人显式信任的执行器，目录和环境变量白名单不提供 OS 沙箱隔离。用独立低权限账号运行，避免授权控制面数据目录、配置目录与主密钥。默认不开启 ACP。主服务配置 `PIPA_MASTER_SECRET` 后，通过 `PIPA_ACP_CONFIG` 指向本机 `acp.yaml`。远端只需节点自己的 `runner.yaml`。两者的 `workdirs` 和 `runtimes` 格式一致，下面配置中的前三行仅适用于节点。
+
+```yaml
+id: laptop
+url: wss://pipa.example.org/ws/runner
+nodeToken: "<仅保存在节点本机的独立令牌>"
+workdirs:
+  repo: /srv/work/project
+runtimes:
+  "acp:local":
+    command: /opt/bin/my-acp
+    args: ["--acp"]
+    env: ["LANG", "PATH"]
+  "acp:loopback":
+    url: ws://127.0.0.1:9000/acp
+```
+
+- `command` 为绝对路径，参数固定为数组，`env` 只列可继承的变量名，禁止 `PIPA_*`。本机 WS 端点需与代理共用文件系统和 Bun。角色配置 `runtimeId=acp:local`、`policy.allowShell=true`、`policy.allowedWorkdirs=["repo"]`，`executionTarget` 可填 `server`、`node:laptop` 或 `any_online_node`。`roles.run` 接受可选 `workspaceDir` 别名，默认取角色首个授权别名。节点从本地配置选取命令并复核目录真实路径，VPS 不能指定命令、环境值或任意路径。
+- `src/runtime/src/mcp-bridge.ts` 把本轮提交绑定到角色工具交集。`bb_read`、`bb_search`、`bb_write`、`skill_read` 仅在角色授权后提供。`bb_write` 同时开放 `submit_artifact({uri})`，仅收本项目现存文档。禁止删除、改任务终态、派生子任务或覆盖审计身份。写入统一经过规范化 URI、只读前缀与活简报手改优先的版本校验。ACP 原生文件、终端和授权请求均拒绝。令牌止于本轮时限，在结束或取消时立即失效。
+- `external_action` 和 `allowExternalActions` 同时启用时开放 `request_gate({title,payload})`。需审批的上游 MCP 工具由控制面单独锁定参数、版本与回执。短等待最多 30 秒，并受本轮剩余时限的一半限制。长等待时终止 CLI，保留待决审批，同事务写 `retried`、任务 `waiting` 和 `runtime.retry`。批准后重验目标版本、参数哈希和角色权限，携 `verifiedPayload` 新建一次执行。拒绝或失效不续跑。上游写操作按原 `gateId` 领权，`unknown_halt` 不自动重发。
+- ACP 侧用 stdio MCP 代理经本机 Unix socket 回调。远端回调复用出站 WSS，节点不加载 SQLite、模型 SDK 或主服务密钥。角色提示词、项目简报、输入与授权工具结果会交给所选执行器，部署前须确认该节点可信。
+
+#### 节点配对与健康检查
+
+1. 在节点执行 `pipa runner token`（源码运行 `bun run pipa runner token`）。只将 `tokenHash` 交给管理员登记。将 `nodeToken` 写入本机权限 `0600` 的 `runner.yaml`，不要提交、记录或转发令牌。
+2. 控制面以主密钥 Bearer 访问 `/rpc`。写操作带 `clientMutationId`。第 10 组表 `runner_nodes` 仅保存 SHA-256 摘要、标识、名称、状态、能力和心跳/撤销时间。单机模式该表为空。
+3. 在节点执行 `pipa runner [runner.yaml]`（源码运行 `bun run pipa runner ./runner.yaml`）。TLS 反代为 `/ws/runner` 保留 Upgrade、`Authorization: Bearer <nodeToken>` 和 `X-Pipa-Node: <id>` 请求头，禁止记录鉴权头。节点通道拒绝浏览器 Origin 和 URL 参数，与人类 `/ws` 通道隔离。配置变更后重启节点。
+
+| 入口 | 参数与返回 |
+|---|---|
+| `runner.nodes.register` | `{ id, name?, tokenHash }`。登记为 `offline`，重复标识或摘要拒绝注册。 |
+| `runner.nodes.list` / `runner.nodes.get` | 列表或按 `{ id }` 取单项，未找到返回 `null`。每项含 `id, name, status, capabilities, lastHeartbeatAt, revokedAt`，时间为毫秒或 `null`。`capabilities` 仅含上报的 `runtimes, workdirs, mcp` 名称。 |
+| `runner.nodes.revoke` | `{ id }`。断开连接并永久撤销，重新配对时使用新标识和新令牌。 |
+| `runtimes.list` | 内置运行时、本机启用的 `acp:*` 与在线 `remote:*`。本机检查配置和可执行文件，不启动外部 CLI。 |
+| `orch.nodes.list()` | Stage D 的服务端探针可直接汇总 `online / offline / revoked` 数量，无需暴露令牌或路径。 |
+
+首次心跳后节点才上线，之后每 15 秒心跳，45 秒无心跳或连接断开即离线。节点丢线后指数退避重连，最长 30 秒。冷启动将旧在线状态清空。指定节点离线或中途失联时，当前执行记为 `retried`，任务进入 `waiting` 并出现在 Now，同时触发提醒。等待节点或审批期间不消耗 Outbox 失败次数。上线时按目标、引擎和授权别名匹配，固定节点的别名由该节点最终校验。续跑幂等键绑定旧执行，入账时再次核对任务仍在等待、未改派且无更新执行。用户取消或改派优先，禁止自动回退到 VPS。
 
 ### Stage B2 对接契约（RPC & WS）
 
@@ -29,7 +71,7 @@ Bun 控制面已收敛为 **1 个全局常驻 `concierge` 持久会话（`concie
 | WS `/ws` | `watch.focus` / `steer` 统一路由至全局 `concierge` 会话（支持 `projectId: "concierge"`，同时兼容原有 `projectId`）。 |
 | `roles` / `skills` / `mcp` / `agents.*` / `runtimes.list` / `roles.run` | 沿用 Stage A 契约（类型见 `src/protocol/src/agents.ts` 与 `src/protocol/src/index.ts`）。 |
 
-Web 工作台（`src/web/`）已于 Stage B2 基于 **UIArc Pro** 组件体系（`src/web/src/components/arc/` 语义令牌、`Drawer`、`Dialog`、`Tabs`、`SegmentedControl`、`Switch`、`ConfirmPopover`、`ThemeSwitch`、`AgentStatus`、`ReasoningBlock`、`ToolCall` 等）完成 UI/UX 升级，实现「**全局总管家常驻入口（`⌘J` 唤起 + WS `focus.stream` 实时思考/工具/派发流与插话纠偏）** + **Now**（新增 `pendingTasks` 待审/等待中任务一键确认 `done` 与详情跳转）· **Tasks**（极简列表 / 4 列看板 + Project/Role/状态多维筛选 + 轻量抽屉留备注/换角重跑/人工一键 `done` 与不可变 `TaskRuns` 时间线）· **Docs**（完整保留 TipTap 块编辑 + 划词批注 + 级联锁版汇报不回退）· **Studio**（Roles / Skills / MCP / Runtime SPI 探测与无密钥包导入导出 · Projects & Schedules 含 `roleId` · Cadences · Models / IM / 一键导出）」；ACP 适配器、PiPa MCP Bridge 与远端 `pipa runner` 节点归 Stage C。
+Web 工作台（`src/web/`）已于 Stage B2 基于 **UIArc Pro** 组件体系（`src/web/src/components/arc/` 语义令牌、`Drawer`、`Dialog`、`Tabs`、`SegmentedControl`、`Switch`、`ConfirmPopover`、`ThemeSwitch`、`AgentStatus`、`ReasoningBlock`、`ToolCall` 等）完成 UI/UX 升级，实现「**全局总管家常驻入口（`⌘J` 唤起 + WS `focus.stream` 实时思考/工具/派发流与插话纠偏）** + **Now**（新增 `pendingTasks` 待审/等待中任务一键确认 `done` 与详情跳转）· **Tasks**（极简列表 / 4 列看板 + Project/Role/状态多维筛选 + 轻量抽屉留备注/换角重跑/人工一键 `done` 与不可变 `TaskRuns` 时间线）· **Docs**（完整保留 TipTap 块编辑 + 划词批注 + 级联锁版汇报不回退）· **Studio**（Roles / Skills / MCP / Runtime SPI 探测与无密钥包导入导出 · Projects & Schedules 含 `roleId` · Cadences · Models / IM / 一键导出）」。
 
 ---
 

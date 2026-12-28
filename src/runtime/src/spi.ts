@@ -60,11 +60,21 @@ export interface AgentRunHandle {
   cancel(reason: string): Promise<void>;
 }
 
+export interface RunBridge {
+  readonly token: string;
+  request(token: string, rpc: unknown): Promise<unknown>;
+}
+
+export interface RunContext {
+  signal: AbortSignal;
+  bridge: RunBridge;
+}
+
 export interface AgentRuntimeAdapter {
   readonly id: string;
   readonly kind: "pi-durable" | "acp" | "remote-node";
   readonly capabilities: RuntimeCapabilities;
   healthCheck(): Promise<{ ok: boolean; version?: string; detail?: string }>;
-  startRun(spec: CompiledRunSpec): Promise<AgentRunHandle>;
+  startRun(spec: CompiledRunSpec, context?: RunContext): Promise<AgentRunHandle>;
   close(): Promise<void>;
 }

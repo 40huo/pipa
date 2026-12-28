@@ -122,13 +122,30 @@ export class OutboxService {
     return row ? rowToOutbox(row) : null;
   }
 
-  async listPending(currentMs = this.now(), limit = 50): Promise<OutboxRecord[]> {
+  async listPending(currentMs = this.now(), limit = 50, eventType?: string): Promise<OutboxRecord[]> {
     const rows = await this.db.query<OutboxRow>(
       `SELECT * FROM outbox
        WHERE status = 'pending' AND next_attempt_at <= ?
+       AND (? IS NULL OR event_type=?)
+       -- 离线和待审批都是正常等待，不能耗尽退避次数或占住队首。失效/拒绝由投递方收尾。
+       AND (event_type <> 'runtime.retry' OR (
+         NOT EXISTS (SELECT 1 FROM action_gates WHERE id=json_extract(outbox.payload_json,'$.gateId')
+                     AND status='pending')
+         AND (target='server' OR EXISTS (
+           SELECT 1 FROM runner_nodes n, json_each(n.capabilities_json,'$.runtimes') c
+           WHERE n.status='online' AND (target='any_online_node' OR target='node:'||n.id)
+             AND c.value=json_extract(outbox.payload_json,'$.runtimeId')
+             AND (target<>'any_online_node' OR EXISTS (
+               SELECT 1 FROM json_each(n.capabilities_json,'$.workdirs') w
+               WHERE w.value=json_extract(outbox.payload_json,'$.workdir')
+             ))
+         ) OR EXISTS (SELECT 1 FROM action_gates WHERE id=json_extract(outbox.payload_json,'$.gateId')
+                     AND status IN ('expired','rejected'))
+         )
+       ))
        ORDER BY created_at ASC
        LIMIT ?`,
-      [currentMs, limit],
+      [currentMs, eventType ?? null, eventType ?? null, limit],
     );
     return rows.map(rowToOutbox);
   }
@@ -187,8 +204,9 @@ export class OutboxService {
     deliver: (item: OutboxRecord) => Promise<void>,
     currentMs = this.now(),
     limit = 50,
+    eventType?: string,
   ): Promise<{ delivered: number; failed: number }> {
-    const items = await this.listPending(currentMs, limit);
+    const items = await this.listPending(currentMs, limit, eventType);
     let delivered = 0;
     let failed = 0;
     for (const item of items) {

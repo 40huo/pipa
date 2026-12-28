@@ -1,5 +1,5 @@
 import type { AcpRuntimeAdapter } from "./adapters/acp/index.ts";
-import type { RemoteNodeAdapter } from "./adapters/remote-node/index.ts";
+import { RemoteNodeAdapter } from "./adapters/remote-node/index.ts";
 import type { AgentRuntimeAdapter, CompiledRoleProfile } from "./spi.ts";
 
 export class RuntimeRegistry {
@@ -31,13 +31,17 @@ export class RuntimeRegistry {
     return this.register(adapter);
   }
 
+  removeNode(adapter: RemoteNodeAdapter) {
+    if (this.adapters.get(adapter.id) === adapter) this.adapters.delete(adapter.id);
+  }
+
   get(id = "pi-durable"): AgentRuntimeAdapter {
     const adapter = this.adapters.get(id);
     if (!adapter) throw new Error(`未注册的运行时：${id}`);
     return adapter;
   }
 
-  resolve(role: CompiledRoleProfile): AgentRuntimeAdapter {
+  resolve(role: CompiledRoleProfile, allowWaiting = false, workdir?: string): AgentRuntimeAdapter {
     const { executionTarget, runtimeId } = role;
     if (executionTarget === "server") return this.get(runtimeId);
     // 绝不能把指定外部节点的执行回退到本机。
@@ -45,7 +49,15 @@ export class RuntimeRegistry {
       if (adapter.kind !== "remote-node") continue;
       if (executionTarget !== "any_online_node" && adapter.id !== `remote:${executionTarget.slice(5)}`)
         continue;
-      if ((adapter as RemoteNodeAdapter).supports(runtimeId)) return adapter;
+      const alias =
+        executionTarget === "any_online_node" ? (workdir ?? role.policy.allowedWorkdirs[0]) : undefined;
+      if ((adapter as RemoteNodeAdapter).supports(runtimeId, alias)) return adapter;
+      if (executionTarget !== "any_online_node") throw new Error("远端执行节点不支持该引擎");
+    }
+    if (allowWaiting && runtimeId.startsWith("acp:")) {
+      return new RemoteNodeAdapter(
+        executionTarget === "any_online_node" ? executionTarget : executionTarget.slice(5),
+      );
     }
     throw new Error("无匹配的远端执行节点");
   }

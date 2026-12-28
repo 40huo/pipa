@@ -13,6 +13,7 @@ import type {
   ScheduleFireMeta,
   Subscription,
   TaskDetail,
+  TaskRun,
 } from "@pipa/protocol";
 import type { BlobStore, SandboxHost, SecretProxy } from "@pipa/platform";
 import { BunSqliteDB, MemoryAlarmHost, MemoryBlobStore } from "@pipa/platform/bun";
@@ -41,6 +42,9 @@ import {
   type ImPushDeliveryResult,
 } from "@pipa/connectors";
 import {
+  AcpRuntimeAdapter,
+  McpBridge,
+  type AcpConfig,
   allowedBuiltins,
   DynamicModelsRegistry,
   FAKE_MODEL_REF,
@@ -54,6 +58,7 @@ import {
   type RuntimeModelRef,
   type RuntimeModels,
 } from "@pipa/runtime";
+import { RunnerHub } from "./runner-hub.ts";
 import { mkdir } from "node:fs/promises";
 
 export interface LocalOrchestratorOptions {
@@ -68,6 +73,8 @@ export interface LocalOrchestratorOptions {
   now?: () => number;
   defaultTimezone?: string;
   masterSecret?: string;
+  acp?: AcpConfig;
+  gateWaitMs?: number;
   /** 启动时自动补送未投递的 Outbox（默认 true） */
   autoDrainOnOpen?: boolean;
   /** 仅测试用：将定时唤醒和订阅扇出延迟到 Outbox，模拟投递前崩溃 */
@@ -109,6 +116,8 @@ export class PipaLocalOrchestrator {
   private readonly pendingReplies = new Set<Promise<void>>();
   private readonly openConciergeSession: () => Promise<ConciergeUnit>;
   readonly registry: RuntimeRegistry;
+  readonly bridge: McpBridge;
+  readonly nodes: RunnerHub;
   readonly runner: RuntimeRunner;
   readonly mcp: McpClientManager;
   private readonly dynamicModels = new DynamicModelsRegistry();
@@ -240,7 +249,13 @@ export class PipaLocalOrchestrator {
         for (const listener of this.gateResolvedListeners) {
           await listener(gate);
         }
-        if (!gate.taskId) return;
+        if (!gate.taskId) {
+          if (gate.focusId.startsWith("run:")) {
+            this.bridge.resolved(gate);
+            this.wakeRetries();
+          }
+          return;
+        }
         if (gate.focusId.startsWith("run:")) {
           return this.runner.resumeGate(gate.focusId.slice(4), gate.id, {
             decision: gate.status === "approved" ? "approved" : "rejected",
@@ -264,7 +279,34 @@ export class PipaLocalOrchestrator {
     });
     this.registry = host.registry;
     this.openConciergeSession = host.openConciergeSession;
+    if (opts.acp) {
+      for (const id of Object.keys(opts.acp.runtimes))
+        this.registry.registerAcp(new AcpRuntimeAdapter(id as `acp:${string}`, opts.acp));
+    }
+    this.bridge = new McpBridge(this, opts.gateWaitMs);
+    this.nodes = new RunnerHub(this.db, this.registry, this.now, () => this.wakeRetries());
     this.runner = new RuntimeRunner(this);
+  }
+
+  // 只唤醒续跑记录，避免递归投递尚在执行的日程。终态后再检查一次，覆盖“刚断线就重连”。
+  private wakeRetries() {
+    if (this.opts.deferDeliveryToOutbox) return;
+    const delivery = this.outbox.drain((item) => this.deliverOutboxItem(item), this.now(), 50, "runtime.retry")
+      .then(() => {}, () => console.warn("执行补跑暂未投递，等待下轮检查"))
+      .finally(() => this.pendingReplies.delete(delivery));
+    this.pendingReplies.add(delivery);
+  }
+
+  onDeferred(run: TaskRun, target: string, gateId?: string) {
+    this.wakeRetries();
+    if (!gateId && target !== "server") {
+      const notification = this.dispatchPush({
+        title: "任务等待执行节点上线", body: `${target} · ${run.taskId}，重连后将自动补跑`,
+        urgency: "normal", projectId: run.projectId,
+      }).catch(() => console.warn("等待节点提醒发送失败，任务已进入待办"))
+        .finally(() => this.pendingReplies.delete(notification));
+      this.pendingReplies.add(notification);
+    }
   }
 
   private async dispatchPush(msg: PushNotification, channelIds?: readonly string[]): Promise<void> {
@@ -342,6 +384,9 @@ export class PipaLocalOrchestrator {
   }
 
   private async deliverOutboxItem(item: OutboxRecord): Promise<void> {
+    if (item.eventType === "runtime.retry") {
+      return this.runner.retry(String(item.payload.runId), typeof item.payload.gateId === "string" ? item.payload.gateId : undefined);
+    }
     if (item.eventType === "schedule.fired") {
       if (!item.target.startsWith("project:")) return;
       const projectId = item.target.slice("project:".length);
@@ -389,6 +434,7 @@ export class PipaLocalOrchestrator {
     const db = new BunSqliteDB(opts.dbPath ?? ":memory:");
     await applyCoreMigrations(db);
     const orch = new PipaLocalOrchestrator(opts, db);
+    await orch.nodes.resetPresence();
     await orch.workspace.ensureEvergreenProject();
     await orch.reports.ensureDefaultCadences();
     await orch.reloadLlmProviders();
@@ -796,6 +842,7 @@ export class PipaLocalOrchestrator {
 
   async close(): Promise<void> {
     await this.runner.close();
+    this.nodes.close();
     if (this.pendingReplies.size > 0) {
       await Promise.allSettled([...this.pendingReplies]);
     }
