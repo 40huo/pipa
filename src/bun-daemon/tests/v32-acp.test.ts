@@ -263,7 +263,7 @@ test("Run 短令牌不能跨轮使用或出现在工具参数里，重放不重�
       jsonrpc: "2.0",
       method: "tools/call",
       id: 5,
-      params: { name: "bb_write", arguments: { uri: "bb://once", body } },
+      params: { name: "bb_write", arguments: { uri: "bb://once", body, if_version: "new" } },
     });
     await expect(b.lease.request(a.lease.token, rpc("越权"))).rejects.toThrow("令牌");
     await expect(a.lease.request(a.lease.token, rpc(a.lease.token))).rejects.toThrow("令牌");

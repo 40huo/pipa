@@ -52,7 +52,7 @@ interface McpRow extends ConfigRow {
   revision: string;
 }
 
-const docs = ["bb_read", "bb_write", "bb_search"];
+const docs = ["bb_read", "bb_write", "bb_append", "bb_patch", "bb_list", "bb_search"];
 const builtins: RoleInput[] = [
   {
     slug: "concierge",

@@ -83,7 +83,10 @@ export interface BbWriteInput {
   body: string;
   title?: string;
   tags?: string[];
+  /** 旧版整数乐观锁版本号（Phase 2 暂兼容，Web 编辑器继续沿用） */
   expectedRev?: number;
+  /** v3.3 短版本令牌乐观锁（格式 v<rev>-<sha256前8位>；新建传 "new"） */
+  ifVersion?: string;
   projectId?: string | null;
   docKind?: DocKind;
   message?: string;
@@ -93,7 +96,7 @@ export interface BbWriteInput {
 }
 
 export type BbWriteResult =
-  | { ok: true; entry: BbEntry; backlinks: string[] }
+  | { ok: true; entry: BbEntry; backlinks: string[]; warnings?: string[] }
   | {
       ok: false;
       conflict: true;
@@ -101,6 +104,9 @@ export type BbWriteResult =
       latestRev: number;
       latestBody: string;
       updatedBy: string;
+      expectedVersion?: string;
+      currentVersion?: string;
+      updatedAt?: number;
     };
 
 export type DocCommentStatus = "open" | "resolved";

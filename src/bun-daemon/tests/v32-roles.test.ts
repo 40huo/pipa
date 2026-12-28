@@ -138,8 +138,8 @@ test("改名、Prompt、两级口径、渐进技能、HTTP MCP 与工具红线�
               tool("dispatch_task", { role_id: "writer", objective: "再派生" }),
               tool("spawn_focus", { objective: "旧工具也禁" }),
               tool("bb_delete", { uri }),
-              tool("bb_write", { uri: " bb:///profile/policies.yaml ", body: "越权" }, "readonly"),
-              tool("bb_write", { uri: ` ${uri} `, body: "## 目标\n覆盖人工决定\n## 讨论建议\n补充" }),
+              tool("bb_write", { uri: " bb:///profile/policies.yaml ", body: "越权", if_version: "new" }, "readonly"),
+              tool("bb_write", { uri: ` ${uri} `, body: "## 目标\n覆盖人工决定\n## 讨论建议\n补充", expected_rev: 2 }),
               tool("http_request", { url: "http://mock.invalid/", method: "POST" }),
             ],
           };

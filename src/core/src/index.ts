@@ -5,6 +5,24 @@ export {
   normalizeBbUri,
   type BlackboardOptions,
 } from "./blackboard.ts";
+export {
+  applyTextPatch,
+  BB_TRUST_NOTE_LIST,
+  BB_TRUST_NOTE_READ,
+  buildBbPreview,
+  buildVersionConflictPayload,
+  CONFLICT_BODY_PREVIEW_MAX_CHARS,
+  formatVersionToken,
+  isProgressiveMemoryUri,
+  MEMORY_DESCRIPTION_MAX_CHARS,
+  MEMORY_HARD_LIMIT_BYTES,
+  MEMORY_SOFT_LIMIT_BYTES,
+  parseBbFrontmatter,
+  parseVersionToken,
+  utf8ByteLength,
+  validateProgressiveMemoryWrite,
+  type ParsedVersionToken,
+} from "./bb-memory.ts";
 export { canonicalJson, hashPayload, sha256Hex } from "./crypto.ts";
 export { DocCommentService } from "./doc-comments.ts";
 export { ActionGateService, type ActionGateServiceOptions } from "./gates.ts";

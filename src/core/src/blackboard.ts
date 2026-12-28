@@ -20,6 +20,13 @@ import type { SqlStatement, UnifiedDB } from "@pipa/platform";
 import { ulid } from "ulid";
 import { sha256Hex } from "./crypto.ts";
 import { buildOutboxInsertStatement } from "./outbox.ts";
+import {
+  buildBbPreview,
+  formatVersionToken,
+  parseBbFrontmatter,
+  parseVersionToken,
+  utf8ByteLength,
+} from "./bb-memory.ts";
 
 const MAX_CAUSAL_DEPTH = 8;
 
@@ -111,6 +118,7 @@ function inferDocKind(uri: string, explicit?: DocKind): DocKind {
 }
 
 function rowToEntry(row: BbRow): BbEntry {
+  const frontmatter = parseBbFrontmatter(row.body);
   return {
     uri: row.uri,
     title: row.title,
@@ -123,11 +131,15 @@ function rowToEntry(row: BbRow): BbEntry {
     docKind: row.doc_kind ?? "global",
     updatedBy: row.updated_by,
     updatedAt: row.updated_at,
+    versionToken: formatVersionToken(row.rev, row.content_hash),
+    frontmatter,
   };
 }
 
-function rowToSummary(r: BbRow): BbEntrySummary {
-  return {
+function rowToSummary(r: Partial<BbRow> & Omit<BbRow, "body">, includePreview = false): BbEntrySummary {
+  const hasBody = typeof r.body === "string";
+  const frontmatter = hasBody ? parseBbFrontmatter(r.body!) : null;
+  const summary: BbEntrySummary = {
     uri: r.uri,
     title: r.title,
     tags: safeParseStringArray(r.tags),
@@ -138,7 +150,13 @@ function rowToSummary(r: BbRow): BbEntrySummary {
     docKind: r.doc_kind ?? "global",
     updatedBy: r.updated_by,
     updatedAt: r.updated_at,
+    versionToken: formatVersionToken(r.rev, r.content_hash),
+    ...(hasBody ? { frontmatter, byteSize: utf8ByteLength(r.body!) } : {}),
   };
+  if (includePreview && hasBody) {
+    summary.preview = buildBbPreview(r.body!, frontmatter);
+  }
+  return summary;
 }
 
 function rowToRevision(r: RevisionRow): BbRevision {
@@ -286,6 +304,7 @@ export class UnifiedBlackboard {
     projectId?: string | null;
     docKind?: DocKind;
     prefix?: string;
+    includePreview?: boolean;
     limit?: number;
   }): Promise<BbEntrySummary[]> {
     const clauses: string[] = [];
@@ -312,7 +331,7 @@ export class UnifiedBlackboard {
       `SELECT * FROM bb_entries ${where} ORDER BY updated_at DESC LIMIT ?`,
       [...params, limit],
     );
-    return rows.map(rowToSummary);
+    return rows.map((r) => rowToSummary(r, Boolean(filter?.includePreview)));
   }
 
   async listRevisions(uri: string): Promise<BbRevision[]> {
@@ -394,6 +413,15 @@ export class UnifiedBlackboard {
 
   async write(input: BbWriteInput, originTarget?: string): Promise<BbWriteResult> {
     const cleanUri = normalizeBbUri(input.uri);
+    const parsedIfVersion =
+      input.ifVersion !== undefined ? parseVersionToken(input.ifVersion) : null;
+    const expectedVersionLabel =
+      input.ifVersion ??
+      (input.expectedRev !== undefined
+        ? input.expectedRev === 0
+          ? "new"
+          : `v${input.expectedRev}`
+        : undefined);
     const ts = this.now();
     const contentHash = await sha256Hex(input.body);
     const tags = [...new Set((input.tags ?? []).map((t) => t.trim()).filter(Boolean))];
@@ -423,7 +451,14 @@ export class UnifiedBlackboard {
     ]);
 
     if (existing) {
-      if (input.expectedRev !== undefined && existing.rev !== input.expectedRev) {
+      const currentVersion = formatVersionToken(existing.rev, existing.content_hash);
+      const versionMismatch =
+        (parsedIfVersion !== null &&
+          (parsedIfVersion.kind === "new" ||
+            existing.rev !== parsedIfVersion.rev ||
+            !existing.content_hash.toLowerCase().startsWith(parsedIfVersion.hashPrefix))) ||
+        (input.expectedRev !== undefined && existing.rev !== input.expectedRev);
+      if (versionMismatch) {
         return {
           ok: false,
           conflict: true,
@@ -431,6 +466,9 @@ export class UnifiedBlackboard {
           latestRev: existing.rev,
           latestBody: existing.body,
           updatedBy: existing.updated_by,
+          expectedVersion: expectedVersionLabel,
+          currentVersion,
+          updatedAt: existing.updated_at,
         };
       }
       const nextRev = existing.rev + 1;
@@ -452,11 +490,12 @@ export class UnifiedBlackboard {
         causalChain: nextChain,
       };
 
-      const existsClause = `EXISTS (SELECT 1 FROM bb_entries WHERE uri = ? AND rev = ?)`;
+      const existsClause = `EXISTS (SELECT 1 FROM bb_entries WHERE uri = ? AND rev = ? AND content_hash = ?)`;
+      const existsParams = [cleanUri, existing.rev, existing.content_hash];
       const stmts: SqlStatement[] = [
         {
           sql: `UPDATE meta_counters SET value = value + 1 WHERE key = 'bb_seq' AND ${existsClause}`,
-          params: [cleanUri, existing.rev],
+          params: existsParams,
         },
         {
           sql: `INSERT INTO bb_revisions (uri, rev, body, content_hash, message, updated_by, created_at)
@@ -469,32 +508,31 @@ export class UnifiedBlackboard {
             message,
             input.updatedBy,
             ts,
-            cleanUri,
-            existing.rev,
+            ...existsParams,
           ],
         },
         {
           sql: `DELETE FROM bb_fts WHERE uri = ? AND ${existsClause}`,
-          params: [cleanUri, cleanUri, existing.rev],
+          params: [cleanUri, ...existsParams],
         },
         {
           sql: `INSERT INTO bb_fts (uri, title, body, tags)
                 SELECT ?, ?, ?, ? WHERE ${existsClause}`,
-          params: [cleanUri, title, input.body, tagsText, cleanUri, existing.rev],
+          params: [cleanUri, title, input.body, tagsText, ...existsParams],
         },
         {
           sql: `DELETE FROM bb_backlinks WHERE from_uri = ? AND ${existsClause}`,
-          params: [cleanUri, cleanUri, existing.rev],
+          params: [cleanUri, ...existsParams],
         },
         ...backlinks.map((toUri) => ({
           sql: `INSERT OR IGNORE INTO bb_backlinks (from_uri, to_uri)
                 SELECT ?, ? WHERE ${existsClause}`,
-          params: [cleanUri, toUri, cleanUri, existing.rev],
+          params: [cleanUri, toUri, ...existsParams],
         })),
         {
           sql: `INSERT INTO events (id, type, target, payload, created_at)
                 SELECT ?, 'bb.written', NULL, ?, ? WHERE ${existsClause}`,
-          params: [eventId, JSON.stringify(eventPayload), ts, cleanUri, existing.rev],
+          params: [eventId, JSON.stringify(eventPayload), ts, ...existsParams],
         },
         ...matchedSubs.map((sub) =>
           buildOutboxInsertStatement({
@@ -509,7 +547,7 @@ export class UnifiedBlackboard {
             },
             createdAt: ts,
             whereClause: existsClause,
-            whereParams: [cleanUri, existing.rev],
+            whereParams: existsParams,
           }),
         ),
         {
@@ -517,7 +555,7 @@ export class UnifiedBlackboard {
                 SET title = ?, body = ?, tags = ?, rev = ?,
                     bb_seq = (SELECT value FROM meta_counters WHERE key = 'bb_seq'),
                     content_hash = ?, project_id = ?, doc_kind = ?, updated_by = ?, updated_at = ?
-                WHERE uri = ? AND rev = ?`,
+                WHERE uri = ? AND rev = ? AND content_hash = ?`,
           params: [
             title,
             input.body,
@@ -528,8 +566,7 @@ export class UnifiedBlackboard {
             docKind,
             input.updatedBy,
             ts,
-            cleanUri,
-            existing.rev,
+            ...existsParams,
           ],
         },
       ];
@@ -547,6 +584,11 @@ export class UnifiedBlackboard {
           latestRev: latest?.rev ?? existing.rev,
           latestBody: latest?.body ?? existing.body,
           updatedBy: latest?.updated_by ?? existing.updated_by,
+          expectedVersion: expectedVersionLabel,
+          currentVersion: latest
+            ? formatVersionToken(latest.rev, latest.content_hash)
+            : currentVersion,
+          updatedAt: latest?.updated_at ?? existing.updated_at,
         };
       }
 
@@ -558,7 +600,10 @@ export class UnifiedBlackboard {
       return { ok: true, entry, backlinks };
     }
 
-    if (input.expectedRev !== undefined && input.expectedRev !== 0) {
+    const expectsExisting =
+      (parsedIfVersion !== null && parsedIfVersion.kind === "version") ||
+      (input.expectedRev !== undefined && input.expectedRev !== 0);
+    if (expectsExisting) {
       return {
         ok: false,
         conflict: true,
@@ -566,6 +611,8 @@ export class UnifiedBlackboard {
         latestRev: 0,
         latestBody: "",
         updatedBy: "",
+        expectedVersion: expectedVersionLabel,
+        currentVersion: "new",
       };
     }
 
@@ -586,10 +633,14 @@ export class UnifiedBlackboard {
       causalChain: nextChain,
     };
 
+    const rev1Absent = `NOT EXISTS (SELECT 1 FROM bb_revisions WHERE uri = ? AND rev = 1)`;
     const stmts: SqlStatement[] = [
-      { sql: `UPDATE meta_counters SET value = value + 1 WHERE key = 'bb_seq'` },
       {
-        sql: `INSERT INTO bb_entries (uri, title, body, tags, rev, bb_seq, content_hash, project_id, doc_kind, updated_by, updated_at)
+        sql: `UPDATE meta_counters SET value = value + 1 WHERE key = 'bb_seq' AND NOT EXISTS (SELECT 1 FROM bb_entries WHERE uri = ?)`,
+        params: [cleanUri],
+      },
+      {
+        sql: `INSERT OR IGNORE INTO bb_entries (uri, title, body, tags, rev, bb_seq, content_hash, project_id, doc_kind, updated_by, updated_at)
               VALUES (?, ?, ?, ?, 1, (SELECT value FROM meta_counters WHERE key = 'bb_seq'), ?, ?, ?, ?, ?)`,
         params: [
           cleanUri,
@@ -604,21 +655,19 @@ export class UnifiedBlackboard {
         ],
       },
       {
-        sql: `INSERT INTO bb_revisions (uri, rev, body, content_hash, message, updated_by, created_at)
-              VALUES (?, 1, ?, ?, ?, ?, ?)`,
-        params: [cleanUri, input.body, contentHash, message, input.updatedBy, ts],
-      },
-      {
-        sql: `INSERT INTO bb_fts (uri, title, body, tags) VALUES (?, ?, ?, ?)`,
-        params: [cleanUri, title, input.body, tagsText],
+        sql: `INSERT INTO bb_fts (uri, title, body, tags)
+              SELECT ?, ?, ?, ? WHERE ${rev1Absent}`,
+        params: [cleanUri, title, input.body, tagsText, cleanUri],
       },
       ...backlinks.map((toUri) => ({
-        sql: `INSERT OR IGNORE INTO bb_backlinks (from_uri, to_uri) VALUES (?, ?)`,
-        params: [cleanUri, toUri],
+        sql: `INSERT OR IGNORE INTO bb_backlinks (from_uri, to_uri)
+              SELECT ?, ? WHERE ${rev1Absent}`,
+        params: [cleanUri, toUri, cleanUri],
       })),
       {
-        sql: `INSERT INTO events (id, type, target, payload, created_at) VALUES (?, 'bb.written', NULL, ?, ?)`,
-        params: [eventId, JSON.stringify(eventPayload), ts],
+        sql: `INSERT INTO events (id, type, target, payload, created_at)
+              SELECT ?, 'bb.written', NULL, ?, ? WHERE ${rev1Absent}`,
+        params: [eventId, JSON.stringify(eventPayload), ts, cleanUri],
       },
       ...matchedSubs.map((sub) =>
         buildOutboxInsertStatement({
@@ -632,10 +681,33 @@ export class UnifiedBlackboard {
             causalChain: nextChain,
           },
           createdAt: ts,
+          whereClause: rev1Absent,
+          whereParams: [cleanUri],
         }),
       ),
+      {
+        sql: `INSERT OR IGNORE INTO bb_revisions (uri, rev, body, content_hash, message, updated_by, created_at)
+              VALUES (?, 1, ?, ?, ?, ?, ?)`,
+        params: [cleanUri, input.body, contentHash, message, input.updatedBy, ts],
+      },
     ];
-    await this.db.batch(stmts);
+    const insertBatch = await this.db.batch(stmts);
+    if ((insertBatch[1]?.changes ?? 0) === 0) {
+      const latest = await this.db.first<BbRow>(`SELECT * FROM bb_entries WHERE uri = ?`, [
+        cleanUri,
+      ]);
+      return {
+        ok: false,
+        conflict: true,
+        uri: cleanUri,
+        latestRev: latest?.rev ?? 0,
+        latestBody: latest?.body ?? "",
+        updatedBy: latest?.updated_by ?? "",
+        expectedVersion: expectedVersionLabel ?? "new",
+        currentVersion: latest ? formatVersionToken(latest.rev, latest.content_hash) : "new",
+        updatedAt: latest?.updated_at,
+      };
+    }
 
     const inserted = (await this.db.first<BbRow>(`SELECT * FROM bb_entries WHERE uri = ?`, [
       cleanUri,
@@ -785,7 +857,7 @@ export class UnifiedBlackboard {
     );
     return {
       headBbSeq: headRow?.value ?? 0,
-      entries: rows.map(rowToSummary),
+      entries: rows.map((r) => rowToSummary(r, false)),
     };
   }
 

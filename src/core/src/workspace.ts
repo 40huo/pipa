@@ -21,6 +21,12 @@ import type { UnifiedDB } from "@pipa/platform";
 import { ulid } from "ulid";
 import { retireRetries } from "./task-runs.ts";
 import { normalizeBbUri, type UnifiedBlackboard } from "./blackboard.ts";
+import {
+  applyTextPatch,
+  formatVersionToken,
+  parseVersionToken,
+  validateProgressiveMemoryWrite,
+} from "./bb-memory.ts";
 
 interface ProjectRow {
   id: string;
@@ -314,10 +320,21 @@ export class WorkspaceService {
       if (uri.startsWith(prefix)) throw new Error(`FORBIDDEN_AGENT_WRITE：物理只读保护，禁止写入 ${prefix}`);
     }
     const write = { ...input, uri };
+    if (write.ifVersion !== undefined) {
+      parseVersionToken(write.ifVersion);
+    }
+    const cur = (await this.bb.read(uri))?.entry;
+    const isNew = !cur;
+    const { warnings } = validateProgressiveMemoryWrite({
+      uri,
+      body: input.body,
+      isNew,
+    });
     let preservedSections: string[] = [];
     if (uri.endsWith("/charter.md") || uri.startsWith("bb://plans/")) {
-      const cur = (await this.bb.read(uri))?.entry;
-      write.expectedRev ??= cur?.rev ?? 0;
+      if (write.ifVersion === undefined) {
+        write.expectedRev ??= cur?.rev ?? 0;
+      }
       if (cur) {
         // 后续多轮 Agent 写入也不能抹掉最后一次人工决定。
         const human = await this.db.first(
@@ -329,7 +346,181 @@ export class WorkspaceService {
         preservedSections = merged.preservedSections;
       }
     }
-    return { result: await this.bb.write(write, target), preservedSections };
+    const result = await this.bb.write(write, target);
+    if (result.ok && warnings.length > 0) {
+      return { result: { ...result, warnings }, preservedSections, warnings };
+    }
+    return { result, preservedSections, warnings };
+  }
+
+  /** Agent 原子追加写入：统一走 writeAgentDoc 守卫（只读前缀 + 活简报保护 + OCC + 渐进记忆校验） */
+  async appendAgentDoc(
+    input: {
+      uri: string;
+      content: string;
+      ifVersion?: string;
+      expectedRev?: number;
+      projectId?: string | null;
+      message?: string;
+      updatedBy: string;
+    },
+    target?: string,
+    readonlyPrefixes: readonly string[] = [],
+  ) {
+    const uri = normalizeBbUri(input.uri);
+    for (const prefix of ["bb://profile/policies.yaml", ...readonlyPrefixes]) {
+      if (uri.startsWith(prefix)) throw new Error(`FORBIDDEN_AGENT_WRITE：物理只读保护，禁止写入 ${prefix}`);
+    }
+    if (input.ifVersion === undefined && input.expectedRev === undefined) {
+      throw new Error("VERSION_REQUIRED：写入黑板必须提供 if_version（新建传 \"new\"）或兼容参数 expected_rev");
+    }
+    const parsed = input.ifVersion !== undefined ? parseVersionToken(input.ifVersion) : null;
+    const cur = (await this.bb.read(uri))?.entry;
+    if (!cur) {
+      const expectsExisting =
+        (parsed !== null && parsed.kind === "version") ||
+        (input.expectedRev !== undefined && input.expectedRev !== 0);
+      if (expectsExisting) {
+        return {
+          result: {
+            ok: false as const,
+            conflict: true as const,
+            uri,
+            latestRev: 0,
+            latestBody: "",
+            updatedBy: "",
+            expectedVersion: input.ifVersion ?? `v${input.expectedRev}`,
+            currentVersion: "new",
+          },
+          preservedSections: [] as string[],
+          warnings: [] as string[],
+        };
+      }
+      return this.writeAgentDoc(
+        {
+          uri,
+          body: input.content,
+          ifVersion: input.ifVersion,
+          expectedRev: input.expectedRev,
+          projectId: input.projectId,
+          message: input.message ?? "追加创建",
+          updatedBy: input.updatedBy,
+        },
+        target,
+        readonlyPrefixes,
+      );
+    }
+    const currentVersion = cur.versionToken ?? formatVersionToken(cur.rev, cur.contentHash);
+    const mismatch =
+      (parsed !== null &&
+        (parsed.kind === "new" ||
+          cur.rev !== parsed.rev ||
+          !cur.contentHash.toLowerCase().startsWith(parsed.hashPrefix))) ||
+      (input.expectedRev !== undefined && cur.rev !== input.expectedRev);
+    if (mismatch) {
+      return {
+        result: {
+          ok: false as const,
+          conflict: true as const,
+          uri,
+          latestRev: cur.rev,
+          latestBody: cur.body,
+          updatedBy: cur.updatedBy,
+          expectedVersion: input.ifVersion ?? `v${input.expectedRev}`,
+          currentVersion,
+          updatedAt: cur.updatedAt,
+        },
+        preservedSections: [] as string[],
+        warnings: [] as string[],
+      };
+    }
+    const nextBody =
+      cur.body.length === 0
+        ? input.content
+        : cur.body.endsWith("\n")
+          ? `${cur.body}${input.content}`
+          : `${cur.body}\n${input.content}`;
+    return this.writeAgentDoc(
+      {
+        uri,
+        body: nextBody,
+        ifVersion: input.ifVersion,
+        expectedRev: input.expectedRev,
+        projectId: input.projectId ?? cur.projectId,
+        message: input.message ?? "追加内容",
+        updatedBy: input.updatedBy,
+      },
+      target,
+      readonlyPrefixes,
+    );
+  }
+
+  /** Agent 局部精确替换：先验版本再验唯一命中，统一走 writeAgentDoc 守卫 */
+  async patchAgentDoc(
+    input: {
+      uri: string;
+      oldText: string;
+      newText: string;
+      replaceAll?: boolean;
+      ifVersion?: string;
+      expectedRev?: number;
+      projectId?: string | null;
+      message?: string;
+      updatedBy: string;
+    },
+    target?: string,
+    readonlyPrefixes: readonly string[] = [],
+  ) {
+    const uri = normalizeBbUri(input.uri);
+    for (const prefix of ["bb://profile/policies.yaml", ...readonlyPrefixes]) {
+      if (uri.startsWith(prefix)) throw new Error(`FORBIDDEN_AGENT_WRITE：物理只读保护，禁止写入 ${prefix}`);
+    }
+    if (input.ifVersion === undefined && input.expectedRev === undefined) {
+      throw new Error("VERSION_REQUIRED：局部替换必须提供 if_version 或兼容参数 expected_rev");
+    }
+    const parsed = input.ifVersion !== undefined ? parseVersionToken(input.ifVersion) : null;
+    const cur = (await this.bb.read(uri))?.entry;
+    if (!cur) {
+      throw new Error(`PATCH_TARGET_NOT_FOUND：文档不存在（${uri}）`);
+    }
+    const currentVersion = cur.versionToken ?? formatVersionToken(cur.rev, cur.contentHash);
+    const mismatch =
+      (parsed !== null &&
+        (parsed.kind === "new" ||
+          cur.rev !== parsed.rev ||
+          !cur.contentHash.toLowerCase().startsWith(parsed.hashPrefix))) ||
+      (input.expectedRev !== undefined && cur.rev !== input.expectedRev);
+    if (mismatch) {
+      return {
+        result: {
+          ok: false as const,
+          conflict: true as const,
+          uri,
+          latestRev: cur.rev,
+          latestBody: cur.body,
+          updatedBy: cur.updatedBy,
+          expectedVersion: input.ifVersion ?? `v${input.expectedRev}`,
+          currentVersion,
+          updatedAt: cur.updatedAt,
+        },
+        preservedSections: [] as string[],
+        warnings: [] as string[],
+      };
+    }
+    const nextBody = applyTextPatch(cur.body, input.oldText, input.newText, input.replaceAll);
+    return this.writeAgentDoc(
+      {
+        uri,
+        body: nextBody,
+        ifVersion: input.ifVersion,
+        expectedRev: input.expectedRev,
+        projectId: input.projectId ?? cur.projectId,
+        message: input.message ?? "局部替换",
+        updatedBy: input.updatedBy,
+      },
+      target,
+      readonlyPrefixes,
+    );
   }
 
   /** 更新项目活简报：人类写入时直接落盘并可递增 goal_revision；Agent 写入时自动保护人工锁定段落 */

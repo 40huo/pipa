@@ -73,15 +73,15 @@ async function receive({ method, id, params }: Packet) {
     const results = await mcp([
       tool("bb_delete", { uri }),
       tool("manage_task", { status: "done" }),
-      tool("bb_write", { uri: " bb:////profile/policies.yaml ", body: "越权" }),
-      tool("bb_write", { uri: "bb://plans/test", body: "越权" }),
-      tool("bb_write", { uri, body: "越权", updatedBy: "human" }),
+      tool("bb_write", { uri: " bb:////profile/policies.yaml ", body: "越权", if_version: "new" }),
+      tool("bb_write", { uri: "bb://plans/test", body: "越权", if_version: "new" }),
+      tool("bb_write", { uri, body: "越权", updatedBy: "human", expected_rev: 2 }),
       tool("submit_artifact", { uri: "bb://missing" }),
       tool("dispatch_task", {}),
-      tool("bb_write", { uri, body: "## 目标\n擅改\n## 讨论\n新进度" }),
+      tool("bb_write", { uri, body: "## 目标\n擅改\n## 讨论\n新进度", expected_rev: 2 }),
       tool("bb_read", { uri }),
       tool("bb_search", { query: "进度" }),
-      tool("bb_write", { uri: artifact, body: "新产物" }),
+      tool("bb_write", { uri: artifact, body: "新产物", if_version: "new" }),
       tool("submit_artifact", { uri: artifact }),
     ]);
     text(results.map((r) => (r.isError ? "拒" : "允")).join(""));
@@ -101,7 +101,7 @@ async function receive({ method, id, params }: Packet) {
   if (prompt.endsWith("隧道")) {
     const uri = "bb://projects/personal-ops/tunnel.md";
     const results = await mcp([
-      tool("bb_write", { uri, body: "来自节点" }),
+      tool("bb_write", { uri, body: "来自节点", if_version: "new" }),
       tool("submit_artifact", { uri }),
     ]);
     if (results.every((r) => !r.isError)) text("隧道成功");

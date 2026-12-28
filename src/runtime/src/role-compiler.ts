@@ -10,8 +10,11 @@ import type { CompiledRoleProfile, McpToolBinding } from "./spi.ts";
 
 const worker = new Set([
   "bb_read",
+  "bb_list",
   "bb_search",
   "bb_write",
+  "bb_append",
+  "bb_patch",
   "read_origin_intent",
   "http_request",
   "notify",

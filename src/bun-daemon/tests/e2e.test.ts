@@ -46,6 +46,7 @@ describe("Milestone 0 端到端闭环：跨项目黑板联动 + BTC 夜间定时
                       uri: "bb://knowledge/q4-pricing.md",
                       body: "# Q4 竞品定价更新\n\n对手降价 20%。",
                       tags: ["pricing", "q4"],
+                      if_version: "new",
                     },
                   },
                 ],
@@ -165,6 +166,7 @@ describe("Milestone 0 端到端闭环：跨项目黑板联动 + BTC 夜间定时
                 uri: `bb://knowledge/btc-tick-${tickNum}.md`,
                 body: `Tick ${tickNum}: BTC snapshot`,
                 tags: ["btc"],
+                if_version: "new",
               },
             },
           ];

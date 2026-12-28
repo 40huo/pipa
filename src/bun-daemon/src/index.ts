@@ -504,6 +504,7 @@ export function createBunDaemonApp(
                 | "scratch"
                 | undefined,
               prefix: p.prefix ? String(p.prefix) : undefined,
+              includePreview: Boolean(p.includePreview),
               limit: typeof p.limit === "number" ? p.limit : 200,
             }),
           );
@@ -518,6 +519,7 @@ export function createBunDaemonApp(
                 title: p.title ? String(p.title) : undefined,
                 tags: Array.isArray(p.tags) ? (p.tags as string[]) : undefined,
                 expectedRev: typeof p.expectedRev === "number" ? p.expectedRev : undefined,
+                ifVersion: typeof p.ifVersion === "string" ? p.ifVersion : undefined,
                 projectId: p.projectId ? String(p.projectId) : undefined,
                 docKind: p.docKind as
                   | "global"

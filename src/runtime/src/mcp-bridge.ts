@@ -1,5 +1,9 @@
 import {
+  BB_TRUST_NOTE_LIST,
+  BB_TRUST_NOTE_READ,
+  buildVersionConflictPayload,
   constantTimeEqual,
+  formatVersionToken,
   hashPayload,
   normalizeBbUri,
   type ActionGateService,
@@ -33,8 +37,19 @@ function string(value: unknown) {
 
 const schemas: Record<string, Record<string, string>> = {
   bb_read: { uri: "string", offset: "integer?", limit: "integer?" },
+  bb_list: { prefix: "string?", doc_kind: "string?", include_preview: "boolean?", limit: "integer?" },
   bb_search: { query: "string" },
-  bb_write: { uri: "string", body: "string", expectedRev: "integer?" },
+  bb_write: { uri: "string", body: "string", if_version: "string?", expectedRev: "integer?", expected_rev: "integer?" },
+  bb_append: { uri: "string", content: "string", if_version: "string?", expectedRev: "integer?", expected_rev: "integer?" },
+  bb_patch: {
+    uri: "string",
+    old_text: "string",
+    new_text: "string",
+    replace_all: "boolean?",
+    if_version: "string?",
+    expectedRev: "integer?",
+    expected_rev: "integer?",
+  },
   read_origin_intent: { message_id: "string?" },
   submit_artifact: { uri: "string" },
   request_gate: { title: "string", payload: "object" },
@@ -156,14 +171,58 @@ export class McpBridge {
         case "bb_read": {
           for (const n of [a.offset, a.limit])
             if (n !== undefined && (!Number.isSafeInteger(n) || Number(n) < 0)) throw new Error("无效行号");
-          return (
-            (
-              await bb.read(string(a.uri), {
-                offset: a.offset as number | undefined,
-                limit: a.limit as number | undefined,
-              })
-            )?.entry ?? null
-          );
+          const entry = (
+            await bb.read(string(a.uri), {
+              offset: a.offset as number | undefined,
+              limit: a.limit as number | undefined,
+            })
+          )?.entry;
+          if (!entry) return null;
+          return {
+            ...entry,
+            version_token: entry.versionToken ?? formatVersionToken(entry.rev, entry.contentHash),
+            trust_note: BB_TRUST_NOTE_READ,
+          };
+        }
+        case "bb_list": {
+          const includePreview = a.include_preview === true;
+          if (a.include_preview !== undefined && typeof a.include_preview !== "boolean") {
+            throw new Error("include_preview 必须是布尔值");
+          }
+          if (a.limit !== undefined && (!Number.isSafeInteger(a.limit) || Number(a.limit) < 1)) {
+            throw new Error("无效列表数量");
+          }
+          const entries = await bb.list({
+            prefix: a.prefix !== undefined ? string(a.prefix) : undefined,
+            docKind:
+              a.doc_kind !== undefined
+                ? (string(a.doc_kind) as
+                    | "global"
+                    | "charter"
+                    | "project_doc"
+                    | "task_detail"
+                    | "report"
+                    | "template"
+                    | "scratch")
+                : undefined,
+            includePreview,
+            limit: (a.limit as number | undefined) ?? 100,
+          });
+          return {
+            trust_note: BB_TRUST_NOTE_LIST,
+            entries: entries.map((e) => ({
+              uri: e.uri,
+              title: e.title,
+              version_token: e.versionToken ?? formatVersionToken(e.rev, e.contentHash),
+              rev: e.rev,
+              doc_kind: e.docKind,
+              updated_at: e.updatedAt,
+              ...(e.byteSize !== undefined ? { byte_size: e.byteSize } : {}),
+              ...(includePreview
+                ? { frontmatter: e.frontmatter ?? null, preview: e.preview ?? "" }
+                : {}),
+            })),
+          };
         }
         case "bb_search":
           return bb.search({ query: string(a.query) });
@@ -193,13 +252,20 @@ export class McpBridge {
           };
         }
         case "bb_write": {
-          const expectedRev = a.expectedRev;
+          const ifVersion = a.if_version !== undefined ? string(a.if_version) : undefined;
+          const expectedRev = a.expectedRev ?? a.expected_rev;
           if (expectedRev !== undefined && (!Number.isSafeInteger(expectedRev) || Number(expectedRev) < 0))
             throw new Error("无效文档版本");
-          const { result, preservedSections } = await workspace.writeAgentDoc(
+          if (ifVersion === undefined && expectedRev === undefined) {
+            throw new Error(
+              "VERSION_REQUIRED：写入黑板必须提供 if_version（新建传 \"new\"）或兼容参数 expected_rev",
+            );
+          }
+          const { result, preservedSections, warnings } = await workspace.writeAgentDoc(
             {
               uri: string(a.uri),
               body: string(a.body),
+              ifVersion,
               expectedRev: expectedRev as number | undefined,
               projectId,
               updatedBy: `run:${runId}`,
@@ -207,8 +273,99 @@ export class McpBridge {
             `project:${projectId}`,
             role.readonlyPrefixes,
           );
-          if (!result.ok) throw new Error("文档版本冲突，请重读后再试");
-          return { uri: result.entry.uri, rev: result.entry.rev, preservedSections };
+          if (!result.ok) {
+            throw new Error(JSON.stringify(buildVersionConflictPayload(result)));
+          }
+          return {
+            ok: true,
+            uri: result.entry.uri,
+            version_token:
+              result.entry.versionToken ??
+              formatVersionToken(result.entry.rev, result.entry.contentHash),
+            rev: result.entry.rev,
+            preservedSections,
+            ...(warnings.length > 0 ? { warnings } : {}),
+          };
+        }
+        case "bb_append": {
+          const ifVersion = a.if_version !== undefined ? string(a.if_version) : undefined;
+          const expectedRev = a.expectedRev ?? a.expected_rev;
+          if (expectedRev !== undefined && (!Number.isSafeInteger(expectedRev) || Number(expectedRev) < 0))
+            throw new Error("无效文档版本");
+          if (ifVersion === undefined && expectedRev === undefined) {
+            throw new Error(
+              "VERSION_REQUIRED：追加黑板内容必须提供 if_version（新建传 \"new\"）或兼容参数 expected_rev",
+            );
+          }
+          const { result, preservedSections, warnings } = await workspace.appendAgentDoc(
+            {
+              uri: string(a.uri),
+              content: string(a.content),
+              ifVersion,
+              expectedRev: expectedRev as number | undefined,
+              projectId,
+              updatedBy: `run:${runId}`,
+            },
+            `project:${projectId}`,
+            role.readonlyPrefixes,
+          );
+          if (!result.ok) {
+            throw new Error(JSON.stringify(buildVersionConflictPayload(result)));
+          }
+          return {
+            ok: true,
+            uri: result.entry.uri,
+            version_token:
+              result.entry.versionToken ??
+              formatVersionToken(result.entry.rev, result.entry.contentHash),
+            rev: result.entry.rev,
+            preservedSections,
+            ...(warnings.length > 0 ? { warnings } : {}),
+          };
+        }
+        case "bb_patch": {
+          const ifVersion = a.if_version !== undefined ? string(a.if_version) : undefined;
+          const expectedRev = a.expectedRev ?? a.expected_rev;
+          if (expectedRev !== undefined && (!Number.isSafeInteger(expectedRev) || Number(expectedRev) < 0))
+            throw new Error("无效文档版本");
+          if (a.replace_all !== undefined && typeof a.replace_all !== "boolean") {
+            throw new Error("replace_all 必须是布尔值");
+          }
+          if (ifVersion === undefined && expectedRev === undefined) {
+            throw new Error("VERSION_REQUIRED：局部替换必须提供 if_version 或兼容参数 expected_rev");
+          }
+          const { result, preservedSections, warnings } = await workspace.patchAgentDoc(
+            {
+              uri: string(a.uri),
+              oldText: string(a.old_text),
+              newText:
+                typeof a.new_text === "string"
+                  ? a.new_text
+                  : (() => {
+                      throw new Error("new_text 必须是文本");
+                    })(),
+              replaceAll: a.replace_all === true,
+              ifVersion,
+              expectedRev: expectedRev as number | undefined,
+              projectId,
+              updatedBy: `run:${runId}`,
+            },
+            `project:${projectId}`,
+            role.readonlyPrefixes,
+          );
+          if (!result.ok) {
+            throw new Error(JSON.stringify(buildVersionConflictPayload(result)));
+          }
+          return {
+            ok: true,
+            uri: result.entry.uri,
+            version_token:
+              result.entry.versionToken ??
+              formatVersionToken(result.entry.rev, result.entry.contentHash),
+            rev: result.entry.rev,
+            preservedSections,
+            ...(warnings.length > 0 ? { warnings } : {}),
+          };
         }
         case "submit_artifact": {
           const uri = normalizeBbUri(string(a.uri));
@@ -264,7 +421,7 @@ export class McpBridge {
           const name = string(params.name);
           const value = await call(name, object(params.arguments ?? {}));
           const output = JSON.stringify(value);
-          const spill = ["bb_read", "bb_search", "skill_read", "read_origin_intent"].includes(name)
+          const spill = ["bb_read", "bb_list", "bb_search", "skill_read", "read_origin_intent"].includes(name)
             ? await maybeSpillOutput(output, { bb, blobs, updatedBy: `run:${runId}` })
             : undefined;
           if (spill?.spillUri) await taskRuns.recordArtifact(runId, spill.spillUri);

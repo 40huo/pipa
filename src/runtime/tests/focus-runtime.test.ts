@@ -62,6 +62,7 @@ describe("@pipa/runtime（基于 pi-durable 的 Focus 运行时）", () => {
                   uri: `bb://knowledge/finding-${tag}.md`,
                   body: `# 调研结果 ${tag.toUpperCase()}\n\n由隔离 Worker 完成。`,
                   tags: ["research"],
+                  if_version: "new",
                 },
               },
             ],
@@ -78,7 +79,7 @@ describe("@pipa/runtime（基于 pi-durable 的 Focus 运行时）", () => {
             {
               id: "c-ro",
               name: "bb_write",
-              arguments: { uri: "bb://profile/policies.yaml", body: "hack: true" },
+              arguments: { uri: "bb://profile/policies.yaml", body: "hack: true", if_version: "new" },
             },
             {
               id: "c-spill",

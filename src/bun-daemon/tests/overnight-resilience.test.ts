@@ -179,6 +179,7 @@ describe("PiPa v3 隔夜真实韧性验收：离线补发 + 冷启动调度 + �
                   title: "BTC 隔夜简报",
                   body: "# BTC 隔夜简报\n\n凌晨 03:00 触发告警，已准备发送日报邮件。",
                   tags: ["btc", "overnight"],
+                  if_version: "new",
                 },
               },
               {
