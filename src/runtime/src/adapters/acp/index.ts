@@ -59,7 +59,7 @@ function usage(data: Packet, stream: RunStream) {
     });
 }
 
-function update(message: Packet, stream: RunStream) {
+function update(message: Packet, stream: RunStream, outputs: Map<string, string>) {
   const { sessionUpdate, toolCallId, status } = message;
   if (sessionUpdate === "agent_message_chunk" || sessionUpdate === "agent_thought_chunk") {
     const content = record(message.content);
@@ -79,9 +79,20 @@ function update(message: Packet, stream: RunStream) {
         callId: toolCallId,
         tool: String(message.title ?? "ACP"),
         summary: String(message.kind ?? ""),
+        argsJson: JSON.stringify(message.rawInput ?? message.input ?? {}),
       });
-    if (status === "completed" || status === "failed")
-      stream.emit({ kind: "tool_end", callId: toolCallId, ok: status === "completed" });
+    // 部分引擎先发结果快照，再单独发终态。每个工具仅保留最新一份。
+    const output = message.rawOutput ?? message.content ?? message.error;
+    if (output !== undefined) outputs.set(toolCallId, typeof output === "string" ? output : JSON.stringify(output));
+    if (status === "completed" || status === "failed") {
+      const resultPreview = outputs.get(toolCallId) ?? "";
+      outputs.delete(toolCallId);
+      stream.emit({
+        kind: "tool_end", callId: toolCallId, ok: status === "completed", resultPreview,
+        errorText: status === "failed" ? resultPreview || "ACP 工具调用失败" : undefined,
+        durationMs: typeof message.durationMs === "number" ? message.durationMs : undefined,
+      });
+    }
   }
 }
 
@@ -91,6 +102,7 @@ export async function startAcp(config: AcpConfig, job: AcpJob, context: RunConte
   signal.throwIfAborted();
   const mcp = proxy(context);
   const stream = new RunStream();
+  const outputs = new Map<string, string>();
   const pending = new Map<number, PromiseWithResolvers<Packet>>();
   let transport: Transport | undefined;
   let sequence = 0,
@@ -147,7 +159,7 @@ export async function startAcp(config: AcpConfig, job: AcpJob, context: RunConte
         transport?.send({ jsonrpc: "2.0", id: frame.id, ...reply });
       } else if (frame.method === "session/update" && sessionId) {
         const params = record(frame.params);
-        if (params.sessionId === sessionId && !signal.aborted) update(record(params.update), stream);
+        if (params.sessionId === sessionId && !signal.aborted) update(record(params.update), stream, outputs);
       }
       return;
     }

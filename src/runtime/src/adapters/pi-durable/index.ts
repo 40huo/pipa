@@ -1,8 +1,8 @@
 import { join } from "node:path";
 import { hashPayload, type AgentConfigService } from "@pipa/core";
-import type { TaskRunUsage } from "@pipa/protocol";
+import type { AgentRole, ChatThread, TaskRunUsage } from "@pipa/protocol";
 import type { McpClientManager } from "../../mcp-client.ts";
-import { allowedBuiltins } from "../../role-compiler.ts";
+import { allowedBuiltins, projectLeadTools } from "../../role-compiler.ts";
 import type { AgentRunHandle, AgentRuntimeAdapter, CompiledRunSpec, RuntimeEvent } from "../../spi.ts";
 import { openBunPiStorage } from "../../pi-adapter/bun-sqlite.ts";
 import { PipaFocusRuntime, type PipaFocusRuntimeOptions } from "../../pi-adapter/harness.ts";
@@ -11,6 +11,7 @@ import { parseModelRef } from "../../pi-adapter/models.ts";
 export type RuntimeContext = Omit<PipaFocusRuntimeOptions, "storage" | "run">;
 export type ConciergeSession = Pick<
   PipaFocusRuntime,
+  | "abort"
   | "enqueue"
   | "watchFocus"
   | "listMessages"
@@ -26,7 +27,7 @@ export interface PiDurableOptions {
   agents: AgentConfigService;
   mcp: McpClientManager;
   piDir?: string;
-  context: (projectId: string) => RuntimeContext;
+  context: (projectId: string, threadId?: string) => RuntimeContext;
 }
 
 export class PiDurableAdapter implements AgentRuntimeAdapter {
@@ -67,37 +68,43 @@ export class PiDurableAdapter implements AgentRuntimeAdapter {
     return all.find((r) => r.slug === roleIdOrSlug) ?? null;
   }
 
-  /** 打开全局唯一总管家持久会话（concierge.sqlite），不再为每个项目创建独立常驻主管 */
-  async openConciergeSession(): Promise<{
+  /** 旧入口继续复用 concierge.sqlite，其余对话只使用服务端派生的独立文件名。 */
+  async openConciergeSession(thread?: ChatThread, lead?: AgentRole): Promise<{
     roleId: string;
     roleName: string;
     sessionId: string;
     runtime: ConciergeSession;
   }> {
     const allRoles = await this.opts.agents.listRoles();
-    const role = allRoles.find((r) => r.kind === "concierge");
+    const role = lead ?? allRoles.find((r) => r.kind === "concierge");
     if (!role || !role.enabled) {
       throw new Error("总管家角色（concierge）不存在或已停用，请先在角色配置中启用");
     }
-    const context = this.opts.context("personal-ops");
-    const allowedTools = allowedBuiltins(role);
+    const projectId = thread?.projectId ?? "personal-ops";
+    const sessionId = thread?.id ?? "concierge";
+    const context = this.opts.context(projectId, sessionId);
+    const project = thread?.projectId ? await context.workspace.getProject(projectId) : null;
+    if (thread?.projectId && !project) throw new Error("对话所属项目不存在");
+    const allowedTools = project ? projectLeadTools(role) : allowedBuiltins(role);
     const model = role.modelRef ? parseModelRef(role.modelRef) : context.defaultModel;
     const runtime = await PipaFocusRuntime.open({
       ...context,
       defaultModel: model,
+      projectScope: Boolean(project),
       conciergePrompt: role.systemPrompt,
+      thinkingLevel: role.thinkingLevel,
       resolveRole: (id) => this.resolveRole(id),
       listWorkerRoles: async () =>
         (await this.opts.agents.listRoles())
           .filter((r) => r.enabled && r.kind === "worker")
           .map((r) => ({ id: r.id, slug: r.slug, name: r.name, description: r.description })),
-      storage: await this.storage("concierge"),
+      storage: await this.storage(sessionId === "concierge" ? sessionId : `chat-${await hashPayload(sessionId)}`),
     });
     await runtime.ensureRootFocus({
       kind: "concierge",
-      projectId: "personal-ops",
-      objective: "全局总管家：统一受理需求、归类项目、派发 Worker 角色与协调汇报。",
-      mountUris: [],
+      projectId,
+      objective: project ? `统筹项目 ${project.title}` : "全局总管家：统一受理需求、归类项目、派发 Worker 角色与协调汇报。",
+      mountUris: project ? [project.charterUri] : [],
       allowedTools,
       readonlyPrefixes: ["bb://profile/policies.yaml"],
       maxCostUsd: role.policy.maxCostUsd,
@@ -106,7 +113,7 @@ export class PiDurableAdapter implements AgentRuntimeAdapter {
     return {
       roleId: role.id,
       roleName: role.name,
-      sessionId: "concierge",
+      sessionId,
       runtime,
     };
   }

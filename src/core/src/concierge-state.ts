@@ -37,7 +37,7 @@ export const MESSAGE_CATEGORIES: readonly ConciergeMessageCategory[] = [
 export interface AggregatedPresenceContext {
   anyVisible: boolean;
   conciergeOpen: boolean;
-  activeView: "now" | "docs" | "tasks" | "studio" | null;
+  activeView: "chat" | "projects" | "now" | "docs" | "tasks" | "studio" | null;
   activeUri: string | null;
   activeTaskId: string | null;
 }
@@ -93,6 +93,7 @@ interface WakeStateRow {
 }
 
 interface ConciergeMessageRow {
+  thread_id: string;
   id: string;
   origin_message_id: string | null;
   role: "user" | "assistant" | "system";
@@ -132,6 +133,8 @@ function rowToMessage(r: ConciergeMessageRow): ConciergeMessageItem {
     id: r.id,
     role: r.role,
     text: r.body,
+    threadId: r.thread_id,
+    turnId: r.turn_id,
     createdAt: r.created_at,
     kind: r.kind,
     ...(r.category ? { category: r.category } : {}),
@@ -173,7 +176,10 @@ export class ConciergeStateService {
     activeTaskId: null,
   };
 
-  constructor(db: UnifiedDB, opts: ConciergeStateOptions = {}) {
+  readonly threadId: string;
+
+  constructor(db: UnifiedDB, opts: ConciergeStateOptions = {}, threadId = "concierge") {
+    this.threadId = threadId;
     this.db = db;
     this.now = opts.now ?? (() => Date.now());
     this.activeThresholdMs = opts.activeThresholdMs ?? ACTIVE_THRESHOLD_MS;
@@ -356,8 +362,8 @@ export class ConciergeStateService {
     await this.db.run(
       `INSERT INTO concierge_messages (
          id, origin_message_id, role, kind, category, silent_reason,
-         body, attached_outputs_json, notify, is_user_initiated, turn_id, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         body, attached_outputs_json, notify, is_user_initiated, turn_id, created_at, thread_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         input.originMessageId ?? null,
@@ -371,6 +377,7 @@ export class ConciergeStateService {
         input.isUserInitiated ? 1 : 0,
         input.turnId ?? null,
         createdAt,
+        this.threadId,
       ],
     );
     const row = (await this.db.first<ConciergeMessageRow>(
@@ -384,9 +391,9 @@ export class ConciergeStateService {
     const capped = Math.max(1, Math.min(500, Math.trunc(limit)));
     const rows = await this.db.query<ConciergeMessageRow>(
       `SELECT * FROM (
-         SELECT *, rowid AS _rid FROM concierge_messages ORDER BY created_at DESC, rowid DESC LIMIT ?
+         SELECT *, rowid AS _rid FROM concierge_messages WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
        ) ORDER BY created_at ASC, _rid ASC`,
-      [capped],
+      [this.threadId, capped],
     );
     return rows.map(rowToMessage);
   }
@@ -461,6 +468,15 @@ export class ConciergeStateService {
     const nowMs = input.nowMs ?? this.now();
     await this.ensureSingleton();
 
+    // 独立对话的静默不得进入全局暂存池或修改总管家沉默状态。
+    if (this.threadId !== "concierge") {
+      const message = await this.appendMessage({
+        role: "system", kind: "silent_ack", silentReason: input.reason, body: "",
+        originMessageId: input.originMessageId, turnId: input.turnId,
+        isUserInitiated: input.isUserInitiated, createdAt: nowMs,
+      });
+      return { snapshot: await this.getSnapshot(nowMs), message };
+    }
     if (input.reason === "holding_updates" && input.heldUpdate) {
       await this.enqueueHeldUpdate({ ...input.heldUpdate, nowMs });
     }

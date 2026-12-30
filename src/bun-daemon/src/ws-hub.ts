@@ -5,16 +5,18 @@ import type {
   BbEntrySummary,
   ClientFrame,
   ConciergeNextWakeHint,
+  ExecutionChunk,
   PresenceState,
   PushNotification,
   ServerFrame,
   SilentReason,
 } from "@pipa/protocol";
+import type { TraceTarget } from "@pipa/core";
 import type { ServerWebSocket } from "bun";
 import type { PipaLocalOrchestrator } from "./orchestrator.ts";
 
 interface TabPresence {
-  activeView: "now" | "docs" | "tasks" | "studio";
+  activeView: "chat" | "projects" | "now" | "docs" | "tasks" | "studio";
   activeUri: string | null;
   activeTaskId: string | null;
   conciergeOpen: boolean;
@@ -29,6 +31,7 @@ export interface DaemonWsData {
   watches: Map<string, () => Promise<void>>;
   seq: number;
   presence?: TabPresence;
+  streams?: Map<string, { threadId?: string; taskId?: string; runId?: string }>;
 }
 
 export class BunDaemonWsHub {
@@ -37,6 +40,27 @@ export class BunDaemonWsHub {
 
   constructor(orch: PipaLocalOrchestrator) {
     this.orch = orch;
+    orch.traces.subscribe((target, chunk, seq) => this.publish(target, chunk, seq));
+  }
+
+  private publish(target: TraceTarget, chunk: ExecutionChunk, seq: number) {
+    for (const ws of this.clients) {
+      if (!ws.data.streams?.size) continue;
+      for (const filter of ws.data.streams.values()) {
+        if ("threadId" in target ? filter.threadId !== target.threadId :
+            filter.threadId || (filter.taskId && filter.taskId !== target.taskId) ||
+            (filter.runId && filter.runId !== target.runId)) continue;
+        const frame: ServerFrame = "threadId" in target
+          ? { type: "chat.stream", ...target, chunk, seq }
+          : { type: "task.stream", ...target, chunk, seq };
+        try {
+          ws.send(JSON.stringify(frame));
+        } catch {
+          // 关闭中的连接由 onClose 释放。断线重连可按 seq 去重回放。
+        }
+        break;
+      }
+    }
   }
 
   onOpen(ws: ServerWebSocket<DaemonWsData>): void {
@@ -52,9 +76,27 @@ export class BunDaemonWsHub {
       return;
     }
 
+    if (!parsed || typeof parsed !== "object") return;
     const clientData = ws.data;
     const frame = parsed as unknown as ClientFrame;
     switch (frame.type) {
+      case "chat.stream.subscribe":
+      case "chat.stream.unsubscribe":
+      case "task.stream.subscribe":
+      case "task.stream.unsubscribe": {
+        const chat = frame.type.startsWith("chat.");
+        const { threadId, taskId, runId } = parsed;
+        const valid = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0 && v.length <= 256;
+        if (chat ? !valid(threadId) : (!valid(taskId) && !valid(runId)) ||
+          (taskId !== undefined && !valid(taskId)) || (runId !== undefined && !valid(runId))) return;
+        const filter = chat ? { threadId: String(threadId) }
+          : { taskId: taskId as string | undefined, runId: runId as string | undefined };
+        const key = JSON.stringify(filter);
+        const streams = clientData.streams ??= new Map();
+        if (frame.type.endsWith(".unsubscribe")) streams.delete(key);
+        else if (streams.size < 256) streams.set(key, filter);
+        return;
+      }
       case "ping": {
         ws.send(JSON.stringify({ type: "pong", ts: frame.ts } satisfies ServerFrame));
         return;
@@ -89,29 +131,23 @@ export class BunDaemonWsHub {
           clientData.watches.delete(key);
           await prev();
         }
-        const concierge = await this.orch.getConcierge();
-        const stop = await concierge.runtime.watchFocus(
-          frame.focusId && frame.focusId !== "concierge" && frame.focusId !== "root"
-            ? frame.focusId
-            : undefined,
-          (chunk) => {
-            if (!this.clients.has(ws)) return;
-            clientData.seq += 1;
-            try {
-              ws.send(
-                JSON.stringify({
-                  type: "focus.stream",
-                  projectId: frame.projectId,
-                  focusId: frame.focusId ?? "concierge",
-                  seq: clientData.seq,
-                  chunk,
-                } satisfies ServerFrame),
-              );
-            } catch {
-              // 连接已关闭时忽略发送错误，由 close 回调统一释放 watch
-            }
-          },
-        );
+        // 旧 watch.focus 只映射全局默认会话，避免从原始 pi 观察者旁路脱敏。
+        const unsubscribe = this.orch.traces.subscribe((target, chunk) => {
+          if (!("threadId" in target) || target.threadId !== "concierge" || !this.clients.has(ws)) return;
+          if (chunk.kind === "usage" || chunk.kind === "artifact" || chunk.kind === "error") return;
+          // 旧抽屉在 done/idle 时立即刷新历史，等归档成功后再通知它。
+          if (chunk.kind === "state" && chunk.state === "done") return;
+          if (chunk.kind === "finished") chunk = { kind: "state", state: "idle" };
+          try {
+            ws.send(JSON.stringify({
+              type: "focus.stream", projectId: frame.projectId, focusId: frame.focusId ?? "concierge",
+              seq: ++clientData.seq, chunk,
+            } satisfies ServerFrame));
+          } catch {
+            // 连接关闭时由 onClose 注销订阅。
+          }
+        });
+        const stop = async () => unsubscribe();
         clientData.watches.set(key, stop);
         return;
       }
@@ -175,6 +211,7 @@ export class BunDaemonWsHub {
       void stop();
     }
     ws.data.watches.clear();
+    ws.data.streams?.clear();
     this.recomputePresenceContext();
   }
 

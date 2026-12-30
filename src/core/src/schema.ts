@@ -18,6 +18,9 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     slug TEXT NOT NULL UNIQUE,
     title TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'active',
+    lead_role_id TEXT,
+    description TEXT NOT NULL DEFAULT '',
+    instructions_md TEXT NOT NULL DEFAULT '',
     charter_uri TEXT NOT NULL,
     pulse_text TEXT NOT NULL DEFAULT '',
     goal_revision INTEGER NOT NULL DEFAULT 1,
@@ -386,7 +389,21 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_origin_messages_project ON origin_messages(project_id, created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS chat_threads (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    project_id TEXT REFERENCES projects(id),
+    title TEXT NOT NULL,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    CHECK ((project_id IS NULL AND scope='global') OR
+           (project_id IS NOT NULL AND scope='project:'||project_id))
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_default ON chat_threads(scope) WHERE is_default=1`,
+  `INSERT OR IGNORE INTO chat_threads(id,scope,title,is_default,created_at)
+    VALUES ('concierge','global','总管家',1,0)`,
   `CREATE TABLE IF NOT EXISTS concierge_messages (
+    thread_id TEXT NOT NULL DEFAULT 'concierge' REFERENCES chat_threads(id),
     id TEXT PRIMARY KEY,
     origin_message_id TEXT,
     role TEXT NOT NULL CHECK(role IN ('user','assistant','system')),
@@ -431,6 +448,7 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     task_id TEXT NOT NULL REFERENCES tasks(id),
     project_id TEXT NOT NULL REFERENCES projects(id),
     role_id TEXT,
+    thread_id TEXT REFERENCES chat_threads(id),
     url TEXT NOT NULL,
     display_target TEXT NOT NULL,
     method TEXT NOT NULL DEFAULT 'GET' CHECK(method IN ('GET','HEAD')),
@@ -455,6 +473,29 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_url_watches_due ON url_watches(status, next_check_at)`,
   `CREATE INDEX IF NOT EXISTS idx_url_watches_task ON url_watches(task_id, status)`,
+
+  // 一轮可能多次 post_message，按 thread_id + turn_id 关联这一轮的所有消息。
+  `CREATE TABLE IF NOT EXISTS execution_traces (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT REFERENCES chat_threads(id),
+    turn_id TEXT,
+    task_id TEXT REFERENCES tasks(id),
+    run_id TEXT REFERENCES task_runs(id),
+    kind TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    spill_uri TEXT UNIQUE,
+    spill_text TEXT,
+    created_at INTEGER NOT NULL,
+    CHECK ((thread_id IS NOT NULL AND turn_id IS NOT NULL AND run_id IS NULL AND task_id IS NULL)
+        OR (thread_id IS NULL AND turn_id IS NULL AND run_id IS NOT NULL AND task_id IS NOT NULL))
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_trace_turn ON execution_traces(thread_id,turn_id,seq)`,
+  `CREATE INDEX IF NOT EXISTS idx_trace_run ON execution_traces(run_id,seq)`,
+  `CREATE TRIGGER IF NOT EXISTS trace_no_update BEFORE UPDATE ON execution_traces
+    BEGIN SELECT RAISE(ABORT,'IMMUTABLE_ARCHIVE'); END`,
+  ...["execution_traces", "chat_threads", "concierge_messages", "origin_messages", "task_runs", "url_watches"]
+    .map(table => `CREATE TRIGGER IF NOT EXISTS ${table}_no_delete BEFORE DELETE ON ${table}
+      BEGIN SELECT RAISE(ABORT,'IMMUTABLE_ARCHIVE'); END`),
 ];
 
 export const CORE_MIGRATION_SQL = `${CORE_MIGRATION_STATEMENTS.join(";\n\n")};\n`;
@@ -462,6 +503,11 @@ export const CORE_MIGRATION_SQL = `${CORE_MIGRATION_STATEMENTS.join(";\n\n")};\n
 /** 兼容已存在的 v2 数据库：按需补齐 v3 新增列 */
 const V3_COLUMN_UPGRADES: ReadonlyArray<{ table: string; column: string; alterSql: string }> = [
   ...[
+    ["url_watches", "thread_id", "TEXT REFERENCES chat_threads(id)"],
+    ["projects", "lead_role_id", "TEXT"],
+    ["projects", "description", "TEXT NOT NULL DEFAULT ''"],
+    ["projects", "instructions_md", "TEXT NOT NULL DEFAULT ''"],
+    ["concierge_messages", "thread_id", "TEXT NOT NULL DEFAULT 'concierge'"],
     ["tasks", "role_id", "TEXT"],
     ["tasks", "note", "TEXT NOT NULL DEFAULT ''"],
     ["schedules", "role_id", "TEXT"],
@@ -568,6 +614,10 @@ export async function applyCoreMigrations(db: UnifiedDB): Promise<void> {
   await db.batch([
     { sql: `UPDATE tasks SET status = 'todo' WHERE status = 'open'` },
     { sql: `UPDATE tasks SET status = 'doing' WHERE status = 'running'` },
+    { sql: `CREATE INDEX IF NOT EXISTS idx_messages_thread ON concierge_messages(thread_id,created_at DESC)` },
+    { sql: `CREATE INDEX IF NOT EXISTS idx_messages_turn ON concierge_messages(thread_id,turn_id)` },
+    { sql: `INSERT OR IGNORE INTO chat_threads(id,scope,project_id,title,is_default,created_at)
+            SELECT 'project:'||id,'project:'||id,id,'项目对话',1,updated_at FROM projects` },
     ...seedRoles(),
   ]);
 }

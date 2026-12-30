@@ -39,6 +39,8 @@ export const FocusMetaDoc = defineDoc({
     timezone: "Asia/Shanghai",
     lastTrigger: "",
     activeOriginMessageId: "",
+    activeTaskId: "",
+    activeTaskProjectId: "",
     activeTurnId: "",
     activeTurnUserInitiated: false as boolean,
     activeTurnExplicitEnd: false as boolean,

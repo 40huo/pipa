@@ -2,9 +2,31 @@
 
 > **面向个人常驻 VPS 的 AI 管家**
 >
-> 版本 v3.2 Stage D · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
+> 版本 v3.4 后端 · [RPC 与 WebSocket 契约](docs/v3.4-protocol.md) · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
 
-## 当前实现（v3.2 Stage D）
+## 当前实现（v3.4 后端）
+
+单进程 Bun 通过 Hono 提供鉴权 RPC、实时流与 SPA 静态托管。控制面 SQLite WAL 保存项目、原意、会话索引、消息、执行记录与 Outbox。pi 的会话存储只用于模型上下文与运行恢复。前端按 [v3.4 协议](docs/v3.4-protocol.md) 读取控制面，协议类型从 `@pipa/protocol` 导出。
+
+### 项目与对话
+
+- `projects.lead_role_id` 存已启用角色的 ID，空值和 `concierge` 由总管家承接。`description`、`instructions_md` 与活简报分别保存。修改主管或指令保留历史及人工锁定段落。
+- `chat_threads` 为每个 `global`、`project:<id>` 范围建立一个默认线程，支持继续新建。迁移将旧消息归入 `concierge`，保留 `concierge.sqlite`。其余线程按需打开各自的 `chat-<hash>.sqlite`。消息、原意、投递与轨迹均按线程绑定。项目发起的 URL 监听命中后回到原线程。
+- 总管家与项目主管使用 pi-durable 持久对话。项目主管采用所选角色的提示词、模型、思考级别与成本配置，额外注入项目资料、文档索引、全局及本项目生效的审阅规则。统筹工具限定在当前项目，文档写入沿用 OCC 与人工锁。主管权限仅对该次身份生效，派出的 Worker 仍使用角色原有运行时与权限，禁止递归派发和确认任务完成。
+
+### 下单与汇报
+
+人经 `tasks.create` 下单时，原意、任务、幂等回执与需要派发时的 `task.dispatch` 事件同事务提交。默认由主管判断直接处理或派给一层 Worker，也可直派或仅存待办。主管派工沿用原任务和原意。自动补送按稳定投递键去重，并复核任务终态和角色。冷启动时异步恢复派活，允许人通过 RPC 响应审批，关机排水跟踪未完成投递。模型工具内部建单不会触发第二次自动派活。
+
+新库的默认项目显示为「通用项目」，保留 `personal-ops` 标识与既有 URI。启动时不写入汇报周期。预设按需整组安装，同 ID 已有配置保留，其他唯一约束冲突会回滚整组。自定义周期仍走 `cadences.upsert`。
+
+### 执行留档与传输
+
+`ExecutionTraceService` 在每轮或每次执行中处理运行时公开的文本、思考、工具、状态、用量和终态。脱敏后追加到 `execution_traces`，写入成功后以同一 `seq` 发布至订阅连接。会话按 `(thread_id, turn_id)` 关联同轮所有消息，Worker 按 `(task_id, run_id)` 关联执行。数据库触发器禁止更新和删除轨迹，并阻止物理删除会话、原意、消息、任务执行及 URL 订阅历史。旧记录保留，未采集的轨迹不作推断。
+
+Hono 优先匹配服务端路由。前端无扩展名的深链接可回退至 `web-dist/index.html`，服务端保留路径和缺失资源返回对应错误。静态文件逐段排除符号链接并校验真实路径。
+
+## v3.2 Stage D 基线（历史）
 
 Bun 控制面已收敛为 **1 个全局常驻 `concierge` 持久会话（`concierge.sqlite`）+ 按需派发 `worker` 角色（内置引擎使用 `run-*.sqlite`，也可显式绑定 ACP）**；Project 回归纯粹的知识、活简报与口径容器，不再为每个项目维护常驻 `project_lead` 会话。`schedules` 表增量新增可选 `role_id` 列（未指定或为 `concierge` 时唤醒全局总管家，指定 Worker 角色时经 `RuntimeRunner` 直接派发）。`agent_roles`、`skills`、`mcp_servers` 第 9 组表与 Stage A 物理红线保持不变。
 

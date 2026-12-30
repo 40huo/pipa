@@ -1,4 +1,4 @@
-import { hashPayload, type RunIntent, type TaskRunService } from "@pipa/core";
+import { hashPayload, type ExecutionTraceService, type RunIntent, type TaskRunService } from "@pipa/core";
 import { NodeOffline } from "./adapters/remote-node/index.ts";
 import type { McpBridge } from "./mcp-bridge.ts";
 import type { ActionGate, TaskRun, TaskRunUsage } from "@pipa/protocol";
@@ -28,6 +28,7 @@ interface RunnerDeps extends RoleCompilerDeps {
   taskRuns: TaskRunService;
   registry: RuntimeRegistry;
   bridge?: McpBridge;
+  traces?: ExecutionTraceService;
   onDeferred?: (run: TaskRun, target: string, gateId?: string) => void;
 }
 
@@ -121,10 +122,8 @@ export class RuntimeRunner {
         run.nodeId !== "server" ||
         remaining <= 0
       ) {
-        await taskRuns.finishRun(run.id, {
-          status: remaining <= 0 ? "cancelled" : "failed",
-          summary: remaining <= 0 ? "执行已超时" : "中断的执行缺少可恢复会话，未重发",
-        });
+        await this.finishInterrupted(run.id, remaining <= 0 ? "cancelled" : "failed",
+          remaining <= 0 ? "执行已超时" : "中断的执行缺少可恢复会话，未重发");
         continue;
       }
       const entry = this.launch(
@@ -147,13 +146,22 @@ export class RuntimeRunner {
     }
   }
 
+  // 无法恢复的执行不会再次打开适配器，仍需给历史与实时流补齐失败终态。
+  private async finishInterrupted(runId: string, status: "failed" | "cancelled", summary: string) {
+    const run = await this.deps.taskRuns.finishRun(runId, { status, summary });
+    const trace = this.deps.traces?.recorder({ taskId: run.taskId, runId });
+    trace?.record({ kind: "finished", status, text: summary });
+    await trace?.flush();
+    return run;
+  }
+
   private launch(input: RunRequest, runId: string, hash: string, recovery?: RunIntent, retry?: Continuation) {
     const abort = new AbortController();
     const ready = Promise.withResolvers<void>();
     const result = this.execute(input, runId, abort, hash, recovery, retry)
-      .catch((err) => {
-        if (!recovery) throw err;
-        return this.deps.taskRuns.finishRun(runId, { status: "failed", summary: "恢复时配置已失效，未重发" });
+      .catch(async err => {
+        if (!recovery || (await this.deps.taskRuns.getRun(runId))?.status !== "running") throw err;
+        return this.finishInterrupted(runId, "failed", "恢复时配置已失效，未重发");
       })
       .finally(() => this.active.delete(runId));
     this.active.set(runId, { abort, result, hash, ready: ready.resolve });
@@ -293,6 +301,8 @@ export class RuntimeRunner {
     let status: Exclude<TaskRun["status"], "running"> = "failed";
     let deferred: { target: string; gateId?: string; workdir?: string } | undefined;
     let lease: ReturnType<McpBridge["open"]> | undefined;
+    const trace = this.deps.traces?.recorder({ taskId, runId }, () => lease?.token);
+    trace?.record({ kind: "state", state: "running" });
     const cancel = () => abort.abort("执行已中止");
     const timer = setTimeout(() => abort.abort("执行超时"), maxDurationMs);
     if (input.signal?.aborted) cancel();
@@ -325,6 +335,7 @@ export class RuntimeRunner {
             abort.abort("等待审批，批准后自动续跑");
           },
           retry?.approval,
+          trace?.record,
         );
       }
       const handle = await adapter.startRun(spec, lease ? { signal, bridge: lease } : undefined);
@@ -351,6 +362,7 @@ export class RuntimeRunner {
           artifacts.add(event.uri);
           await taskRuns.recordArtifact(runId, event.uri);
         } else if (event.kind === "text_delta") summary += event.text;
+        if (event.kind !== "finished") trace?.record(event);
         input.onEvent?.(event);
         if (event.kind === "finished") {
           if (!["done", "cancelled", "failed"].includes(event.status)) throw new Error("无效运行时终态");
@@ -389,6 +401,7 @@ export class RuntimeRunner {
     }
     if (deferred) deferred.workdir = workspaceDir ?? policy.allowedWorkdirs[0];
     if (lease) summary = summary.replaceAll(lease.token, "[已隐藏]");
+    if (trace) summary = trace.clean(summary);
     const result = await taskRuns.finishRun(runId, {
       status,
       summary,
@@ -396,6 +409,8 @@ export class RuntimeRunner {
       artifactUris: [...artifacts],
       retry: deferred,
     });
+    trace?.record({ kind: "finished", status, text: summary });
+    await trace?.flush();
     if (deferred) this.deps.onDeferred?.(result, deferred.target, deferred.gateId);
     return result;
   }

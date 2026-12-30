@@ -1,11 +1,12 @@
 // 用户可配置的级联汇报周期引擎（report_cadences & reports）：
-// - 首次启动预置默认级联链：双周包(14天) -> 季报 -> 年报，用户可随时自定义增删改
+// - 首次启动不写周期，预设按需安装，已配置的周期永远由用户维护
 // - raw_tasks 周期：严格按成果实际发生日 outcome_at 归期，同一 task_id 重跑仅计 1 次成果，0-Token 漏档核对
 // - upstream_cadence 周期：物理 SQL 约束只消费指定下级周期 status='approved' 的已锁版定稿快照（校验 rev + sha256）
 // - 两步交付验收：0-Token 代码硬核对 + 可选模型语义复核；生效 review_rules 自动注入
 import type {
   ActorKind,
   CadenceProjectScope,
+  CadencePreset,
   CadenceReviewPolicy,
   CadenceScheduleConfig,
   CadenceSourcePolicy,
@@ -262,63 +263,56 @@ export class ReportCadenceService {
     this.now = opts.now ?? (() => Date.now());
   }
 
-  /** 首次启动预置默认级联链：双周包(14天) -> 季报 -> 年报（幂等，用户可随时增删改） */
+  listPresets(): CadencePreset[] {
+    const period = (slug: string, name: string, days: number, anchorDate = "2026-01-01"): ReportCadenceUpsertInput => ({
+      id: `cadence-${slug}`, slug, name, enabled: true,
+      schedule: { kind: "interval_days", intervalDays: days, anchorDate, timezone: "Asia/Shanghai", runTime: "09:00" },
+      projectScope: { mode: "all" }, sourcePolicy: { kind: "raw_tasks" },
+    });
+    const rollup = (slug: string, name: string, upstream: string, unit: "quarter" | "year"): ReportCadenceUpsertInput => ({
+      id: `cadence-${slug}`, slug, name, enabled: true,
+      schedule: { kind: "calendar", unit, fiscalStartMonth: 1, timezone: "Asia/Shanghai",
+        runTime: unit === "quarter" ? "09:30" : "10:00" },
+      projectScope: { mode: "all" },
+      sourcePolicy: { kind: "upstream_cadence", upstreamCadenceId: `cadence-${upstream}` },
+      reviewPolicy: { overdueRemindHours: unit === "quarter" ? 48 : 72 },
+    });
+    return [
+      { id: "cascade", name: "双周 → 季 → 年三级汇总链", cadences: [
+        period("biweekly", "双周包（14天）", 14),
+        rollup("quarterly", "季度汇报", "biweekly", "quarter"),
+        rollup("annual", "年度总结", "quarterly", "year"),
+      ] },
+      { id: "weekly", name: "每周工作周报", cadences: [period("weekly", "工作周报", 7, "2026-01-05")] },
+      { id: "daily", name: "每日简报", cadences: [period("daily", "每日简报", 1)] },
+      { id: "custom", name: "自定义单周期汇总", cadences: [
+        { ...period("custom", "自定义汇总", 30), enabled: false },
+      ] },
+    ];
+  }
+
+  async installPreset(presetId: string): Promise<ReportCadence[]> {
+    const preset = this.listPresets().find(p => p.id === presetId);
+    if (!preset) throw new Error("汇报预设不存在");
+    const ts = this.now();
+    // 相同标识的已有周期可能已被手改或停用。只补缺项，slug 冲突则整组回滚。
+    await this.db.batch(preset.cadences.map(c => ({
+      sql: `INSERT INTO report_cadences
+        (id,slug,name,enabled,schedule_kind,schedule_config_json,project_scope_json,
+        source_policy_kind,upstream_cadence_id,template_doc_uri,review_policy_json,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
+      params: [c.id, c.slug, c.name, c.enabled ? 1 : 0, c.schedule.kind, JSON.stringify(c.schedule),
+        JSON.stringify(c.projectScope), c.sourcePolicy.kind,
+        c.sourcePolicy.kind === "upstream_cadence" ? c.sourcePolicy.upstreamCadenceId : null, null,
+        JSON.stringify({ requireHumanApproval: true, imChannels: [], overdueRemindHours: 24, ...c.reviewPolicy }), ts, ts],
+    })));
+    return Promise.all(preset.cadences.map(async c => (await this.getCadence(c.id!))!));
+  }
+
+  /** 仅向显式调用旧接口的脚本提供原有预设。 */
   async ensureDefaultCadences(): Promise<ReportCadence[]> {
     const existing = await this.listCadences();
-    if (existing.length > 0) return existing;
-
-    const biweekly = await this.upsertCadence({
-      id: "cadence-biweekly",
-      slug: "biweekly",
-      name: "双周包（14天）",
-      enabled: true,
-      schedule: {
-        kind: "interval_days",
-        intervalDays: 14,
-        anchorDate: "2026-01-01",
-        timezone: "Asia/Shanghai",
-        runTime: "09:00",
-      },
-      projectScope: { mode: "all" },
-      sourcePolicy: { kind: "raw_tasks" },
-      reviewPolicy: { requireHumanApproval: true, imChannels: [], overdueRemindHours: 24 },
-    });
-
-    const quarterly = await this.upsertCadence({
-      id: "cadence-quarterly",
-      slug: "quarterly",
-      name: "季度汇报",
-      enabled: true,
-      schedule: {
-        kind: "calendar",
-        unit: "quarter",
-        fiscalStartMonth: 1,
-        timezone: "Asia/Shanghai",
-        runTime: "09:30",
-      },
-      projectScope: { mode: "all" },
-      sourcePolicy: { kind: "upstream_cadence", upstreamCadenceId: biweekly.id },
-      reviewPolicy: { requireHumanApproval: true, imChannels: [], overdueRemindHours: 48 },
-    });
-
-    const annual = await this.upsertCadence({
-      id: "cadence-annual",
-      slug: "annual",
-      name: "年度总结",
-      enabled: true,
-      schedule: {
-        kind: "calendar",
-        unit: "year",
-        fiscalStartMonth: 1,
-        timezone: "Asia/Shanghai",
-        runTime: "10:00",
-      },
-      projectScope: { mode: "all" },
-      sourcePolicy: { kind: "upstream_cadence", upstreamCadenceId: quarterly.id },
-      reviewPolicy: { requireHumanApproval: true, imChannels: [], overdueRemindHours: 72 },
-    });
-
-    return [biweekly, quarterly, annual];
+    return existing.length ? existing : this.installPreset("cascade");
   }
 
   async upsertCadence(input: ReportCadenceUpsertInput): Promise<ReportCadence> {

@@ -1,6 +1,8 @@
 // 写操作持久化幂等去重服务（clientMutationId）：同键重放返回同一结果，同键改参报 IDEMPOTENCY_CONFLICT
-import type { UnifiedDB } from "@pipa/platform";
+import type { SqlStatement, UnifiedDB } from "@pipa/platform";
 import { hashPayload } from "./crypto.ts";
+
+export type MutationReceipt = (value: unknown) => SqlStatement;
 
 interface MutationRow {
   mutation_id: string;
@@ -45,7 +47,7 @@ export class MutationIdempotencyService {
     mutationId: string | undefined,
     method: string,
     params: unknown,
-    execute: () => Promise<T>,
+    execute: (receipt?: MutationReceipt) => Promise<T>,
   ): Promise<{ result: T; replayed: boolean }> {
     const cleanId = mutationId?.trim();
     if (!cleanId) {
@@ -77,13 +79,16 @@ export class MutationIdempotencyService {
     }
 
     const work = (async () => {
-      const value = await execute();
-      const ts = this.now();
-      const resultJson = JSON.stringify(value ?? null);
+      // 会唤醒外部执行的写单可把回执放进业务事务，避免提交后、回包前崩溃导致重派。
+      const receipt: MutationReceipt = value => ({
+        sql: `INSERT INTO client_mutations (mutation_id, method, params_hash, result_json, created_at)
+              VALUES (?, ?, ?, ?, ?)`,
+        params: [cleanId, method, paramsHash, JSON.stringify(value ?? null), this.now()],
+      });
+      const value = await execute(receipt);
+      const statement = receipt(value);
       const insertRes = await this.db.run(
-        `INSERT OR IGNORE INTO client_mutations (mutation_id, method, params_hash, result_json, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
-        [cleanId, method, paramsHash, resultJson, ts],
+        statement.sql + " ON CONFLICT(mutation_id) DO NOTHING", statement.params,
       );
       if (insertRes.changes === 0) {
         const stored = await this.db.first<MutationRow>(

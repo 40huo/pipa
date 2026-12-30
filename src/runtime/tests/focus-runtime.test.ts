@@ -354,6 +354,7 @@ describe("@pipa/runtime（基于 pi-durable 的 Focus 运行时）", () => {
               name: "bb_write",
               arguments: {
                 uri: "bb://knowledge/stream-note.md",
+                if_version: "new",
                 body: "# 流式笔记\n\n已记录。",
               },
             },
@@ -438,6 +439,7 @@ describe("@pipa/runtime（基于 pi-durable 的 Focus 运行时）", () => {
     expect(fullThinking).toContain("分析需求中...准备写入黑板");
     expect(toolStarts.some((t) => t.tool === "bb_write")).toBe(true);
     expect(toolEnds.some((t) => t.ok)).toBe(true);
+    expect((await bb.read("bb://knowledge/stream-note.md"))?.entry.body).toContain("已记录。");
     expect(states).toContain("running");
     expect(states).toContain("done");
 

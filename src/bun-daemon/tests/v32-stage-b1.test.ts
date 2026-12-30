@@ -289,6 +289,7 @@ describe("PiPa v3.2 Stage B1：单总管家收敛、轻量任务流、日程绑�
       expect(nowAfterDone.result.pendingTasks.some((t) => t.id === task.id)).toBe(false);
 
       // 6. 滚入双周包：2 条不可变 task_runs 均保留审计，成果严格按 task_id 去重计 1 次！
+      expect((await rpc("cadences.presets.install", { presetId: "cascade" })).ok).toBe(true);
       const bw = await rpc<{ report: ReportRecord; body: string }>("reports.generate", {
         cadenceId: "cadence-biweekly",
         refMs: outcomeTime,

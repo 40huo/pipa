@@ -148,7 +148,13 @@ export interface DocDiffLine {
 
 export type ProjectStatus = "active" | "paused" | "archived";
 
+export type * from "./chat.ts";
+import type { TraceStep, ExecutionChunk } from "./chat.ts";
+
 export interface Project {
+  leadRoleId: string | null;
+  description: string;
+  instructionsMd: string;
   id: string;
   slug: string;
   title: string;
@@ -230,6 +236,9 @@ export type SilentReason =
   | "holding_updates";
 
 export interface ConciergeMessageItem {
+  threadId?: string;
+  turnId?: string | null;
+  traceSteps?: TraceStep[];
   id: string;
   role: "user" | "assistant" | "system";
   text: string;
@@ -279,6 +288,7 @@ export interface TaskRunUsage {
 }
 
 export interface TaskRun {
+  traceSteps?: TraceStep[];
   roleId: string | null;
   runtimeId: string;
   nodeId: string;
@@ -686,8 +696,8 @@ export interface FocusSpec {
 export type FocusStreamChunk =
   | { kind: "text_delta"; text: string }
   | { kind: "thinking_delta"; text: string }
-  | { kind: "tool_start"; callId: string; tool: string; summary: string }
-  | { kind: "tool_end"; callId: string; ok: boolean; spillUri?: string }
+  | { kind: "tool_start"; callId: string; tool: string; summary: string; argsJson?: string }
+  | { kind: "tool_end"; callId: string; ok: boolean; tool?: string; resultPreview?: string; spillUri?: string; errorText?: string; durationMs?: number }
   | { kind: "state"; state: "running" | "waiting_gate" | "idle" | "done" | "aborted" };
 
 // ============================================================
@@ -706,13 +716,16 @@ export type RpcResponse =
   | { id: string; ok: false; error: { code: string; message: string; detail?: unknown } };
 
 export type ClientFrame =
+  | { type: "chat.stream.subscribe" | "chat.stream.unsubscribe"; threadId: string }
+  | ({ type: "task.stream.subscribe" | "task.stream.unsubscribe" } &
+      ({ taskId: string; runId?: string } | { taskId?: string; runId: string }))
   | { type: "hello"; lastEventSeq: number; lastBbSeq: number; deviceId: string }
   | { type: "watch.focus"; projectId: string; focusId?: string }
   | { type: "unwatch.focus"; projectId: string; focusId?: string }
   | { type: "steer"; projectId: string; focusId: string; text: string }
   | {
       type: "presence.context";
-      activeView: "now" | "docs" | "tasks" | "studio";
+      activeView: "chat" | "projects" | "now" | "docs" | "tasks" | "studio";
       activeUri?: string | null;
       activeTaskId?: string | null;
       conciergeOpen: boolean;
@@ -722,6 +735,8 @@ export type ClientFrame =
   | { type: "ping"; ts: number };
 
 export type ServerFrame =
+  | { type: "chat.stream"; threadId: string; turnId: string; seq: number; chunk: ExecutionChunk }
+  | { type: "task.stream"; taskId: string; runId: string; seq: number; chunk: ExecutionChunk }
   | { type: "welcome"; headEventSeq: number; headBbSeq: number }
   | { type: "delta.events"; events: DomainEvent[]; hasMore: boolean }
   | { type: "delta.bb"; entries: BbEntrySummary[]; headBbSeq: number }

@@ -63,8 +63,11 @@ async function receive({ method, id, params }: Packet) {
   const text = (text: string) =>
     update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
   update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "思考" } });
-  update({ sessionUpdate: "tool_call", toolCallId: "x", title: "模拟工具", kind: "read" });
-  update({ sessionUpdate: "tool_call_update", toolCallId: "x", status: "completed" });
+  update({ sessionUpdate: "tool_call", toolCallId: "x", title: "模拟工具", kind: "read",
+    rawInput: { path: "demo.md", headers: { authorization: "Bearer fake-acp-value" } } });
+  update({ sessionUpdate: "tool_call_update", toolCallId: "x", status: "in_progress",
+    rawOutput: { body: "模拟工具结果", secret: "fake-acp-value" } });
+  update({ sessionUpdate: "tool_call_update", toolCallId: "x", status: "completed", durationMs: 42 });
   update({ sessionUpdate: "usage_update", cost: { amount: 0.2, currency: "USD" } });
   text("部分文本");
   if (prompt.endsWith("断流")) process.exit(1);

@@ -5,6 +5,7 @@ import {
   constantTimeEqual,
   formatVersionToken,
   hashPayload,
+  type ExecutionTraceService,
   normalizeBbUri,
   type ActionGateService,
   type OriginMessageService,
@@ -14,7 +15,7 @@ import {
 } from "@pipa/core";
 import type { BlobStore } from "@pipa/platform";
 import { maybeSpillOutput } from "./pi-adapter/spill.ts";
-import type { ActionGate } from "@pipa/protocol";
+import type { ActionGate, FocusStreamChunk } from "@pipa/protocol";
 import { mcpPayload, type McpClientManager } from "./mcp-client.ts";
 import type { RoleCompilerDeps } from "./role-compiler.ts";
 import type { CompiledRunSpec, RunBridge } from "./spi.ts";
@@ -24,6 +25,7 @@ interface BridgeDeps extends RoleCompilerDeps {
   gates: ActionGateService;
   mcp: McpClientManager;
   blobs: BlobStore;
+  traces?: ExecutionTraceService;
   originMessages?: OriginMessageService;
   urlWatches?: UrlWatchService;
 }
@@ -113,6 +115,7 @@ export class McpBridge {
     signal: AbortSignal,
     pause: (gateId: string) => void,
     approval?: ActionGate,
+    onTrace?: (event: FocusStreamChunk) => void,
   ): RunBridge & { close(): void } {
     const { runId, projectId, role } = spec;
     const { bb, workspace, taskRuns, gates, agents, mcp, blobs, originMessages, urlWatches } = this.deps;
@@ -448,6 +451,8 @@ export class McpBridge {
 
     const invoke = async (rpc: Args) => {
       const id = rpc.id;
+      const callId = `mcp:${JSON.stringify(id)}`;
+      let traced = false;
       let result: unknown;
       try {
         if (rpc.method === "initialize") {
@@ -466,20 +471,25 @@ export class McpBridge {
         else if (rpc.method === "tools/call") {
           const params = object(rpc.params);
           const name = string(params.name);
-          const value = await call(name, object(params.arguments ?? {}));
+          const args = object(params.arguments ?? {});
+          // 某些外部引擎不回报 MCP 调用细节，受控桥本身也须留档。请求重放在 invoke 之前已去重。
+          onTrace?.({ kind: "tool_start", tool: name, callId, summary: `MCP · ${name}`, argsJson: JSON.stringify(args) });
+          traced = true;
+          const value = await call(name, args);
           const output = JSON.stringify(value);
           const spill = ["bb_read", "bb_list", "bb_search", "skill_read", "read_origin_intent"].includes(name)
-            ? await maybeSpillOutput(output, { bb, blobs, updatedBy: `run:${runId}` })
+            ? await maybeSpillOutput(output, { bb, blobs, traces: this.deps.traces, updatedBy: `run:${runId}` })
             : undefined;
           if (spill?.spillUri) await taskRuns.recordArtifact(runId, spill.spillUri);
           const isError = name.startsWith("mcp__") && object(value).isError === true;
-          result = { isError, content: [{ type: "text", text: spill?.text ?? output }] };
+          const text = spill?.text ?? output;
+          onTrace?.({ kind: "tool_end", callId, ok: !isError, resultPreview: text, spillUri: spill?.spillUri });
+          result = { isError, content: [{ type: "text", text }] };
         } else return { jsonrpc: "2.0", id, error: { code: -32601, message: "不支持此方法" } };
       } catch (error) {
-        result = {
-          isError: true,
-          content: [{ type: "text", text: error instanceof Error ? error.message : "工具调用失败" }],
-        };
+        const text = error instanceof Error ? error.message : "工具调用失败";
+        if (traced) onTrace?.({ kind: "tool_end", callId, ok: false, resultPreview: text, errorText: text });
+        result = { isError: true, content: [{ type: "text", text }] };
       }
       return { jsonrpc: "2.0", id, result };
     };

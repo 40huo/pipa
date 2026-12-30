@@ -6,7 +6,7 @@ export function createRuntimeHost(options: PiDurableOptions) {
   const builtin = new PiDurableAdapter(options);
   return {
     registry: new RuntimeRegistry(builtin),
-    openConciergeSession: () => builtin.openConciergeSession(),
+    openConciergeSession: builtin.openConciergeSession.bind(builtin),
   };
 }
 
@@ -48,7 +48,7 @@ export {
   type RuntimeContext,
   type ProjectSession,
 } from "./adapters/pi-durable/index.ts";
-export { RoleCompiler, allowedBuiltins } from "./role-compiler.ts";
+export { RoleCompiler, allowedBuiltins, projectLeadTools } from "./role-compiler.ts";
 export { RuntimeRegistry } from "./registry.ts";
 export { RuntimeRunner, type RunRequest } from "./runner.ts";
 export { McpClientManager, mcpPayload, type McpCall } from "./mcp-client.ts";

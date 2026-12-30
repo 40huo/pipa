@@ -3,8 +3,10 @@ import type {
   ActionGate,
   ActorKind,
   ExecutionReceipt,
+  DispatchMode,
   NowSnapshot,
   Project,
+  ProjectFields,
   ProjectStatus,
   ReportAuditResult,
   ReportRecord,
@@ -19,6 +21,9 @@ import type {
 } from "@pipa/protocol";
 import type { UnifiedDB } from "@pipa/platform";
 import { ulid } from "ulid";
+import type { MutationReceipt } from "./idempotency.ts";
+import { originInsert } from "./origin-messages.ts";
+import { buildOutboxInsertStatement } from "./outbox.ts";
 import { retireRetries } from "./task-runs.ts";
 import { normalizeBbUri, type UnifiedBlackboard } from "./blackboard.ts";
 import {
@@ -33,6 +38,9 @@ interface ProjectRow {
   slug: string;
   title: string;
   status: ProjectStatus;
+  lead_role_id: string | null;
+  description: string;
+  instructions_md: string;
   charter_uri: string;
   pulse_text: string;
   goal_revision: number;
@@ -65,6 +73,9 @@ function rowToProject(r: ProjectRow): Project {
     slug: r.slug,
     title: r.title,
     status: r.status,
+    leadRoleId: r.lead_role_id,
+    description: r.description,
+    instructionsMd: r.instructions_md,
     charterUri: r.charter_uri,
     pulseText: r.pulse_text,
     goalRevision: r.goal_revision ?? 1,
@@ -228,51 +239,60 @@ export class WorkspaceService {
     this.now = now;
   }
 
-  /** 确保内置常青项目 personal-ops 存在，承接日常杂务与短期监控 */
+  // 保留既有项目主键、slug 与文档路径，避免旧日程、外部接入和引用失效。
   async ensureEvergreenProject(): Promise<Project> {
-    const existing = await this.getProjectBySlug("personal-ops");
-    if (existing) return existing;
-    return this.createProject({
-      id: "personal-ops",
-      slug: "personal-ops",
-      title: "Personal Ops（日常与主动监测）",
-      charterMd: [
-        "# Personal Ops（日常与主动监测）",
-        "",
-        "## 目标",
-        "承接日常单次杂务、主动监测、提醒、账单与个人日程跟进。",
-        "",
-        "## 已确认决定",
-        "<!-- human-locked -->",
-        "- 常青兜底项目，默认保留。",
-        "",
-        "## 讨论建议",
-        "- 暂无。",
-        "",
-        "## 待拍板",
-        "- 暂无。",
-        "",
-      ].join("\n"),
+    return (await this.getProjectBySlug("personal-ops")) ?? this.createProject({
+      id: "personal-ops", slug: "personal-ops", title: "通用项目",
     });
   }
 
-  async createProject(input: {
+  private async leadId(ref?: string | null): Promise<string | null> {
+    if (ref == null || ref === "") return null;
+    if (typeof ref !== "string") throw new Error("主管必须指定角色 ID 或 slug");
+    ref = ref.trim();
+    if (!ref) return null;
+    const role = await this.db.first<{ id: string; enabled: number }>(
+      `SELECT id,enabled FROM agent_roles WHERE id=? OR slug=? ORDER BY id=? DESC LIMIT 1`,
+      [ref, ref, ref],
+    );
+    if (!role?.enabled) throw new Error("项目主管角色不存在或已停用");
+    return role.id;
+  }
+
+  private checkProject(input: ProjectFields) {
+    if (input.title !== undefined && !input.title.trim()) throw new Error("项目名称不能为空");
+    if (input.status !== undefined && !["active", "paused", "archived"].includes(input.status))
+      throw new Error("项目状态无效");
+    for (const value of [input.description, input.instructionsMd, input.pulseText]) {
+      if (value !== undefined && typeof value !== "string") throw new Error("项目说明、指令与动态必须是文本");
+    }
+  }
+
+  async createProject(input: ProjectFields & {
     id?: string;
     slug?: string;
     title: string;
     charterMd?: string;
     updatedBy?: string;
   }): Promise<Project> {
+    this.checkProject(input);
+    const lead = await this.leadId(input.leadRoleId);
     const id = input.id ?? ulid();
     const slug = input.slug ? slugify(input.slug) : slugify(input.title);
     const charterUri = `bb://projects/${slug}/charter.md`;
     const ts = this.now();
 
-    await this.db.run(
-      `INSERT INTO projects (id, slug, title, status, charter_uri, pulse_text, goal_revision, updated_at)
-       VALUES (?, ?, ?, 'active', ?, '', 1, ?)`,
-      [id, slug, input.title, charterUri, ts],
-    );
+    await this.db.batch([{
+      sql: `INSERT INTO projects (id, slug, title, status, charter_uri, pulse_text, goal_revision,
+             updated_at, lead_role_id, description, instructions_md)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
+      params: [id, slug, input.title, input.status ?? "active", charterUri, input.pulseText ?? "",
+        ts, lead, input.description ?? "", input.instructionsMd ?? ""],
+    }, {
+      sql: `INSERT INTO chat_threads(id,scope,project_id,title,is_default,created_at)
+            VALUES (?,?,?,'项目对话',1,?)`,
+      params: [`project:${id}`, `project:${id}`, id, ts],
+    }]);
 
     const charterBody = input.charterMd ?? defaultProjectCharter(input.title);
     await this.bb.write(
@@ -294,20 +314,18 @@ export class WorkspaceService {
 
   async updateProject(
     id: string,
-    patch: {
-      title?: string;
-      status?: ProjectStatus;
-      pulseText?: string;
-      bumpGoalRevision?: boolean;
-    },
+    patch: ProjectFields & { bumpGoalRevision?: boolean },
   ): Promise<Project | null> {
     const cur = await this.getProject(id);
     if (!cur) return null;
     const ts = this.now();
+    this.checkProject(patch);
+    const lead = patch.leadRoleId === undefined ? cur.leadRoleId : await this.leadId(patch.leadRoleId);
     const nextGoalRev = patch.bumpGoalRevision ? cur.goalRevision + 1 : cur.goalRevision;
     await this.db.run(
       `UPDATE projects
-       SET title = ?, status = ?, pulse_text = ?, goal_revision = ?, updated_at = ?
+       SET title = ?, status = ?, pulse_text = ?, goal_revision = ?, updated_at = ?,
+           lead_role_id = ?, description = ?, instructions_md = ?
        WHERE id = ?`,
       [
         patch.title ?? cur.title,
@@ -315,6 +333,9 @@ export class WorkspaceService {
         patch.pulseText ?? cur.pulseText,
         nextGoalRev,
         ts,
+        lead,
+        patch.description ?? cur.description,
+        patch.instructionsMd ?? cur.instructionsMd,
         id,
       ],
     );
@@ -602,6 +623,7 @@ export class WorkspaceService {
     briefMd?: string;
     requestText?: string;
     originMessageId?: string | null;
+    dispatch?: { mode: DispatchMode; mutationId: string; threadId: string; receipt?: MutationReceipt };
     waitReason?: TaskWaitReason | null;
     waitSummary?: string | null;
     lastFailureSummary?: string | null;
@@ -622,30 +644,38 @@ export class WorkspaceService {
       throw new Error("FORBIDDEN_AGENT_WRITE：任务正文只能写入新任务的默认文档");
     }
     const ts = this.now();
-    await this.db.run(
-      `INSERT INTO tasks (
-         id, project_id, title, status, role_id, note, doc_uri, request_text,
-         origin_message_id, wait_reason, wait_summary, last_failure_summary,
-         outcome_at, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        id,
-        input.projectId,
-        input.title,
-        taskStatus(input.status ?? "todo"),
-        input.roleId ?? null,
-        input.note ?? "",
-        docUri,
-        input.requestText ?? "",
-        input.originMessageId ?? null,
-        input.waitReason ?? null,
-        input.waitSummary ?? null,
-        input.lastFailureSummary ?? null,
-        input.outcomeAt ?? null,
-        ts,
-        ts,
-      ],
-    );
+    // 只对入口下单创建唤醒。模型工具内部建单绝不能递归派活。
+    const dispatch = input.dispatch;
+    const originId = dispatch ? `msg_${ulid()}` : input.originMessageId ?? null;
+    const statements = dispatch && originId ? [originInsert({
+      channel: "web", actorKind: "human", senderRef: "human:web", projectId: input.projectId,
+      body: input.requestText || input.briefMd || input.title,
+      idempotencyKey: `task-origin:${dispatch.mutationId}`,
+    }, originId, ts)] : [];
+    const row: TaskRow = {
+      id, project_id: input.projectId, title: input.title, status: taskStatus(input.status ?? "todo"),
+      role_id: input.roleId ?? null, note: input.note ?? "", doc_uri: docUri,
+      request_text: input.requestText ?? "", origin_message_id: originId,
+      wait_reason: input.waitReason ?? null, wait_summary: input.waitSummary ?? null,
+      last_failure_summary: input.lastFailureSummary ?? null, outcome_at: input.outcomeAt ?? null,
+      created_at: ts, updated_at: ts,
+    };
+    // 列名只来自上面的固定对象，输入值一律绑定。
+    const columns = Object.keys(row);
+    await this.db.batch([
+      ...statements,
+      {
+        sql: `INSERT INTO tasks (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`,
+        params: Object.values(row),
+      },
+      ...(dispatch && dispatch.mode !== "backlog_only" ? [buildOutboxInsertStatement({
+        idempotencyKey: `task.dispatch:${id}`, eventType: "task.dispatch",
+        target: dispatch.mode === "direct_worker" ? `worker:${input.roleId}` : dispatch.threadId,
+        payload: { taskId: id, mode: dispatch.mode, threadId: dispatch.threadId, roleId: input.roleId },
+        createdAt: ts,
+      })] : []),
+      ...(dispatch?.receipt ? [dispatch.receipt(rowToTask(row))] : []),
+    ]);
     if (input.briefMd) {
       await this.bb.write(
         {

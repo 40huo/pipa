@@ -126,6 +126,28 @@ export function toOriginIntentRef(
   };
 }
 
+export function originInsert(input: OriginMessageRecordInput, id: string, createdAt: number) {
+  const attachmentsJson = JSON.stringify(input.attachmentRefs ?? []);
+  return {
+    sql: `INSERT OR IGNORE INTO origin_messages (
+       id, channel, actor_kind, sender_ref, project_id, body,
+       attachment_refs_json, source_event_id, idempotency_key, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    params: [
+      id,
+      input.channel,
+      input.actorKind,
+      input.senderRef ?? "",
+      input.projectId ?? null,
+      input.body,
+      attachmentsJson,
+      input.sourceEventId ?? null,
+      input.idempotencyKey ?? null,
+      createdAt,
+    ],
+  };
+}
+
 export class OriginMessageService {
   private readonly db: UnifiedDB;
   private readonly now: () => number;
@@ -150,25 +172,8 @@ export class OriginMessageService {
 
     const id = input.id ?? `msg_${ulid()}`;
     const createdAt = input.createdAt ?? this.now();
-    const attachmentsJson = JSON.stringify(input.attachmentRefs ?? []);
-    const res = await this.db.run(
-      `INSERT OR IGNORE INTO origin_messages (
-         id, channel, actor_kind, sender_ref, project_id, body,
-         attachment_refs_json, source_event_id, idempotency_key, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        id,
-        input.channel,
-        input.actorKind,
-        input.senderRef ?? "",
-        input.projectId ?? null,
-        input.body,
-        attachmentsJson,
-        input.sourceEventId ?? null,
-        input.idempotencyKey ?? null,
-        createdAt,
-      ],
-    );
+    const stmt = originInsert(input, id, createdAt);
+    const res = await this.db.run(stmt.sql, stmt.params);
 
     if ((res.changes ?? 0) === 0 && input.idempotencyKey) {
       const winner = await this.db.first<OriginMessageRow>(

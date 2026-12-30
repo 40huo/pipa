@@ -76,6 +76,13 @@ test("stdio ACP → stdio MCP → Bridge 真实路径拦截越权、保护人工
       "usage",
       "finished",
     ]);
+    const traces = await orch.traces.byRun(run.id);
+    expect(traces.some(t => t.kind === "thinking" && t.text === "思考")).toBeTrue();
+    expect(traces.some(t => t.kind === "tool_start" && t.argsJson.includes("demo.md"))).toBeTrue();
+    expect(traces.some(t => t.kind === "tool_end" && t.durationMs === 42 && t.resultPreview.includes("模拟工具结果"))).toBeTrue();
+    expect(JSON.stringify(traces)).not.toContain("fake-acp-value");
+    expect(traces.some(t => t.kind === "tool_start" && t.toolName === "bb_write")).toBeTrue();
+    expect(traces.some(t => t.kind === "tool_end" && !t.ok && t.errorText)).toBeTrue();
     expect((await orch.workspace.getTask(run.taskId))?.status).toBe("in_review");
     const body = (await orch.bb.read("bb://projects/personal-ops/charter.md"))?.entry.body;
     expect(body).toContain("人工决定");

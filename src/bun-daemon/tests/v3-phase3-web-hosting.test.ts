@@ -127,6 +127,7 @@ describe("PiPa v3 Phase 3：单机托管 3 页 Web SPA、静态安全边界与�
         );
 
         // 生成首期双周包并送审 -> Now 页可见待审汇报
+        await rpc("cadences.presets.install", { presetId: "cascade" }, true);
         const gen = await rpc<{ report: { id: string; docUri: string; periodKey: string } }>(
           "reports.generate",
           { cadenceId: "cadence-biweekly", refMs: outcomeTs, submitForReview: true },

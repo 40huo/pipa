@@ -211,7 +211,8 @@ describe("PiPa v3.3 Phase 1: Schema 迁移与 origin_intent_ref", () => {
         }
         if (conciergeStep === 1) {
           conciergeStep += 1;
-          const last = req.messages[req.messages.length - 1];
+          // 跨秒时 pi 会在工具结果后追加系统时间，按调用 ID 验证实际回包。
+          const last = req.messages.findLast(m => m.role === "toolResult" && m.toolCallId === "c-forge");
           forgedDispatchToolResult = JSON.stringify(last);
           return {
             toolCalls: [
@@ -239,7 +240,7 @@ describe("PiPa v3.3 Phase 1: Schema 迁移与 origin_intent_ref", () => {
         }
         if (rerunStep === 1) {
           rerunStep += 1;
-          const last = req.messages[req.messages.length - 1] as { content?: unknown };
+          const last = req.messages.findLast(m => m.role === "toolResult" && m.toolCallId === "r-read") as { content?: unknown };
           rerunWorkerOriginResult = JSON.stringify(last.content ?? last);
           return { text: "已按原意补充向后兼容说明。" };
         }
@@ -255,7 +256,7 @@ describe("PiPa v3.3 Phase 1: Schema 迁移与 origin_intent_ref", () => {
         }
         if (workerStep === 1) {
           workerStep += 1;
-          const last = req.messages[req.messages.length - 1] as { content?: unknown };
+          const last = req.messages.findLast(m => m.role === "toolResult" && m.toolCallId === "w-read-own") as { content?: unknown };
           workerReadOwnResult = JSON.stringify(last.content ?? last);
           return {
             toolCalls: [
@@ -269,7 +270,7 @@ describe("PiPa v3.3 Phase 1: Schema 迁移与 origin_intent_ref", () => {
         }
         if (workerStep === 2) {
           workerStep += 1;
-          const last = req.messages[req.messages.length - 1] as {
+          const last = req.messages.findLast(m => m.role === "toolResult" && m.toolCallId === "w-read-foreign") as {
             content?: unknown;
             isError?: boolean;
           };

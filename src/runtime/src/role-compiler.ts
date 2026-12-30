@@ -34,6 +34,17 @@ export function allowedBuiltins(role: AgentRole): string[] {
   );
 }
 
+// 项目统筹是本轮身份。绝不把主管工具写回 Worker 配置，也不沿用角色的命令和外部操作权限。
+export function projectLeadTools(role: AgentRole): string[] {
+  const coordination = [
+    "bb_read", "bb_list", "bb_search", "bb_write", "bb_append", "bb_patch",
+    "dispatch_task", "manage_task", "watch_url", "unwatch_url", "read_origin_intent",
+    "post_message", "no_reply_needed",
+  ];
+  if (allowedBuiltins(role).includes("schedule")) coordination.push("schedule");
+  return coordination;
+}
+
 export interface RoleCompilerDeps {
   agents: AgentConfigService;
   workspace: WorkspaceService;

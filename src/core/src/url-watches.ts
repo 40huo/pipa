@@ -45,6 +45,7 @@ interface UrlWatchRow {
   task_id: string;
   project_id: string;
   role_id: string | null;
+  thread_id: string | null;
   url: string;
   display_target: string;
   method: "GET" | "HEAD";
@@ -84,6 +85,7 @@ export interface CreateUrlWatchInput {
   taskId: string;
   projectId: string;
   roleId?: string | null;
+  threadId?: string;
   url: string;
   method?: "GET" | "HEAD";
   headers?: Record<string, string>;
@@ -338,17 +340,18 @@ export class UrlWatchService {
     await this.db.batch([
       {
         sql: `INSERT INTO url_watches (
-                id, task_id, project_id, role_id, url, display_target, method,
+                id, task_id, project_id, role_id, thread_id, url, display_target, method,
                 headers_enc, secret_alias, condition_json, condition_summary,
                 interval_sec, backoff_sec, consecutive_failures, max_checks, checks_count,
                 last_body_hash, last_checked_at, last_check_outcome, next_check_at,
                 expires_at, status, created_by, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, NULL, NULL, NULL, ?, ?, 'active', ?, ?, ?)`,
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, NULL, NULL, NULL, ?, ?, 'active', ?, ?, ?)`,
         params: [
           id,
           input.taskId,
           input.projectId,
           input.roleId ?? null,
+          input.threadId ?? null,
           checked.url.toString(),
           checked.displayTarget,
           method,
@@ -378,9 +381,11 @@ export class UrlWatchService {
     return rowToWatchSummary(row);
   }
 
-  async cancel(id: string, scope?: { taskId?: string }): Promise<UrlWatchSummary | null> {
+  async cancel(id: string, scope?: { taskId?: string; projectId?: string }): Promise<UrlWatchSummary | null> {
     const existing = await this.db.first<UrlWatchRow>(`SELECT * FROM url_watches WHERE id = ?`, [id]);
     if (!existing) return null;
+    if (scope?.projectId && existing.project_id !== scope.projectId)
+      throw new Error("FORBIDDEN_WATCH_SCOPE：无权退订其他项目的外部事件订阅");
     if (scope?.taskId && existing.task_id !== scope.taskId) {
       throw new Error("FORBIDDEN_WATCH_SCOPE：无权退订非本任务的外部事件订阅");
     }
@@ -623,6 +628,7 @@ export class UrlWatchService {
               taskId: row.task_id,
               projectId: row.project_id,
               roleId: row.role_id,
+              threadId: row.thread_id,
               displayTarget: row.display_target,
               conditionSummary: row.condition_summary,
               statusCode,

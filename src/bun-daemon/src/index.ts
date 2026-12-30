@@ -1,8 +1,10 @@
-// 单机自托管 Bun HTTP + WebSocket + 3 页 Web SPA 统一入口（PiPa v3）
+// 单机自托管 Bun HTTP + WebSocket + Web SPA 统一入口（PiPa v3）
 // - 仅绑回环地址，所有写 RPC 经过 clientMutationId 持久化幂等去重
 // - 托管 web-dist/ 静态产物（真实路径 + 禁止符号链接逃逸校验）与 /api/export 数据主权导出
 import type {
   ImChannelUpsertInput,
+  ProjectFields,
+  TaskCreateParams,
   LlmApiProtocol,
   LlmProviderUpsertInput,
   ReportCadenceUpsertInput,
@@ -16,6 +18,8 @@ import type {
 } from "@pipa/protocol";
 import {
   IdempotencyConflictError,
+  type MutationReceipt,
+  chatScope,
   parseAllowedHosts,
   sha256Hex,
   TeachRecorderService,
@@ -71,7 +75,7 @@ const MIME_BY_EXT: Record<string, string> = {
 
 /** 校验静态文件真实路径，禁止目录穿越与符号链接逃逸 */
 async function resolveSafeStaticFile(rootDir: string, reqPath: string): Promise<string | null> {
-  const cleanRel = decodeURIComponent(reqPath).replace(/^\/+/, "");
+  const cleanRel = reqPath.replace(/^\/+/, "");
   if (cleanRel.includes("..") || cleanRel.includes("\0") || cleanRel.includes("\\")) {
     return null;
   }
@@ -86,6 +90,11 @@ async function resolveSafeStaticFile(rootDir: string, reqPath: string): Promise<
     return null;
   }
   try {
+    let current = realRoot;
+    for (const segment of cleanRel.split("/").slice(0, -1)) {
+      current = join(current, segment);
+      if ((await lstat(current)).isSymbolicLink()) return null;
+    }
     const st = await lstat(candidate);
     if (st.isSymbolicLink() || !st.isFile()) return null;
     const realTarget = await realpath(candidate);
@@ -94,6 +103,16 @@ async function resolveSafeStaticFile(rootDir: string, reqPath: string): Promise<
   } catch {
     return null;
   }
+}
+
+function projectFields(p: Record<string, unknown>): ProjectFields {
+  return {
+    leadRoleId: p.leadRoleId as ProjectFields["leadRoleId"],
+    status: p.status as ProjectFields["status"],
+    pulseText: p.pulseText as string | undefined,
+    description: p.description as string | undefined,
+    instructionsMd: p.instructionsMd as string | undefined,
+  };
 }
 
 export function createBunDaemonApp(
@@ -112,7 +131,7 @@ export function createBunDaemonApp(
   });
 
   app.get("/health", (c) =>
-    c.json({ ok: !orch.isDraining(), runtime: "bun-daemon", version: "3.2" }),
+    c.json({ ok: !orch.isDraining(), runtime: "bun-daemon", version: "3.4" }),
   );
 
   // 生产级健康探针：汇总 DB / Scheduler / Outbox / 在线节点状态，停机排水态返回 503
@@ -165,11 +184,13 @@ export function createBunDaemonApp(
     const p = req.params ?? {};
 
     // 所有写 RPC 统一经过持久化 clientMutationId 幂等去重层；优雅停机期间停接新写单
-    const mutate = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const mutate = async <T>(fn: (receipt?: MutationReceipt) => Promise<T>): Promise<T> => {
       if (orch.isDraining()) {
         throw new Error("SERVICE_DRAINING：服务正在优雅停机，已停止接收新操作");
       }
-      const { result } = await orch.idempotency.run(req.clientMutationId, req.method, p, fn);
+      const key = req.clientMutationId?.trim() || (req.method === "tasks.create" || req.method.startsWith("chat.")
+        || req.method === "cadences.presets.install" ? req.id : undefined);
+      const { result } = await orch.idempotency.run(key, req.method, p, fn);
       return result;
     };
 
@@ -186,12 +207,15 @@ export function createBunDaemonApp(
           );
 
         // === Projects ===
+        case "projects.detail":
+          return ok(await orch.projectDetail(String(p.id ?? p.projectId ?? "")));
         case "projects.list":
           return ok(await orch.workspace.listProjects());
         case "projects.create":
           return ok(
             await mutate(() =>
               orch.workspace.createProject({
+                ...projectFields(p),
                 title: String(p.title ?? ""),
                 slug: p.slug ? String(p.slug) : undefined,
                 charterMd: p.charterMd ? String(p.charterMd) : undefined,
@@ -203,9 +227,8 @@ export function createBunDaemonApp(
           return ok(
             await mutate(() =>
               orch.workspace.updateProject(String(p.id ?? ""), {
-                title: p.title ? String(p.title) : undefined,
-                status: p.status as "active" | "paused" | "archived" | undefined,
-                pulseText: typeof p.pulseText === "string" ? p.pulseText : undefined,
+                ...projectFields(p),
+                title: p.title === undefined ? undefined : String(p.title ?? ""),
                 bumpGoalRevision: Boolean(p.bumpGoalRevision),
               }),
             ),
@@ -223,91 +246,48 @@ export function createBunDaemonApp(
               }),
             ),
           );
-        // === 全局唯一总管家 Concierge ===
+        // 总管家默认线程始终为 concierge，兼容旧项目客户端的默认对话入口。
         case "concierge.status":
           return ok(await orch.getConciergeStatus());
-        case "concierge.send":
-          return ok(
-            await mutate(async () => {
-              await orch.recordUserActivity();
-              const concierge = await orch.getConcierge();
-              const rawText = String(p.text ?? "");
-              const ctxProject =
-                typeof p.projectId === "string" && p.projectId && p.projectId !== "concierge"
-                  ? p.projectId
-                  : undefined;
-              const idempotencyKey = req.clientMutationId ?? req.id;
-              const origin = await orch.originMessages.record({
-                channel: "web",
-                actorKind: "human",
-                senderRef: "human:web",
-                projectId: ctxProject ?? null,
-                body: rawText,
-                idempotencyKey: `origin:${idempotencyKey}`,
-              });
-              const text = ctxProject ? `[项目上下文: ${ctxProject}] ${rawText}` : rawText;
-              return concierge.runtime.enqueue({
-                idempotencyKey,
-                text,
-                triggerHeader: ctxProject ? `human.msg project=${ctxProject}` : "human.msg",
-                originMessageId: origin.id,
-                userInitiated: true,
-                mode: p.mode === "steer" ? "steer" : "queue",
-                wait: Boolean(p.wait),
-              });
-            }),
-          );
-        case "concierge.messages": {
-          const concierge = await orch.getConcierge();
-          return ok({
-            messages: await concierge.runtime.listMessages(undefined, Number(p.limit ?? 50)),
-          });
-        }
         case "concierge.flushHolding":
-          return ok(
-            await mutate(async () => {
-              await orch.recordUserActivity();
-              return orch.flushHolding();
-            }),
-          );
-
+          return ok(await mutate(async () => {
+            await orch.recordUserActivity();
+            return orch.flushHolding();
+          }));
+        case "chat.threads.list":
+          return ok(await orch.chat.list(chatScope(p)));
+        case "chat.threads.create":
+          return ok(await mutate(() => orch.chat.create(chatScope(p), String(p.title ?? ""))));
+        case "chat.abort":
+          return ok(await mutate(() => orch.abortChat(String(p.threadId ?? ""))));
+        case "concierge.send":
         case "projects.send":
-          return ok(
-            await mutate(async () => {
-              await orch.recordUserActivity();
-              const projectId = String(p.projectId ?? "personal-ops");
-              const concierge = await orch.getConcierge();
-              const rawText = String(p.text ?? "");
-              const idempotencyKey = req.clientMutationId ?? req.id;
-              const origin = await orch.originMessages.record({
-                channel: "web",
-                actorKind: "human",
-                senderRef: "human:web",
-                projectId: projectId && projectId !== "concierge" ? projectId : null,
-                body: rawText,
-                idempotencyKey: `origin:${idempotencyKey}`,
-              });
-              const text =
-                projectId && projectId !== "concierge"
-                  ? `[项目上下文: ${projectId}] ${rawText}`
-                  : rawText;
-              return concierge.runtime.enqueue({
-                idempotencyKey,
-                text,
-                triggerHeader: `human.msg project=${projectId}`,
-                originMessageId: origin.id,
-                userInitiated: true,
-                mode: p.mode === "steer" ? "steer" : "queue",
-                wait: Boolean(p.wait),
-              });
-            }),
-          );
-        case "projects.messages": {
-          const concierge = await orch.getConcierge();
-          return ok({
-            messages: await concierge.runtime.listMessages(undefined, Number(p.limit ?? 50)),
-          });
+        case "chat.send":
+        case "chat.messages.list":
+        case "projects.messages":
+        case "concierge.messages": {
+          const threadId = req.method.startsWith("chat.") ? String(p.threadId ?? "") :
+            req.method.startsWith("projects.") && p.projectId !== "concierge"
+              ? `project:${p.projectId ?? "personal-ops"}` : "concierge";
+          if (req.method.endsWith(".send")) {
+            return ok(await mutate(() => orch.sendChat({
+              threadId, turnId: req.clientMutationId?.trim() || req.id,
+              text: String(p.text ?? ""), wait: Boolean(p.wait),
+              mode: req.method === "concierge.send" && p.mode === "steer" ? "steer" : "queue",
+              contextProjectId: req.method === "concierge.send" && typeof p.projectId === "string" &&
+                p.projectId !== "concierge" ? p.projectId : undefined,
+            })));
+          }
+          return ok({ messages: await orch.listChatMessages(threadId, Number(p.limit ?? 50)) });
         }
+        case "traces.byMessage":
+          return ok(await orch.traces.byMessage(String(p.messageId ?? "")));
+        case "traces.byTurn":
+          return ok(await orch.traces.byTurn(String(p.threadId ?? ""), String(p.turnId ?? "")));
+        case "traces.byRun":
+          return ok(await orch.traces.byRun(String(p.runId ?? "")));
+        case "traces.spill":
+          return ok(await orch.traces.spill(String(p.uri ?? "")));
 
         // 角色与技能只接受声明式定义。配置命令或发起执行须来自已鉴权的控制面。
         case "runner.nodes.register":
@@ -388,7 +368,7 @@ export function createBunDaemonApp(
           const id = String(p.id ?? "");
           const task = await orch.workspace.getTask(id);
           if (!task) return ok(null);
-          const runs = await orch.taskRuns.listRuns({ taskId: id });
+          const runs = await orch.traces.withRuns(await orch.taskRuns.listRuns({ taskId: id }));
           const originIntentRef = task.originMessageId
             ? await orch.originMessages.getIntentRef(task.originMessageId)
             : null;
@@ -417,22 +397,9 @@ export function createBunDaemonApp(
             }),
           );
         case "tasks.create":
-          return ok(
-            await mutate(() =>
-              orch.workspace.createTask({
-                projectId: String(p.projectId ?? "personal-ops"),
-                title: String(p.title ?? ""),
-                status: p.status as TaskStatusInput | undefined,
-                roleId: typeof p.roleId === "string" || p.roleId === null ? p.roleId : undefined,
-                note: typeof p.note === "string" ? p.note : undefined,
-                briefMd: p.briefMd ? String(p.briefMd) : undefined,
-                requestText: p.requestText ? String(p.requestText) : undefined,
-                outcomeAt: typeof p.outcomeAt === "number" ? p.outcomeAt : undefined,
-                updatedBy: p.actor === "agent" ? "agent" : "human",
-                actor: p.actor === "agent" ? "agent" : "human",
-              }),
-            ),
-          );
+          return ok(await mutate(receipt => orch.createTask(
+            { ...p, title: String(p.title ?? "") } as TaskCreateParams, req.clientMutationId?.trim() || req.id, receipt,
+          )));
         case "tasks.update":
           return ok(
             await mutate(async () => {
@@ -494,14 +461,14 @@ export function createBunDaemonApp(
           );
         case "task_runs.list":
           return ok(
-            await orch.taskRuns.listRuns({
+            await orch.traces.withRuns(await orch.taskRuns.listRuns({
               projectId: p.projectId ? String(p.projectId) : undefined,
               taskId: p.taskId ? String(p.taskId) : undefined,
               status: p.status as TaskRunStatus | undefined,
               fromOutcomeAt: typeof p.fromOutcomeAt === "number" ? p.fromOutcomeAt : undefined,
               toOutcomeAt: typeof p.toOutcomeAt === "number" ? p.toOutcomeAt : undefined,
               limit: typeof p.limit === "number" ? p.limit : 200,
-            }),
+            })),
           );
         case "task_runs.record":
           return ok(
@@ -650,6 +617,10 @@ export function createBunDaemonApp(
           return ok(await mutate(() => orch.comments.reopen(String(p.id ?? ""))));
 
         // === Report Cadences & Reports（可配置级联周期汇报引擎） ===
+        case "cadences.presets.list":
+          return ok(orch.reports.listPresets());
+        case "cadences.presets.install":
+          return ok(await mutate(() => orch.reports.installPreset(String(p.presetId ?? ""))));
         case "cadences.list":
           return ok(await orch.reports.listCadences());
         case "cadences.upsert":
@@ -1041,15 +1012,21 @@ export function createBunDaemonApp(
     return c.json({ ok: true, ...(await ingress.ingestSignal(signal)) });
   });
 
-  // 托管 3 页 Web SPA 静态产物（web-dist/），带路径越界与符号链接安全校验
+  // 托管 Web SPA 静态产物（web-dist/），带路径越界与符号链接安全校验
   const staticRoot = opts.staticDir ?? resolve(import.meta.dir, "../../../web-dist");
   app.get("*", async (c) => {
-    const pathname = new URL(c.req.url).pathname;
-    if (pathname.startsWith("/api/") || pathname.startsWith("/hooks/") || pathname === "/rpc") {
+    let pathname: string;
+    try {
+      pathname = decodeURIComponent(new URL(c.req.url).pathname);
+    } catch {
       return c.notFound();
     }
+    if (/^\/+(?:(?:api|hooks|rpc|ws)(?:\/|$)|health)/i.test(pathname) ||
+        /(?:^|\/)\.|[\\\0]|%[a-f\d]{2}/i.test(pathname)) return c.notFound();
     const exact = await resolveSafeStaticFile(staticRoot, pathname);
-    const filePath = exact ?? (await resolveSafeStaticFile(staticRoot, "/index.html"));
+    const asset = extname(pathname) || /^\/(?:assets|static|_build|_next)(?:\/|$)/.test(pathname);
+    if (!exact && asset) return c.notFound();
+    const filePath = exact ?? await resolveSafeStaticFile(staticRoot, "/index.html");
     if (!filePath) {
       return c.text("PiPa v3 Web 工作台尚未构建，请运行 bun run build:web", 404);
     }
@@ -1193,17 +1170,17 @@ if (import.meta.main) {
   const shutdown = (sig: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`PiPa v3.2 received ${sig}, starting graceful shutdown...`);
+    console.log(`PiPa v3.4 received ${sig}, starting graceful shutdown...`);
     orch.beginDrain();
     clearInterval(timer);
     void (async () => {
       try {
         server.stop(false);
         await orch.gracefulShutdown({ timeoutMs: Number(process.env.PIPA_SHUTDOWN_TIMEOUT_MS ?? 15_000) });
-        console.log("PiPa v3.2 graceful shutdown completed.");
+        console.log("PiPa v3.4 graceful shutdown completed.");
         process.exit(0);
       } catch (err) {
-        console.error("PiPa v3.2 shutdown error:", err instanceof Error ? err.message : String(err));
+        console.error("PiPa v3.4 shutdown error:", err instanceof Error ? err.message : String(err));
         process.exit(1);
       }
     })();
@@ -1212,6 +1189,6 @@ if (import.meta.main) {
   process.once("SIGINT", () => shutdown("SIGINT"));
 
   console.log(
-    `PiPa v3.2 daemon listening on http://${host}:${port} (healthz: /healthz, ws: /ws, runner: /ws/runner, export: /api/export, model: ${status.defaultModel})`,
+    `PiPa v3.4 daemon listening on http://${host}:${port} (healthz: /healthz, ws: /ws, runner: /ws/runner, export: /api/export, model: ${status.defaultModel})`,
   );
 }

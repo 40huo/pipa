@@ -22,7 +22,8 @@ export class NodeOffline extends Error {
 
 // 只接受 ACP 事件白名单。产物仅由主服务的 Bridge 记录。
 function eventFrom(value: unknown): RuntimeEvent {
-  const { kind, text, callId, status, tool, ok, summary, usage, state } = record(value);
+  const { kind, text, callId, status, tool, ok, summary, usage, state,
+    argsJson, resultPreview, durationMs, errorText, spillUri } = record(value);
   if ((kind === "text_delta" || kind === "thinking_delta") && typeof text === "string") return { kind, text };
   if (kind === "state" && state === "running") return { kind, state };
   if (
@@ -31,9 +32,16 @@ function eventFrom(value: unknown): RuntimeEvent {
     typeof tool === "string" &&
     typeof summary === "string"
   )
-    return { kind, callId, tool, summary };
+    return { kind, callId, tool, summary, argsJson: typeof argsJson === "string" ? argsJson : undefined };
   if (kind === "tool_end" && typeof callId === "string" && typeof ok === "boolean")
-    return { kind, callId, ok };
+    return {
+      kind, callId, ok,
+      tool: typeof tool === "string" ? tool : undefined,
+      resultPreview: typeof resultPreview === "string" ? resultPreview : undefined,
+      errorText: typeof errorText === "string" ? errorText : undefined,
+      durationMs: typeof durationMs === "number" && Number.isFinite(durationMs) ? durationMs : undefined,
+      spillUri: typeof spillUri === "string" ? spillUri : undefined,
+    };
   if (kind === "usage") {
     const { inputTokens, outputTokens, costUsd } = record(usage);
     const number = (v: unknown) => (v === undefined ? undefined : typeof v === "number" ? v : NaN);

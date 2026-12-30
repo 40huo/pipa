@@ -33,6 +33,7 @@ import {
   type AlarmMultiplexer,
   type ConciergeStateService,
   type ExecutionReceiptService,
+  type ExecutionTraceService,
   type OriginMessageService,
   type TaskRunService,
   type UnifiedBlackboard,
@@ -65,6 +66,8 @@ export interface RoleRunContext {
 
 export interface PipaToolsDeps {
   run?: RoleRunContext;
+  projectScope?: boolean;
+  traces?: ExecutionTraceService;
   dispatch?: (request: RunRequest) => Promise<TaskRun>;
   resolveRole?: (roleIdOrSlug: string) => Promise<AgentRole | null>;
   getSchedulesForProject?: (projectId: string) => AlarmMultiplexer;
@@ -130,8 +133,24 @@ export function createPipaTools(deps: PipaToolsDeps): {
   byName: Map<string, ToolRegistration<any, any, any>>;
 } {
   const originTarget = deps.target;
+  const outside = "FORBIDDEN_PROJECT_SCOPE：项目主管只能操作本项目";
+  const inProject = async (uri: string) => {
+    if (!deps.projectScope) return true;
+    const project = await deps.workspace.getProject(deps.projectId);
+    if (!project) return false;
+    const normalized = normalizeBbUri(uri);
+    const entry = (await deps.bb.read(normalized))?.entry;
+    if (entry?.projectId && entry.projectId !== project.id) return false;
+    // 关联的项目文档也可能由人另行指定 URI。新建、跨项目路径及策略等全局文档仍按命名空间限制。
+    if (normalized.startsWith("bb://projects/")) return normalized.startsWith(`bb://projects/${project.slug}/`);
+    return entry?.projectId === project.id && entry.docKind === "project_doc";
+  };
+  const outsideTask = async (taskId?: string) =>
+    deps.projectScope && taskId && (await deps.workspace.getTask(taskId))?.projectId !== deps.projectId;
   const run = deps.run;
-  const gateFocus = (id: string) => run ? `run:${run.spec.runId}` : id;
+  const threadId = !run ? deps.conciergeState?.threadId : undefined;
+  const gateFocus = (id: string) => run ? `run:${run.spec.runId}` :
+    threadId && threadId !== "concierge" ? `thread:${threadId}` : id;
 
   // 1. bb_read（带 8KB Auto-Spill + version_token + 信任边界信封）
   const bbRead = defineTool({
@@ -146,6 +165,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
       grep: opt(str({ description: "可选行级正则过滤" })),
     }),
     async execute(args, api, ctx) {
+      if (!await inProject(args.uri)) return textResult(outside, true);
       const res = await deps.bb.read(args.uri, {
         offset: args.offset,
         limit: args.limit,
@@ -166,7 +186,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
 
       const meta = await readFocusMeta(api, ctx);
       const spilled = await maybeSpillOutput(header, {
-        blobs: deps.blobs,
+        blobs: deps.blobs, traces: deps.traces,
         bb: deps.bb,
         updatedBy: `focus:${meta?.focusId || api.conversationId}`,
       });
@@ -211,6 +231,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
       }
       const meta = await readFocusMeta(api, ctx);
       const uri = normalizeBbUri(args.uri);
+      if (!await inProject(uri)) return textResult(outside, true);
       const write = await deps.workspace.writeAgentDoc(
         {
           uri,
@@ -273,6 +294,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
       }
       const meta = await readFocusMeta(api, ctx);
       const uri = normalizeBbUri(args.uri);
+      if (!await inProject(uri)) return textResult(outside, true);
       const write = await deps.workspace.appendAgentDoc(
         {
           uri,
@@ -333,6 +355,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
       }
       const meta = await readFocusMeta(api, ctx);
       const uri = normalizeBbUri(args.uri);
+      if (!await inProject(uri)) return textResult(outside, true);
       const write = await deps.workspace.patchAgentDoc(
         {
           uri,
@@ -397,7 +420,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
       const entries = await deps.bb.list({
         prefix: args.prefix,
         docKind: args.doc_kind,
-        projectId: args.project_id,
+        projectId: deps.projectScope ? deps.projectId : args.project_id,
         includePreview,
         limit: args.limit ?? 100,
       });
@@ -441,6 +464,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
     }),
     async execute(args) {
       const hits = await deps.bb.search({
+        projectId: deps.projectScope ? deps.projectId : undefined,
         query: args.query,
         tags: args.tags,
         prefix: args.prefix,
@@ -686,11 +710,15 @@ export function createPipaTools(deps: PipaToolsDeps): {
       }
       const targetProjectId =
         meta?.kind === "concierge" && args.project_id ? args.project_id : deps.projectId;
+      if (deps.projectScope && (targetProjectId !== deps.projectId ||
+          (args.action === "update" && await outsideTask(args.id)) ||
+          (args.doc_uri && !await inProject(args.doc_uri)))) return textResult(outside, true);
       try {
         if (args.action === "create") {
           if (!args.title) return textResult("创建任务必须提供 title。", true);
           const task = await deps.workspace.createTask({
             projectId: targetProjectId,
+            originMessageId: meta?.activeOriginMessageId || null,
             title: args.title,
             status: args.status as TaskStatusInput | undefined,
             roleId: args.role_id,
@@ -750,6 +778,8 @@ export function createPipaTools(deps: PipaToolsDeps): {
       const meta = await readFocusMeta(api, ctx);
       const targetProjectId =
         meta?.kind === "concierge" && args.project_id ? args.project_id : deps.projectId;
+      if (deps.projectScope && (targetProjectId !== deps.projectId || await outsideTask(args.task_id) ||
+          (args.script_uri && !await inProject(args.script_uri)))) return textResult(outside, true);
       const targetSchedules =
         deps.getSchedulesForProject?.(targetProjectId) ?? deps.schedules;
       if (args.action === "list") {
@@ -984,7 +1014,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
         const combined = `HTTP ${resp.status} ${resp.statusText}\n---\n${rawText}`;
         const meta = await readFocusMeta(api, ctx);
         const spilled = await maybeSpillOutput(combined, {
-          blobs: deps.blobs,
+          blobs: deps.blobs, traces: deps.traces,
           bb: deps.bb,
           updatedBy: `focus:${meta?.focusId || api.conversationId}`,
         });
@@ -1098,7 +1128,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
         .join("\n");
       const meta = await readFocusMeta(api, ctx);
       const spilled = await maybeSpillOutput(combined, {
-        blobs: deps.blobs,
+        blobs: deps.blobs, traces: deps.traces,
         bb: deps.bb,
         updatedBy: `focus:${meta?.focusId || api.conversationId}`,
       });
@@ -1156,7 +1186,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
         2,
       );
       const spilled = await maybeSpillOutput(payload, {
-        blobs: deps.blobs,
+        blobs: deps.blobs, traces: deps.traces,
         bb: deps.bb,
         updatedBy: `focus:${meta?.focusId || api.conversationId}`,
       });
@@ -1197,7 +1227,8 @@ export function createPipaTools(deps: PipaToolsDeps): {
             if (meta?.kind !== "concierge") {
               return textResult("FORBIDDEN_TOOL：仅总管家可调用 post_message", true);
             }
-            const body = typeof args.body === "string" ? args.body.trim() : "";
+            const rawBody = typeof args.body === "string" ? args.body.trim() : "";
+            const body = deps.traces?.clean(rawBody) ?? rawBody;
             if (!body) {
               return textResult("INVALID_TOOL_ARGS：post_message 的 body 不能为空", true);
             }
@@ -1230,6 +1261,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
                     true,
                   );
                 }
+                if (!await inProject(clean)) return textResult(outside, true);
                 const exists = await deps.bb.read(clean);
                 if (!exists) {
                   return textResult(`ATTACHMENT_NOT_FOUND：交付物不存在 ${clean}`, true);
@@ -1380,7 +1412,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
       }
       const meta = await readFocusMeta(api, ctx);
       const isWorker = meta?.kind === "worker" || (run && run.spec.role.kind === "worker");
-      const targetTaskId = isWorker ? run?.spec.taskId : (args.task_id ?? run?.spec.taskId);
+      const targetTaskId = isWorker ? run?.spec.taskId : (args.task_id ?? run?.spec.taskId ?? meta?.activeTaskId);
       if (isWorker && args.task_id && args.task_id !== run?.spec.taskId) {
         return textResult("FORBIDDEN_WATCH_SCOPE：Worker 仅可为本任务创建外部事件订阅", true);
       }
@@ -1398,8 +1430,9 @@ export function createPipaTools(deps: PipaToolsDeps): {
             : undefined;
         const created = await deps.urlWatches.create({
           taskId: targetTaskId,
-          projectId: deps.projectId,
+          projectId: !run && !deps.projectScope ? meta?.activeTaskProjectId || deps.projectId : deps.projectId,
           roleId: run?.spec.role.id ?? null,
+          threadId,
           url: args.url,
           method: args.method,
           headers: cleanHeaders,
@@ -1431,7 +1464,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
       try {
         const cancelled = await deps.urlWatches.cancel(
           args.id,
-          isWorker && run?.spec.taskId ? { taskId: run.spec.taskId } : undefined,
+          isWorker && run?.spec.taskId ? { taskId: run.spec.taskId } : deps.projectScope ? { projectId: deps.projectId } : undefined,
         );
         if (!cancelled) return textResult(`未找到订阅：${args.id}`, true);
         return textResult(JSON.stringify(cancelled));
@@ -1483,21 +1516,24 @@ export function createPipaTools(deps: PipaToolsDeps): {
           if (meta?.kind !== "concierge") {
             return textResult("仅总管家可调用 dispatch_task 派发 Worker 角色。", true);
           }
+          if (deps.projectScope && ((args.project_id && args.project_id !== deps.projectId) ||
+              await outsideTask(args.task_id))) return textResult(outside, true);
           const resolver = deps.resolveRole ?? (run ? (id: string) => run.agents.getRole(id) : undefined);
           const role = resolver ? await resolver(args.role_id) : null;
           if (!role?.enabled || role.kind !== "worker") {
             return textResult("只能派发给启用的 Worker 角色", true);
           }
+          const taskId = args.task_id || meta.activeTaskId || undefined;
           const activeOriginId = meta?.activeOriginMessageId || undefined;
-          let originMessageId = activeOriginId;
+          const existingTaskOriginId = taskId
+            ? (await deps.workspace.getTask(taskId))?.originMessageId ?? null
+            : null;
+          let originMessageId = existingTaskOriginId ?? activeOriginId;
           if (args.origin_message_id !== undefined) {
             const requestedOriginId = args.origin_message_id.trim();
             if (!requestedOriginId) {
               return textResult("FORBIDDEN_ORIGIN_REF：origin_message_id 不能为空", true);
             }
-            const existingTaskOriginId = args.task_id
-              ? (await deps.workspace.getTask(args.task_id))?.originMessageId ?? null
-              : null;
             const allowed =
               requestedOriginId === activeOriginId ||
               (existingTaskOriginId !== null && requestedOriginId === existingTaskOriginId);
@@ -1515,13 +1551,13 @@ export function createPipaTools(deps: PipaToolsDeps): {
             }
             originMessageId = requestedOriginId;
           }
-          const targetProjectId = args.project_id || deps.projectId;
-          const idemPrefix = run ? `dispatch:${run.spec.runId}` : `dispatch:concierge`;
+          const targetProjectId = args.project_id || meta.activeTaskProjectId || deps.projectId;
+          const idemPrefix = run ? `dispatch:${run.spec.runId}` : `dispatch:${deps.conciergeState?.threadId ?? "concierge"}`;
           const result = await deps.dispatch!({
             projectId: targetProjectId,
             roleId: role.id,
             workerOnly: true,
-            taskId: args.task_id,
+            taskId,
             originMessageId,
             inputText: args.objective,
             idempotencyKey: `${idemPrefix}:${api.taskId}:${api.callId}`,

@@ -1,5 +1,6 @@
 import {
   hashPayload,
+  type ExecutionTraceService,
   type AgentConfigService,
   type ExecutionReceiptService,
   type StoredMcpServer,
@@ -14,6 +15,7 @@ interface ManagerOptions {
   agents: AgentConfigService;
   receipts: ExecutionReceiptService;
   blobs: BlobStore;
+  traces?: ExecutionTraceService;
   bb: UnifiedBlackboard;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -106,7 +108,7 @@ export class McpClientManager {
       const result = await Promise.race([item.client.call(binding.tool, call.args), cancelled.promise]);
       const text = output(result, server);
       const spill = await maybeSpillOutput(text, {
-        blobs: this.opts.blobs,
+        blobs: this.opts.blobs, traces: this.opts.traces,
         bb: this.opts.bb,
         updatedBy: `run:${call.runId}`,
       });
