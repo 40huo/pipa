@@ -1,1203 +1,1011 @@
-// 页面 2：知识与档案库（Docs，默认主视图）
-// 左侧目录树（全局知识与口径 / 项目空间 / 按 report_cadences 动态分组周期汇报 + 中文混合检索）
-// 中间大屏（TipTap 块编辑 + 划词锚定批注 + 报告锁版栏）
-// 右侧审阅与溯源（划词批注线程 / task_runs 来源证据与锁版快照反查 / 不可变版本历史与逐行 Diff 回滚）
+// 通用知识库页（/docs 与 /projects/$projectId/docs 复用 · 100% UIArc Pro 语义令牌）
+// - 彻底清除历史 stone-* / amber-* / bg-white 硬编码样式
+// - 首次干净初始化（cadences 为空且无历史汇报）彻底隐藏「汇报档案」分组
+// - 集成完整 TipTap + GFM 表格 + YAML Front Matter 无损往返编辑器
+// - 右侧审阅面板：划词锚定批注 / 证据溯源 / 版本历史与逐行 Diff 回滚
 import type {
-  BbEntry,
   BbEntrySummary,
-  BbRevision,
-  BbSearchHit,
   DocComment,
   DocDiffLine,
+  DocKind,
   Project,
   ReportCadence,
   ReportRecord,
   ReviewRule,
-  TaskRun,
 } from "@pipa/protocol";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
 import {
-  AlertCircle,
+  AlertTriangle,
   BookOpen,
   Check,
-  CheckCircle2,
-  ChevronRight,
-  Clock,
-  FilePlus2,
   FileText,
   FolderKanban,
-  GitCompare,
   History,
-  Lock,
   MessageSquare,
   PanelLeft,
   PanelRight,
+  Plus,
   RotateCcw,
   Save,
-  Search,
-  Send,
   ShieldCheck,
-  Sparkles,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { TipTapDocEditor } from "../components/TipTapDocEditor.tsx";
+import { Alert } from "../components/arc/alert/alert.tsx";
+import { Badge } from "../components/arc/badge/badge.tsx";
+import { Button } from "../components/arc/button/button.tsx";
+import { Checkbox } from "../components/arc/checkbox/checkbox.tsx";
+import { ConfirmPopover } from "../components/arc/confirm-popover/confirm-popover.tsx";
+import { CopyButton } from "../components/arc/copy-button/copy-button.tsx";
+import { Dialog, DialogContent } from "../components/arc/dialog/dialog.tsx";
+import { Drawer, DrawerContent } from "../components/arc/drawer/drawer.tsx";
+import { EmptyState } from "../components/arc/empty-state/empty-state.tsx";
+import { FormField } from "../components/arc/form-field/form-field.tsx";
+import { InlineEdit } from "../components/arc/inline-edit/inline-edit.tsx";
+import { Input } from "../components/arc/input/input.tsx";
+import { SearchField } from "../components/arc/search-field/search-field.tsx";
+import { Select } from "../components/arc/select/select.tsx";
+import { Skeleton } from "../components/arc/skeleton/skeleton.tsx";
+import { SplitButton } from "../components/arc/split-button/split-button.tsx";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/arc/tabs/tabs.tsx";
+import { Textarea } from "../components/arc/textarea/textarea.tsx";
+import { type TreeNode, TreeView } from "../components/arc/tree-view/tree-view.tsx";
+import { formatDateTime } from "../lib/format.ts";
+import { api, qk } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
 
-interface DocsPageProps {
-  selectedUri: string | null;
-  onSelectUri: (uri: string) => void;
-  onDataChanged: () => void;
+export interface DocsPageProps {
+  initialUri?: string;
+  initialMode?: "edit" | "raw";
+  initialPanel?: "comments" | "history" | "rules";
+  /** 若传入则锁定为项目文档子视图 */
+  lockedProjectId?: string;
 }
 
-type RightTab = "comments" | "evidence" | "history";
+export function DocsPage({
+  initialUri,
+  initialMode = "edit",
+  initialPanel = "comments",
+  lockedProjectId,
+}: DocsPageProps) {
+  const navigate = useNavigate();
+  const qc = useQueryClient();
 
-export function DocsPage({ selectedUri, onSelectUri, onDataChanged }: DocsPageProps) {
-  const [docs, setDocs] = useState<BbEntrySummary[]>([]);
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [cadences, setCadences] = useState<ReportCadence[]>([]);
-  const [reports, setReports] = useState<ReportRecord[]>([]);
-  const [activeRules, setActiveRules] = useState<ReviewRule[]>([]);
-
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searchHits, setSearchHits] = useState<BbSearchHit[] | null>(null);
-
-  const [currentDoc, setCurrentDoc] = useState<BbEntry | null>(null);
+  const [selectedUri, setSelectedUri] = useState<string>(initialUri ?? "");
+  const [search, setSearch] = useState("");
+  const [editorMode, setEditorMode] = useState<"edit" | "raw">(initialMode);
   const [draftBody, setDraftBody] = useState("");
-  const [saveMessage, setSaveMessage] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [statusNotice, setStatusNotice] = useState<string | null>(null);
-  const [conflictInfo, setConflictInfo] = useState<{
-    prevRev: number;
+  const [loadedRev, setLoadedRev] = useState<number>(0);
+  const [loadedVersionToken, setLoadedVersionToken] = useState<string | undefined>(undefined);
+  const [dirty, setDirty] = useState(false);
+  const [conflict, setConflict] = useState<{
     latestRev: number;
-    currentVersion?: string;
-    updatedBy?: string;
+    latestBody: string;
+    updatedBy: string;
   } | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveNote, setSaveNote] = useState<string>("");
+  const [saveNoteDialogOpen, setSaveNoteDialogOpen] = useState(false);
 
-  const [rightTab, setRightTab] = useState<RightTab>("comments");
-  const [comments, setComments] = useState<DocComment[]>([]);
-  const [revisions, setRevisions] = useState<BbRevision[]>([]);
-  const [diffLines, setDiffLines] = useState<{ fromRev: number; toRev: number; lines: DocDiffLine[] } | null>(null);
-  const [docReport, setDocReport] = useState<ReportRecord | null>(null);
-  const [evidenceRuns, setEvidenceRuns] = useState<TaskRun[]>([]);
-
-  // 划词批注输入状态
-  const [pendingAnchor, setPendingAnchor] = useState<{ quote: string; context: string } | null>(null);
-  const [commentInput, setCommentInput] = useState("");
-  const [promoteRuleTitle, setPromoteRuleTitle] = useState("");
-  const [alsoProposeRule, setAlsoProposeRule] = useState(false);
+  const [leftOpen, setLeftOpen] = useState(true);
+  const [rightOpen, setRightOpen] = useState(false);
+  const [rightTab, setRightTab] = useState<"comments" | "history" | "rules">(initialPanel);
+  const [mobileTreeOpen, setMobileTreeOpen] = useState(false);
 
   // 新建文档弹层
-  const [showNewDoc, setShowNewDoc] = useState(false);
-  const [newDocUri, setNewDocUri] = useState("bb://knowledge/note.md");
-  const [newDocTitle, setNewDocTitle] = useState("");
+  const [createOpen, setCreateOpen] = useState(false);
+  const [newTitle, setNewTitle] = useState("");
+  const [newUri, setNewUri] = useState("");
+  const [newKind, setNewKind] = useState<DocKind>(lockedProjectId ? "project_doc" : "global");
+  const [newProjectId, setNewProjectId] = useState(lockedProjectId ?? "");
+  const [createError, setCreateError] = useState<string | null>(null);
 
-  // 移动端左右抽屉显隐
-  const [showLeftMobile, setShowLeftMobile] = useState(false);
-  const [showRightMobile, setShowRightMobile] = useState(false);
+  // 批注草稿
+  const [commentAnchor, setCommentAnchor] = useState("");
+  const [commentContext, setCommentContext] = useState("");
+  const [commentText, setCommentText] = useState("");
+  const [proposeRuleOnComment, setProposeRuleOnComment] = useState(false);
 
-  const loadTree = useCallback(async () => {
-    const [docList, projList, cadList, repList, ruleList] = await Promise.all([
-      rpcCall<BbEntrySummary[]>("bb.list", { limit: 300 }),
-      rpcCall<Project[]>("projects.list"),
-      rpcCall<ReportCadence[]>("cadences.list"),
-      rpcCall<ReportRecord[]>("reports.list"),
-      rpcCall<ReviewRule[]>("rules.list", { status: "active" }),
-    ]);
-    setDocs(docList);
-    setProjects(projList);
-    setCadences(cadList);
-    setReports(repList);
-    setActiveRules(ruleList);
-    if (!selectedUri && docList.length > 0) {
-      onSelectUri(docList[0]!.uri);
-    }
-  }, [selectedUri, onSelectUri]);
+  // Diff 对比
+  const [diffTargetRev, setDiffTargetRev] = useState<number | null>(null);
+  const [diffLines, setDiffLines] = useState<DocDiffLine[] | null>(null);
 
-  const loadDocDetail = useCallback(async (uri: string) => {
+  // 树展开状态
+  const [expandedIds, setExpandedIds] = useState<string[]>([
+    "group:global",
+    "group:projects",
+    "group:reports",
+  ]);
+
+  useEffect(() => {
+    if (initialUri) setSelectedUri(initialUri);
+  }, [initialUri]);
+
+  const docsQuery = useQuery({ queryKey: qk.docsList(), queryFn: api.docsList });
+  const projectsQuery = useQuery({ queryKey: qk.projects(), queryFn: api.projects });
+  const cadencesQuery = useQuery({ queryKey: qk.cadences(), queryFn: api.cadences });
+  const reportsQuery = useQuery({ queryKey: qk.reports(), queryFn: api.reports });
+  const rulesQuery = useQuery({ queryKey: qk.rules(), queryFn: api.rules });
+
+  const allDocs: BbEntrySummary[] = docsQuery.data ?? [];
+  const projects: Project[] = projectsQuery.data ?? [];
+  const cadences: ReportCadence[] = cadencesQuery.data ?? [];
+  const reports: ReportRecord[] = reportsQuery.data ?? [];
+  const activeRules: ReviewRule[] = (rulesQuery.data ?? []).filter((r) => r.status === "active");
+
+  const visibleDocs = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return allDocs
+      .filter((d) => (lockedProjectId ? d.projectId === lockedProjectId : true))
+      .filter(
+        (d) =>
+          !q ||
+          d.title.toLowerCase().includes(q) ||
+          d.uri.toLowerCase().includes(q) ||
+          d.tags.some((tag) => tag.toLowerCase().includes(q)),
+      );
+  }, [allDocs, lockedProjectId, search]);
+
+  // 未选文档时默认选中最新更新的一篇
+  useEffect(() => {
+    if (selectedUri || visibleDocs.length === 0) return;
+    const latest = [...visibleDocs].sort((a, b) => b.updatedAt - a.updatedAt)[0];
+    if (latest) setSelectedUri(latest.uri);
+  }, [selectedUri, visibleDocs]);
+
+  const docQuery = useQuery({
+    queryKey: qk.docDetail(selectedUri),
+    queryFn: () => api.docGet(selectedUri),
+    enabled: Boolean(selectedUri),
+  });
+  const commentsQuery = useQuery({
+    queryKey: qk.docComments(selectedUri),
+    queryFn: () => api.docComments(selectedUri),
+    enabled: Boolean(selectedUri),
+  });
+  const revisionsQuery = useQuery({
+    queryKey: qk.docRevisions(selectedUri),
+    queryFn: () => api.docRevisions(selectedUri),
+    enabled: Boolean(selectedUri) && rightOpen && rightTab === "history",
+  });
+
+  // 同步当前加载的文档正文到本地草稿
+  useEffect(() => {
+    const entry = docQuery.data;
+    if (!entry) return;
+    setDraftBody(entry.body);
+    setLoadedRev(entry.rev);
+    setLoadedVersionToken(entry.versionToken);
+    setDirty(false);
+    setConflict(null);
+    setSaveError(null);
     setDiffLines(null);
-    setStatusNotice(null);
-    setConflictInfo(null);
-    const [readRes, commentList, revList, rep] = await Promise.all([
-      rpcCall<{ entry: BbEntry; backlinks: string[] } | null>("bb.get", { uri }),
-      rpcCall<DocComment[]>("docs.comments.list", { uri }),
-      rpcCall<BbRevision[]>("docs.revisions", { uri }),
-      rpcCall<ReportRecord | null>("reports.get", { docUri: uri }),
-    ]);
-    if (readRes) {
-      setCurrentDoc(readRes.entry);
-      setDraftBody(readRes.entry.body);
-    } else {
-      setCurrentDoc(null);
-      setDraftBody("");
-    }
-    setComments(commentList);
-    setRevisions(revList);
-    setDocReport(rep);
+    setDiffTargetRev(null);
+  }, [docQuery.data?.uri, docQuery.data?.rev]);
 
-    if (rep && rep.sourceRunIds.length > 0) {
-      const allRuns = await rpcCall<TaskRun[]>("task_runs.list", { limit: 500 });
-      const wanted = new Set(rep.sourceRunIds);
-      setEvidenceRuns(allRuns.filter((r) => wanted.has(r.id)));
-    } else if (readRes?.entry.projectId) {
-      const projRuns = await rpcCall<TaskRun[]>("task_runs.list", {
-        projectId: readRes.entry.projectId,
-        limit: 50,
+  const openComments: DocComment[] = (commentsQuery.data ?? []).filter((c) => c.status === "open");
+
+  // 构建文档树（首次干净初始化时不渲染汇报档案！）
+  const treeNodes = useMemo<TreeNode[]>(() => {
+    const nodes: TreeNode[] = [];
+    const docNode = (d: BbEntrySummary): TreeNode => ({
+      id: d.uri,
+      label: d.title || d.uri,
+      icon:
+        d.docKind === "charter" ? (
+          <BookOpen className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+        ) : (
+          <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+        ),
+    });
+
+    if (lockedProjectId) {
+      return visibleDocs.map(docNode);
+    }
+
+    const globalDocs = visibleDocs.filter(
+      (d) => d.projectId === null && d.docKind !== "report" && d.docKind !== "scratch",
+    );
+    nodes.push({
+      id: "group:global",
+      label: `全局文档 (${globalDocs.length})`,
+      children: globalDocs.map(docNode),
+    });
+
+    const projectChildren: TreeNode[] = [];
+    for (const proj of projects) {
+      const pDocs = visibleDocs.filter((d) => d.projectId === proj.id && d.docKind !== "report");
+      if (pDocs.length === 0 && search.trim()) continue;
+      projectChildren.push({
+        id: `proj:${proj.id}`,
+        label: `${proj.title} (${pDocs.length})`,
+        icon: <FolderKanban className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />,
+        children: pDocs.map(docNode),
       });
-      setEvidenceRuns(projRuns);
-    } else {
-      setEvidenceRuns([]);
     }
-  }, []);
+    nodes.push({
+      id: "group:projects",
+      label: `项目文档 (${projectChildren.length})`,
+      children: projectChildren,
+    });
 
-  useEffect(() => {
-    void loadTree();
-  }, [loadTree]);
-
-  useEffect(() => {
-    if (selectedUri) {
-      void loadDocDetail(selectedUri);
+    // 去个人化关键点：无汇报模板且无历史汇报时不渲染「汇报档案」
+    if (cadences.length > 0 || reports.length > 0) {
+      const reportDocs = visibleDocs.filter((d) => d.docKind === "report");
+      nodes.push({
+        id: "group:reports",
+        label: `汇报档案 (${reportDocs.length})`,
+        children: reportDocs.map(docNode),
+      });
     }
-  }, [selectedUri, loadDocDetail]);
 
-  // 中文全文 + 子串混合检索
-  useEffect(() => {
-    const q = searchQuery.trim();
-    if (!q) {
-      setSearchHits(null);
-      return;
+    const scratchDocs = visibleDocs.filter((d) => d.docKind === "scratch");
+    if (scratchDocs.length > 0) {
+      nodes.push({
+        id: "group:scratch",
+        label: `草稿与外溢 (${scratchDocs.length})`,
+        children: scratchDocs.map(docNode),
+      });
     }
-    const timer = window.setTimeout(() => {
-      void rpcCall<BbSearchHit[]>("bb.search", { query: q, limit: 20 })
-        .then(setSearchHits)
-        .catch(() => setSearchHits([]));
-    }, 180);
-    return () => window.clearTimeout(timer);
-  }, [searchQuery]);
 
-  const dirty = Boolean(currentDoc && draftBody !== currentDoc.body);
+    return nodes;
+  }, [visibleDocs, projects, cadences.length, reports.length, lockedProjectId, search]);
 
-  const handleSave = async () => {
-    if (!currentDoc) return;
-    setSaving(true);
-    setStatusNotice(null);
-    setConflictInfo(null);
-    try {
-      const res = await rpcCall<{
-        ok: boolean;
-        conflict?: boolean;
-        latestRev?: number;
-        currentVersion?: string;
-        updatedBy?: string;
-      }>(
+  const handleSelectUri = (uri: string) => {
+    if (!uri.startsWith("bb://")) return;
+    setSelectedUri(uri);
+    setMobileTreeOpen(false);
+    if (!lockedProjectId) {
+      void navigate({ to: "/docs", search: { uri } });
+    }
+  };
+
+  const saveMutation = useMutation({
+    mutationFn: async (message?: string) => {
+      if (!selectedUri || !docQuery.data) return;
+      return rpcCall<
+        | { ok: true; entry: { rev: number; versionToken?: string } }
+        | { ok: false; conflict: true; latestRev: number; latestBody: string; updatedBy: string }
+      >(
         "bb.put",
         {
-          uri: currentDoc.uri,
-          title: currentDoc.title,
+          uri: selectedUri,
           body: draftBody,
-          tags: currentDoc.tags,
-          expectedRev: currentDoc.rev,
-          ifVersion: currentDoc.versionToken,
-          projectId: currentDoc.projectId,
-          docKind: currentDoc.docKind,
-          message: saveMessage.trim() || "文档编辑保存",
+          expectedRev: loadedRev,
+          ...(loadedVersionToken ? { ifVersion: loadedVersionToken } : {}),
+          message: message || undefined,
           updatedBy: "human",
         },
         { mutate: true },
       );
-      if (!res.ok) {
-        const latestRev = res.latestRev ?? currentDoc.rev;
-        setConflictInfo({
-          prevRev: currentDoc.rev,
-          latestRev,
-          currentVersion: res.currentVersion,
+    },
+    onSuccess: (res) => {
+      if (!res) return;
+      if (!res.ok && res.conflict) {
+        setConflict({
+          latestRev: res.latestRev,
+          latestBody: res.latestBody,
           updatedBy: res.updatedBy,
         });
-        setStatusNotice(
-          `保存冲突：远端已更新至 ${res.currentVersion ?? `v${latestRev}`}${res.updatedBy ? `（by ${res.updatedBy}）` : ""}，请刷新查看最新 Diff 后合并。`,
-        );
         return;
       }
-      setSaveMessage("");
-      setStatusNotice("已保存并写入不可变 SHA-256 历史版本");
-      await Promise.all([loadDocDetail(currentDoc.uri), loadTree()]);
-      onDataChanged();
-    } catch (err) {
-      setStatusNotice(`保存失败：${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setSaving(false);
-    }
-  };
+      setConflict(null);
+      setSaveError(null);
+      setDirty(false);
+      setSaveNote("");
+      setSaveNoteDialogOpen(false);
+      void qc.invalidateQueries({ queryKey: qk.docDetail(selectedUri) });
+      void qc.invalidateQueries({ queryKey: qk.docsList() });
+      void qc.invalidateQueries({ queryKey: qk.docRevisions(selectedUri) });
+    },
+    onError: (err) => setSaveError(err instanceof Error ? err.message : String(err)),
+  });
 
-  const handleConflictRefreshAndDiff = async () => {
-    if (!currentDoc || !conflictInfo) return;
-    const { prevRev, latestRev } = conflictInfo;
-    const uri = currentDoc.uri;
-    await Promise.all([loadDocDetail(uri), loadTree()]);
-    setRightTab("history");
-    setShowRightMobile(true);
-    const fromRev = Math.min(prevRev, latestRev);
-    const toRev = Math.max(prevRev, latestRev);
-    if (fromRev < toRev) {
-      try {
-        const diff = await rpcCall<{ fromRev: number; toRev: number; lines: DocDiffLine[] }>(
-          "docs.diff",
-          { uri, fromRev, toRev },
-        );
-        setDiffLines(diff);
-      } catch {
-        // Diff 拉取失败不阻断已刷新后的最新正文阅读
-      }
-    }
-  };
-
-  const handleCreateDoc = async () => {
-    const uri = newDocUri.trim().startsWith("bb://")
-      ? newDocUri.trim()
-      : `bb://knowledge/${newDocUri.trim()}`;
-    const title = newDocTitle.trim() || uri.split("/").pop()?.replace(/\.md$/, "") || "新文档";
-    await rpcCall(
-      "bb.put",
-      {
-        uri,
-        title,
-        body: `# ${title}\n\n在此开始编写…\n`,
-        updatedBy: "human",
-        message: "新建文档",
-      },
-      { mutate: true },
-    );
-    setShowNewDoc(false);
-    setNewDocTitle("");
-    await loadTree();
-    onSelectUri(uri);
-  };
-
-  const handleAddComment = async () => {
-    if (!currentDoc || !commentInput.trim()) return;
-    const created = await rpcCall<DocComment>(
-      "docs.comments.add",
-      {
-        uri: currentDoc.uri,
-        docRev: currentDoc.rev,
-        anchorQuote: pendingAnchor?.quote || currentDoc.title,
-        anchorContext: pendingAnchor?.context || "",
-        body: commentInput.trim(),
-        author: "human",
-      },
-      { mutate: true },
-    );
-
-    if (alsoProposeRule) {
+  const renameMutation = useMutation({
+    mutationFn: async (nextTitle: string) => {
+      if (!selectedUri || !docQuery.data) return;
       await rpcCall(
-        "rules.propose",
+        "bb.put",
         {
-          scope: currentDoc.projectId ? `project:${currentDoc.projectId}` : "global",
-          title: promoteRuleTitle.trim() || `口径纠偏：${(pendingAnchor?.quote || "").slice(0, 20)}`,
-          ruleText: commentInput.trim(),
-          triggerPattern: pendingAnchor?.quote?.slice(0, 40) || promoteRuleTitle.trim(),
-          evidenceCommentId: created.id,
-          createdBy: "human",
+          uri: selectedUri,
+          body: draftBody,
+          title: nextTitle,
+          expectedRev: loadedRev,
+          ...(loadedVersionToken ? { ifVersion: loadedVersionToken } : {}),
+          updatedBy: "human",
         },
         { mutate: true },
       );
-      setStatusNotice("已添加划词批注，并在「今日待决」生成长期口径提议卡");
-    }
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: qk.docDetail(selectedUri) });
+      void qc.invalidateQueries({ queryKey: qk.docsList() });
+    },
+  });
 
-    setCommentInput("");
-    setPendingAnchor(null);
-    setAlsoProposeRule(false);
-    setPromoteRuleTitle("");
-    await loadDocDetail(currentDoc.uri);
-    onDataChanged();
-  };
+  const createDocMutation = useMutation({
+    mutationFn: async () => {
+      const slug = (newUri.trim() || newTitle.trim())
+        .toLowerCase()
+        .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, "-")
+        .replace(/^-+|-+$/g, "") || `doc-${Date.now()}`;
+      const targetProj = lockedProjectId || newProjectId;
+      const uri = newUri.trim().startsWith("bb://")
+        ? newUri.trim()
+        : targetProj
+          ? `bb://projects/${targetProj}/${slug}.md`
+          : `bb://global/${slug}.md`;
+      const initialBody = `# ${newTitle.trim() || slug}\n\n`;
+      const res = await rpcCall<{ ok: true; entry: { uri: string } }>(
+        "bb.put",
+        {
+          uri,
+          title: newTitle.trim() || slug,
+          body: initialBody,
+          ifVersion: "new",
+          docKind: targetProj ? "project_doc" : newKind,
+          projectId: targetProj || undefined,
+          updatedBy: "human",
+        },
+        { mutate: true },
+      );
+      return res;
+    },
+    onSuccess: (res) => {
+      setCreateOpen(false);
+      setNewTitle("");
+      setNewUri("");
+      setCreateError(null);
+      void qc.invalidateQueries({ queryKey: qk.docsList() });
+      if (res?.ok && res.entry.uri) {
+        handleSelectUri(res.entry.uri);
+      }
+    },
+    onError: (err) => setCreateError(err instanceof Error ? err.message : String(err)),
+  });
 
-  const handleReportAction = async (
-    action: "audit" | "submitReview" | "requestRevision" | "approve",
-  ) => {
-    if (!docReport || !currentDoc) return;
-    try {
-      if (action === "audit") {
-        await rpcCall("reports.audit", { reportId: docReport.id });
-        setStatusNotice("0-Token 漏档与结构核对已完成");
-      } else if (action === "submitReview") {
-        await rpcCall("reports.submitReview", { reportId: docReport.id }, { mutate: true });
-        setStatusNotice("已提交审阅并推送 IM 提醒");
-      } else if (action === "requestRevision") {
-        await rpcCall("reports.requestRevision", { reportId: docReport.id }, { mutate: true });
-        setStatusNotice("已退回修订，保留划词批注供 Bot 逐条修改");
-      } else if (action === "approve") {
-        if (dirty) {
-          setStatusNotice("请先保存当前正文修改后再确认锁版");
-          return;
-        }
+  const addCommentMutation = useMutation({
+    mutationFn: async () => {
+      if (!selectedUri || !commentText.trim()) return;
+      const added = await rpcCall<DocComment>(
+        "docs.comments.add",
+        {
+          uri: selectedUri,
+          docRev: loadedRev,
+          anchorQuote: commentAnchor || "全文批注",
+          anchorContext: commentContext || "",
+          body: commentText.trim(),
+          author: "human",
+        },
+        { mutate: true },
+      );
+      if (proposeRuleOnComment) {
         await rpcCall(
-          "reports.approve",
-          { reportId: docReport.id, expectedRev: currentDoc.rev },
+          "rules.propose",
+          {
+            scope: docQuery.data?.projectId ? `project:${docQuery.data.projectId}` : "global",
+            title: commentAnchor.slice(0, 32) || "审阅口径",
+            ruleText: commentText.trim(),
+            evidenceCommentId: added.id,
+            createdBy: "human",
+          },
           { mutate: true },
         );
-        setStatusNotice(`已人工确认锁版 v${currentDoc.rev}（不可变定稿快照）`);
       }
-      await Promise.all([loadDocDetail(currentDoc.uri), loadTree()]);
-      onDataChanged();
-    } catch (err) {
-      setStatusNotice(`操作失败：${err instanceof Error ? err.message : String(err)}`);
-    }
+    },
+    onSuccess: () => {
+      setCommentAnchor("");
+      setCommentContext("");
+      setCommentText("");
+      setProposeRuleOnComment(false);
+      void qc.invalidateQueries({ queryKey: qk.docComments(selectedUri) });
+      void qc.invalidateQueries({ queryKey: qk.rules() });
+    },
+  });
+
+  const resolveCommentMutation = useMutation({
+    mutationFn: (id: string) =>
+      rpcCall("docs.comments.resolve", { id, resolvedBy: "human" }, { mutate: true }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: qk.docComments(selectedUri) });
+    },
+  });
+
+  const handleLoadDiff = async (rev: number) => {
+    if (!selectedUri || !docQuery.data) return;
+    setDiffTargetRev(rev);
+    const lines = await rpcCall<DocDiffLine[]>("docs.diff", {
+      uri: selectedUri,
+      fromRev: rev,
+      toRev: docQuery.data.rev,
+    });
+    setDiffLines(lines);
   };
 
-  const handleInspectDiff = async (rev: BbRevision) => {
-    if (!currentDoc) return;
-    const fromRev = Math.min(rev.rev, currentDoc.rev);
-    const toRev = Math.max(rev.rev, currentDoc.rev);
-    if (fromRev === toRev && rev.rev > 1) {
-      const diff = await rpcCall<{ fromRev: number; toRev: number; lines: DocDiffLine[] }>(
-        "docs.diff",
-        { uri: currentDoc.uri, fromRev: rev.rev - 1, toRev: rev.rev },
-      );
-      setDiffLines(diff);
-      return;
-    }
-    const diff = await rpcCall<{ fromRev: number; toRev: number; lines: DocDiffLine[] }>(
-      "docs.diff",
-      { uri: currentDoc.uri, fromRev, toRev },
-    );
-    setDiffLines(diff);
-  };
-
-  const handleRestore = async (targetRev: number) => {
-    if (!currentDoc) return;
-    await rpcCall("docs.restore", { uri: currentDoc.uri, targetRev }, { mutate: true });
-    setStatusNotice(`已生成新版本并恢复至 v${targetRev} 内容`);
-    await loadDocDetail(currentDoc.uri);
-  };
-
-  // 目录树分组
-  const treeGroups = useMemo(() => {
-    const reportUriSet = new Set(reports.map((r) => r.docUri));
-    const globalDocs = docs.filter(
-      (d) => !d.projectId && !reportUriSet.has(d.uri) && d.docKind !== "report",
-    );
-    const projectBuckets = projects.map((p) => ({
-      project: p,
-      docs: docs.filter(
-        (d) =>
-          (d.projectId === p.id ||
-            d.uri === p.charterUri ||
-            d.uri.startsWith(`bb://projects/${p.slug}/`)) &&
-          !reportUriSet.has(d.uri),
-      ),
-    }));
-    const cadenceBuckets = cadences.map((c) => ({
-      cadence: c,
-      items: reports.filter((r) => r.cadenceId === c.id),
-    }));
-    return { globalDocs, projectBuckets, cadenceBuckets };
-  }, [docs, projects, cadences, reports]);
-
-  const openCommentCount = comments.filter((c) => c.status === "open" && !c.parentId).length;
-
-  const LeftSidebarContent = (
-    <div className="flex h-full flex-col bg-stone-50/80">
-      <div className="border-b border-stone-200 p-3">
-        <div className="flex items-center gap-1.5">
-          <div className="relative flex-1">
-            <Search className="pointer-events-none absolute top-2.5 left-2.5 h-3.5 w-3.5 text-stone-400" />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="检索中文子串 / 标题 / 标签…"
-              className="w-full rounded-lg border border-stone-200 bg-white py-1.5 pr-2.5 pl-8 text-xs text-stone-800 placeholder:text-stone-400 focus:border-amber-500 focus:outline-none"
-            />
-          </div>
-          <button
-            type="button"
-            title="新建文档"
-            onClick={() => setShowNewDoc(true)}
-            className="rounded-lg border border-stone-200 bg-white p-1.5 text-stone-600 hover:bg-stone-100 hover:text-stone-900"
-          >
-            <FilePlus2 className="h-4 w-4" />
-          </button>
+  const renderTreeSidebar = () => (
+    <div className="flex h-full flex-col bg-[var(--surface)]">
+      <div className="flex items-center gap-1.5 border-b border-[var(--border-subtle)] p-2.5">
+        <div className="min-w-0 flex-1">
+          <SearchField
+            label="搜索文档"
+            value={search}
+            onValueChange={setSearch}
+            placeholder="搜索标题或标签…"
+          />
         </div>
+        <Button
+          variant="secondary"
+          size="sm"
+          iconOnly
+          onClick={() => setCreateOpen(true)}
+          aria-label="新建文档"
+        >
+          <Plus className="h-4 w-4" />
+        </Button>
       </div>
 
-      <div className="flex-1 space-y-5 overflow-y-auto p-3 text-xs">
-        {searchHits !== null ? (
-          <div>
-            <div className="mb-2 font-semibold text-stone-500">
-              混合检索结果（{searchHits.length}）
-            </div>
-            {searchHits.length === 0 ? (
-              <p className="text-stone-400">未找到匹配文档</p>
-            ) : (
-              <div className="space-y-1.5">
-                {searchHits.map((hit) => (
-                  <button
-                    key={hit.uri}
-                    type="button"
-                    onClick={() => {
-                      onSelectUri(hit.uri);
-                      setShowLeftMobile(false);
-                    }}
-                    className={`w-full rounded-lg border p-2 text-left transition-colors ${
-                      selectedUri === hit.uri
-                        ? "border-amber-300 bg-amber-50"
-                        : "border-stone-200 bg-white hover:bg-stone-50"
-                    }`}
-                  >
-                    <div className="font-medium text-stone-900">{hit.title}</div>
-                    <div className="mt-0.5 line-clamp-2 text-[11px] text-stone-500">
-                      {hit.snippet}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            )}
+      <div className="flex-1 overflow-y-auto p-2 pipa-scroll-thin">
+        {docsQuery.isLoading ? (
+          <div className="p-2">
+            <Skeleton lines={6} />
+          </div>
+        ) : treeNodes.length === 0 ? (
+          <div className="p-4 text-center text-xs text-[var(--text-muted)]">
+            暂无文档，点击右上角「+」新建。
           </div>
         ) : (
-          <>
-            {/* 1. 周期汇报（按已配置 report_cadences 动态分组） */}
-            <div>
-              <div className="mb-1.5 flex items-center gap-1.5 px-1 font-semibold tracking-wide text-stone-500 uppercase">
-                <BookOpen className="h-3.5 w-3.5 text-amber-600" />
-                周期汇报
-              </div>
-              <div className="space-y-2.5">
-                {treeGroups.cadenceBuckets.map(({ cadence, items }) => (
-                  <div key={cadence.id}>
-                    <div className="flex items-center justify-between px-1.5 py-0.5 text-[11px] font-medium text-stone-500">
-                      <span>{cadence.name}</span>
-                      <span>{items.length}</span>
-                    </div>
-                    {items.length === 0 ? (
-                      <div className="px-2 py-1 text-[11px] text-stone-400">暂无期数</div>
-                    ) : (
-                      <div className="mt-0.5 space-y-0.5">
-                        {items.map((rep) => (
-                          <button
-                            key={rep.id}
-                            type="button"
-                            onClick={() => {
-                              onSelectUri(rep.docUri);
-                              setShowLeftMobile(false);
-                            }}
-                            className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left transition-colors ${
-                              selectedUri === rep.docUri
-                                ? "bg-amber-100/80 font-medium text-amber-950"
-                                : "text-stone-700 hover:bg-stone-200/60"
-                            }`}
-                          >
-                            <span className="truncate">{rep.periodKey}</span>
-                            <span
-                              className={`ml-1 shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                                rep.status === "approved"
-                                  ? "bg-emerald-100 text-emerald-800"
-                                  : rep.status === "in_review"
-                                    ? "bg-amber-200/80 text-amber-900"
-                                    : "bg-stone-200 text-stone-600"
-                              }`}
-                            >
-                              {rep.status === "approved"
-                                ? `锁版 v${rep.approvedRev}`
-                                : rep.status === "in_review"
-                                  ? "待审"
-                                  : "草稿"}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* 2. 项目空间 */}
-            <div>
-              <div className="mb-1.5 flex items-center gap-1.5 px-1 font-semibold tracking-wide text-stone-500 uppercase">
-                <FolderKanban className="h-3.5 w-3.5 text-stone-600" />
-                项目空间
-              </div>
-              <div className="space-y-2.5">
-                {treeGroups.projectBuckets.map(({ project, docs: pDocs }) => (
-                  <div key={project.id}>
-                    <div className="flex items-center justify-between px-1.5 py-0.5 text-[11px] font-medium text-stone-600">
-                      <span className="truncate">{project.title}</span>
-                      <span className="font-mono text-[10px] text-stone-400">
-                        v{project.goalRevision}
-                      </span>
-                    </div>
-                    <div className="mt-0.5 space-y-0.5">
-                      {pDocs.map((d) => (
-                        <button
-                          key={d.uri}
-                          type="button"
-                          title={
-                            d.frontmatter?.description
-                              ? `${d.frontmatter.name ? `${d.frontmatter.name} · ` : ""}${d.frontmatter.description}`
-                              : d.title
-                          }
-                          onClick={() => {
-                            onSelectUri(d.uri);
-                            setShowLeftMobile(false);
-                          }}
-                          className={`flex w-full items-start gap-1.5 rounded-md px-2 py-1.5 text-left transition-colors ${
-                            selectedUri === d.uri
-                              ? "bg-amber-100/80 font-medium text-amber-950"
-                              : "text-stone-700 hover:bg-stone-200/60"
-                          }`}
-                        >
-                          <FileText className="mt-0.5 h-3.5 w-3.5 shrink-0 text-stone-400" />
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate">{d.title}</div>
-                            {d.frontmatter?.description && (
-                              <div className="mt-0.5 truncate text-[10px] font-normal text-stone-400">
-                                {d.frontmatter.description}
-                              </div>
-                            )}
-                          </div>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* 3. 全局知识与生效口径 */}
-            <div>
-              <div className="mb-1.5 flex items-center gap-1.5 px-1 font-semibold tracking-wide text-stone-500 uppercase">
-                <Sparkles className="h-3.5 w-3.5 text-indigo-600" />
-                全局知识与口径
-              </div>
-              <div className="space-y-0.5">
-                {treeGroups.globalDocs.map((d) => (
-                  <button
-                    key={d.uri}
-                    type="button"
-                    title={
-                      d.frontmatter?.description
-                        ? `${d.frontmatter.name ? `${d.frontmatter.name} · ` : ""}${d.frontmatter.description}`
-                        : d.title
-                    }
-                    onClick={() => {
-                      onSelectUri(d.uri);
-                      setShowLeftMobile(false);
-                    }}
-                    className={`flex w-full items-start gap-1.5 rounded-md px-2 py-1.5 text-left transition-colors ${
-                      selectedUri === d.uri
-                        ? "bg-amber-100/80 font-medium text-amber-950"
-                        : "text-stone-700 hover:bg-stone-200/60"
-                    }`}
-                  >
-                    <FileText className="mt-0.5 h-3.5 w-3.5 shrink-0 text-stone-400" />
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate">{d.title}</div>
-                      {d.frontmatter?.description && (
-                        <div className="mt-0.5 truncate text-[10px] font-normal text-stone-400">
-                          {d.frontmatter.description}
-                        </div>
-                      )}
-                    </div>
-                  </button>
-                ))}
-              </div>
-              {activeRules.length > 0 && (
-                <div className="mt-2 rounded-lg border border-indigo-100 bg-indigo-50/50 p-2">
-                  <div className="text-[11px] font-medium text-indigo-900">
-                    生效长期口径（{activeRules.length}）
-                  </div>
-                  <ul className="mt-1 space-y-1 text-[11px] text-indigo-800/80">
-                    {activeRules.slice(0, 4).map((r) => (
-                      <li key={r.id} className="truncate">
-                        • {r.title}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
-          </>
+          <TreeView
+            aria-label="知识库文档树"
+            nodes={treeNodes}
+            expandedIds={expandedIds}
+            onExpandedChange={setExpandedIds}
+            onSelect={(node) => handleSelectUri(node.id)}
+          />
         )}
       </div>
+
+      {activeRules.length > 0 ? (
+        <div className="border-t border-[var(--border-subtle)] px-3 py-2">
+          <button
+            type="button"
+            onClick={() => {
+              setRightOpen(true);
+              setRightTab("rules");
+            }}
+            className="flex w-full cursor-pointer items-center justify-between text-xs text-[var(--text-secondary)] hover:text-[var(--foreground)]"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <ShieldCheck className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <span>生效审阅口径</span>
+            </span>
+            <span className="pipa-num">{activeRules.length}</span>
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 
-  const RightSidebarContent = (
-    <div className="flex h-full flex-col bg-stone-50/70">
-      <div className="flex border-b border-stone-200 bg-white text-xs font-medium">
-        <button
-          type="button"
-          onClick={() => setRightTab("comments")}
-          className={`flex flex-1 items-center justify-center gap-1 border-b-2 py-2.5 ${
-            rightTab === "comments"
-              ? "border-amber-600 text-amber-900"
-              : "border-transparent text-stone-500 hover:text-stone-800"
-          }`}
-        >
-          <MessageSquare className="h-3.5 w-3.5" />
-          批注
-          {openCommentCount > 0 && (
-            <span className="rounded-full bg-amber-100 px-1.5 text-[10px] text-amber-800">
-              {openCommentCount}
-            </span>
-          )}
-        </button>
-        <button
-          type="button"
-          onClick={() => setRightTab("evidence")}
-          className={`flex flex-1 items-center justify-center gap-1 border-b-2 py-2.5 ${
-            rightTab === "evidence"
-              ? "border-amber-600 text-amber-900"
-              : "border-transparent text-stone-500 hover:text-stone-800"
-          }`}
-        >
-          <ShieldCheck className="h-3.5 w-3.5" />
-          证据
-        </button>
-        <button
-          type="button"
-          onClick={() => setRightTab("history")}
-          className={`flex flex-1 items-center justify-center gap-1 border-b-2 py-2.5 ${
-            rightTab === "history"
-              ? "border-amber-600 text-amber-900"
-              : "border-transparent text-stone-500 hover:text-stone-800"
-          }`}
-        >
-          <History className="h-3.5 w-3.5" />
-          版本
-        </button>
-      </div>
+  const renderRightPanel = () => (
+    <div className="flex h-full flex-col bg-[var(--surface)]">
+      <Tabs
+        value={rightTab}
+        onValueChange={(v) => setRightTab(v as "comments" | "history" | "rules")}
+        className="flex h-full flex-col"
+      >
+        <div className="shrink-0 border-b border-[var(--border-subtle)] px-3 pt-2">
+          <TabsList>
+            <TabsTrigger value="comments">批注 ({openComments.length})</TabsTrigger>
+            <TabsTrigger value="history">版本历史</TabsTrigger>
+            <TabsTrigger value="rules">口径</TabsTrigger>
+          </TabsList>
+        </div>
 
-      <div className="flex-1 overflow-y-auto p-3 text-xs">
-        {rightTab === "comments" && (
-          <div className="space-y-3">
-            {/* 新增划词批注框 */}
-            <div className="rounded-xl border border-stone-200 bg-white p-3">
-              {pendingAnchor ? (
-                <div className="mb-2 rounded-md border-l-2 border-amber-500 bg-amber-50 px-2 py-1 text-[11px] text-amber-950">
-                  “{pendingAnchor.quote}”
+        <div className="flex-1 overflow-y-auto p-3 pipa-scroll-thin">
+          <TabsContent value="comments" className="m-0 space-y-3">
+            <div className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/50 p-3">
+              {commentAnchor ? (
+                <div className="border-l-2 border-[var(--accent)] pl-2 text-xs text-[var(--text-secondary)]">
+                  “{commentAnchor}”
                 </div>
-              ) : (
-                <div className="mb-1.5 text-[11px] text-stone-400">
-                  在正文划选文字可自动锚定原文，也可直接发表整篇批注
-                </div>
-              )}
-              <textarea
+              ) : null}
+              <Textarea
+                label="新增批注"
+                value={commentText}
+                onChange={(e) => setCommentText(e.target.value)}
                 rows={2}
-                value={commentInput}
-                onChange={(e) => setCommentInput(e.target.value)}
-                placeholder="输入审阅批注或口径纠偏意见…"
-                className="w-full rounded-lg border border-stone-200 p-2 text-xs focus:border-amber-500 focus:outline-none"
+                placeholder="输入修改意见或审阅反馈…"
               />
-              <label className="mt-2 flex items-center gap-1.5 text-[11px] text-stone-600">
-                <input
-                  type="checkbox"
-                  checked={alsoProposeRule}
-                  onChange={(e) => setAlsoProposeRule(e.target.checked)}
+              <div className="flex items-center justify-between gap-2">
+                <Checkbox
+                  label="沉淀为口径规则"
+                  checked={proposeRuleOnComment}
+                  onCheckedChange={(c) => setProposeRuleOnComment(Boolean(c))}
                 />
-                同时生成长期口径规则提议卡
-              </label>
-              {alsoProposeRule && (
-                <input
-                  type="text"
-                  value={promoteRuleTitle}
-                  onChange={(e) => setPromoteRuleTitle(e.target.value)}
-                  placeholder="规则标题（如：灰度期严禁写已上线）"
-                  className="mt-1.5 w-full rounded border border-stone-200 px-2 py-1 text-[11px]"
-                />
-              )}
-              <div className="mt-2 flex justify-end">
-                <button
-                  type="button"
-                  disabled={!currentDoc || !commentInput.trim()}
-                  onClick={() => void handleAddComment()}
-                  className="inline-flex items-center gap-1 rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-stone-800 disabled:opacity-40"
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={!commentText.trim()}
+                  loading={addCommentMutation.isPending}
+                  onClick={() => addCommentMutation.mutate()}
                 >
-                  <Send className="h-3 w-3" />
-                  发布批注
-                </button>
+                  发送批注
+                </Button>
               </div>
             </div>
 
-            {/* 已有评论线程 */}
-            {comments.length === 0 ? (
-              <p className="py-6 text-center text-stone-400">暂无划词批注</p>
+            {openComments.length === 0 ? (
+              <p className="py-4 text-center text-xs text-[var(--text-muted)]">
+                暂无未解决批注。在编辑器中划选文本即可锚定批注。
+              </p>
             ) : (
-              comments.map((c) => (
-                <div
-                  key={c.id}
-                  className={`rounded-xl border p-3 ${
-                    c.status === "resolved"
-                      ? "border-stone-200 bg-stone-100/60 opacity-70"
-                      : "border-stone-200 bg-white"
-                  }`}
-                >
-                  {c.anchorQuote && (
-                    <div className="mb-1.5 rounded border-l-2 border-amber-400 bg-amber-50/70 px-2 py-1 text-[11px] text-stone-700">
-                      “{c.anchorQuote}”
+              <div className="space-y-2.5">
+                {openComments.map((c) => (
+                  <div
+                    key={c.id}
+                    className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 text-xs"
+                  >
+                    <div className="border-l-2 border-[var(--accent)] pl-2 text-[var(--text-secondary)]">
+                      {c.anchorQuote}
                     </div>
-                  )}
-                  <p className="whitespace-pre-wrap text-stone-800">{c.body}</p>
-                  <div className="mt-2 flex items-center justify-between text-[11px] text-stone-400">
-                    <span>
-                      {c.author} · v{c.docRev}
-                    </span>
-                    {c.status === "open" ? (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void rpcCall("docs.comments.resolve", { id: c.id }, { mutate: true }).then(
-                            () => currentDoc && loadDocDetail(currentDoc.uri),
-                          )
-                        }
-                        className="inline-flex items-center gap-0.5 text-emerald-700 hover:underline"
+                    <p className="text-sm text-[var(--foreground)]">{c.body}</p>
+                    <div className="flex items-center justify-between text-[var(--text-muted)]">
+                      <span className="pipa-num">
+                        v{c.docRev} · {formatDateTime(c.createdAt)}
+                      </span>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => resolveCommentMutation.mutate(c.id)}
                       >
-                        <Check className="h-3 w-3" />
-                        标记解决
-                      </button>
-                    ) : (
-                      <span className="text-emerald-700">已解决</span>
-                    )}
+                        <Check className="h-3.5 w-3.5" />
+                        <span>已解决</span>
+                      </Button>
+                    </div>
                   </div>
-                </div>
-              ))
-            )}
-          </div>
-        )}
-
-        {rightTab === "evidence" && (
-          <div className="space-y-3">
-            {/* 0-Token 漏档核对结果 */}
-            {docReport?.auditResult && (
-              <div
-                className={`rounded-xl border p-3 ${
-                  docReport.auditResult.clean
-                    ? "border-emerald-200 bg-emerald-50/60"
-                    : "border-amber-200 bg-amber-50/60"
-                }`}
-              >
-                <div className="font-semibold text-stone-800">
-                  0-Token 对账：
-                  {docReport.auditResult.clean
-                    ? "齐全无漏档"
-                    : `发现 ${docReport.auditResult.gaps.length} 项提醒`}
-                </div>
-                <div className="mt-1 text-[11px] text-stone-600">
-                  总执行 {docReport.auditResult.totalRunsInPeriod} 次 · 去重成果{" "}
-                  {docReport.auditResult.uniqueTaskOutcomes} 项
-                </div>
-                {docReport.auditResult.gaps.length > 0 && (
-                  <ul className="mt-1.5 space-y-1 text-[11px] text-amber-900">
-                    {docReport.auditResult.gaps.map((g, idx) => (
-                      <li key={idx}>• {g.message}</li>
-                    ))}
-                  </ul>
-                )}
+                ))}
               </div>
             )}
+          </TabsContent>
 
-            {/* 上级汇报引用的已锁版下级快照 */}
-            {docReport && docReport.sourceReportRefs.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="font-semibold text-stone-600">已消费的锁版下级定稿快照</div>
-                {docReport.sourceReportRefs.map((ref) => (
-                  <button
-                    key={ref.reportId}
-                    type="button"
-                    onClick={() => onSelectUri(ref.docUri)}
-                    className="flex w-full items-center justify-between rounded-lg border border-emerald-200 bg-white p-2.5 text-left hover:bg-emerald-50/40"
+          <TabsContent value="history" className="m-0 space-y-3">
+            {revisionsQuery.isLoading ? (
+              <Skeleton lines={4} />
+            ) : (revisionsQuery.data ?? []).length === 0 ? (
+              <p className="py-4 text-center text-xs text-[var(--text-muted)]">暂无历史版本</p>
+            ) : (
+              <div className="space-y-2">
+                {(revisionsQuery.data ?? []).map((rev) => (
+                  <div
+                    key={rev.rev}
+                    className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 text-xs space-y-1.5"
                   >
-                    <div>
-                      <div className="font-medium text-stone-900">{ref.periodKey}</div>
-                      <div className="font-mono text-[10px] text-stone-500">
-                        v{ref.approvedRev} · #{ref.approvedSha256.slice(0, 10)}
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="pipa-mono font-medium text-[var(--foreground)]">
+                        v{rev.rev} · #{rev.contentHash.slice(0, 8)}
+                      </span>
+                      <span className="text-[var(--text-muted)]">{rev.updatedBy}</span>
+                    </div>
+                    <div className="text-[var(--text-secondary)]">
+                      {rev.message || "文档更新"}
+                    </div>
+                    <div className="flex items-center justify-between pt-1">
+                      <span className="pipa-num text-[var(--text-muted)]">
+                        {formatDateTime(rev.createdAt)}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => void handleLoadDiff(rev.rev)}
+                        >
+                          对比
+                        </Button>
+                        {docQuery.data && rev.rev !== docQuery.data.rev ? (
+                          <ConfirmPopover
+                            title={`恢复到版本 v${rev.rev}？`}
+                            description="将生成一个新的修订版本，历史版本不会被删除。"
+                            confirmLabel="恢复版本"
+                            onConfirm={async () => {
+                              await rpcCall(
+                                "docs.restore",
+                                { uri: selectedUri, targetRev: rev.rev },
+                                { mutate: true },
+                              );
+                              await qc.invalidateQueries({ queryKey: qk.docDetail(selectedUri) });
+                              await qc.invalidateQueries({ queryKey: qk.docRevisions(selectedUri) });
+                            }}
+                          >
+                            <Button variant="ghost" size="sm">
+                              <RotateCcw className="h-3 w-3" />
+                              <span>回滚</span>
+                            </Button>
+                          </ConfirmPopover>
+                        ) : null}
                       </div>
                     </div>
-                    <ChevronRight className="h-4 w-4 text-stone-400" />
-                  </button>
+                  </div>
                 ))}
               </div>
             )}
 
-            {/* 关联 TaskRun 执行留档 */}
-            <div className="space-y-1.5">
-              <div className="font-semibold text-stone-600">
-                溯源 TaskRun 执行留档（{evidenceRuns.length}）
-              </div>
-              {evidenceRuns.length === 0 ? (
-                <p className="py-4 text-center text-stone-400">暂无关联执行留档</p>
-              ) : (
-                evidenceRuns.map((run) => (
-                  <div key={run.id} className="rounded-lg border border-stone-200 bg-white p-2.5">
-                    <div className="flex items-center justify-between">
-                      <span className="font-mono text-[10px] text-stone-500">{run.id.slice(0, 12)}</span>
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                          run.status === "done"
-                            ? "bg-emerald-100 text-emerald-800"
-                            : "bg-stone-200 text-stone-700"
-                        }`}
-                      >
-                        {run.status}
-                      </span>
-                    </div>
-                    <p className="mt-1 text-stone-800">{run.summary || run.requestText}</p>
-                    <div className="mt-1 text-[10px] text-stone-400">
-                      发生日：{new Date(run.outcomeAt).toISOString().slice(0, 10)} · task=
-                      {run.taskId.slice(0, 8)}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-        )}
-
-        {rightTab === "history" && (
-          <div className="space-y-2.5">
-            {diffLines && (
-              <div className="rounded-xl border border-stone-200 bg-white p-2.5">
-                <div className="mb-1.5 flex items-center justify-between font-medium text-stone-700">
-                  <span>
-                    Diff: v{diffLines.fromRev} → v{diffLines.toRev}
+            {diffLines && diffTargetRev !== null ? (
+              <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
+                <div className="flex items-center justify-between text-xs font-medium">
+                  <span className="pipa-mono">
+                    v{diffTargetRev} → v{docQuery.data?.rev}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setDiffLines(null)}
-                    className="text-[11px] text-stone-400 hover:text-stone-700"
-                  >
+                  <Button variant="ghost" size="sm" onClick={() => setDiffLines(null)}>
                     关闭
-                  </button>
+                  </Button>
                 </div>
-                <div className="max-h-56 overflow-auto rounded bg-stone-950 p-2 font-mono text-[11px]">
-                  {diffLines.lines.map((l, idx) => (
+                <div className="max-h-72 overflow-auto rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] p-2 pipa-mono text-xs">
+                  {diffLines.map((line, i) => (
                     <div
-                      key={idx}
-                      className={
-                        l.kind === "added"
-                          ? "bg-emerald-950/80 text-emerald-300"
-                          : l.kind === "removed"
-                            ? "bg-rose-950/80 text-rose-300"
-                            : "text-stone-400"
-                      }
+                      key={i}
+                      className={`whitespace-pre-wrap px-1.5 py-0.5 ${
+                        line.kind === "added"
+                          ? "pipa-diff-added"
+                          : line.kind === "removed"
+                            ? "pipa-diff-removed"
+                            : "text-[var(--text-secondary)]"
+                      }`}
                     >
-                      {l.kind === "added" ? "+ " : l.kind === "removed" ? "- " : "  "}
-                      {l.text}
+                      {line.kind === "added" ? "+ " : line.kind === "removed" ? "- " : "  "}
+                      {line.text}
                     </div>
                   ))}
                 </div>
               </div>
-            )}
+            ) : null}
+          </TabsContent>
 
-            {revisions.map((rev) => (
-              <div
-                key={rev.rev}
-                className="rounded-xl border border-stone-200 bg-white p-2.5"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-stone-900">
-                    v{rev.rev}
-                    {docReport?.approvedRev === rev.rev && (
-                      <span className="ml-1.5 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] text-emerald-800">
-                        锁版定稿
-                      </span>
-                    )}
-                  </span>
-                  <span className="font-mono text-[10px] text-stone-400">
-                    #{(rev.contentHash || "").slice(0, 8)}
-                  </span>
+          <TabsContent value="rules" className="m-0 space-y-2.5">
+            {activeRules.length === 0 ? (
+              <p className="py-4 text-center text-xs text-[var(--text-muted)]">
+                暂无生效中的审阅口径规则。
+              </p>
+            ) : (
+              activeRules.map((rule) => (
+                <div
+                  key={rule.id}
+                  className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 space-y-1 text-xs"
+                >
+                  <div className="font-medium text-[var(--foreground)]">{rule.title}</div>
+                  <div className="text-[var(--text-secondary)]">{rule.ruleText}</div>
                 </div>
-                {rev.message && <p className="mt-1 text-stone-600">{rev.message}</p>}
-                <div className="mt-1 flex items-center justify-between text-[10px] text-stone-400">
-                  <span>
-                    {rev.updatedBy} · {new Date(rev.createdAt).toLocaleString()}
-                  </span>
-                </div>
-                <div className="mt-2 flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void handleInspectDiff(rev)}
-                    className="inline-flex items-center gap-1 rounded border border-stone-200 px-2 py-0.5 text-[11px] text-stone-700 hover:bg-stone-50"
-                  >
-                    <GitCompare className="h-3 w-3" />
-                    对比 Diff
-                  </button>
-                  {currentDoc && rev.rev !== currentDoc.rev && (
-                    <button
-                      type="button"
-                      onClick={() => void handleRestore(rev.rev)}
-                      className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] text-amber-900 hover:bg-amber-100"
-                    >
-                      <RotateCcw className="h-3 w-3" />
-                      恢复此版本
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+              ))
+            )}
+          </TabsContent>
+        </div>
+      </Tabs>
     </div>
   );
 
+  const entry = docQuery.data;
+
   return (
-    <div className="flex h-[calc(100vh-3.5rem)] overflow-hidden bg-white">
-      {/* 桌面端左侧目录树 */}
-      <aside className="hidden w-68 shrink-0 border-r border-stone-200 lg:block">
-        {LeftSidebarContent}
-      </aside>
+    <div className="flex h-full min-h-0 flex-1 overflow-hidden">
+      {/* 左侧文档树 */}
+      {leftOpen ? (
+        <aside className="hidden w-[256px] shrink-0 border-r border-[var(--border)] md:block">
+          {renderTreeSidebar()}
+        </aside>
+      ) : null}
 
-      {/* 移动端左侧抽屉 */}
-      {showLeftMobile && (
-        <div className="fixed inset-0 z-40 flex lg:hidden">
-          <div className="w-72 bg-white shadow-xl">{LeftSidebarContent}</div>
-          <button
-            type="button"
-            className="flex-1 bg-black/30"
-            onClick={() => setShowLeftMobile(false)}
-          />
-        </div>
-      )}
-
-      {/* 中间大屏文档区 */}
-      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* 文档顶栏 */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-200 bg-white px-4 py-2.5">
-          <div className="flex min-w-0 items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setShowLeftMobile(true)}
-              className="rounded-md border border-stone-200 p-1.5 text-stone-600 lg:hidden"
+      {/* 中间编辑画布 */}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--background)]">
+        {/* 文档顶栏（52px） */}
+        <div className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3 sm:px-4">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              iconOnly
+              className="hidden md:inline-flex"
+              onClick={() => setLeftOpen((v) => !v)}
+              aria-label={leftOpen ? "收起文档树" : "展开文档树"}
             >
               <PanelLeft className="h-4 w-4" />
-            </button>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h2 className="truncate text-sm font-semibold text-stone-900">
-                  {currentDoc?.title ?? "请选择左侧文档"}
-                </h2>
-                {currentDoc && (
-                  <span className="shrink-0 rounded bg-stone-100 px-1.5 py-0.5 font-mono text-[11px] text-stone-500">
-                    {currentDoc.versionToken ?? `v${currentDoc.rev} · #${currentDoc.contentHash.slice(0, 8)}`}
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              iconOnly
+              className="md:hidden"
+              onClick={() => setMobileTreeOpen(true)}
+              aria-label="打开文档树"
+            >
+              <PanelLeft className="h-4 w-4" />
+            </Button>
+
+            {entry ? (
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <div className="min-w-0 max-w-[260px]">
+                  <InlineEdit
+                    value={entry.title || entry.uri}
+                    label="文档标题"
+                    onSave={async (next) => {
+                      const trimmed = next.trim();
+                      if (!trimmed) throw new Error("标题不能为空");
+                      await renameMutation.mutateAsync(trimmed);
+                    }}
+                  />
+                </div>
+                <Badge size="sm" tone="neutral">
+                  <span className="pipa-mono">
+                    {entry.versionToken ?? `v${entry.rev}`}
                   </span>
-                )}
+                </Badge>
+                {dirty ? (
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--warning)]" title="有未保存修改" />
+                ) : null}
+                <div className="hidden lg:inline-flex">
+                  <CopyButton value={entry.uri} label="复制 URI" />
+                </div>
               </div>
-              {currentDoc && (
-                <div className="truncate font-mono text-[11px] text-stone-400">
-                  {currentDoc.uri}
-                </div>
-              )}
-              {currentDoc && (currentDoc.frontmatter?.name || currentDoc.frontmatter?.description) && (
-                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-stone-500">
-                  {currentDoc.frontmatter.name && (
-                    <span className="rounded bg-stone-100 px-1.5 py-0.5 font-mono text-[10px] text-stone-600">
-                      {currentDoc.frontmatter.name}
-                    </span>
-                  )}
-                  {currentDoc.frontmatter.description && (
-                    <span className="truncate" title={currentDoc.frontmatter.description}>
-                      {currentDoc.frontmatter.description}
-                    </span>
-                  )}
-                </div>
-              )}
-            </div>
+            ) : (
+              <span className="text-sm font-medium text-[var(--foreground)]">知识库</span>
+            )}
           </div>
 
-          <div className="flex items-center gap-2">
-            {currentDoc && (
-              <>
-                <input
-                  type="text"
-                  value={saveMessage}
-                  onChange={(e) => setSaveMessage(e.target.value)}
-                  placeholder="可选修订说明…"
-                  className="hidden w-36 rounded-md border border-stone-200 px-2 py-1 text-xs sm:block"
-                />
-                <button
-                  type="button"
-                  disabled={!dirty || saving}
-                  onClick={() => void handleSave()}
-                  className="inline-flex items-center gap-1 rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-stone-800 disabled:opacity-40"
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  {saving ? "保存中…" : dirty ? "保存版本" : "已保存"}
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              onClick={() => setShowRightMobile(true)}
-              className="rounded-md border border-stone-200 p-1.5 text-stone-600 xl:hidden"
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                setRightOpen((v) => !v);
+                setRightTab("comments");
+              }}
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">
+                批注{openComments.length > 0 ? ` (${openComments.length})` : ""}
+              </span>
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              iconOnly
+              onClick={() => setRightOpen((v) => !v)}
+              aria-label={rightOpen ? "关闭审阅面板" : "打开审阅面板"}
             >
               <PanelRight className="h-4 w-4" />
-            </button>
+            </Button>
+            {entry ? (
+              <SplitButton
+                label={saveMutation.isPending ? "保存中…" : "保存"}
+                icon={<Save className="h-3.5 w-3.5" />}
+                variant="primary"
+                disabled={!dirty || saveMutation.isPending}
+                onClick={() => saveMutation.mutate(undefined)}
+                actions={[
+                  {
+                    label: "带提交说明保存",
+                    disabled: !dirty,
+                    onSelect: () => setSaveNoteDialogOpen(true),
+                  },
+                  {
+                    label: "查看版本历史",
+                    icon: <History className="h-3.5 w-3.5" />,
+                    onSelect: () => {
+                      setRightOpen(true);
+                      setRightTab("history");
+                    },
+                  },
+                ]}
+              />
+            ) : null}
           </div>
         </div>
 
-        {/* 周期汇报专属审阅锁版条 */}
-        {docReport && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50/70 px-4 py-2 text-xs">
-            <div className="flex items-center gap-2 text-amber-950">
-              {docReport.status === "approved" ? (
-                <>
-                  <Lock className="h-4 w-4 text-emerald-700" />
-                  <span className="font-medium text-emerald-900">
-                    已人工锁版 v{docReport.approvedRev}（#{docReport.approvedSha256?.slice(0, 10)}）
+        {/* 编辑滚动区 */}
+        <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-8 pipa-scroll-thin">
+          <div className="mx-auto max-w-[860px] space-y-3">
+            {conflict ? (
+              <Alert tone="warning" title="检测到版本冲突（OCC）">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      远端已被 {conflict.updatedBy} 更新至 v{conflict.latestRev}，本地草稿已保留。
+                    </span>
                   </span>
-                </>
-              ) : (
-                <>
-                  <Clock className="h-4 w-4 text-amber-700" />
-                  <span className="font-medium">
-                    周期汇报 {docReport.periodKey} · 状态：
-                    {docReport.status === "in_review" ? "待审阅锁版" : "草稿修订中"}
-                  </span>
-                </>
-              )}
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => void handleReportAction("audit")}
-                className="rounded-md border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100"
-              >
-                0-Token 查漏
-              </button>
-              {docReport.status === "draft" && (
-                <button
-                  type="button"
-                  onClick={() => void handleReportAction("submitReview")}
-                  className="rounded-md bg-amber-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-amber-700"
-                >
-                  提交审阅
-                </button>
-              )}
-              {docReport.status === "in_review" && (
-                <button
-                  type="button"
-                  onClick={() => void handleReportAction("requestRevision")}
-                  className="rounded-md border border-stone-300 bg-white px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100"
-                >
-                  退回补证
-                </button>
-              )}
-              {docReport.status !== "approved" && (
-                <button
-                  type="button"
-                  onClick={() => void handleReportAction("approve")}
-                  className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-700"
-                >
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  确认锁版
-                </button>
-              )}
-            </div>
-          </div>
-        )}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setDraftBody(conflict.latestBody);
+                      setLoadedRev(conflict.latestRev);
+                      setConflict(null);
+                      setDirty(false);
+                      void qc.invalidateQueries({ queryKey: qk.docDetail(selectedUri) });
+                    }}
+                  >
+                    载入远端最新
+                  </Button>
+                </div>
+              </Alert>
+            ) : null}
 
-        {statusNotice && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-200 bg-stone-50 px-4 py-1.5 text-xs text-stone-700">
-            <div className="flex items-center gap-1.5">
-              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
-              <span>{statusNotice}</span>
-            </div>
-            {conflictInfo && (
-              <button
-                type="button"
-                onClick={() => void handleConflictRefreshAndDiff()}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-50"
-              >
-                <GitCompare className="h-3 w-3" />
-                刷新并查看最新 Diff
-              </button>
+            {saveError ? (
+              <Alert tone="danger" title="保存失败">
+                {saveError}
+              </Alert>
+            ) : null}
+
+            {!selectedUri ? (
+              <EmptyState
+                icon={<BookOpen className="h-5 w-5" />}
+                title="知识库为空"
+                description="创建你的第一篇通用 Markdown 文档，支持 YAML Front Matter、GFM 表格与人工锁定段落。"
+                action={
+                  <Button variant="primary" onClick={() => setCreateOpen(true)}>
+                    <Plus className="h-4 w-4" />
+                    <span>新建文档</span>
+                  </Button>
+                }
+              />
+            ) : docQuery.isLoading ? (
+              <div className="space-y-4">
+                <Skeleton lines={2} />
+                <Skeleton lines={6} />
+              </div>
+            ) : !entry ? (
+              <Alert tone="warning" title="未找到文档">
+                {selectedUri}
+              </Alert>
+            ) : (
+              <TipTapDocEditor
+                docKey={entry.uri}
+                markdown={draftBody}
+                mode={editorMode}
+                onModeChange={setEditorMode}
+                onChange={(next) => {
+                  setDraftBody(next);
+                  setDirty(next !== entry.body);
+                }}
+                onRequestComment={(quote, ctx) => {
+                  setCommentAnchor(quote);
+                  setCommentContext(ctx);
+                  setRightOpen(true);
+                  setRightTab("comments");
+                }}
+              />
             )}
           </div>
-        )}
-
-        {/* TipTap 块编辑器滚动画布 */}
-        <div className="flex-1 overflow-y-auto">
-          {currentDoc ? (
-            <TipTapDocEditor
-              docKey={`${currentDoc.uri}@${currentDoc.rev}`}
-              markdown={draftBody}
-              onChangeMarkdown={setDraftBody}
-              onSelectForComment={(quote, context) => {
-                setPendingAnchor({ quote, context });
-                setRightTab("comments");
-                setShowRightMobile(true);
-              }}
-            />
-          ) : (
-            <div className="flex h-full items-center justify-center text-sm text-stone-400">
-              从左侧选择一篇文档或新建笔记
-            </div>
-          )}
         </div>
-      </main>
+      </div>
 
-      {/* 桌面端右侧审阅/证据/版本栏 */}
-      <aside className="hidden w-80 shrink-0 border-l border-stone-200 xl:block">
-        {RightSidebarContent}
-      </aside>
+      {/* 右侧审阅与历史面板 */}
+      {rightOpen ? (
+        <aside className="hidden w-[300px] shrink-0 border-l border-[var(--border)] xl:block">
+          {renderRightPanel()}
+        </aside>
+      ) : null}
 
-      {/* 移动端右侧抽屉 */}
-      {showRightMobile && (
-        <div className="fixed inset-0 z-40 flex justify-end xl:hidden">
-          <button
-            type="button"
-            className="flex-1 bg-black/30"
-            onClick={() => setShowRightMobile(false)}
-          />
-          <div className="w-80 bg-white shadow-xl">{RightSidebarContent}</div>
-        </div>
-      )}
+      {/* 窄屏右抽屉 */}
+      <Drawer open={rightOpen && typeof window !== "undefined" && window.innerWidth < 1280} onOpenChange={(o) => !o && setRightOpen(false)}>
+        <DrawerContent title="审阅与历史" side="right" className="p-0">
+          {renderRightPanel()}
+        </DrawerContent>
+      </Drawer>
+
+      {/* 移动端文档树抽屉 */}
+      <Drawer open={mobileTreeOpen} onOpenChange={setMobileTreeOpen}>
+        <DrawerContent title="文档树" side="left" className="p-0">
+          {renderTreeSidebar()}
+        </DrawerContent>
+      </Drawer>
 
       {/* 新建文档弹窗 */}
-      {showNewDoc && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-xl">
-            <h3 className="text-base font-semibold text-stone-900">新建 Markdown 文档</h3>
-            <div className="mt-4 space-y-3 text-xs">
-              <div>
-                <label className="mb-1 block font-medium text-stone-600">文档 URI</label>
-                <input
-                  type="text"
-                  value={newDocUri}
-                  onChange={(e) => setNewDocUri(e.target.value)}
-                  className="w-full rounded-lg border border-stone-200 px-3 py-2 font-mono text-xs"
-                />
+      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+        <DialogContent title="新建文档" description="文档支持完整 GFM 表格、YAML Front Matter 与版本历史。">
+          <form
+            className="space-y-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              createDocMutation.mutate();
+            }}
+          >
+            {createError ? (
+              <Alert tone="danger" title="创建失败">
+                {createError}
+              </Alert>
+            ) : null}
+            <FormField label="文档标题" required>
+              <Input
+                label=""
+                value={newTitle}
+                onChange={(e) => setNewTitle(e.target.value)}
+                placeholder="例如：架构决策记录"
+                autoFocus
+              />
+            </FormField>
+            <FormField label="自定义 URI" optional hint="留空将根据标题自动生成 bb:// 路径">
+              <Input
+                label=""
+                value={newUri}
+                onChange={(e) => setNewUri(e.target.value)}
+                placeholder="bb://global/adr-001.md"
+                className="pipa-mono"
+              />
+            </FormField>
+            {!lockedProjectId ? (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <FormField label="归属项目" optional>
+                  <Select
+                    label=""
+                    aria-label="归属项目"
+                    value={newProjectId || "__global__"}
+                    onValueChange={(v) => setNewProjectId(v === "__global__" ? "" : v)}
+                    options={[
+                      { value: "__global__", label: "全局文档" },
+                      ...projects.map((p) => ({ value: p.id, label: p.title })),
+                    ]}
+                  />
+                </FormField>
+                <FormField label="文档类型">
+                  <Select
+                    label=""
+                    aria-label="文档类型"
+                    value={newKind}
+                    onValueChange={(v) => setNewKind(v as DocKind)}
+                    options={[
+                      { value: "global", label: "通用文档" },
+                      { value: "project_doc", label: "项目文档" },
+                      { value: "template", label: "模板" },
+                    ]}
+                  />
+                </FormField>
               </div>
-              <div>
-                <label className="mb-1 block font-medium text-stone-600">标题</label>
-                <input
-                  type="text"
-                  value={newDocTitle}
-                  onChange={(e) => setNewDocTitle(e.target.value)}
-                  placeholder="例如：Q1 架构评审纪要"
-                  className="w-full rounded-lg border border-stone-200 px-3 py-2 text-xs"
-                />
-              </div>
+            ) : null}
+            <div className="flex justify-end gap-2 pt-2">
+              <Button type="button" variant="secondary" onClick={() => setCreateOpen(false)}>
+                取消
+              </Button>
+              <Button type="submit" variant="primary" loading={createDocMutation.isPending}>
+                创建文档
+              </Button>
             </div>
-            <div className="mt-5 flex justify-end gap-2">
-              <button
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* 带提交说明保存 */}
+      <Dialog open={saveNoteDialogOpen} onOpenChange={setSaveNoteDialogOpen}>
+        <DialogContent title="带提交说明保存">
+          <form
+            className="space-y-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              saveMutation.mutate(saveNote.trim() || undefined);
+            }}
+          >
+            <FormField label="提交说明" optional>
+              <Input
+                label=""
+                value={saveNote}
+                onChange={(e) => setSaveNote(e.target.value)}
+                placeholder="例如：补充 API 表格与回滚说明"
+                autoFocus
+              />
+            </FormField>
+            <div className="flex justify-end gap-2">
+              <Button
                 type="button"
-                onClick={() => setShowNewDoc(false)}
-                className="rounded-lg border border-stone-200 px-3 py-1.5 text-xs text-stone-600"
+                variant="secondary"
+                onClick={() => setSaveNoteDialogOpen(false)}
               >
                 取消
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleCreateDoc()}
-                className="rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-medium text-white"
-              >
-                创建并打开
-              </button>
+              </Button>
+              <Button type="submit" variant="primary" loading={saveMutation.isPending}>
+                保存
+              </Button>
             </div>
-          </div>
-        </div>
-      )}
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

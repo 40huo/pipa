@@ -1,57 +1,27 @@
-/* 基于 UIArc foundation 语义令牌构建 PiPa v3.2 表面、排版与亮暗主题体系 */
+/* 基于 UIArc foundation 语义令牌构建 PiPa v3.4 表面、排版、表格与亮暗主题体系 */
 @import "tailwindcss";
 @import "@fontsource-variable/inter";
 @import "@fontsource-variable/geist";
 @import "./components/arc/foundation.css";
 
-:root {
-  --background: oklch(97.2% 0.004 255);
-  --surface: oklch(99.6% 0.002 255);
-  --surface-raised: oklch(100% 0 0);
-  --surface-muted: oklch(94.6% 0.005 255);
-  --foreground: oklch(21% 0.012 255);
-  --text-secondary: oklch(40% 0.012 255);
-  --text-muted: oklch(53% 0.01 255);
-  --border: oklch(89.5% 0.006 255);
-  --border-subtle: oklch(93% 0.004 255);
-  --border-strong: oklch(78% 0.008 255);
-}
-
-:root[data-theme="dark"] {
-  --background: oklch(14% 0.005 255);
-  --surface: oklch(19.2% 0.005 255);
-  --surface-raised: oklch(23% 0.006 255);
-  --surface-muted: oklch(25.5% 0.006 255);
-  --foreground: oklch(94% 0.005 255);
-  --text-secondary: oklch(76% 0.006 255);
-  --text-muted: oklch(60% 0.006 255);
-  --border: oklch(28% 0.006 255);
-  --border-subtle: oklch(24% 0.005 255);
-  --border-strong: oklch(38% 0.008 255);
-}
-
-/* 针对中文阅读体验补齐中文字体回退、字距与圆角刻度 */
+/* 针对中文阅读体验补齐中文字体回退与字距，保持 UIArc 令牌为唯一色板真相源 */
 :root {
   --font-body: var(--font-inter, "Inter Variable"), "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   --font-display: var(--font-geist, "Geist Variable"), "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
-  --text-xs: 0.75rem;
-  --text-sm: 0.84375rem;
-  --text-base: 0.9375rem;
-  --text-3xl: 1.625rem;
-  --radius-control: 0.625rem;
-  --radius-panel: 0.875rem;
-  --radius-surface: 1rem;
 }
 
 :root:lang(zh) {
   --tracking-display: 0;
   --tracking-body: 0;
-  --leading-body: 1.55;
+  --leading-body: 1.6;
   --leading-display: 1.25;
 }
 
-body {
+html,
+body,
+#root {
+  height: 100%;
   margin: 0;
   background: var(--background);
   color: var(--foreground);
@@ -62,7 +32,7 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* 语义化轻量表面与表单原语，确保亮暗主题与 UIArc 令牌完全统一 */
+/* 语义化轻量表面与等宽数字工具类 */
 .pipa-surface {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -75,25 +45,6 @@ body {
   border-radius: var(--radius-panel);
 }
 
-.pipa-field {
-  background: var(--surface-raised);
-  color: var(--foreground);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-control);
-  font-size: var(--text-sm);
-  line-height: 1.45;
-  padding: 0.45rem 0.7rem;
-  transition: border-color 140ms ease, background-color 140ms ease;
-}
-
-.pipa-field::placeholder {
-  color: var(--text-muted);
-}
-
-.pipa-field:hover {
-  border-color: var(--border-strong);
-}
-
 .pipa-mono {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -103,12 +54,208 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* TipTap / ProseMirror 块编辑样式（语义化兼容亮暗主题） */
-.tiptap {
-  min-height: 420px;
-  font-size: var(--text-base);
-  line-height: 1.75;
+/* 人工锁定段落：左边框强调 + 极淡底色，清晰区分 Agent 只读边界 */
+.pipa-locked-block {
+  border-left: 3px solid var(--accent);
+  background: color-mix(in oklab, var(--accent) 6%, var(--surface));
+  border-radius: 0 var(--radius-control) var(--radius-control) 0;
+  padding: 0.75rem 1rem;
+  margin: 0.75rem 0;
+}
+
+.pipa-locked-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--text-secondary);
+  margin-bottom: 0.4rem;
+}
+
+/* GFM 表格防撑破滚动容器 */
+.pipa-table-scroll {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  margin: 0.75rem 0;
+}
+
+.pipa-table-scroll table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.pipa-table-scroll th,
+.pipa-table-scroll td {
+  min-width: 96px;
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--border-subtle);
+  border-right: 1px solid var(--border-subtle);
+  text-align: left;
+  vertical-align: top;
+}
+
+.pipa-table-scroll th:last-child,
+.pipa-table-scroll td:last-child {
+  border-right: none;
+}
+
+.pipa-table-scroll tr:last-child td {
+  border-bottom: none;
+}
+
+.pipa-table-scroll th {
+  background: var(--surface-muted);
   color: var(--foreground);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* 统一 GFM Markdown 正文排版（Chat / Docs 预览 / 项目概览） */
+.pipa-markdown {
+  color: var(--foreground);
+  font-size: var(--text-base);
+  line-height: 1.68;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.pipa-markdown > *:first-child {
+  margin-top: 0;
+}
+
+.pipa-markdown > *:last-child {
+  margin-bottom: 0;
+}
+
+.pipa-markdown p {
+  margin: 0.55em 0;
+}
+
+.pipa-markdown h1,
+.pipa-markdown h2,
+.pipa-markdown h3,
+.pipa-markdown h4,
+.pipa-markdown h5,
+.pipa-markdown h6 {
+  font-family: var(--font-display);
+  font-weight: 500;
+  color: var(--foreground);
+  line-height: 1.3;
+  margin-top: 1.15em;
+  margin-bottom: 0.4em;
+}
+
+.pipa-markdown h1 { font-size: 1.5rem; }
+.pipa-markdown h2 {
+  font-size: 1.2rem;
+  padding-bottom: 0.25rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.pipa-markdown h3 { font-size: 1.04rem; }
+.pipa-markdown h4,
+.pipa-markdown h5,
+.pipa-markdown h6 { font-size: 0.94rem; color: var(--text-secondary); }
+
+.pipa-markdown ul {
+  list-style-type: disc;
+  padding-left: 1.4rem;
+  margin: 0.45em 0;
+}
+
+.pipa-markdown ol {
+  list-style-type: decimal;
+  padding-left: 1.4rem;
+  margin: 0.45em 0;
+}
+
+.pipa-markdown li {
+  margin: 0.2em 0;
+}
+
+.pipa-markdown ul.contains-task-list {
+  list-style: none;
+  padding-left: 0.2rem;
+}
+
+.pipa-markdown li.task-list-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+
+.pipa-markdown li.task-list-item input[type="checkbox"] {
+  margin-top: 0.35rem;
+  accent-color: var(--control-on);
+}
+
+.pipa-markdown blockquote {
+  border-left: 3px solid var(--border-strong);
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  padding: 0.45rem 0.9rem;
+  margin: 0.65em 0;
+  border-radius: 0 var(--radius-control) var(--radius-control) 0;
+}
+
+.pipa-markdown code {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  background: var(--surface-muted);
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.35rem;
+  padding: 0.08rem 0.32rem;
+  color: var(--foreground);
+}
+
+.pipa-markdown pre {
+  margin: 0.7em 0;
+  overflow-x: auto;
+}
+
+.pipa-markdown pre code {
+  background: transparent;
+  border: none;
+  padding: 0;
+}
+
+.pipa-markdown a {
+  color: var(--accent-strong);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.pipa-markdown img {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+}
+
+.pipa-markdown hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 1.15rem 0;
+}
+
+.pipa-markdown del {
+  color: var(--text-muted);
+}
+
+/* TipTap / ProseMirror 块编辑样式（语义化兼容亮暗主题 + GFM 表格） */
+.tiptap {
+  min-height: 440px;
+  font-size: var(--text-base);
+  line-height: 1.72;
+  color: var(--foreground);
+  overflow-wrap: anywhere;
 }
 
 .tiptap:focus {
@@ -121,28 +268,28 @@ body {
 
 .tiptap h1 {
   font-family: var(--font-display);
-  font-size: 1.65rem;
+  font-size: 1.55rem;
   font-weight: 500;
   line-height: 1.3;
-  margin-top: 1.1em;
-  margin-bottom: 0.45em;
+  margin-top: 1.05em;
+  margin-bottom: 0.4em;
   color: var(--foreground);
 }
 
 .tiptap h2 {
-  font-size: 1.25rem;
+  font-size: 1.22rem;
   font-weight: 500;
   line-height: 1.35;
-  margin-top: 1.25em;
+  margin-top: 1.2em;
   padding-bottom: 0.25rem;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-subtle);
   color: var(--foreground);
 }
 
 .tiptap h3 {
-  font-size: 1.05rem;
+  font-size: 1.04rem;
   font-weight: 500;
-  margin-top: 1em;
+  margin-top: 0.95em;
   color: var(--foreground);
 }
 
@@ -168,7 +315,7 @@ body {
 }
 
 .tiptap ul[data-type="taskList"] li > label {
-  margin-top: 0.2rem;
+  margin-top: 0.22rem;
   user-select: none;
 }
 
@@ -183,11 +330,11 @@ body {
 .tiptap code {
   background: var(--surface-muted);
   border: 1px solid var(--border-subtle);
-  border-radius: 0.3rem;
-  padding: 0.1rem 0.35rem;
+  border-radius: 0.35rem;
+  padding: 0.08rem 0.32rem;
   font-size: 0.86em;
   font-family: var(--font-mono);
-  color: var(--accent-strong, var(--accent));
+  color: var(--foreground);
 }
 
 .tiptap pre {
@@ -195,10 +342,11 @@ body {
   border: 1px solid var(--border);
   color: var(--foreground);
   border-radius: var(--radius-panel);
-  padding: 0.9rem 1.05rem;
+  padding: 0.85rem 1rem;
   overflow-x: auto;
   font-family: var(--font-mono);
-  font-size: 0.85rem;
+  font-size: 0.84rem;
+  line-height: 1.55;
 }
 
 .tiptap pre code {
@@ -208,10 +356,58 @@ body {
   padding: 0;
 }
 
+.tiptap a {
+  color: var(--accent-strong);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .tiptap hr {
   border: none;
   border-top: 1px solid var(--border);
   margin: 1.25rem 0;
+}
+
+.tiptap .tableWrapper {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  margin: 0.85rem 0;
+}
+
+.tiptap table {
+  border-collapse: collapse;
+  width: 100%;
+  min-width: 360px;
+  font-size: var(--text-sm);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  overflow: hidden;
+}
+
+.tiptap th,
+.tiptap td {
+  min-width: 96px;
+  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--border-subtle);
+  text-align: left;
+  vertical-align: top;
+  position: relative;
+}
+
+.tiptap th {
+  background: var(--surface-muted);
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+.tiptap .selectedCell::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: color-mix(in oklab, var(--accent) 12%, transparent);
+  pointer-events: none;
 }
 
 .tiptap p.is-editor-empty:first-child::before {
@@ -220,4 +416,21 @@ body {
   color: var(--text-muted);
   pointer-events: none;
   height: 0;
+}
+
+/* Diff 行语义高亮 */
+.pipa-diff-added {
+  background: color-mix(in oklab, var(--success) 12%, transparent);
+  color: var(--foreground);
+}
+
+.pipa-diff-removed {
+  background: color-mix(in oklab, var(--danger) 12%, transparent);
+  color: var(--foreground);
+}
+
+/* 轻量滚动条优化 */
+.pipa-scroll-thin {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
 }

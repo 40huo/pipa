@@ -284,6 +284,7 @@ export interface ToolCallGroupProps {
   onApprove?: (call: ToolCallData) => void;
   onDeny?: (call: ToolCallData) => void;
   onRetry?: (call: ToolCallData) => void;
+  renderInput?: ToolCallRenderInput;
   renderOutput?: ToolCallRenderOutput;
   className?: string;
 }
@@ -291,7 +292,7 @@ export interface ToolCallGroupProps {
 const isWaiting = (status: ToolCallStatus) => status === "running" || status === "approval" || status === "error";
 
 /** "Used 4 tools" with a stack of the tools' marks. Opening it staggers the calls in; calls that need a decision open it on their own. */
-export function ToolCallGroup({ variant = "card", label: labelProp, calls = toolCallSampleList, active: activeProp, defaultOpen, open: openProp, onOpenChange, autoCollapse = true, onApprove, onDeny, onRetry, renderOutput, className }: ToolCallGroupProps) {
+export function ToolCallGroup({ variant = "card", label: labelProp, calls = toolCallSampleList, active: activeProp, defaultOpen, open: openProp, onOpenChange, autoCollapse = true, onApprove, onDeny, onRetry, renderInput, renderOutput, className }: ToolCallGroupProps) {
   const reduced = useReducedMotion() ?? false;
   const id = useId();
   const [openState, setOpenState] = useState(() => defaultOpen ?? calls.some(call => isWaiting(call.status)));
@@ -376,7 +377,7 @@ export function ToolCallGroup({ variant = "card", label: labelProp, calls = tool
                 transition={reduced ? { duration: 0 } : staggering
                   ? { opacity: { duration: motionTokens.duration.standard, delay: index * motionTokens.stagger.item }, y: { ...motionTokens.spring.snappy, delay: index * motionTokens.stagger.item } }
                   : { height: motionTokens.spring.smooth, opacity: { duration: motionTokens.duration.fast, delay: .06 } }}>
-                <CallRow call={call} flush renderOutput={renderOutput}
+                <CallRow call={call} flush renderInput={renderInput} renderOutput={renderOutput}
                   onApprove={onApprove ? () => onApprove(call) : undefined}
                   onDeny={onDeny ? () => onDeny(call) : undefined}
                   onRetry={onRetry ? () => onRetry(call) : undefined} />

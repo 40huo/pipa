@@ -34,6 +34,7 @@ import { ConfirmPopover } from "../arc/confirm-popover/confirm-popover.tsx";
 import { CopyButton } from "../arc/copy-button/copy-button.tsx";
 import { Dialog, DialogContent } from "../arc/dialog/dialog.tsx";
 import { EmptyState } from "../arc/empty-state/empty-state.tsx";
+import { Select } from "../arc/select/select.tsx";
 import { Switch } from "../arc/switch/switch.tsx";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../arc/tabs/tabs.tsx";
 
@@ -855,19 +856,19 @@ export function AgentsStudioPanel({
 
               <div className="mt-4 space-y-3">
                 <div className="flex gap-2">
-                  <select
-                    aria-label="选择导出角色"
-                    value={exportRoleId}
-                    onChange={(e) => setExportRoleId(e.target.value)}
-                    className="pipa-field flex-1"
-                  >
-                    <option value="">选择角色（含绑定技能）...</option>
-                    {roles.map((r) => (
-                      <option key={r.id} value={r.id}>
-                        {r.name} ({r.slug})
-                      </option>
-                    ))}
-                  </select>
+                  <div className="min-w-0 flex-1">
+                    <Select
+                      label=""
+                      aria-label="选择导出角色"
+                      placeholder="选择角色（含绑定技能）..."
+                      value={exportRoleId}
+                      onValueChange={setExportRoleId}
+                      options={roles.map((r) => ({
+                        value: r.id,
+                        label: `${r.name} (${r.slug})`,
+                      }))}
+                    />
+                  </div>
                   <Button
                     variant="primary"
                     size="sm"
@@ -1037,19 +1038,21 @@ export function AgentsStudioPanel({
                 </label>
                 <label className="block space-y-1">
                   <span className="text-[12px] text-[var(--text-secondary)]">角色定位</span>
-                  <select
+                  <Select
+                    label=""
+                    aria-label="角色定位"
                     value={editingRole.kind}
-                    onChange={(e) =>
+                    onValueChange={(v) =>
                       setEditingRole({
                         ...editingRole,
-                        kind: e.target.value as "concierge" | "worker",
+                        kind: v as "concierge" | "worker",
                       })
                     }
-                    className="pipa-field w-full"
-                  >
-                    <option value="worker">Worker（按需派发）</option>
-                    <option value="concierge">Concierge（全局总管家）</option>
-                  </select>
+                    options={[
+                      { value: "worker", label: "Worker（按需派发）" },
+                      { value: "concierge", label: "Concierge（全局总管家）" },
+                    ]}
+                  />
                 </label>
               </div>
 
@@ -1113,21 +1116,23 @@ export function AgentsStudioPanel({
                 </label>
                 <label className="block space-y-1">
                   <span className="text-[12px] text-[var(--text-secondary)]">思考等级</span>
-                  <select
+                  <Select
+                    label=""
+                    aria-label="思考等级"
                     value={editingRole.thinkingLevel}
-                    onChange={(e) =>
+                    onValueChange={(v) =>
                       setEditingRole({
                         ...editingRole,
-                        thinkingLevel: e.target.value as "off" | "low" | "medium" | "high",
+                        thinkingLevel: v as "off" | "low" | "medium" | "high",
                       })
                     }
-                    className="pipa-field w-full"
-                  >
-                    <option value="off">off</option>
-                    <option value="low">low</option>
-                    <option value="medium">medium</option>
-                    <option value="high">high</option>
-                  </select>
+                    options={[
+                      { value: "off", label: "off" },
+                      { value: "low", label: "low" },
+                      { value: "medium", label: "medium" },
+                      { value: "high", label: "high" },
+                    ]}
+                  />
                 </label>
               </div>
 
@@ -1340,19 +1345,21 @@ export function AgentsStudioPanel({
               <div className="grid items-end gap-3 sm:grid-cols-2">
                 <label className="block space-y-1">
                   <span className="text-[12px] text-[var(--text-secondary)]">注入模式</span>
-                  <select
+                  <Select
+                    label=""
+                    aria-label="注入模式"
                     value={editingSkill.injectMode}
-                    onChange={(e) =>
+                    onValueChange={(v) =>
                       setEditingSkill({
                         ...editingSkill,
-                        injectMode: e.target.value as "on_demand" | "always",
+                        injectMode: v as "on_demand" | "always",
                       })
                     }
-                    className="pipa-field w-full"
-                  >
-                    <option value="on_demand">on_demand（渐进披露，推荐）</option>
-                    <option value="always">always（常驻系统提示词）</option>
-                  </select>
+                    options={[
+                      { value: "on_demand", label: "on_demand（渐进披露，推荐）" },
+                      { value: "always", label: "always（常驻系统提示词）" },
+                    ]}
+                  />
                 </label>
                 <div className="pb-1">
                   <Checkbox
@@ -1436,19 +1443,21 @@ export function AgentsStudioPanel({
                 </label>
                 <label className="block space-y-1">
                   <span className="text-[12px] text-[var(--text-secondary)]">传输协议</span>
-                  <select
+                  <Select
+                    label=""
+                    aria-label="传输协议"
                     value={editingMcp.transport}
-                    onChange={(e) =>
+                    onValueChange={(v) =>
                       setEditingMcp({
                         ...editingMcp,
-                        transport: e.target.value as "stdio" | "http",
+                        transport: v as "stdio" | "http",
                       })
                     }
-                    className="pipa-field w-full"
-                  >
-                    <option value="stdio">stdio（子进程）</option>
-                    <option value="http">http（远程端点）</option>
-                  </select>
+                    options={[
+                      { value: "stdio", label: "stdio（子进程）" },
+                      { value: "http", label: "http（远程端点）" },
+                    ]}
+                  />
                 </label>
               </div>
 

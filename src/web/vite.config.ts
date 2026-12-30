@@ -6,6 +6,11 @@ import { resolve } from "node:path";
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   root: import.meta.dirname,
+  resolve: {
+    alias: {
+      "@": resolve(import.meta.dirname, "src"),
+    },
+  },
   build: {
     outDir: resolve(import.meta.dirname, "../../web-dist"),
     emptyOutDir: true,
