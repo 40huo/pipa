@@ -41,11 +41,9 @@ import {
   DialogPopup,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { Spinner } from "@/components/ui/spinner";
 import { CodeBlock } from "./CodeBlock.tsx";
 import { CopyButton } from "./CopyButton.tsx";
-import { JsonTree } from "./JsonTree.tsx";
 
 export interface AgentTraceTimelineProps {
   steps: TraceStep[];
@@ -58,14 +56,13 @@ export interface AgentTraceTimelineProps {
   className?: string;
 }
 
-function isDeepJson(obj: Record<string, unknown> | null): boolean {
-  if (!obj) return false;
-  const keys = Object.keys(obj);
-  if (keys.length > 8) return true;
-  return keys.some((k) => {
-    const v = obj[k];
-    return v !== null && typeof v === "object";
-  });
+function formatArgsJson(raw?: string): string {
+  const text = raw?.trim() ? raw : "{}";
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    return raw ?? "";
+  }
 }
 
 function formatTotalSeconds(ms: number): string {
@@ -96,8 +93,7 @@ function ToolDetailBody({
   call: NormalizedToolStep;
   onOpenSpill: (uri: string) => void;
 }) {
-  const deep = isDeepJson(call.parsedInput);
-  const [inputMode, setInputMode] = useState<"raw" | "tree">(deep ? "tree" : "raw");
+  const formattedArgs = useMemo(() => formatArgsJson(call.argsJson), [call.argsJson]);
   const isErr = call.status === "error";
   const outputText = isErr
     ? (call.errorText ?? call.resultPreview ?? "")
@@ -105,41 +101,15 @@ function ToolDetailBody({
 
   return (
     <div className="flex flex-col gap-2 py-1.5">
-      {/* 入参（已脱敏） */}
+      {/* 入参（已脱敏）：纯等宽 JSON 代码块，支持一键复制与最大高度滚动 */}
       <div className="flex flex-col gap-1">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="font-mono text-[11px] text-muted-foreground">入参（已脱敏）</span>
-          <div className="flex items-center gap-1">
-            {deep ? (
-              <SegmentedControl size="sm">
-                <SegmentedControlItem
-                  aria-pressed={inputMode === "raw"}
-                  data-pressed={inputMode === "raw" ? "" : undefined}
-                  onClick={() => setInputMode("raw")}
-                >
-                  原始 JSON
-                </SegmentedControlItem>
-                <SegmentedControlItem
-                  aria-pressed={inputMode === "tree"}
-                  data-pressed={inputMode === "tree" ? "" : undefined}
-                  onClick={() => setInputMode("tree")}
-                >
-                  树形检索
-                </SegmentedControlItem>
-              </SegmentedControl>
-            ) : null}
-            <CopyButton value={call.argsJson || "{}"} label="复制入参" />
-          </div>
-        </div>
-        {call.parsedInput && inputMode === "tree" ? (
-          <JsonTree data={call.parsedInput} rootName="args" defaultExpandDepth={2} />
-        ) : (
-          <CodeBlock
-            code={call.parsedInput ? JSON.stringify(call.parsedInput, null, 2) : call.argsJson || "{}"}
-            language="json"
-            maxLines={12}
-          />
-        )}
+        <span className="font-mono text-[11px] text-muted-foreground">入参（已脱敏）</span>
+        <CodeBlock
+          code={formattedArgs}
+          language="json"
+          maxLines={0}
+          maxHeightClassName="max-h-64 overflow-y-auto"
+        />
       </div>
 
       {/* 输出 / 报错 */}

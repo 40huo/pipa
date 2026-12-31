@@ -1,4 +1,4 @@
-// Studio 配置工作台（/studio/$tab · Coss UI underline Tabs + Card + Frame + AlertDialog）
+// Studio 配置分区页（/studio/$tab · 侧栏直达 5 个一级入口，顶栏 44px 展示标题/副说明/专属操作）
 import type {
   ImChannelKind,
   LlmApiProtocol,
@@ -7,7 +7,6 @@ import type {
   ScheduleKind,
 } from "@pipa/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
 import { Check, Download, Play, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import {
@@ -52,7 +51,6 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
-import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { toastManager } from "@/components/ui/toast";
 import { SecretInput } from "../components/SecretInput.tsx";
@@ -63,6 +61,29 @@ import { api, qk, v34Rpc } from "../lib/query.ts";
 import { buildExportUrl, rpcCall } from "../lib/rpc.ts";
 
 export type StudioTab = "agents" | "automations" | "models" | "integrations" | "system";
+
+const STUDIO_SECTIONS: Record<StudioTab, { title: string; description: string }> = {
+  agents: {
+    title: "角色与能力",
+    description: "管理总管家、Worker 角色、Skills、MCP 与无密钥能力包",
+  },
+  automations: {
+    title: "自动化",
+    description: "管理汇报模板、已启用周期与定时日程",
+  },
+  models: {
+    title: "模型与节点",
+    description: "管理 LLM 供应商与 Runtime 执行节点",
+  },
+  integrations: {
+    title: "外部通道",
+    description: "管理飞书、钉钉、Telegram 与 Webhook 推送通道",
+  },
+  system: {
+    title: "系统与导出",
+    description: "查看运行时信息并导出全量 Markdown 与 JSON 数据",
+  },
+};
 
 const PRESET_DESCRIPTIONS: Record<string, string> = {
   cascade: "内置双周包 → 季度报 → 年度总结三级级联汇总链，逐级锁版引用。",
@@ -93,8 +114,8 @@ const IM_KIND_ITEMS = [
 ];
 
 export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
-  const navigate = useNavigate();
   const qc = useQueryClient();
+  const sectionMeta = STUDIO_SECTIONS[activeTab];
 
   const rolesQuery = useQuery({ queryKey: qk.roles(), queryFn: api.roles });
   const projectsQuery = useQuery({ queryKey: qk.projects(), queryFn: api.projects });
@@ -234,33 +255,63 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
   const installedSlugs = new Set((cadencesQuery.data ?? []).map((c) => c.slug));
 
   return (
-    <Tabs
-      value={activeTab}
-      onValueChange={(val) =>
-        void navigate({ to: "/studio/$tab", params: { tab: val as StudioTab } })
-      }
-      className="flex h-full min-h-0 flex-col gap-0 bg-background"
-    >
-      {/* 顶栏 44px 与左侧栏齐平 + underline 子 Tabs */}
-      <header className="shrink-0 bg-background">
-        <div className="flex h-11 items-center justify-between gap-2 border-b border-border px-4 sm:px-5">
-          <h1 className="text-sm font-semibold tracking-tight text-foreground">工作台</h1>
+    <div className="flex h-full min-h-0 flex-col bg-background">
+      {/* 顶栏 44px 与左侧栏底线齐平，直接展示当前配置分区标题、副说明与专属操作 */}
+      <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-border bg-background px-4 sm:px-5">
+        <div className="flex min-w-0 items-baseline gap-2.5">
+          <h1 className="shrink-0 text-sm font-semibold tracking-tight text-foreground">
+            {sectionMeta.title}
+          </h1>
+          <p className="hidden truncate text-xs text-muted-foreground sm:block">
+            {sectionMeta.description}
+          </p>
         </div>
-        <div className="overflow-x-auto border-b border-border px-4 sm:px-5">
-          <TabsList variant="underline">
-            <TabsTab value="agents" size="sm">角色与能力</TabsTab>
-            <TabsTab value="automations" size="sm">自动化与模板</TabsTab>
-            <TabsTab value="models" size="sm">模型与节点</TabsTab>
-            <TabsTab value="integrations" size="sm">外部通道</TabsTab>
-            <TabsTab value="system" size="sm">系统与导出</TabsTab>
-          </TabsList>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {activeTab === "automations" ? (
+            <Button size="sm" onClick={() => setSchedDialogOpen(true)}>
+              <Plus />
+              <span>新建日程</span>
+            </Button>
+          ) : null}
+          {activeTab === "models" ? (
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void qc.invalidateQueries({ queryKey: qk.runtimes() })}
+              >
+                <RefreshCw />
+                <span>刷新节点</span>
+              </Button>
+              <Button size="sm" onClick={() => setLlmDialogOpen(true)}>
+                <Plus />
+                <span>添加供应商</span>
+              </Button>
+            </>
+          ) : null}
+          {activeTab === "integrations" ? (
+            <Button size="sm" onClick={() => setImDialogOpen(true)}>
+              <Plus />
+              <span>添加通道</span>
+            </Button>
+          ) : null}
+          {activeTab === "system" ? (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void qc.invalidateQueries({ queryKey: qk.settings() })}
+            >
+              <RefreshCw />
+              <span>刷新状态</span>
+            </Button>
+          ) : null}
         </div>
       </header>
 
       <div className="pipa-scroll-thin min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-5">
         <div className="mx-auto max-w-5xl">
           {/* 1. 角色、Skills、MCP */}
-          <TabsPanel value="agents" className="m-0">
+          {activeTab === "agents" ? (
             <AgentsStudioPanel
               roles={rolesQuery.data ?? []}
               onRolesChanged={async () => {
@@ -268,10 +319,11 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
               }}
               onNotice={showNotice}
             />
-          </TabsPanel>
+          ) : null}
 
           {/* 2. 自动化与汇报模板库 */}
-          <TabsPanel value="automations" className="m-0 flex flex-col gap-6">
+          {activeTab === "automations" ? (
+            <div className="flex flex-col gap-6">
             <section className="flex flex-col gap-3">
               <div className="flex flex-col gap-0.5">
                 <h2 className="text-sm font-semibold text-foreground">
@@ -457,13 +509,7 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
 
             {/* 定时日程 */}
             <section className="flex flex-col gap-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-foreground">定时日程</h2>
-                <Button variant="outline" size="sm" onClick={() => setSchedDialogOpen(true)}>
-                  <Plus />
-                  <span>新建日程</span>
-                </Button>
-              </div>
+              <h2 className="text-sm font-semibold text-foreground">定时日程</h2>
               {(schedulesQuery.data ?? []).length === 0 ? (
                 <Empty>
                   <EmptyHeader>
@@ -538,18 +584,14 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
                 </Frame>
               )}
             </section>
-          </TabsPanel>
+            </div>
+          ) : null}
 
           {/* 3. 模型与节点 */}
-          <TabsPanel value="models" className="m-0 flex flex-col gap-6">
+          {activeTab === "models" ? (
+            <div className="flex flex-col gap-6">
             <section className="flex flex-col gap-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-foreground">LLM 供应商</h2>
-                <Button size="sm" onClick={() => setLlmDialogOpen(true)}>
-                  <Plus />
-                  <span>添加供应商</span>
-                </Button>
-              </div>
+              <h2 className="text-sm font-semibold text-foreground">LLM 供应商</h2>
               {llmQuery.isLoading ? (
                 <Skeleton className="h-24 w-full rounded-xl" />
               ) : (llmQuery.data?.providers ?? []).length === 0 ? (
@@ -675,17 +717,7 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
             </section>
 
             <section className="flex flex-col gap-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-foreground">Runtime 执行节点</h2>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => void qc.invalidateQueries({ queryKey: qk.runtimes() })}
-                >
-                  <RefreshCw />
-                  <span>刷新健康态</span>
-                </Button>
-              </div>
+              <h2 className="text-sm font-semibold text-foreground">Runtime 执行节点</h2>
               <Frame>
                 <FramePanel className="divide-y divide-border p-0">
                   {(runtimesQuery.data ?? []).map((rt) => (
@@ -727,17 +759,13 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
                 </FramePanel>
               </Frame>
             </section>
-          </TabsPanel>
+            </div>
+          ) : null}
 
           {/* 4. 外部通道 */}
-          <TabsPanel value="integrations" className="m-0 flex flex-col gap-4">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-foreground">IM 推送通道</h2>
-              <Button size="sm" onClick={() => setImDialogOpen(true)}>
-                <Plus />
-                <span>添加通道</span>
-              </Button>
-            </div>
+          {activeTab === "integrations" ? (
+            <div className="flex flex-col gap-4">
+            <h2 className="text-sm font-semibold text-foreground">IM 推送通道</h2>
             {(imQuery.data ?? []).length === 0 ? (
               <Empty>
                 <EmptyHeader>
@@ -827,10 +855,12 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
                 </FramePanel>
               </Frame>
             )}
-          </TabsPanel>
+            </div>
+          ) : null}
 
           {/* 5. 系统与数据主权导出 */}
-          <TabsPanel value="system" className="m-0 flex flex-col gap-4">
+          {activeTab === "system" ? (
+            <div className="flex flex-col gap-4">
             <Card className="py-4">
               <CardHeader className="py-0">
                 <CardTitle className="text-sm">运行时信息</CardTitle>
@@ -882,7 +912,8 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
                 </Button>
               </CardFooter>
             </Card>
-          </TabsPanel>
+            </div>
+          ) : null}
         </div>
       </div>
 
@@ -1172,6 +1203,6 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
           </DialogFooter>
         </DialogPopup>
       </Dialog>
-    </Tabs>
+    </div>
   );
 }

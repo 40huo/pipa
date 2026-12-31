@@ -9,6 +9,7 @@ export interface CodeBlockProps {
   code: string;
   language?: string;
   maxLines?: number;
+  maxHeightClassName?: string;
   className?: string;
 }
 
@@ -16,6 +17,7 @@ export function CodeBlock({
   code,
   language = "text",
   maxLines = 24,
+  maxHeightClassName,
   className,
 }: CodeBlockProps) {
   const [expanded, setExpanded] = useState(false);
@@ -58,7 +60,7 @@ export function CodeBlock({
           <CopyButton value={code} label="复制代码" />
         </div>
       </div>
-      <div className="pipa-scroll-thin overflow-x-auto px-3 py-2">
+      <div className={cn("pipa-scroll-thin overflow-x-auto px-3 py-2", maxHeightClassName)}>
         <pre className="m-0 font-mono text-xs leading-relaxed text-code-foreground">
           <code>{displayCode}</code>
         </pre>
