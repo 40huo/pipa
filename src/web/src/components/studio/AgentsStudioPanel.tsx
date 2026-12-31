@@ -422,7 +422,7 @@ export function AgentsStudioPanel({
       const pkg = await rpcCall<AgentPackage>("agents.export", params);
       setExportedPkg(pkg);
       setSubTab("packages");
-      onNotice("success", "已生成脱敏开源角色 / 技能包（零密钥、零本机路径）");
+      onNotice("success", "已生成开源角色 / 技能包（零密钥、零本机路径）");
     } catch (err) {
       onNotice("danger", `导出失败：${err instanceof Error ? err.message : String(err)}`);
     }

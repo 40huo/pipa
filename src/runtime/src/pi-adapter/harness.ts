@@ -213,7 +213,6 @@ export class PipaFocusRuntime {
     const tools = createPipaTools({
       run: opts.run, inbox: opts.inbox, wakeups: opts.wakeups,
       projectScope: opts.projectScope,
-      traces: opts.traces,
       dispatch: opts.dispatch,
       resolveRole: opts.resolveRole,
       getSchedulesForProject: opts.getSchedulesForProject,
@@ -576,7 +575,6 @@ export class PipaFocusRuntime {
           answerText = extractAssistantText(ans.model);
         }
       }
-      if (answerText && trace) answerText = trace.clean(answerText);
       if (isConcierge && settled.status === "done" && this.opts.conciergeState) {
         let explicitEnd = false;
         await conv.commit(async (tx) => {
@@ -630,7 +628,7 @@ export class PipaFocusRuntime {
           costUsd: usage.costUsd - base.costUsd,
         } });
         const failed = settled.status !== "done";
-        const reason = failed ? trace.clean(String(settled.detail ?? settled.reason ?? "对话未完成")) : "";
+        const reason = failed ? String(settled.detail ?? settled.reason ?? "对话未完成") : "";
         if (failed && userInitiated) {
           await this.opts.conciergeState?.appendMessage({
             role: "assistant", category: "failed", body: aborted ? "已中止对话" : `对话未完成（${reason}）`,

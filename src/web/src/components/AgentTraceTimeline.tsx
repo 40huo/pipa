@@ -101,9 +101,8 @@ function ToolDetailBody({
 
   return (
     <div className="flex flex-col gap-2 py-1.5">
-      {/* 入参（已脱敏）：纯等宽 JSON 代码块，支持一键复制与最大高度滚动 */}
       <div className="flex flex-col gap-1">
-        <span className="font-mono text-[11px] text-muted-foreground">入参（已脱敏）</span>
+        <span className="font-mono text-[11px] text-muted-foreground">入参</span>
         <CodeBlock
           code={formattedArgs}
           language="json"
@@ -432,7 +431,7 @@ export function AgentTraceTimeline({
                       row.calls.some((c) => c.callId === selectedReadCall.callId) ? (
                         <div className="pt-1">
                           <div className="mb-1 flex items-center justify-between gap-2">
-                            <span className="font-mono text-[11px] text-foreground">
+                            <span className="min-w-0 break-all font-mono text-[11px] text-foreground">
                               {selectedReadCall.toolName} · {extractToolTargetLabel(selectedReadCall)}
                             </span>
                             {extractBbUri(selectedReadCall) && onOpenDoc ? (

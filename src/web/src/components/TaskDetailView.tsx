@@ -824,7 +824,7 @@ export function TaskDetailView({
                   <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                     <div className="flex items-center gap-2">
                       <Radio className="size-3.5 shrink-0 text-info-foreground" />
-                      <span className="truncate font-mono text-xs text-foreground">
+                      <span className="truncate font-mono text-xs text-foreground" title={w.displayTarget}>
                         {w.displayTarget}
                       </span>
                       <Badge size="sm" variant={wm.variant}>

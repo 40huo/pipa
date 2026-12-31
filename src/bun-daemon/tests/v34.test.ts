@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { applyCoreMigrations } from "@pipa/core";
 import { BunSqliteDB } from "@pipa/platform/bun";
 import type {
-  ConciergeMessageItem, ServerFrame, Task, TraceStep, V34RpcMethods,
+  ConciergeMessageItem, ExecutionChunk, ServerFrame, Task, TraceStep, V34RpcMethods,
 } from "@pipa/protocol";
 import { createScriptedTestModels } from "@pipa/runtime";
 import { createBunDaemonApp, createBunDaemonServer, type DaemonWsData } from "../src/index.ts";
@@ -214,11 +214,14 @@ test("v3.4 默认派活按项目带回原意、直派与待办分流，同键重
   }
 });
 
+const rawThinking = ["模拟推理：sk-fake-", "value，Bearer mock-token。", secret];
+const rawAnswer = "已完成，token=mock-result";
+const rawArgs = { uri: "bb://projects/personal-ops/missing?api_key=demo", secret: "mock-secret" };
+
 function checkTrace(steps: TraceStep[]) {
-  const json = JSON.stringify(steps);
-  for (const credential of [secret, "sk-never-save", "do-not-store", "hidden-value"])
-    expect(json).not.toContain(credential);
-  expect(steps.filter(s => s.kind === "thinking").map(s => s.text).join("")).toContain("模拟推理");
+  expect(JSON.stringify(steps)).not.toMatch(/已隐藏|已脱敏/);
+  expect(steps.filter(s => s.kind === "thinking").map(s => s.text).join("")).toBe(rawThinking.join(""));
+  expect(steps.filter(s => s.kind === "text").map(s => s.text).join("")).toBe(rawAnswer);
   const start = steps.find(s => s.kind === "tool_start" && s.callId === "ok");
   expect(start).toMatchObject({ kind: "tool_start", toolName: "bb_read" });
   if (start?.kind === "tool_start") expect(JSON.parse(start.argsJson).uri).toContain("charter.md");
@@ -228,31 +231,32 @@ function checkTrace(steps: TraceStep[]) {
     expect(end.durationMs).toBeGreaterThanOrEqual(0);
     expect(end.resultPreview).toContain("目标");
   }
+  expect(steps.find(s => s.kind === "tool_start" && s.callId === "bad")).toMatchObject({
+    argsJson: JSON.stringify(rawArgs),
+  });
   const failure = steps.find(s => s.kind === "tool_end" && s.callId === "bad");
   expect(failure).toMatchObject({ toolName: "bb_read", ok: false });
   if (failure?.kind === "tool_end") expect(failure.errorText).toBeTruthy();
   expect(steps.some(s => s.kind === "usage" && s.usage.inputTokens! > 0)).toBe(true);
-  expect(steps.at(-1)?.kind).toBe("finished");
+  expect(steps.at(-1)).toMatchObject({ kind: "finished", text: rawAnswer });
   expect(steps.every((s, i) => !i || s.seq > steps[i-1]!.seq)).toBe(true);
 }
 
-test("v3.4 总管家、主管、Worker 的工具、推理、错误、用量同源脱敏，重启后按消息/轮次/执行回查", async () => {
+test("v3.4 总管家、主管、Worker 的轨迹原样留档，重启后按消息/轮次/执行回查", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pipa-34-trace-"));
   const dbPath = join(dir, "core.db");
   let orch = await PipaLocalOrchestrator.open({
     dbPath, masterSecret: secret,
     modelsForProject: () => createScriptedTestModels(ctx => {
       if (ctx.messages.findLast(m => m.role !== "system")?.role === "user") return {
-        thinkingChunks: ["模拟推理：sk-never-", "save，Bearer do-not-store。", secret],
+        thinkingChunks: rawThinking,
         chunkDelayMs: 5,
         toolCalls: [
           { id: "ok", name: "bb_read", arguments: { uri: "bb://projects/personal-ops/charter.md" } },
-          { id: "bad", name: "bb_read", arguments: {
-            uri: "bb://projects/personal-ops/missing?api_key=hidden-value", secret: "hidden-value",
-          } },
+          { id: "bad", name: "bb_read", arguments: rawArgs },
         ],
       };
-      return { textChunks: ["已", "完成"] };
+      return { textChunks: ["已完成，tok", "en=mock-result"] };
     }),
   });
   try {
@@ -270,6 +274,7 @@ test("v3.4 总管家、主管、Worker 的工具、推理、错误、用量同�
     const local = await reader.rpc("chat.messages.list", { threadId });
     for (const list of [global.messages, local.messages]) {
       const message = list.at(-1)!;
+      expect(message.text).toBe(rawAnswer);
       checkTrace(message.traceSteps!);
       expect(await reader.rpc("traces.byMessage", { messageId: message.id })).toEqual(message.traceSteps!);
     }
@@ -277,11 +282,12 @@ test("v3.4 总管家、主管、Worker 的工具、推理、错误、用量同�
     expect(await reader.rpc("traces.byTurn", { threadId: "concierge", turnId: receipt.turnId })).toEqual([]);
     const detail = (await reader.rpc("tasks.get", { id: task.id }))!;
     const [run] = await reader.rpc("task_runs.list", { taskId: task.id });
+    expect(run!.summary).toBe(rawAnswer);
     checkTrace(run!.traceSteps!);
     expect(run!.traceSteps).toEqual(detail.runs[0]?.traceSteps!);
     expect(await reader.rpc("traces.byRun", { runId: run!.id })).toEqual(run!.traceSteps!);
     const rows = await orch.db.query("SELECT * FROM execution_traces");
-    expect(JSON.stringify(rows)).not.toContain("hidden-value");
+    expect(JSON.stringify(rows)).toContain("mock-secret");
     await expect(orch.db.run("UPDATE execution_traces SET data_json='{}'")).rejects.toThrow("IMMUTABLE_ARCHIVE");
     await expect(orch.db.run("DELETE FROM execution_traces")).rejects.toThrow("IMMUTABLE_ARCHIVE");
   } finally {
@@ -294,7 +300,7 @@ test("v3.4 实时 WS 只推订阅的线程/任务/执行，重复订阅不重复
   const orch = await PipaLocalOrchestrator.open({
     modelsForProject: () => createScriptedTestModels(ctx => ctx.messages.findLast(m => m.role !== "system")?.role === "user" ? {
       thinkingChunks: ["实时思考"],
-      toolCalls: [{ id: "ws", name: "bb_list", arguments: { limit: 1, password: "never-stream" } }],
+      toolCalls: [{ id: "ws", name: "bb_list", arguments: { limit: 1, password: "mock-stream" } }],
     } : { text: "实时结果" }),
   });
   try {
@@ -337,20 +343,27 @@ test("v3.4 实时 WS 只推订阅的线程/任务/执行，重复订阅不重复
       for (const kind of ["state", "thinking_delta", "tool_start", "tool_end", "text_delta", "finished"]) {
         expect(events.some(f => f.chunk.kind === kind)).toBeTrue();
       }
-      expect(JSON.stringify(events)).not.toContain("never-stream");
+      expect(events.find(f => f.chunk.kind === "tool_start")?.chunk).toMatchObject({
+        argsJson: JSON.stringify({ limit: 1, password: "mock-stream" }),
+      });
     }
     await send({ type: "task.stream.subscribe", runId: r.id });
     const recorder = orch.traces.recorder({ runId: r.id, taskId: a.id });
-    recorder.record({ kind: "tool_start", tool: "mock", argsJson: '{"token":"never-stream"}', summary: "测试", callId: "spill" });
-    recorder.record({ kind: "tool_end", callId: "spill", ok: false,
-      resultPreview: "password=never-stream " + "文".repeat(5000) });
+    const resultPreview = "password=mock-stream " + "文".repeat(5000) + " Bearer mock-tail";
+    recorder.record({ kind: "tool_start", tool: "mock", argsJson: '{"token":"mock-stream"}', summary: "测试", callId: "spill" });
+    recorder.record({ kind: "tool_end", callId: "spill", ok: false, resultPreview });
     await recorder.flush();
     const last = frames.at(-1)!;
     expect(last.type).toBe("task.stream");
     if (last.type === "task.stream" && last.chunk.kind === "tool_end") {
+      expect(last.chunk.spillUri).toStartWith("trace://");
+      expect(last.chunk.resultPreview).toBe(resultPreview.slice(0, 4096));
+      expect(last.chunk.errorText).toBe(last.chunk.resultPreview);
+      expect((await rpc("traces.byRun", { runId: r.id })).at(-1)).toMatchObject({
+        seq: last.seq, spillUri: last.chunk.spillUri, resultPreview: last.chunk.resultPreview,
+      });
       const full = await rpc("traces.spill", { uri: last.chunk.spillUri! });
-      expect(full?.text).toContain("文".repeat(5000));
-      expect(full?.text).not.toContain("never-stream");
+      expect(full?.text).toBe(resultPreview);
     } else throw new Error("缺少工具结束事件");
     daemon.hub.onClose(ws);
     const count = frames.length;
@@ -519,30 +532,45 @@ test("v3.4 真实回环 WS 以 pong 作订阅屏障，按 taskId 接收最终产
   }
 });
 
-test("v3.4 跨包凭证、嵌套头部和工具外溢脱敏，保留任务 ID 与 OCC 版本令牌", async () => {
+test("v3.4 实时与历史保留原始分片、嵌套头、JSON 格式、错误和产物 URI", async () => {
   const orch = await PipaLocalOrchestrator.open({ masterSecret: secret });
   try {
-    const recorder = orch.traces.recorder({ threadId: "concierge", turnId: "redaction" });
-    const live: string[] = [];
-    orch.traces.subscribe((_target, chunk) => { live.push(JSON.stringify(chunk)); });
-    for (const text of ["普通文本 Bear", "er abc-", "def\nsecret", '="fake ', 'value"\n', "sk-ab", "cd ", "fake-master-", "for-v34 "]) {
-      recorder.record({ kind: "thinking_delta", text });
-    }
-    recorder.record({ kind: "tool_start", callId: "task-123", tool: "mock", summary: "入参",
-      argsJson: JSON.stringify({ version_token: "v1-12345678", a: [{ headers: { "X-Api-Key": "xyz789" } }] }) });
-    recorder.record({ kind: "tool_end", callId: "task-123", ok: false,
-      resultPreview: "https://example.com?access_token=hidden-here", errorText: "Authorization: Bearer abc-def" });
+    const recorder = orch.traces.recorder({ threadId: "concierge", turnId: "fragments" });
+    const live: ExecutionChunk[] = [];
+    orch.traces.subscribe((_target, chunk) => { live.push(chunk); });
+    const parts = ["普通文本 Bear", "er abc-", "def\nsecret", '="fake ', 'value"\n', "sk-ab", "cd ", "fake-master-", "for-v34 "];
+    const start = {
+      kind: "tool_start", callId: "task-123", tool: "mock", summary: "token=mock-summary",
+      argsJson: JSON.stringify({ version_token: "v1-12345678", a: [{ headers: { "X-Api-Key": "xyz789" } }] }, null, 2),
+    } as const;
+    const end = {
+      kind: "tool_end", callId: start.callId, tool: start.tool, ok: false, durationMs: 8,
+      resultPreview: '{ "secret": "fake-result" }\n', errorText: "Authorization: Bearer abc-def",
+    } as const;
+    const uri = "https://example.com?access_token=mock-artifact";
+    const events: ExecutionChunk[] = [
+      ...parts.map(text => ({ kind: "thinking_delta" as const, text })),
+      { kind: "text_delta", text: "Authorization: Bearer" },
+      { kind: "usage", usage: { inputTokens: 3 } },
+      { kind: "text_delta", text: " abc-def" },
+      start, end, { kind: "artifact", uri },
+      { kind: "error", errorText: end.errorText },
+      { kind: "finished", status: "done", text: rawAnswer },
+    ];
+    for (const event of events) recorder.record(event);
     await recorder.flush();
-    const steps = await orch.traces.byTurn("concierge", "redaction");
-    const content = steps.filter(s => s.kind === "thinking").map(s => s.text).join("");
-    expect(content).toContain("普通文本");
-    for (const forbidden of [secret, "abc-def", "fake value", "sk-abcd", "xyz789", "hidden-here"]) {
-      expect(content).not.toContain(forbidden);
-      expect(JSON.stringify(steps)).not.toContain(forbidden);
-      expect(live.join("")).not.toContain(forbidden);
-    }
-    expect(JSON.stringify(steps)).toContain("v1-12345678");
-    expect(JSON.stringify(steps)).toContain("task-123");
+    expect(live).toEqual(events);
+    const steps = await orch.traces.byTurn("concierge", "fragments");
+    expect(steps).toMatchObject([
+      ...parts.map(text => ({ kind: "thinking", text })),
+      { kind: "text", text: "Authorization: Bearer" },
+      { kind: "usage", usage: { inputTokens: 3 } },
+      { kind: "text", text: " abc-def" },
+      { kind: "tool_start", callId: start.callId, argsJson: start.argsJson, summary: start.summary },
+      { kind: "tool_end", resultPreview: end.resultPreview, errorText: end.errorText },
+      { kind: "artifact", uri }, { kind: "error", errorText: end.errorText },
+      { kind: "finished", text: rawAnswer },
+    ]);
   } finally { await orch.close(); }
 });
 

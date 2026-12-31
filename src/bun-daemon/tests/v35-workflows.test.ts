@@ -46,7 +46,7 @@ test("v3.5 定时采集、独立令牌去重、规划轮次只能保存草案、
       if (ctx.systemText.includes("inbox.collect")) {
         collections++;
         return { toolCalls: [{ name: "inbox_add_item", id: "collect", arguments: {
-          title: "调研条目", dedupeKey: "upstream-1", bodyMd: "Authorization: Bearer never-save",
+          title: "调研条目", dedupeKey: "upstream-1", bodyMd: "Authorization: Bearer fake-collector",
         } }] };
       }
       if (ctx.systemText.includes("inbox.plan")) return { toolCalls: [
@@ -75,7 +75,7 @@ test("v3.5 定时采集、独立令牌去重、规划轮次只能保存草案、
     expect(collections).toBe(1);
     const [entry] = await rpc("inbox.items.list", {});
     expect(entry).toMatchObject({ sourceKind: "scheduled_agent", collectorId: source.id, trustLevel: "external_untrusted" });
-    expect(entry!.bodyMd).not.toContain("never-save");
+    expect(entry!.bodyMd).toBe("Authorization: Bearer fake-collector");
     a = entry!.id;
     const job = await rpc("inbox.collectors.runNow", { id: source.id }, "collect-again");
     expect(await rpc("inbox.collectors.runNow", { id: source.id }, "collect-again")).toEqual(job);
@@ -87,16 +87,26 @@ test("v3.5 定时采集、独立令牌去重、规划轮次只能保存草案、
     const webhook = await rpc("inbox.collectors.upsert", { kind: "webhook", name: "外部", webhookToken: token });
     expect(webhook.hasWebhookToken).toBeTrue();
     expect(JSON.stringify(webhook)).not.toContain(token);
-    const body = { title: "外部工单", dedupe_key: "upstream-1", trustLevel: "human", status: "promoted",
-      raw_payload: { token: "remove-me" }, external_url: "https://example.org/42?token=remove-me" };
+    const body = { title: "外部工单 sk-test-title", dedupe_key: "upstream-1", trustLevel: "human", status: "promoted",
+      body_md: "    Authorization: Bearer mock-body\n",
+      raw_payload: { token: "mock-token", nested: [{ headers: { "X-Api-Key": "mock-key" }, message: "password=demo" }] },
+      external_url: "https://example.org/42?token=mock-link&sig=a%2Fb#context" };
     expect((await ingest(webhook.id, body, "invalid")).status).toBe(401);
+    for (const external_url of ["file:///etc/hosts", "https://user:pw@example.org/42"]) {
+      expect((await ingest(webhook.id, { ...body, external_url }, token)).status).toBe(400);
+    }
+    const oversized = { ...body, raw_payload: { token: "x".repeat(64000) } };
+    expect((await ingest(webhook.id, oversized, token)).status).toBe(400);
     const responses = await Promise.all([ingest(webhook.id, body, token), ingest(webhook.id, body)]);
     expect(responses.map(r => r.status)).toEqual([200, 200]);
     expect(await responses[0]!.json()).toEqual(await responses[1]!.json());
     const external = await rpc("inbox.items.list", { collectorId: webhook.id });
     expect(external).toHaveLength(1);
-    expect(external[0]).toMatchObject({ status: "new", trustLevel: "external_untrusted" });
-    expect(JSON.stringify(external)).not.toContain("remove-me");
+    expect(external[0]).toMatchObject({
+      status: "new", trustLevel: "external_untrusted", title: body.title, bodyMd: body.body_md,
+      rawPayload: body.raw_payload, externalUrl: body.external_url,
+    });
+    expect(JSON.stringify(external)).not.toMatch(/已隐藏|已脱敏/);
     b = external[0]!.id;
     m = (await rpc("inbox.items.create", { title: "自己记录" })).id;
     await rpc("inbox.items.snooze", { id: m, snoozeUntil: now + 60_000 });
@@ -129,6 +139,8 @@ test("v3.5 定时采集、独立令牌去重、规划轮次只能保存草案、
     await o.waitAllIdle();
     const ref = await rpc("tasks.get", { id: promoted.tasks[0]!.id });
     expect(ref?.originIntentRef?.actorKind).toBe("external");
+    expect(ref?.task.requestText).toContain(body.external_url);
+    expect(ref?.task.requestText).toContain("Bearer mock-body");
     expect((await rpc("inbox.items.list", { status: "promoted" })).map(i => i.promotedTaskId))
       .toEqual([promoted.tasks[0]!.id, promoted.tasks[0]!.id]);
     const remaining = await rpc("inbox.plans.promote", { planId: plan!.id,
@@ -359,8 +371,9 @@ test("v3.5 角色与项目路由、周期并发补跑、手动触发、取消、
     await o.tickAlarms();
     await o.waitAllIdle();
     const events = await rpc("wakeups.events", { wakeupId: hit.id });
-    expect(events).toMatchObject([{ kind: "fired", facts: { watchId: watch.id } }]);
-    expect(JSON.stringify(events)).not.toContain("sensitive");
+    expect(watch.displayTarget).toBe("https://ci.example.org/state?token=sensitive");
+    expect(events).toMatchObject([{ kind: "fired" }]);
+    expect(events[0]?.facts).toEqual({ watchId: watch.id, taskId: task.id, status: "triggered", checkedAt: now });
     expect(await rpc("wakeups.list", { status: "active" })).toHaveLength(0);
   } finally { await o.close(); }
 });

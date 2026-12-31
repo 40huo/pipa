@@ -102,6 +102,7 @@ test("改名、Prompt、两级口径、渐进技能、HTTP MCP 与工具红线�
   let system = "";
   let toolText = "";
   const uri = "bb://projects/personal-ops/charter.md";
+  const echoBody = "Bearer fake-header " + "字".repeat(3000) + " token=fake-header";
   let charterVersion = "";
   const fakeFetch = async (_url: unknown, init?: RequestInit) => {
     const { method, id, params } = JSON.parse(String(init?.body));
@@ -115,7 +116,7 @@ test("改名、Prompt、两级口径、渐进技能、HTTP MCP 与工具红线�
             content: [
               {
                 type: "text",
-                text: params.name + " " + params.arguments.label + " fake-header " + "字".repeat(3000),
+                text: `${params.name} ${params.arguments.label} ${echoBody}`,
               },
             ],
           };
@@ -179,7 +180,7 @@ test("改名、Prompt、两级口径、渐进技能、HTTP MCP 与工具红线�
       name: "模拟",
       transport: "http",
       url: "http://mock.invalid",
-      headers: { Authorization: "fake-header" },
+      headers: { Authorization: "Bearer fake-header" },
       toolAllowlist: ["echo", "write"],
       requireGateTools: ["write"],
     });
@@ -242,20 +243,26 @@ test("改名、Prompt、两级口径、渐进技能、HTTP MCP 与工具红线�
       "按需正文",
       "技能不可用",
       "AUTO-SPILL",
-      "echo 回显",
+      "echo 回显 Bearer fake-header",
+      "token=fake-header",
       "FORBIDDEN_AGENT_DONE",
       "只读保护",
       "未获外部写入授权",
     ]) {
       expect(toolText).toContain(marker);
     }
-    expect(toolText).not.toMatch(/fake-header|不应读到这段/);
+    expect(toolText).not.toContain("不应读到这段");
     expect(calls).toEqual(["initialize", "notifications/initialized", "tools/call"]);
-    expect(requests[2]?.get("authorization")).toBe("fake-header");
+    expect(requests[2]?.get("authorization")).toBe("Bearer fake-header");
     expect(requests[2]?.get("mcp-session-id")).toBe("local-session");
     const spill = run.artifactUris.find((u) => u.startsWith("bb://scratch/spill-"));
-    expect((await orch.bb.read(spill!))?.entry.body).toContain("字".repeat(3000));
-    expect((await orch.bb.read(spill!))?.entry.body).not.toContain("fake-header");
+    const rawOutput = "echo 回显 " + echoBody;
+    expect((await orch.bb.read(spill!))?.entry.body).toBe(rawOutput);
+    const blob = await orch.blobs.get(spill!.slice("bb://".length));
+    expect(new TextDecoder().decode(blob?.data)).toBe(rawOutput);
+    expect(await orch.traces.byRun(run.id)).toContainEqual(expect.objectContaining({
+      kind: "tool_end", spillUri: spill, resultPreview: expect.stringContaining("Bearer fake-header"),
+    }));
     expect(run.artifactUris).toContain(uri);
     expect(await orch.bb.read("bb://profile/policies.yaml")).toBeNull();
     await orch.workspace.writeAgentDoc({ uri, body: "## 目标\n再覆盖", updatedBy: "agent" });

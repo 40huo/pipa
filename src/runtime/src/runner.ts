@@ -312,7 +312,7 @@ export class RuntimeRunner {
     let status: Exclude<TaskRun["status"], "running"> = "failed";
     let deferred: { target: string; gateId?: string; workdir?: string } | undefined;
     let lease: ReturnType<McpBridge["open"]> | undefined;
-    const trace = this.deps.traces?.recorder({ taskId, runId }, () => lease?.token);
+    const trace = this.deps.traces?.recorder({ taskId, runId });
     trace?.record({ kind: "state", state: "running" });
     const cancel = () => abort.abort("执行已中止");
     const timer = setTimeout(() => abort.abort("执行超时"), maxDurationMs);
@@ -411,8 +411,6 @@ export class RuntimeRunner {
       input.signal?.removeEventListener("abort", cancel);
     }
     if (deferred) deferred.workdir = workspaceDir ?? policy.allowedWorkdirs[0];
-    if (lease) summary = summary.replaceAll(lease.token, "[已隐藏]");
-    if (trace) summary = trace.clean(summary);
     const result = await taskRuns.finishRun(runId, {
       status,
       summary,

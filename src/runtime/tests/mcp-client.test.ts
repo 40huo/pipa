@@ -64,8 +64,8 @@ test("MCP stdio 懒连接，按 id 复用，空闲回收，撤权立即生效", 
       manager.callTool({ ...call, args: { q: "乙" } }),
     ]);
     expect(results.map((r) => r.text.split(":")[0]).sort()).toEqual(["1", "2"]);
-    expect(results[0]?.text).toContain(":代号:[已脱敏]");
-    expect(results[1]?.text).toContain(":乙:[已脱敏]");
+    expect(results[0]?.text).toMatch(/^[12]:代号:mock-secret$/);
+    expect(results[1]?.text).toMatch(/^[12]:乙:mock-secret$/);
     expect(manager.connectionCount).toBe(1);
     await Bun.sleep(60);
     expect(manager.connectionCount).toBe(0);

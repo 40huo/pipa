@@ -1,6 +1,6 @@
 // 纯字节阈值 8KB Auto-Spill 护栏：防止超长工具输出撑爆 LLM 上下文窗口
 import type { BlobStore } from "@pipa/platform";
-import { redactTraceText, sha256Hex, type ExecutionTraceService, type UnifiedBlackboard } from "@pipa/core";
+import { sha256Hex, type UnifiedBlackboard } from "@pipa/core";
 
 export const DEFAULT_SPILL_THRESHOLD_BYTES = 8192;
 const HEAD_CHARS = 1500;
@@ -20,17 +20,14 @@ export async function maybeSpillOutput(
     bb: UnifiedBlackboard;
     updatedBy: string;
     thresholdBytes?: number;
-    traces?: ExecutionTraceService;
   },
 ): Promise<SpillOutcome> {
-  const rawBytes = new TextEncoder().encode(text);
+  const bytes = new TextEncoder().encode(text);
   const threshold = deps.thresholdBytes ?? DEFAULT_SPILL_THRESHOLD_BYTES;
-  if (rawBytes.byteLength <= threshold) {
-    return { text, spilled: false, totalBytes: rawBytes.byteLength };
+  if (bytes.byteLength <= threshold) {
+    return { text, spilled: false, totalBytes: bytes.byteLength };
   }
 
-  text = deps.traces?.clean(text) ?? redactTraceText(text);
-  const bytes = new TextEncoder().encode(text);
   const hash = await sha256Hex(bytes);
   const shortHash = hash.slice(0, 12);
   const blobKey = `scratch/spill-${shortHash}.txt`;

@@ -5,7 +5,7 @@ import {
   constantTimeEqual,
   formatVersionToken,
   hashPayload,
-  type ExecutionTraceService, type InboxService,
+  type InboxService,
   normalizeBbUri,
   type ActionGateService,
   type OriginMessageService,
@@ -25,7 +25,6 @@ interface BridgeDeps extends RoleCompilerDeps {
   gates: ActionGateService;
   mcp: McpClientManager;
   blobs: BlobStore;
-  traces?: ExecutionTraceService;
   originMessages?: OriginMessageService;
   urlWatches?: UrlWatchService;
   inbox?: InboxService;
@@ -485,7 +484,7 @@ export class McpBridge {
           const value = await call(name, args);
           const output = JSON.stringify(value);
           const spill = ["bb_read", "bb_list", "bb_search", "skill_read", "read_origin_intent"].includes(name)
-            ? await maybeSpillOutput(output, { bb, blobs, traces: this.deps.traces, updatedBy: `run:${runId}` })
+            ? await maybeSpillOutput(output, { bb, blobs, updatedBy: `run:${runId}` })
             : undefined;
           if (spill?.spillUri) await taskRuns.recordArtifact(runId, spill.spillUri);
           const isError = name.startsWith("mcp__") && object(value).isError === true;

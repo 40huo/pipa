@@ -259,6 +259,7 @@ describe("PiPa v3.3 Phase 3: 显式沉默、三态在场感知与防打扰唤醒
 
     // 重启同库文件，自动补送 Catch-up Wake 并标记 flushed_at
     const wokeHeaders: string[] = [];
+    const digest = "回归汇总：外部构建已通过。https://ci.example.org/job?token=mock-digest";
     let digestSent = false;
     const orch2 = await PipaLocalOrchestrator.open({
       dbPath,
@@ -274,7 +275,7 @@ describe("PiPa v3.3 Phase 3: 显式沉默、三态在场感知与防打扰唤醒
                 {
                   id: "pm-digest",
                   name: "post_message",
-                  arguments: { body: "回归汇总：外部构建已通过。", category: "general", notify: false },
+                  arguments: { body: digest, category: "general", notify: false },
                 },
               ],
             };
@@ -286,7 +287,7 @@ describe("PiPa v3.3 Phase 3: 显式沉默、三态在场感知与防打扰唤醒
       await orch2.waitAllIdle();
       expect(await orch2.conciergeState.listUnflushedUpdates()).toHaveLength(0);
       const msgs = await orch2.conciergeState.listMessages(20);
-      expect(msgs.some((m) => m.kind === "catch_up_digest" && m.text.includes("构建已通过"))).toBe(true);
+      expect(msgs.find(m => m.kind === "catch_up_digest")?.text).toBe(digest);
       expect(wokeHeaders.some((h) => h.includes("wake.catch_up"))).toBe(true);
     } finally {
       await orch2.close();

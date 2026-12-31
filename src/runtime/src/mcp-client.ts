@@ -1,9 +1,7 @@
 import {
   hashPayload,
-  type ExecutionTraceService,
   type AgentConfigService,
   type ExecutionReceiptService,
-  type StoredMcpServer,
   type UnifiedBlackboard,
 } from "@pipa/core";
 import type { BlobStore } from "@pipa/platform";
@@ -15,7 +13,6 @@ interface ManagerOptions {
   agents: AgentConfigService;
   receipts: ExecutionReceiptService;
   blobs: BlobStore;
-  traces?: ExecutionTraceService;
   bb: UnifiedBlackboard;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -41,17 +38,11 @@ export function mcpPayload({ binding, args, runId }: McpCall) {
   return { runId, serverId, revision, tool, args };
 }
 
-function output(result: Record<string, unknown>, server: StoredMcpServer) {
+function output(result: Record<string, unknown>) {
   const content = result.content;
   if (!Array.isArray(content)) throw new Error("MCP 未返回内容");
   let text = content.map((c) => (c?.type === "text" ? c.text : JSON.stringify(c))).join("\n");
   if (result.structuredContent) text += "\n" + JSON.stringify(result.structuredContent);
-  // 即使服务把请求头或环境变量回显，也不能流入对话、Spill 和回执。
-  const values = [...Object.values(server.env), ...Object.values(server.headers)];
-  for (const value of values) {
-    if (value) text = text.replaceAll(value, "[已脱敏]");
-    if (/^Bearer /i.test(value) && value.length > 7) text = text.replaceAll(value.slice(7), "[已脱敏]");
-  }
   return text;
 }
 
@@ -106,9 +97,8 @@ export class McpClientManager {
     abort.addEventListener("abort", rejectAbort, { once: true });
     try {
       const result = await Promise.race([item.client.call(binding.tool, call.args), cancelled.promise]);
-      const text = output(result, server);
-      const spill = await maybeSpillOutput(text, {
-        blobs: this.opts.blobs, traces: this.opts.traces,
+      const spill = await maybeSpillOutput(output(result), {
+        blobs: this.opts.blobs,
         bb: this.opts.bb,
         updatedBy: `run:${call.runId}`,
       });

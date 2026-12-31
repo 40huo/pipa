@@ -186,12 +186,13 @@ describe("GFM Markdown <-> TipTap JSON bidirectional fidelity", () => {
 
 describe("Trace adapter & reducer (live ExecutionChunk + persisted TraceStep)", () => {
   test("unifies real-time tool field and persisted toolName field", () => {
+    const argsJson = JSON.stringify({ uri: "bb://projects/p1/charter.md?token=a/b#note", secret: "mock-input" });
     const liveStart: ExecutionChunk = {
       kind: "tool_start",
       callId: "c1",
       tool: "bb_read",
       summary: "读取 charter.md",
-      argsJson: JSON.stringify({ uri: "bb://projects/p1/charter.md" }),
+      argsJson,
     };
     const stepFromLive = chunkToTraceStep(liveStart, 10, { threadId: "t1", createdAt: 1000 });
     expect(stepFromLive.kind).toBe("tool_start");
@@ -206,7 +207,7 @@ describe("Trace adapter & reducer (live ExecutionChunk + persisted TraceStep)", 
       callId: "c1",
       toolName: "bb_read",
       ok: true,
-      resultPreview: JSON.stringify({ rev: 3 }),
+      resultPreview: JSON.stringify({ rev: 3, authorization: "Bearer mock-output" }),
       durationMs: 250,
       spillUri: "trace://spill/c1",
     };
@@ -220,6 +221,9 @@ describe("Trace adapter & reducer (live ExecutionChunk + persisted TraceStep)", 
     expect(seg.kind).toBe("tools");
     if (seg.kind === "tools") {
       expect(seg.calls[0]?.toolName).toBe("bb_read");
+      expect(seg.calls[0]?.argsJson).toBe(argsJson);
+      expect(seg.calls[0]?.resultPreview).toBe(persistedEnd.resultPreview);
+      expect(extractToolTargetLabel(seg.calls[0]!)).toBe("charter.md?token=a/b#note");
       expect(seg.calls[0]?.status).toBe("success");
       expect(seg.calls[0]?.spillUri).toBe("trace://spill/c1");
     }

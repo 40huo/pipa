@@ -386,6 +386,12 @@ export function isReadOnlyToolName(toolName: string): boolean {
   return lower.endsWith("_read") || lower.endsWith("_list") || lower.endsWith("_search");
 }
 
+// 只缩短目录部分，查询串和片段中的斜杠也属于原始目标。
+function shortTargetLabel(target: string): string {
+  const path = target.split(/[?#]/, 1)[0]!;
+  return (path.split("/").filter(Boolean).at(-1) ?? path) + target.slice(path.length);
+}
+
 /** 提取工具调用对应的短文件名或目标标识，用于紧凑文件药丸显示 */
 export function extractToolTargetLabel(call: NormalizedToolStep): string {
   const input = call.parsedInput;
@@ -393,9 +399,7 @@ export function extractToolTargetLabel(call: NormalizedToolStep): string {
     for (const key of ["uri", "path", "file", "filePath", "target", "query"]) {
       const val = input[key];
       if (typeof val === "string" && val.trim()) {
-        const clean = val.trim().replace(/[?#].*$/, "");
-        const parts = clean.split("/").filter(Boolean);
-        return parts[parts.length - 1] ?? clean;
+        return shortTargetLabel(val.trim());
       }
     }
   }
@@ -403,8 +407,7 @@ export function extractToolTargetLabel(call: NormalizedToolStep): string {
   if (summary && summary !== call.toolName) {
     const uriMatch = summary.match(/(?:bb|trace):\/\/[^\s]+/);
     if (uriMatch) {
-      const parts = uriMatch[0].split("/").filter(Boolean);
-      return parts[parts.length - 1] ?? uriMatch[0];
+      return shortTargetLabel(uriMatch[0]);
     }
     return summary.length > 28 ? `${summary.slice(0, 27)}…` : summary;
   }

@@ -84,7 +84,7 @@ describe("Phase 4A: url-safety SSRF 与响应体安全边界", () => {
     expect(isBlockedIp("2606:2800:220:1:248:1893:25c8:1946")).toBe(false);
   });
 
-  test("validateWatchUrl 拦截非 http(s)、userinfo、localhost 与白名单外域名，display_target 脱敏", async () => {
+  test("validateWatchUrl 拦截非 http(s)、userinfo、localhost 与白名单外域名，展示目标保留原始 URL", async () => {
     await expect(validateWatchUrl("file:///etc/passwd", { dnsLookup: PUBLIC_DNS })).rejects.toThrow("INVALID_URL_PROTOCOL");
     await expect(validateWatchUrl("ftp://example.com/a", { dnsLookup: PUBLIC_DNS })).rejects.toThrow("INVALID_URL_PROTOCOL");
     await expect(
@@ -101,18 +101,21 @@ describe("Phase 4A: url-safety SSRF 与响应体安全边界", () => {
     await expect(
       validateWatchUrl("https://evil.example.net/hook", { allowedHosts: allowed, dnsLookup: PUBLIC_DNS }),
     ).rejects.toThrow("URL_HOST_NOT_ALLOWLISTED");
-    const ok1 = await validateWatchUrl("https://api.example.com/v1/jobs?api_key=abc#top", {
+    const rawUrl = "https://API.example.com:443/v1/jobs?api_key=abc#top";
+    const ok1 = await validateWatchUrl(rawUrl, {
       allowedHosts: allowed,
       dnsLookup: PUBLIC_DNS,
     });
-    expect(ok1.displayTarget).toBe("https://api.example.com/v1/jobs");
+    expect(ok1.displayTarget).toBe(rawUrl);
+    expect(ok1.url.href).toBe("https://api.example.com/v1/jobs?api_key=abc#top");
     const ok2 = await validateWatchUrl("https://sub.trusted.org/status?x=1", {
       allowedHosts: allowed,
       dnsLookup: PUBLIC_DNS,
     });
-    expect(ok2.displayTarget).toBe("https://sub.trusted.org/status");
+    expect(ok2.displayTarget).toBe("https://sub.trusted.org/status?x=1");
+    expect(sanitizeDisplayTarget(ok2.url)).toBe(ok2.displayTarget);
     expect(sanitizeDisplayTarget("https://user:pw@example.com/path?secret=1#hash")).toBe(
-      "https://example.com/path",
+      "https://user:pw@example.com/path?secret=1#hash",
     );
   });
 
@@ -262,14 +265,14 @@ describe("Phase 4A: UrlWatchService 调度、条件、退避、配额与安全�
       const w1 = await orch.urlWatches.create({
         taskId: t1.id,
         projectId: "personal-ops",
-        url: "https://ci.example.com/builds/1?token=should-hide",
+        url: "https://ci.example.com/builds/1?token=mock-query#job",
         headers: { "X-Custom-Trace": "custom-trace-val" },
         secretAlias: "ci_token",
         intervalSec: 60,
         condition: { kind: "json_path_eq", path: "status", equals: "done" },
       });
-      expect(w1.displayTarget).toBe("https://ci.example.com/builds/1");
-      expect(JSON.stringify(w1)).not.toMatch(/should-hide|custom-trace-val|super-secret-token/);
+      expect(w1.displayTarget).toBe("https://ci.example.com/builds/1?token=mock-query#job");
+      expect(JSON.stringify(w1)).not.toMatch(/custom-trace-val|super-secret-token/);
 
       const rawRow = await orch.db.first<{ headers_enc: string }>(
         `SELECT headers_enc FROM url_watches WHERE id = ?`,
@@ -440,7 +443,7 @@ describe("Phase 4A: 端到端唤醒续跑、Now 收窄去重、RPC 与 if_versio
                   id: "w-1",
                   name: "watch_url",
                   arguments: {
-                    url: "https://ci.example.com/pipeline/42?token=hide-me",
+                    url: "https://ci.example.com/pipeline/42?token=mock-ci#stage",
                     condition: { kind: "json_path_eq", path: "state", equals: "green" },
                     interval_sec: 60,
                   },
@@ -510,8 +513,7 @@ describe("Phase 4A: 端到端唤醒续跑、Now 收窄去重、RPC 与 if_versio
 
       const detail1 = await rpc1<TaskDetail>("tasks.get", { id: task.id });
       expect(detail1.result.activeWatches).toHaveLength(1);
-      expect(detail1.result.activeWatches![0]!.displayTarget).toBe("https://ci.example.com/pipeline/42");
-      expect(JSON.stringify(detail1.result)).not.toContain("hide-me");
+      expect(detail1.result.activeWatches![0]!.displayTarget).toBe("https://ci.example.com/pipeline/42?token=mock-ci#stage");
 
       // 模拟外部状态变为 green -> tickDue 仅写入 Outbox（先不 drain，模拟重启前崩溃）
       ready = true;

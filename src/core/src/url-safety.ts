@@ -1,5 +1,5 @@
 // 外部事件订阅安全边界（PiPa v3.3 Phase 4A）：
-// - 仅允许 http/https，禁止 userinfo，display_target 剥离 query/hash/userinfo
+// - 仅允许 http/https，禁止 userinfo，展示时保留原始 URL
 // - 创建与每次请求前经 DNS 解析逐 IP 拦截私网/环回/云元数据/IPv6 非公网段（防 SSRF & DNS Rebinding）
 // - 支持可选域名白名单（PIPA_WATCH_ALLOWED_HOSTS）
 // - 流式读取响应体硬上限（默认 256KB）与单次超时（默认 10s）
@@ -98,8 +98,7 @@ export function isBlockedIp(rawIp: string): boolean {
 }
 
 export function sanitizeDisplayTarget(rawUrl: string | URL): string {
-  const u = typeof rawUrl === "string" ? new URL(rawUrl) : rawUrl;
-  return `${u.origin}${u.pathname}`;
+  return String(rawUrl);
 }
 
 export function parseAllowedHosts(raw: string | undefined): string[] {
@@ -188,7 +187,7 @@ export async function validateWatchUrl(
 
   return {
     url: u,
-    displayTarget: sanitizeDisplayTarget(u),
+    displayTarget: sanitizeDisplayTarget(rawUrl),
     resolvedIps: ips,
   };
 }

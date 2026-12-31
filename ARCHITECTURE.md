@@ -2,9 +2,9 @@
 
 > **面向个人常驻 VPS 的 AI 管家**
 >
-> 版本 v3.5 后端 · [RPC 与 WebSocket 契约](docs/v3.5-protocol.md) · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
+> 版本 v3.5（执行轨迹与收件箱原文展示） · [RPC 与 WebSocket 契约](docs/v3.5-protocol.md) · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
 
-## 当前实现（v3.5 后端）
+## 当前实现（v3.5）
 
 单进程 Bun 通过 Hono 提供鉴权 RPC、实时流与 SPA 静态托管。控制面 SQLite WAL 保存项目、原意、会话索引、消息、执行记录与 Outbox。pi 的会话存储只用于模型上下文与运行恢复。前端按 [v3.4 协议](docs/v3.4-protocol.md) 和 [v3.5 工作流契约](docs/v3.5-protocol.md) 读取控制面，协议类型从 `@pipa/protocol` 导出。
 
@@ -31,7 +31,11 @@
 
 ### 执行留档与传输
 
-`ExecutionTraceService` 在每轮或每次执行中处理运行时公开的文本、思考、工具、状态、用量和终态。脱敏后追加到 `execution_traces`，写入成功后以同一 `seq` 发布至订阅连接。会话按 `(thread_id, turn_id)` 关联同轮所有消息，Worker 按 `(task_id, run_id)` 关联执行。数据库触发器禁止更新和删除轨迹，并阻止物理删除会话、原意、消息、任务执行及 URL 订阅历史。旧记录保留，未采集的轨迹不作推断。
+`ExecutionTraceService` 将运行时公开的思考和文本按原始分片追加到 `execution_traces`，保留工具入参、输出、报错、产物 URI 和终态原文。每条事件写入成功后，以同一 `seq` 发布至订阅连接。会话按 `(thread_id, turn_id)` 关联同轮所有消息，Worker 按 `(task_id, run_id)` 关联执行。数据库触发器禁止更新和删除轨迹，并阻止物理删除会话、原意、消息、任务执行及 URL 订阅历史。旧记录保留，未采集的轨迹不作推断。
+
+工具输出预览最多 4096 字符。超出部分可通过 `trace://` 回查全文。运行时已经外溢到 `bb://scratch/spill-…` 的输出沿用该引用，Blob 和黑板保存同一份原文。MCP 回显、运行摘要、收件箱标题、正文和原始载荷均保留原值。收件箱链接和 URL 监听目标保留查询串与片段。监听请求仍校验协议、内嵌账号、域名白名单和解析地址。
+
+工作台、轨迹、外溢文件和备份可能包含明文凭证。LLM 与 IM 配置仍加密保存，角色包导出仍按无密钥白名单执行。
 
 Hono 优先匹配服务端路由。前端无扩展名的深链接可回退至 `web-dist/index.html`，服务端保留路径和缺失资源返回对应错误。静态文件逐段排除符号链接并校验真实路径。
 

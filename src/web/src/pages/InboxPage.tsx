@@ -634,6 +634,7 @@ export function InboxPage({
                       {item.externalUrl ? (
                         <a
                           href={item.externalUrl}
+                          title={item.externalUrl}
                           target="_blank"
                           rel="noreferrer"
                           className="inline-flex w-fit items-center gap-1 font-mono text-[11px] text-info-foreground hover:underline"

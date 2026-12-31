@@ -190,9 +190,12 @@ test("离线任务等待，在线取消优先，中途掉线再经 Outbox 补跑
     expect(runs.map((r) => r.status)).toEqual(["retried", "retried", "done"]);
     const traces = await orch.traces.byRun(runs[2]!.id);
     expect(traces.some(t => t.kind === "thinking" && t.text === "思考")).toBeTrue();
-    expect(traces.some(t => t.kind === "tool_start" && t.argsJson.includes("demo.md"))).toBeTrue();
-    expect(traces.some(t => t.kind === "tool_end" && t.durationMs === 42 && t.resultPreview.includes("模拟工具结果"))).toBeTrue();
-    expect(JSON.stringify(traces)).not.toContain("fake-acp-value");
+    expect(traces.find(t => t.kind === "tool_start" && t.callId === "x")).toMatchObject({
+      argsJson: JSON.stringify({ path: "demo.md", headers: { authorization: "Bearer fake-acp-value" } }),
+    });
+    expect(traces.find(t => t.kind === "tool_end" && t.callId === "x")).toMatchObject({
+      durationMs: 42, resultPreview: JSON.stringify({ body: "模拟工具结果", secret: "fake-acp-value" }),
+    });
     expect(runs[1]!.summary).toContain("断开前");
     expect(runs[2]).toMatchObject({
       sessionId: "acp-test-session",

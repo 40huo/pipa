@@ -33,7 +33,6 @@ import {
   type AlarmMultiplexer,
   type ConciergeStateService,
   type ExecutionReceiptService,
-  type ExecutionTraceService,
   type OriginMessageService, type InboxService, type WakeupService, workflowTools,
   type TaskRunService,
   type UnifiedBlackboard,
@@ -69,7 +68,6 @@ export interface PipaToolsDeps {
   inbox?: InboxService;
   wakeups?: WakeupService;
   projectScope?: boolean;
-  traces?: ExecutionTraceService;
   dispatch?: (request: RunRequest) => Promise<TaskRun>;
   resolveRole?: (roleIdOrSlug: string) => Promise<AgentRole | null>;
   getSchedulesForProject?: (projectId: string) => AlarmMultiplexer;
@@ -188,7 +186,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
 
       const meta = await readFocusMeta(api, ctx);
       const spilled = await maybeSpillOutput(header, {
-        blobs: deps.blobs, traces: deps.traces,
+        blobs: deps.blobs,
         bb: deps.bb,
         updatedBy: `focus:${meta?.focusId || api.conversationId}`,
       });
@@ -1028,7 +1026,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
         const combined = `HTTP ${resp.status} ${resp.statusText}\n---\n${rawText}`;
         const meta = await readFocusMeta(api, ctx);
         const spilled = await maybeSpillOutput(combined, {
-          blobs: deps.blobs, traces: deps.traces,
+          blobs: deps.blobs,
           bb: deps.bb,
           updatedBy: `focus:${meta?.focusId || api.conversationId}`,
         });
@@ -1142,7 +1140,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
         .join("\n");
       const meta = await readFocusMeta(api, ctx);
       const spilled = await maybeSpillOutput(combined, {
-        blobs: deps.blobs, traces: deps.traces,
+        blobs: deps.blobs,
         bb: deps.bb,
         updatedBy: `focus:${meta?.focusId || api.conversationId}`,
       });
@@ -1200,7 +1198,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
         2,
       );
       const spilled = await maybeSpillOutput(payload, {
-        blobs: deps.blobs, traces: deps.traces,
+        blobs: deps.blobs,
         bb: deps.bb,
         updatedBy: `focus:${meta?.focusId || api.conversationId}`,
       });
@@ -1241,8 +1239,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
             if (meta?.kind !== "concierge") {
               return textResult("FORBIDDEN_TOOL：仅总管家可调用 post_message", true);
             }
-            const rawBody = typeof args.body === "string" ? args.body.trim() : "";
-            const body = deps.traces?.clean(rawBody) ?? rawBody;
+            const body = typeof args.body === "string" ? args.body.trim() : "";
             if (!body) {
               return textResult("INVALID_TOOL_ARGS：post_message 的 body 不能为空", true);
             }
@@ -1500,7 +1497,7 @@ export function createPipaTools(deps: PipaToolsDeps): {
   };
   const addItem = defineTool({
     name: "inbox_add_item",
-    description: "投入已脱敏的外部线索，dedupeKey 使用同来源稳定 ID。采集源由本次调度绑定。",
+    description: "投入外部线索，dedupeKey 使用同来源稳定 ID。采集源由本次调度绑定。",
     parameters: obj({ title: str(), dedupeKey: str(), bodyMd: opt(str()), sourceRef: opt(str()),
       externalUrl: opt(str()), suggestedProjectId: opt(str()), suggestedPriority: opt(str()) }),
     async execute(args) {

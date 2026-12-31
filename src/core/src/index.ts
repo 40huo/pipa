@@ -23,7 +23,7 @@ export {
   validateProgressiveMemoryWrite,
   type ParsedVersionToken,
 } from "./bb-memory.ts";
-export { ExecutionTraceService, redactTraceText, type TraceTarget } from "./traces.ts";
+export { ExecutionTraceService, type TraceTarget } from "./traces.ts";
 export { ChatService, chatScope } from "./chat.ts";
 export { canonicalJson, hashPayload, sha256Hex } from "./crypto.ts";
 export { DocCommentService } from "./doc-comments.ts";

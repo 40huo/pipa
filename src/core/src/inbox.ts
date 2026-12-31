@@ -8,7 +8,6 @@ import type { MutationReceipt } from "./idempotency.ts";
 import { assertTimezone } from "./schedules.ts";
 import { constantTimeEqual } from "./security.ts";
 import type { TaskGraph } from "./task-graph.ts";
-import { redactTraceText } from "./traces.ts";
 import { flag, nextCron, positive, priority, required, roleRef } from "./workflow-values.ts";
 import type { WorkflowStore } from "./workflow-store.ts";
 
@@ -32,26 +31,23 @@ function plan({ actions, ...r }: PlanRow): InboxPlan { return { ...r, proposedAc
 
 function text(value: unknown, max = 32000) {
   if (value == null || value === "") return "";
-  return redactTraceText(required(value, "内容", max));
+  return required(value, "内容", max);
 }
 
 function safeUrl(value?: string | null) {
   if (!value) return null;
-  const url = URL.parse(required(value, "链接", 4096));
+  const link = required(value, "链接", 4096);
+  const url = URL.parse(link);
   if (!url || !["https:", "http:"].includes(url.protocol) || url.username || url.password)
     throw new Error("原文链接仅支持不带凭证的 HTTP(S) 地址");
-  for (const key of [...url.searchParams.keys()]) {
-    if (/token|key|authorization|password|sig|secret|credential/i.test(key)) url.searchParams.delete(key);
-  }
-  url.hash = "";
-  return url.href;
+  return link;
 }
 
 function taskFields(input: PlanTask): PlanTask {
   const mode = input.dispatchMode ?? "auto_lead";
   if (!["auto_lead", "direct_worker", "backlog_only"].includes(mode)) throw new Error("派发方式无效");
   if (mode === "direct_worker" && !input.roleId) throw new Error("直派需要指定 Worker");
-  return { title: text(required(input.title, "任务标题", 1024)), requestText: text(input.requestText),
+  return { title: required(input.title, "任务标题", 1024), requestText: text(input.requestText),
     roleId: input.roleId == null ? null : required(input.roleId, "角色"), dispatchMode: mode,
     priority: priority(input.priority), requiresHumanReview: flag(input.requiresHumanReview ?? false) };
 }
@@ -191,7 +187,7 @@ export class InboxService {
     if (c && (!c.enabled || (source.actor === "agent" && c.kind !== "scheduled_agent") ||
       (source.actor === "human" && c.kind !== "manual"))) throw new Error("采集源不可用或与投入方式不符");
     const kind = c?.kind ?? "manual";
-    const key = text(required(input.dedupeKey ?? input.sourceRef ?? (source.actor === "human" ? ulid() : ""), "去重键", 512));
+    const key = required(input.dedupeKey ?? input.sourceRef ?? (source.actor === "human" ? ulid() : ""), "去重键", 512);
     const existing = this.db.get<ItemRow>(items + " WHERE coalesce(collector_id,'')=? AND source_kind=? AND dedupe_key=?",
       c?.id ?? "", kind, key);
     if (existing) {
@@ -202,14 +198,16 @@ export class InboxService {
     const ts = this.db.now();
     const id = ulid();
     const project = this.project(source.scope ?? c?.targetProjectId ?? (source.actor === "ingest" ? null : input.suggestedProjectId ?? null));
-    const raw = JSON.stringify(input.rawPayload ?? null, (key, value) =>
-      /password|secret|token|cookie|authorization|credential|api[_-]?key|signature/i.test(key)
-        ? "[已隐藏]" : typeof value === "string" ? redactTraceText(value) : value);
+    const raw = JSON.stringify(input.rawPayload ?? null);
     if (raw.length > 64000) throw new Error("原始载荷过大");
+    // 仅校验内容，保留原文中的缩进和换行。
+    required(input.title, "标题", 1024);
+    const bodyMd = input.bodyMd ?? "";
+    if (bodyMd !== "") required(bodyMd, "内容", 32000);
     this.db.run(`INSERT INTO inbox_items(id,collector_id,source_kind,source_ref,dedupe_key,title,body_md,
       external_url,trust_level,suggested_project_id,suggested_priority,status,raw_payload_json,created_at,updated_at)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,'new',?,?,?)`, id, c?.id ?? null, kind, text(input.sourceRef, 1024) || null, key,
-      text(required(input.title, "标题", 1024)), text(input.bodyMd), safeUrl(input.externalUrl),
+      input.title, bodyMd, safeUrl(input.externalUrl),
       source.actor === "human" ? "human" : "external_untrusted", project, priority(input.suggestedPriority), raw, ts, ts);
     if (c?.autoPromote) {
       // 只有人的采集源配置能选择派发策略和归属。载荷不能指定角色、阶段、权限或完成态。
@@ -338,7 +336,7 @@ export class InboxService {
       });
       const date = new Intl.DateTimeFormat("sv-SE", { timeZone: this.getSchedule().timezone }).format(ts);
       this.db.run(`INSERT INTO inbox_plans(id,title,plan_date,status,summary_md,proposed_actions_json,created_by_thread_id,
-        created_at,updated_at) VALUES(?,?,?,'draft',?,?,?,?,?)`, id, text(required(input.title, "规划标题")), date,
+        created_at,updated_at) VALUES(?,?,?,'draft',?,?,?,?,?)`, id, required(input.title, "规划标题"), date,
         text(input.summaryMd), JSON.stringify(actions), thread, ts, ts);
       for (const ref of entries) {
         this.db.run("UPDATE inbox_items SET plan_id=?,status='planned',updated_at=? WHERE id=?", id, ts, ref);

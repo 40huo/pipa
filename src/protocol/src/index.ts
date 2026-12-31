@@ -212,7 +212,7 @@ export interface OriginIntentRef {
 
 export type UrlWatchStatus = "active" | "triggered" | "expired" | "cancelled" | "failed";
 
-/** v3.3 外部事件订阅脱敏摘要（不含 Secret / Header / 敏感 Query） */
+/** 外部事件订阅摘要，展示完整目标 URL，不包含请求头或凭证配置。 */
 export interface UrlWatchSummary {
   id: string;
   taskId: string;

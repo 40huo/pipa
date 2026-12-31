@@ -131,7 +131,7 @@ export class BunDaemonWsHub {
           clientData.watches.delete(key);
           await prev();
         }
-        // 旧 watch.focus 只映射全局默认会话，避免从原始 pi 观察者旁路脱敏。
+        // 旧 watch.focus 只映射全局默认会话，与新订阅共用已落盘的事件流。
         const unsubscribe = this.orch.traces.subscribe((target, chunk) => {
           if (!("threadId" in target) || target.threadId !== "concierge" || !this.clients.has(ws)) return;
           if (chunk.kind === "usage" || chunk.kind === "artifact" || chunk.kind === "error") return;
