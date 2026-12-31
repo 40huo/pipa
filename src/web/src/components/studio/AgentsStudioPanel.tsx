@@ -1,4 +1,4 @@
-// Studio · 角色与能力配置面板，基于 UIArc Pro Tabs / Dialog / Switch / Checkbox / ConfirmPopover / CopyButton / Button / Badge
+// Studio · 角色与能力配置面板（全 Coss UI 原语，内置角色隐藏删除按钮）
 // 覆盖：Runtime SPI 健康探测、Roles / Skills / MCP CRUD 与无密钥 YAML/SKILL.md 开源包导入导出
 import type {
   AgentPackage,
@@ -15,6 +15,7 @@ import {
   Cpu,
   Download,
   Edit3,
+  Info,
   PackageOpen,
   Plug,
   Plus,
@@ -23,20 +24,57 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardPanel,
+  CardTitle,
+} from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Dialog,
+  DialogClose,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from "@/components/ui/empty";
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
+import { Frame, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame";
+import { Input } from "@/components/ui/input";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { BUILTIN_TOOL_OPTIONS } from "../../lib/format.ts";
 import { type RuntimeHealthItem, rpcCall } from "../../lib/rpc.ts";
-import { Alert } from "../arc/alert/alert.tsx";
-import { Badge } from "../arc/badge/badge.tsx";
-import { Button } from "../arc/button/button.tsx";
-import { Checkbox } from "../arc/checkbox/checkbox.tsx";
-import { ConfirmPopover } from "../arc/confirm-popover/confirm-popover.tsx";
-import { CopyButton } from "../arc/copy-button/copy-button.tsx";
-import { Dialog, DialogContent } from "../arc/dialog/dialog.tsx";
-import { EmptyState } from "../arc/empty-state/empty-state.tsx";
-import { Select } from "../arc/select/select.tsx";
-import { Switch } from "../arc/switch/switch.tsx";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "../arc/tabs/tabs.tsx";
+import { CodeBlock } from "../CodeBlock.tsx";
+import { CopyButton } from "../CopyButton.tsx";
 
 interface AgentsStudioPanelProps {
   roles: AgentRole[];
@@ -45,6 +83,28 @@ interface AgentsStudioPanelProps {
 }
 
 type SubTab = "roles" | "skills" | "mcp" | "packages";
+
+const ROLE_KIND_ITEMS = [
+  { value: "worker", label: "Worker（按需派发）" },
+  { value: "concierge", label: "Concierge（全局总管家）" },
+];
+
+const THINKING_ITEMS = [
+  { value: "off", label: "off" },
+  { value: "low", label: "low" },
+  { value: "medium", label: "medium" },
+  { value: "high", label: "high" },
+];
+
+const INJECT_MODE_ITEMS = [
+  { value: "on_demand", label: "on_demand（渐进披露，推荐）" },
+  { value: "always", label: "always（常驻系统提示词）" },
+];
+
+const MCP_TRANSPORT_ITEMS = [
+  { value: "stdio", label: "stdio（子进程）" },
+  { value: "http", label: "http（远程端点）" },
+];
 
 function parseCsv(text: string): string[] {
   return text
@@ -78,7 +138,6 @@ export function AgentsStudioPanel({
   const [runtimes, setRuntimes] = useState<RuntimeHealthItem[]>([]);
   const [loadingRt, setLoadingRt] = useState(false);
 
-  // Role 编辑器状态
   const [editingRole, setEditingRole] = useState<{
     id?: string;
     slug: string;
@@ -101,7 +160,6 @@ export function AgentsStudioPanel({
     maxCostUsd: number;
   } | null>(null);
 
-  // Skill 编辑器状态
   const [editingSkill, setEditingSkill] = useState<{
     id?: string;
     slug: string;
@@ -113,7 +171,6 @@ export function AgentsStudioPanel({
     contentMd: string;
   } | null>(null);
 
-  // MCP 编辑器状态
   const [editingMcp, setEditingMcp] = useState<{
     id?: string;
     slug: string;
@@ -129,7 +186,6 @@ export function AgentsStudioPanel({
     enabled: boolean;
   } | null>(null);
 
-  // 开源包导入导出状态
   const [exportRoleId, setExportRoleId] = useState("");
   const [exportSkillIds, setExportSkillIds] = useState<string[]>([]);
   const [exportedPkg, setExportedPkg] = useState<AgentPackage | null>(null);
@@ -139,6 +195,11 @@ export function AgentsStudioPanel({
   const [importJsonText, setImportJsonText] = useState("");
 
   const [saving, setSaving] = useState(false);
+
+  const roleSelectItems = useMemo(
+    () => roles.map((r) => ({ value: r.id, label: `${r.name} (${r.slug})` })),
+    [roles],
+  );
 
   const loadAssets = useCallback(async () => {
     setLoadingRt(true);
@@ -407,101 +468,103 @@ export function AgentsStudioPanel({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="flex flex-col gap-5">
       {/* Runtime SPI 健康状态 */}
-      <section className="pipa-surface p-4">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--foreground)]">
-            <Cpu className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.75} aria-hidden="true" />
-            <span>已注册 Agent Runtime（SPI 健康探测）</span>
+      <Frame>
+        <FrameHeader className="flex-row flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Cpu className="size-4 text-muted-foreground" />
+            <FrameTitle>已注册 Agent Runtime（SPI 健康探测）</FrameTitle>
           </div>
           <Button
-            variant="ghost"
-            size="sm"
+            variant="outline"
+            size="xs"
             loading={loadingRt}
             onClick={() => void loadAssets()}
           >
-            <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-            刷新探测
+            <RefreshCw />
+            <span>刷新探测</span>
           </Button>
-        </div>
-
-        <div className="grid gap-3 md:grid-cols-3">
+        </FrameHeader>
+        <FramePanel className="grid gap-3 md:grid-cols-3">
           {runtimes.length === 0 ? (
-            <div className="text-[12px] text-[var(--text-muted)]">暂无已注册 Runtime</div>
+            <div className="text-xs text-muted-foreground">暂无已注册 Runtime</div>
           ) : (
             runtimes.map((rt) => (
-              <div key={rt.id} className="pipa-surface-muted p-3 text-[12px]">
+              <div
+                key={rt.id}
+                className="flex flex-col gap-1.5 rounded-lg border border-border bg-muted/40 p-3 text-xs"
+              >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="pipa-mono font-medium text-[var(--foreground)]">{rt.id}</span>
-                  <Badge size="sm" tone={rt.ok ? "success" : "danger"} dot>
+                  <span className="font-mono font-medium text-foreground">{rt.id}</span>
+                  <Badge size="sm" variant={rt.ok ? "success" : "error"}>
                     {rt.ok ? "正常" : "异常"}
                   </Badge>
                 </div>
-                <div className="mt-1 text-[var(--text-secondary)]">
+                <div className="text-muted-foreground">
                   类型：{rt.kind}
                   {rt.version ? ` · v${rt.version}` : ""}
                   {rt.detail ? ` · ${rt.detail}` : ""}
                 </div>
-                <div className="mt-2 flex flex-wrap gap-1">
-                  {rt.capabilities.durablePause && (
-                    <Badge size="sm" tone="neutral">
+                <div className="flex flex-wrap gap-1 pt-0.5">
+                  {rt.capabilities.durablePause ? (
+                    <Badge size="sm" variant="secondary">
                       持久化休眠
                     </Badge>
-                  )}
-                  {rt.capabilities.streaming && (
-                    <Badge size="sm" tone="neutral">
+                  ) : null}
+                  {rt.capabilities.streaming ? (
+                    <Badge size="sm" variant="secondary">
                       流式
                     </Badge>
-                  )}
-                  {rt.capabilities.supportsMcpAttach && (
-                    <Badge size="sm" tone="neutral">
+                  ) : null}
+                  {rt.capabilities.supportsMcpAttach ? (
+                    <Badge size="sm" variant="secondary">
                       MCP 注入
                     </Badge>
-                  )}
-                  {rt.capabilities.supportsSteer && (
-                    <Badge size="sm" tone="neutral">
+                  ) : null}
+                  {rt.capabilities.supportsSteer ? (
+                    <Badge size="sm" variant="secondary">
                       插话纠偏
                     </Badge>
-                  )}
+                  ) : null}
                 </div>
               </div>
             ))
           )}
-        </div>
-      </section>
+        </FramePanel>
+      </Frame>
 
-      {/* 能力配置子页签（Arc Tabs） */}
-      <Tabs value={subTab} onValueChange={(v) => setSubTab(v as SubTab)}>
+      {/* 能力子 Tabs */}
+      <Tabs value={subTab} onValueChange={(v) => setSubTab(v as SubTab)} className="gap-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <TabsList>
-            <TabsTrigger value="roles">
-              <Bot className="mr-1.5 inline h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-              角色 ({roles.length})
-            </TabsTrigger>
-            <TabsTrigger value="skills">
-              <BookMarked className="mr-1.5 inline h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-              技能库 ({skills.length})
-            </TabsTrigger>
-            <TabsTrigger value="mcp">
-              <Plug className="mr-1.5 inline h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-              MCP ({mcps.length})
-            </TabsTrigger>
-            <TabsTrigger value="packages">
-              <PackageOpen className="mr-1.5 inline h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-              开源包导入导出
-            </TabsTrigger>
-          </TabsList>
+          <div className="overflow-x-auto">
+            <TabsList>
+              <TabsTab value="roles" size="sm">
+                <Bot />
+                <span>角色 ({roles.length})</span>
+              </TabsTab>
+              <TabsTab value="skills" size="sm">
+                <BookMarked />
+                <span>技能库 ({skills.length})</span>
+              </TabsTab>
+              <TabsTab value="mcp" size="sm">
+                <Plug />
+                <span>MCP ({mcps.length})</span>
+              </TabsTab>
+              <TabsTab value="packages" size="sm">
+                <PackageOpen />
+                <span>导入导出</span>
+              </TabsTab>
+            </TabsList>
+          </div>
 
-          {subTab === "roles" && (
-            <Button variant="primary" size="sm" onClick={() => openRoleEditor()}>
-              <Plus className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-              新建角色
+          {subTab === "roles" ? (
+            <Button size="sm" onClick={() => openRoleEditor()}>
+              <Plus />
+              <span>新建角色</span>
             </Button>
-          )}
-          {subTab === "skills" && (
+          ) : subTab === "skills" ? (
             <Button
-              variant="primary"
               size="sm"
               onClick={() =>
                 setEditingSkill({
@@ -515,13 +578,11 @@ export function AgentsStudioPanel({
                 })
               }
             >
-              <Plus className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-              新建技能
+              <Plus />
+              <span>新建技能</span>
             </Button>
-          )}
-          {subTab === "mcp" && (
+          ) : subTab === "mcp" ? (
             <Button
-              variant="primary"
               size="sm"
               onClick={() =>
                 setEditingMcp({
@@ -539,158 +600,189 @@ export function AgentsStudioPanel({
                 })
               }
             >
-              <Plus className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-              添加 MCP 服务
+              <Plus />
+              <span>添加 MCP</span>
             </Button>
-          )}
+          ) : null}
         </div>
 
-        {/* Roles */}
-        <TabsContent value="roles" className="mt-4">
-          <div className="grid gap-4 md:grid-cols-2">
-            {roles.map((r) => (
-              <div key={r.id} className="pipa-surface flex flex-col justify-between p-4">
-                <div>
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[14px] font-medium text-[var(--foreground)]">
-                          {r.name}
-                        </span>
-                        <Badge size="sm" tone={r.kind === "concierge" ? "info" : "neutral"}>
-                          {r.kind === "concierge" ? "全局总管家" : "Worker"}
-                        </Badge>
-                        {r.isBuiltin && (
-                          <Badge size="sm" tone="neutral" outline>
-                            内置
+        {/* Roles（内置角色隐藏删除按钮） */}
+        <TabsPanel value="roles" className="m-0">
+          <div className="grid gap-3 md:grid-cols-2">
+            {roles.map((r) => {
+              const isProtected = r.isBuiltin || r.kind === "concierge";
+              return (
+                <Card key={r.id} className="justify-between gap-3 py-4">
+                  <CardHeader className="py-0">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <CardTitle className="text-sm">{r.name}</CardTitle>
+                          <Badge size="sm" variant={r.kind === "concierge" ? "info" : "secondary"}>
+                            {r.kind === "concierge" ? "总管家" : "Worker"}
                           </Badge>
-                        )}
+                          {r.isBuiltin ? (
+                            <Badge size="sm" variant="outline">
+                              内置
+                            </Badge>
+                          ) : null}
+                        </div>
+                        <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground">
+                          {r.slug} · {r.runtimeId} · {r.executionTarget}
+                          {r.modelRef ? ` · ${r.modelRef}` : ""}
+                        </div>
                       </div>
-                      <div className="pipa-mono mt-1 truncate text-[11px] text-[var(--text-muted)]">
-                        {r.slug} · {r.runtimeId} · {r.executionTarget}
-                        {r.modelRef ? ` · ${r.modelRef}` : ""}
-                      </div>
-                    </div>
 
-                    <div className="flex items-center gap-1">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        aria-label={`导出角色 ${r.name}`}
-                        onClick={() => void handleExportPackage(r.id)}
-                      >
-                        <Download className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        aria-label={`编辑角色 ${r.name}`}
-                        onClick={() => openRoleEditor(r)}
-                      >
-                        <Edit3 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                      </Button>
-                      <ConfirmPopover
-                        tone="danger"
-                        title={`删除角色「${r.name}」？`}
-                        description="历史 TaskRuns 留档会永久保留。"
-                        confirmLabel="删除"
-                        cancelLabel="取消"
-                        onConfirm={() => handleDeleteRole(r)}
-                      >
-                        <Button variant="ghost" size="sm" aria-label={`删除角色 ${r.name}`}>
-                          <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={`导出角色 ${r.name}`}
+                          onClick={() => void handleExportPackage(r.id)}
+                        >
+                          <Download />
                         </Button>
-                      </ConfirmPopover>
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={`编辑角色 ${r.name}`}
+                          onClick={() => openRoleEditor(r)}
+                        >
+                          <Edit3 />
+                        </Button>
+                        {!isProtected ? (
+                          <AlertDialog>
+                            <AlertDialogTrigger
+                              render={
+                                <Button
+                                  variant="ghost"
+                                  size="icon-xs"
+                                  aria-label={`删除角色 ${r.name}`}
+                                />
+                              }
+                            >
+                              <Trash2 />
+                            </AlertDialogTrigger>
+                            <AlertDialogPopup>
+                              <AlertDialogHeader>
+                                <AlertDialogTitle>删除角色「{r.name}」？</AlertDialogTitle>
+                                <AlertDialogDescription>
+                                  历史 TaskRuns 留档会永久保留。
+                                </AlertDialogDescription>
+                              </AlertDialogHeader>
+                              <AlertDialogFooter>
+                                <AlertDialogClose render={<Button variant="outline" />}>
+                                  取消
+                                </AlertDialogClose>
+                                <AlertDialogClose
+                                  render={
+                                    <Button
+                                      variant="destructive"
+                                      onClick={() => void handleDeleteRole(r)}
+                                    />
+                                  }
+                                >
+                                  删除
+                                </AlertDialogClose>
+                              </AlertDialogFooter>
+                            </AlertDialogPopup>
+                          </AlertDialog>
+                        ) : null}
+                      </div>
                     </div>
-                  </div>
+                  </CardHeader>
 
-                  <p className="mt-2 text-[13px] text-[var(--text-secondary)]">
-                    {r.description || "暂无职责描述"}
-                  </p>
-
-                  <div className="mt-3 flex flex-wrap gap-1.5">
-                    <Badge size="sm" tone="neutral">
-                      工具 <span className="pipa-num">{r.builtinTools.length}</span>
-                    </Badge>
-                    <Badge size="sm" tone="neutral">
-                      Skills <span className="pipa-num">{r.skillIds.length}</span>
-                    </Badge>
-                    <Badge size="sm" tone="neutral">
-                      MCP <span className="pipa-num">{r.mcpServerIds.length}</span>
-                    </Badge>
-                    <Badge size="sm" tone="neutral">
-                      <span className="pipa-num">
-                        {r.policy.maxRunMinutes}m / ${r.policy.maxCostUsd}
-                      </span>
-                    </Badge>
-                    {r.policy.allowExternalActions && (
-                      <Badge size="sm" tone="warning">
-                        <Shield className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
-                        外写过 Gate
+                  <CardPanel className="flex flex-col gap-2.5 py-0">
+                    <p className="text-xs text-muted-foreground">
+                      {r.description || "暂无职责描述"}
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      <Badge size="sm" variant="secondary" className="font-mono tabular-nums">
+                        工具 {r.builtinTools.length}
                       </Badge>
-                    )}
-                  </div>
-                </div>
+                      <Badge size="sm" variant="secondary" className="font-mono tabular-nums">
+                        Skills {r.skillIds.length}
+                      </Badge>
+                      <Badge size="sm" variant="secondary" className="font-mono tabular-nums">
+                        MCP {r.mcpServerIds.length}
+                      </Badge>
+                      <Badge size="sm" variant="secondary" className="font-mono tabular-nums">
+                        {r.policy.maxRunMinutes}m / ${r.policy.maxCostUsd}
+                      </Badge>
+                      {r.policy.allowExternalActions ? (
+                        <Badge size="sm" variant="warning">
+                          <Shield className="size-3" />
+                          <span>外写过 Gate</span>
+                        </Badge>
+                      ) : null}
+                    </div>
+                  </CardPanel>
 
-                <div className="mt-3 flex items-center justify-between border-t border-[var(--border-subtle)] pt-3 text-[12px] text-[var(--text-muted)]">
-                  <span>思考等级：{r.thinkingLevel}</span>
-                  <Switch
-                    label={r.enabled ? "已启用" : "已停用"}
-                    checked={r.enabled}
-                    onCheckedChange={(checked) => void handleToggleRole(r, checked)}
-                  />
-                </div>
-              </div>
-            ))}
+                  <CardFooter className="justify-between border-t border-border pt-3 pb-0 text-xs text-muted-foreground">
+                    <span className="font-mono">思考：{r.thinkingLevel}</span>
+                    <label className="inline-flex cursor-pointer items-center gap-2">
+                      <span>{r.enabled ? "已启用" : "已停用"}</span>
+                      <Switch
+                        checked={r.enabled}
+                        aria-label={`切换 ${r.name}`}
+                        onCheckedChange={(checked) => void handleToggleRole(r, checked)}
+                      />
+                    </label>
+                  </CardFooter>
+                </Card>
+              );
+            })}
           </div>
-        </TabsContent>
+        </TabsPanel>
 
         {/* Skills */}
-        <TabsContent value="skills" className="mt-4">
+        <TabsPanel value="skills" className="m-0">
           {skills.length === 0 ? (
-            <div className="pipa-surface p-8">
-              <EmptyState
-                icon={<BookMarked className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />}
-                title="暂无自定义技能"
-                description="技能兼容开源 SKILL.md 规范，支持 on_demand 渐进披露或 always 常驻注入。"
-              />
-            </div>
+            <Empty>
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <BookMarked />
+                </EmptyMedia>
+                <EmptyTitle>暂无自定义技能</EmptyTitle>
+                <EmptyDescription>
+                  技能兼容开源 SKILL.md 规范，支持 on_demand 渐进披露或 always 常驻注入。
+                </EmptyDescription>
+              </EmptyHeader>
+            </Empty>
           ) : (
-            <div className="grid gap-4 md:grid-cols-2">
+            <div className="grid gap-3 md:grid-cols-2">
               {skills.map((s) => (
-                <div key={s.id} className="pipa-surface flex flex-col justify-between p-4 text-[13px]">
-                  <div>
+                <Card key={s.id} className="justify-between gap-2.5 py-4">
+                  <CardHeader className="py-0">
                     <div className="flex items-start justify-between gap-2">
-                      <div>
+                      <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-[14px] font-medium text-[var(--foreground)]">
-                            {s.name}
-                          </span>
-                          <Badge size="sm" tone={s.injectMode === "always" ? "info" : "neutral"}>
-                            {s.injectMode === "always" ? "常驻注入" : "按需渐进披露"}
+                          <CardTitle className="text-sm">{s.name}</CardTitle>
+                          <Badge size="sm" variant={s.injectMode === "always" ? "info" : "secondary"}>
+                            {s.injectMode === "always" ? "常驻注入" : "按需披露"}
                           </Badge>
-                          {!s.enabled && (
-                            <Badge size="sm" tone="neutral" outline>
+                          {!s.enabled ? (
+                            <Badge size="sm" variant="outline">
                               停用
                             </Badge>
-                          )}
+                          ) : null}
                         </div>
-                        <div className="pipa-mono mt-0.5 text-[11px] text-[var(--text-muted)]">
+                        <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
                           {s.slug}
                         </div>
                       </div>
-                      <div className="flex items-center gap-1">
+                      <div className="flex shrink-0 items-center gap-0.5">
                         <Button
                           variant="ghost"
-                          size="sm"
+                          size="icon-xs"
                           aria-label={`导出技能 ${s.name}`}
                           onClick={() => void handleExportPackage(undefined, [s.id])}
                         >
-                          <Download className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                          <Download />
                         </Button>
                         <Button
                           variant="ghost"
-                          size="sm"
+                          size="icon-xs"
                           aria-label={`编辑技能 ${s.name}`}
                           onClick={() =>
                             setEditingSkill({
@@ -705,172 +797,230 @@ export function AgentsStudioPanel({
                             })
                           }
                         >
-                          <Edit3 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                          <Edit3 />
                         </Button>
-                        <ConfirmPopover
-                          tone="danger"
-                          title={`删除技能「${s.name}」？`}
-                          confirmLabel="删除"
-                          cancelLabel="取消"
-                          onConfirm={() => handleDeleteSkill(s)}
-                        >
-                          <Button variant="ghost" size="sm" aria-label={`删除技能 ${s.name}`}>
-                            <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                          </Button>
-                        </ConfirmPopover>
+                        <AlertDialog>
+                          <AlertDialogTrigger
+                            render={
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                aria-label={`删除技能 ${s.name}`}
+                              />
+                            }
+                          >
+                            <Trash2 />
+                          </AlertDialogTrigger>
+                          <AlertDialogPopup>
+                            <AlertDialogHeader>
+                              <AlertDialogTitle>删除技能「{s.name}」？</AlertDialogTitle>
+                            </AlertDialogHeader>
+                            <AlertDialogFooter>
+                              <AlertDialogClose render={<Button variant="outline" />}>
+                                取消
+                              </AlertDialogClose>
+                              <AlertDialogClose
+                                render={
+                                  <Button
+                                    variant="destructive"
+                                    onClick={() => void handleDeleteSkill(s)}
+                                  />
+                                }
+                              >
+                                删除
+                              </AlertDialogClose>
+                            </AlertDialogFooter>
+                          </AlertDialogPopup>
+                        </AlertDialog>
                       </div>
                     </div>
-                    <p className="mt-2 text-[var(--text-secondary)]">{s.description || "无描述"}</p>
-                    <pre className="pipa-mono mt-2 line-clamp-3 overflow-hidden rounded-[var(--radius-control)] bg-[var(--surface-muted)] p-2.5 text-[11px] text-[var(--text-secondary)]">
+                  </CardHeader>
+                  <CardPanel className="flex flex-col gap-2 py-0">
+                    <p className="text-xs text-muted-foreground">{s.description || "无描述"}</p>
+                    <pre className="line-clamp-3 overflow-hidden rounded-md border border-border bg-code p-2 font-mono text-[11px] text-muted-foreground">
                       {s.contentMd}
                     </pre>
-                  </div>
-                </div>
+                  </CardPanel>
+                </Card>
               ))}
             </div>
           )}
-        </TabsContent>
+        </TabsPanel>
 
         {/* MCP Servers */}
-        <TabsContent value="mcp" className="mt-4 space-y-4">
-          <Alert tone="info" title="MCP 密钥加密存储">
-            环境变量与请求头采用 AES-GCM 加密落盘，前端永不回显明文；写入与删除需后端开启{" "}
-            <code className="pipa-mono">PIPA_MASTER_SECRET</code> 鉴权。
+        <TabsPanel value="mcp" className="m-0 flex flex-col gap-4">
+          <Alert variant="info">
+            <Info />
+            <AlertTitle>MCP 密钥加密存储</AlertTitle>
+            <AlertDescription>
+              环境变量与请求头采用 AES-GCM 加密落盘，前端永不回显明文；写入与删除需后端开启{" "}
+              <code className="font-mono">PIPA_MASTER_SECRET</code> 鉴权。
+            </AlertDescription>
           </Alert>
 
           {mcps.length === 0 ? (
-            <div className="pipa-surface p-8">
-              <EmptyState
-                icon={<Plug className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />}
-                title="尚未配置外部 MCP Server"
-                description="支持 stdio 与 HTTP 懒连接、工具白名单、高危工具 Action Gate 包装与 8KB Auto-Spill。"
-              />
-            </div>
+            <Empty>
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <Plug />
+                </EmptyMedia>
+                <EmptyTitle>尚未配置外部 MCP Server</EmptyTitle>
+                <EmptyDescription>
+                  支持 stdio 与 HTTP 懒连接、工具白名单、高危工具 Action Gate 包装与 8KB Auto-Spill。
+                </EmptyDescription>
+              </EmptyHeader>
+            </Empty>
           ) : (
-            <div className="grid gap-4 md:grid-cols-2">
+            <div className="grid gap-3 md:grid-cols-2">
               {mcps.map((m) => (
-                <div key={m.id} className="pipa-surface p-4 text-[13px]">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[14px] font-medium text-[var(--foreground)]">
-                          {m.name}
-                        </span>
-                        <Badge size="sm" tone="neutral">
-                          <span className="pipa-mono">{m.transport}</span>
-                        </Badge>
-                        {!m.enabled && (
-                          <Badge size="sm" tone="neutral" outline>
-                            停用
+                <Card key={m.id} className="gap-2.5 py-4">
+                  <CardHeader className="py-0">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <CardTitle className="text-sm">{m.name}</CardTitle>
+                          <Badge size="sm" variant="secondary" className="font-mono">
+                            {m.transport}
                           </Badge>
-                        )}
+                          {!m.enabled ? (
+                            <Badge size="sm" variant="outline">
+                              停用
+                            </Badge>
+                          ) : null}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
+                          {m.slug}
+                        </div>
                       </div>
-                      <div className="pipa-mono mt-0.5 text-[11px] text-[var(--text-muted)]">
-                        {m.slug}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        aria-label={`编辑 MCP ${m.name}`}
-                        onClick={() =>
-                          setEditingMcp({
-                            id: m.id,
-                            slug: m.slug,
-                            name: m.name,
-                            transport: m.transport,
-                            command: m.command ?? "",
-                            argsText: m.args.join(" "),
-                            url: m.url ?? "",
-                            envText: "",
-                            headersText: "",
-                            toolAllowlistText: m.toolAllowlist.join(", "),
-                            requireGateToolsText: m.requireGateTools.join(", "),
-                            enabled: m.enabled,
-                          })
-                        }
-                      >
-                        <Edit3 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                      </Button>
-                      <ConfirmPopover
-                        tone="danger"
-                        title={`删除 MCP 服务「${m.name}」？`}
-                        confirmLabel="删除"
-                        cancelLabel="取消"
-                        onConfirm={() => handleDeleteMcp(m)}
-                      >
-                        <Button variant="ghost" size="sm" aria-label={`删除 MCP ${m.name}`}>
-                          <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={`编辑 MCP ${m.name}`}
+                          onClick={() =>
+                            setEditingMcp({
+                              id: m.id,
+                              slug: m.slug,
+                              name: m.name,
+                              transport: m.transport,
+                              command: m.command ?? "",
+                              argsText: m.args.join(" "),
+                              url: m.url ?? "",
+                              envText: "",
+                              headersText: "",
+                              toolAllowlistText: m.toolAllowlist.join(", "),
+                              requireGateToolsText: m.requireGateTools.join(", "),
+                              enabled: m.enabled,
+                            })
+                          }
+                        >
+                          <Edit3 />
                         </Button>
-                      </ConfirmPopover>
+                        <AlertDialog>
+                          <AlertDialogTrigger
+                            render={
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                aria-label={`删除 MCP ${m.name}`}
+                              />
+                            }
+                          >
+                            <Trash2 />
+                          </AlertDialogTrigger>
+                          <AlertDialogPopup>
+                            <AlertDialogHeader>
+                              <AlertDialogTitle>删除 MCP 服务「{m.name}」？</AlertDialogTitle>
+                            </AlertDialogHeader>
+                            <AlertDialogFooter>
+                              <AlertDialogClose render={<Button variant="outline" />}>
+                                取消
+                              </AlertDialogClose>
+                              <AlertDialogClose
+                                render={
+                                  <Button
+                                    variant="destructive"
+                                    onClick={() => void handleDeleteMcp(m)}
+                                  />
+                                }
+                              >
+                                删除
+                              </AlertDialogClose>
+                            </AlertDialogFooter>
+                          </AlertDialogPopup>
+                        </AlertDialog>
+                      </div>
                     </div>
-                  </div>
-
-                  <div className="pipa-mono mt-2 truncate rounded-[var(--radius-control)] bg-[var(--surface-muted)] px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
-                    {m.transport === "stdio"
-                      ? `${m.command ?? ""} ${m.args.join(" ")}`.trim()
-                      : m.url ?? ""}
-                  </div>
-
-                  <div className="mt-2.5 flex flex-wrap gap-1.5">
-                    {m.hasEnv && (
-                      <Badge size="sm" tone="success">
-                        Env 已加密
-                      </Badge>
-                    )}
-                    {m.hasHeaders && (
-                      <Badge size="sm" tone="success">
-                        Headers 已加密
-                      </Badge>
-                    )}
-                    {m.toolAllowlist.length > 0 && (
-                      <Badge size="sm" tone="neutral">
-                        白名单 <span className="pipa-num">{m.toolAllowlist.length}</span> 项
-                      </Badge>
-                    )}
-                    {m.requireGateTools.length > 0 && (
-                      <Badge size="sm" tone="warning">
-                        Gate 包装 <span className="pipa-num">{m.requireGateTools.length}</span> 项
-                      </Badge>
-                    )}
-                  </div>
-                </div>
+                  </CardHeader>
+                  <CardPanel className="flex flex-col gap-2 py-0">
+                    <div className="truncate rounded-md border border-border bg-code px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground">
+                      {m.transport === "stdio"
+                        ? `${m.command ?? ""} ${m.args.join(" ")}`.trim()
+                        : (m.url ?? "")}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {m.hasEnv ? (
+                        <Badge size="sm" variant="success">
+                          Env 已加密
+                        </Badge>
+                      ) : null}
+                      {m.hasHeaders ? (
+                        <Badge size="sm" variant="success">
+                          Headers 已加密
+                        </Badge>
+                      ) : null}
+                      {m.toolAllowlist.length > 0 ? (
+                        <Badge size="sm" variant="secondary" className="font-mono tabular-nums">
+                          白名单 {m.toolAllowlist.length}
+                        </Badge>
+                      ) : null}
+                      {m.requireGateTools.length > 0 ? (
+                        <Badge size="sm" variant="warning" className="font-mono tabular-nums">
+                          Gate {m.requireGateTools.length}
+                        </Badge>
+                      ) : null}
+                    </div>
+                  </CardPanel>
+                </Card>
               ))}
             </div>
           )}
-        </TabsContent>
+        </TabsPanel>
 
-        {/* Open-source package import/export */}
-        <TabsContent value="packages" className="mt-4">
-          <div className="grid gap-5 lg:grid-cols-2">
-            {/* 导出 */}
-            <div className="pipa-surface p-5 text-[13px]">
-              <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--foreground)]">
-                <Download className="h-4 w-4 text-[var(--success)]" strokeWidth={1.75} aria-hidden="true" />
-                导出无密钥角色 / 技能包（YAML + SKILL.md）
-              </div>
-              <p className="mt-1 text-[12px] text-[var(--text-secondary)]">
-                自动剥离 MCP 凭证、模型密钥与本机路径，并拦截正文中的疑似 Token。
-              </p>
-
-              <div className="mt-4 space-y-3">
+        {/* 导入导出 */}
+        <TabsPanel value="packages" className="m-0">
+          <div className="grid gap-4 lg:grid-cols-2">
+            <Card className="gap-3 py-4">
+              <CardHeader className="py-0">
+                <CardTitle className="flex items-center gap-2 text-sm">
+                  <Download className="size-4 text-success-foreground" />
+                  <span>导出无密钥角色 / 技能包</span>
+                </CardTitle>
+                <CardDescription className="text-xs">
+                  自动剥离 MCP 凭证、模型密钥与本机路径，并拦截正文中的疑似 Token。
+                </CardDescription>
+              </CardHeader>
+              <CardPanel className="flex flex-col gap-3 py-0">
                 <div className="flex gap-2">
                   <div className="min-w-0 flex-1">
                     <Select
-                      label=""
-                      aria-label="选择导出角色"
-                      placeholder="选择角色（含绑定技能）..."
+                      items={roleSelectItems}
                       value={exportRoleId}
-                      onValueChange={setExportRoleId}
-                      options={roles.map((r) => ({
-                        value: r.id,
-                        label: `${r.name} (${r.slug})`,
-                      }))}
-                    />
+                      onValueChange={(v) => setExportRoleId(v ?? "")}
+                    >
+                      <SelectTrigger size="sm" aria-label="选择导出角色" className="min-w-0">
+                        <SelectValue placeholder="选择角色（含绑定技能）…" />
+                      </SelectTrigger>
+                      <SelectPopup>
+                        {roleSelectItems.map((opt) => (
+                          <SelectItem key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </SelectItem>
+                        ))}
+                      </SelectPopup>
+                    </Select>
                   </div>
                   <Button
-                    variant="primary"
                     size="sm"
                     disabled={!exportRoleId}
                     onClick={() => void handleExportPackage(exportRoleId)}
@@ -879,707 +1029,730 @@ export function AgentsStudioPanel({
                   </Button>
                 </div>
 
-                {skills.length > 0 && (
-                  <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
-                    <div className="text-[12px] text-[var(--text-secondary)]">或仅导出选定技能</div>
-                    <div className="flex flex-wrap gap-2">
+                {skills.length > 0 ? (
+                  <div className="flex flex-col gap-2 border-t border-border pt-3">
+                    <div className="text-xs text-muted-foreground">或仅导出选定技能</div>
+                    <div className="flex flex-wrap gap-3">
                       {skills.map((s) => {
                         const checked = exportSkillIds.includes(s.id);
                         return (
-                          <Checkbox
+                          <label
                             key={s.id}
-                            label={s.name}
-                            checked={checked}
-                            onCheckedChange={() =>
-                              setExportSkillIds((prev) =>
-                                checked ? prev.filter((id) => id !== s.id) : [...prev, s.id],
-                              )
-                            }
-                          />
+                            className="inline-flex cursor-pointer items-center gap-1.5 text-xs"
+                          >
+                            <Checkbox
+                              checked={checked}
+                              onCheckedChange={() =>
+                                setExportSkillIds((prev) =>
+                                  checked ? prev.filter((id) => id !== s.id) : [...prev, s.id],
+                                )
+                              }
+                            />
+                            <span>{s.name}</span>
+                          </label>
                         );
                       })}
                     </div>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={exportSkillIds.length === 0}
-                      onClick={() => void handleExportPackage(undefined, exportSkillIds)}
-                    >
-                      导出所选技能
-                    </Button>
+                    <div>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        disabled={exportSkillIds.length === 0}
+                        onClick={() => void handleExportPackage(undefined, exportSkillIds)}
+                      >
+                        导出所选技能
+                      </Button>
+                    </div>
                   </div>
-                )}
+                ) : null}
 
-                {exportedPkg && (
-                  <div className="pipa-surface-muted space-y-2.5 p-3">
+                {exportedPkg ? (
+                  <div className="flex flex-col gap-2 border-t border-border pt-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[12px] font-medium text-[var(--foreground)]">
+                      <span className="text-xs font-medium text-foreground">
                         已导出（{exportedPkg.roleYaml ? "1 角色 + " : ""}
-                        <span className="pipa-num">{exportedPkg.skills.length}</span> 技能）
+                        <span className="font-mono tabular-nums">{exportedPkg.skills.length}</span>{" "}
+                        技能）
                       </span>
                       <div className="flex items-center gap-1.5">
                         <CopyButton
                           value={JSON.stringify(exportedPkg, null, 2)}
                           label="复制 JSON"
-                          variant="outline"
+                          size="xs"
                         />
-                        <Button variant="primary" size="sm" onClick={handleDownloadExported}>
-                          <Download className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                          下载
+                        <Button variant="outline" size="xs" onClick={handleDownloadExported}>
+                          <Download />
+                          <span>下载</span>
                         </Button>
                       </div>
                     </div>
-                    {exportedPkg.roleYaml && (
-                      <pre className="pipa-mono max-h-40 overflow-auto rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-2.5 text-[11px] text-[var(--foreground)]">
-                        {exportedPkg.roleYaml}
-                      </pre>
-                    )}
+                    {exportedPkg.roleYaml ? (
+                      <CodeBlock code={exportedPkg.roleYaml} language="yaml" maxLines={10} />
+                    ) : null}
                     {exportedPkg.skills.map((sk, i) => (
-                      <pre
-                        key={i}
-                        className="pipa-mono max-h-32 overflow-auto rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-2.5 text-[11px] text-[var(--text-secondary)]"
-                      >
-                        {sk}
-                      </pre>
+                      <CodeBlock key={i} code={sk} language="markdown" maxLines={8} />
                     ))}
                   </div>
-                )}
-              </div>
-            </div>
+                ) : null}
+              </CardPanel>
+            </Card>
 
-            {/* 导入 */}
-            <div className="pipa-surface p-5 text-[13px]">
-              <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--foreground)]">
-                <Upload className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.75} aria-hidden="true" />
-                导入开源角色 / 技能包
-              </div>
-              <p className="mt-1 text-[12px] text-[var(--text-secondary)]">
-                导入角色默认停用且不授权 Shell 或外部写动作，需审阅后手动开启。
-              </p>
-
-              <div className="mt-4 space-y-3">
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">
-                    方式 A：粘贴完整 JSON 角色包
-                  </span>
-                  <textarea
+            <Card className="gap-3 py-4">
+              <CardHeader className="py-0">
+                <CardTitle className="flex items-center gap-2 text-sm">
+                  <Upload className="size-4 text-info-foreground" />
+                  <span>导入开源角色 / 技能包</span>
+                </CardTitle>
+                <CardDescription className="text-xs">
+                  导入角色默认停用且不授权 Shell 或外部写动作，需审阅后手动开启。
+                </CardDescription>
+              </CardHeader>
+              <CardPanel className="flex flex-col gap-3 py-0">
+                <Field>
+                  <FieldLabel>方式 A：粘贴完整 JSON 角色包</FieldLabel>
+                  <Textarea
                     rows={4}
                     value={importJsonText}
                     onChange={(e) => setImportJsonText(e.target.value)}
                     placeholder='{"roleYaml": "...", "skills": ["---\nslug: ...\n---\n..."]}'
-                    className="pipa-field pipa-mono w-full text-[11px]"
+                    className="font-mono text-xs"
                   />
-                </label>
-
-                <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
-                  <span className="block text-[12px] text-[var(--text-secondary)]">
-                    方式 B：分别粘贴角色 YAML 与 SKILL.md（多技能用 ===SKILL=== 分隔）
-                  </span>
-                  <textarea
+                </Field>
+                <Field>
+                  <FieldLabel>方式 B：粘贴角色 YAML（可选）</FieldLabel>
+                  <Textarea
                     rows={3}
                     value={importRoleYaml}
                     onChange={(e) => setImportRoleYaml(e.target.value)}
                     placeholder="角色 YAML（可选）"
-                    className="pipa-field pipa-mono w-full text-[11px]"
+                    className="font-mono text-xs"
                   />
-                  <textarea
+                </Field>
+                <Field>
+                  <FieldLabel>SKILL.md（多技能用 ===SKILL=== 分隔）</FieldLabel>
+                  <Textarea
                     rows={3}
                     value={importSkillsText}
                     onChange={(e) => setImportSkillsText(e.target.value)}
                     placeholder={"---\nslug: my-skill\nname: 我的技能\ndescription: 规范说明\n---\n# 正文"}
-                    className="pipa-field pipa-mono w-full text-[11px]"
+                    className="font-mono text-xs"
                   />
-                </div>
-
+                </Field>
+              </CardPanel>
+              <CardFooter className="pt-1 pb-0">
                 <Button
-                  variant="primary"
                   size="sm"
                   disabled={!importJsonText.trim() && !importRoleYaml.trim() && !importSkillsText.trim()}
                   onClick={() => void handleImportPackage()}
                 >
-                  <Upload className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                  校验并导入
+                  <Upload />
+                  <span>校验并导入</span>
                 </Button>
-              </div>
-            </div>
+              </CardFooter>
+            </Card>
           </div>
-        </TabsContent>
+        </TabsPanel>
       </Tabs>
 
-      {/* 角色编辑弹窗（Arc Dialog） */}
+      {/* 角色编辑弹窗 */}
       <Dialog open={Boolean(editingRole)} onOpenChange={(next) => !next && setEditingRole(null)}>
-        <DialogContent
-          title={editingRole?.id ? `编辑角色：${editingRole.name}` : "新建自定义角色"}
-          description="配置角色提示词、Runtime 引擎、工具白名单、绑定技能与 MCP 服务。"
-          className="!max-w-2xl"
-        >
-          {editingRole && (
-            <div className="max-h-[70vh] space-y-4 overflow-y-auto pr-1 text-[13px]">
-              <div className="grid gap-3 sm:grid-cols-3">
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">角色名称 *</span>
-                  <input
-                    type="text"
-                    value={editingRole.name}
-                    onChange={(e) => setEditingRole({ ...editingRole, name: e.target.value })}
-                    placeholder="例如：竞品研究员"
-                    className="pipa-field w-full"
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">Slug *</span>
-                  <input
-                    type="text"
-                    value={editingRole.slug}
-                    onChange={(e) => setEditingRole({ ...editingRole, slug: e.target.value })}
-                    placeholder="competitor-analyst"
-                    className="pipa-field pipa-mono w-full"
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">角色定位</span>
-                  <Select
-                    label=""
-                    aria-label="角色定位"
-                    value={editingRole.kind}
-                    onValueChange={(v) =>
-                      setEditingRole({
-                        ...editingRole,
-                        kind: v as "concierge" | "worker",
-                      })
-                    }
-                    options={[
-                      { value: "worker", label: "Worker（按需派发）" },
-                      { value: "concierge", label: "Concierge（全局总管家）" },
-                    ]}
-                  />
-                </label>
-              </div>
+        <DialogPopup className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>
+              {editingRole?.id ? `编辑角色：${editingRole.name}` : "新建自定义角色"}
+            </DialogTitle>
+            <DialogDescription>
+              配置角色提示词、Runtime 引擎、工具白名单、绑定技能与 MCP 服务。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogPanel>
+            {editingRole ? (
+              <div className="flex flex-col gap-4">
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <Field>
+                    <FieldLabel>角色名称 *</FieldLabel>
+                    <Input
+                      value={editingRole.name}
+                      onChange={(e) => setEditingRole({ ...editingRole, name: e.target.value })}
+                      placeholder="例如：竞品研究员"
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel>Slug *</FieldLabel>
+                    <Input
+                      value={editingRole.slug}
+                      onChange={(e) => setEditingRole({ ...editingRole, slug: e.target.value })}
+                      placeholder="competitor-analyst"
+                      className="font-mono"
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel>角色定位</FieldLabel>
+                    <Select
+                      items={ROLE_KIND_ITEMS}
+                      value={editingRole.kind}
+                      onValueChange={(v) => {
+                        if (v) {
+                          setEditingRole({
+                            ...editingRole,
+                            kind: v as "concierge" | "worker",
+                          });
+                        }
+                      }}
+                    >
+                      <SelectTrigger aria-label="角色定位" className="min-w-0">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectPopup>
+                        {ROLE_KIND_ITEMS.map((opt) => (
+                          <SelectItem key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </SelectItem>
+                        ))}
+                      </SelectPopup>
+                    </Select>
+                  </Field>
+                </div>
 
-              <label className="block space-y-1">
-                <span className="text-[12px] text-[var(--text-secondary)]">
-                  职责描述（供总管家选角路由）
-                </span>
-                <input
-                  type="text"
-                  value={editingRole.description}
-                  onChange={(e) => setEditingRole({ ...editingRole, description: e.target.value })}
-                  placeholder="一句话说明什么任务应该派给这个角色..."
-                  className="pipa-field w-full"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <span className="text-[12px] text-[var(--text-secondary)]">
-                  System Prompt（角色指令，支持 Markdown）
-                </span>
-                <textarea
-                  rows={4}
-                  value={editingRole.systemPrompt}
-                  onChange={(e) => setEditingRole({ ...editingRole, systemPrompt: e.target.value })}
-                  className="pipa-field pipa-mono w-full text-[12px]"
-                />
-              </label>
-
-              <div className="grid gap-3 sm:grid-cols-4">
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">Runtime 引擎</span>
-                  <input
-                    type="text"
-                    value={editingRole.runtimeId}
-                    onChange={(e) => setEditingRole({ ...editingRole, runtimeId: e.target.value })}
-                    placeholder="pi-durable"
-                    className="pipa-field pipa-mono w-full text-[12px]"
+                <Field>
+                  <FieldLabel>职责描述（供总管家选角路由）</FieldLabel>
+                  <Input
+                    value={editingRole.description}
+                    onChange={(e) => setEditingRole({ ...editingRole, description: e.target.value })}
+                    placeholder="一句话说明什么任务应该派给这个角色…"
                   />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">执行位置</span>
-                  <input
-                    type="text"
-                    value={editingRole.executionTarget}
+                </Field>
+
+                <Field>
+                  <FieldLabel>System Prompt（支持 Markdown）</FieldLabel>
+                  <Textarea
+                    rows={4}
+                    value={editingRole.systemPrompt}
                     onChange={(e) =>
-                      setEditingRole({ ...editingRole, executionTarget: e.target.value })
+                      setEditingRole({ ...editingRole, systemPrompt: e.target.value })
                     }
-                    placeholder="server"
-                    className="pipa-field pipa-mono w-full text-[12px]"
+                    className="font-mono text-xs"
                   />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">覆盖模型（可选）</span>
-                  <input
-                    type="text"
-                    value={editingRole.modelRef}
-                    onChange={(e) => setEditingRole({ ...editingRole, modelRef: e.target.value })}
-                    placeholder="provider/model"
-                    className="pipa-field pipa-mono w-full text-[12px]"
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">思考等级</span>
-                  <Select
-                    label=""
-                    aria-label="思考等级"
-                    value={editingRole.thinkingLevel}
-                    onValueChange={(v) =>
-                      setEditingRole({
-                        ...editingRole,
-                        thinkingLevel: v as "off" | "low" | "medium" | "high",
-                      })
-                    }
-                    options={[
-                      { value: "off", label: "off" },
-                      { value: "low", label: "low" },
-                      { value: "medium", label: "medium" },
-                      { value: "high", label: "high" },
-                    ]}
-                  />
-                </label>
-              </div>
+                </Field>
 
-              <div>
-                <div className="mb-2 flex flex-wrap items-center justify-between gap-1 text-[12px]">
-                  <span className="text-[var(--text-secondary)]">内置工具白名单</span>
-                  <span className="text-[11px] text-[var(--text-muted)]">
-                    Worker 派生深度恒为 1，任何角色不可标 done 或删档
-                  </span>
-                </div>
-                <div className="grid gap-2 sm:grid-cols-3">
-                  {BUILTIN_TOOL_OPTIONS.filter(
-                    (opt) => !opt.conciergeOnly || editingRole.kind === "concierge",
-                  ).map((opt) => {
-                    const checked = editingRole.builtinTools.includes(opt.id);
-                    return (
-                      <div key={opt.id} title={opt.hint} className="pipa-surface-muted px-2.5 py-1.5">
-                        <Checkbox
-                          label={opt.label}
-                          checked={checked}
-                          onCheckedChange={() =>
-                            setEditingRole({
-                              ...editingRole,
-                              builtinTools: checked
-                                ? editingRole.builtinTools.filter((t) => t !== opt.id)
-                                : [...editingRole.builtinTools, opt.id],
-                            })
-                          }
-                        />
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="pipa-surface-muted space-y-2 p-3">
-                  <div className="text-[12px] font-medium text-[var(--foreground)]">绑定 Skills</div>
-                  {skills.length === 0 ? (
-                    <div className="text-[12px] text-[var(--text-muted)]">暂无可选技能</div>
-                  ) : (
-                    <div className="max-h-28 space-y-1.5 overflow-y-auto">
-                      {skills.map((s) => {
-                        const checked = editingRole.skillIds.includes(s.id);
-                        return (
-                          <Checkbox
-                            key={s.id}
-                            label={`${s.name} (${s.injectMode})`}
-                            checked={checked}
-                            onCheckedChange={() =>
-                              setEditingRole({
-                                ...editingRole,
-                                skillIds: checked
-                                  ? editingRole.skillIds.filter((id) => id !== s.id)
-                                  : [...editingRole.skillIds, s.id],
-                              })
-                            }
-                          />
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-
-                <div className="pipa-surface-muted space-y-2 p-3">
-                  <div className="text-[12px] font-medium text-[var(--foreground)]">
-                    绑定 MCP Servers
-                  </div>
-                  {mcps.length === 0 ? (
-                    <div className="text-[12px] text-[var(--text-muted)]">暂无可选 MCP 服务</div>
-                  ) : (
-                    <div className="max-h-28 space-y-1.5 overflow-y-auto">
-                      {mcps.map((m) => {
-                        const checked = editingRole.mcpServerIds.includes(m.id);
-                        return (
-                          <Checkbox
-                            key={m.id}
-                            label={`${m.name} (${m.transport})`}
-                            checked={checked}
-                            onCheckedChange={() =>
-                              setEditingRole({
-                                ...editingRole,
-                                mcpServerIds: checked
-                                  ? editingRole.mcpServerIds.filter((id) => id !== m.id)
-                                  : [...editingRole.mcpServerIds, m.id],
-                              })
-                            }
-                          />
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              <div className="pipa-surface-muted space-y-2.5 p-3">
-                <div className="text-[12px] font-medium text-[var(--foreground)]">安全与预算策略</div>
-                <div className="grid gap-2.5 sm:grid-cols-2">
-                  <Checkbox
-                    label="启用此角色"
-                    checked={editingRole.enabled}
-                    onCheckedChange={(v) =>
-                      setEditingRole({ ...editingRole, enabled: Boolean(v) })
-                    }
-                  />
-                  <Checkbox
-                    label="允许外部写动作（仍过 Gate）"
-                    checked={editingRole.allowExternalActions}
-                    onCheckedChange={(v) =>
-                      setEditingRole({ ...editingRole, allowExternalActions: Boolean(v) })
-                    }
-                  />
-                  <Checkbox
-                    label="允许受控 Shell（仅受信角色）"
-                    checked={editingRole.allowShell}
-                    onCheckedChange={(v) =>
-                      setEditingRole({ ...editingRole, allowShell: Boolean(v) })
-                    }
-                  />
-                  <div className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
-                    <input
-                      type="number"
-                      min={1}
-                      value={editingRole.maxRunMinutes}
+                <div className="grid gap-3 sm:grid-cols-4">
+                  <Field>
+                    <FieldLabel>Runtime 引擎</FieldLabel>
+                    <Input
+                      value={editingRole.runtimeId}
                       onChange={(e) =>
-                        setEditingRole({ ...editingRole, maxRunMinutes: Number(e.target.value) })
+                        setEditingRole({ ...editingRole, runtimeId: e.target.value })
                       }
-                      className="pipa-field pipa-num w-20 py-1"
+                      className="font-mono text-xs"
                     />
-                    <span>分钟</span>
-                    <input
-                      type="number"
-                      min={0.1}
-                      step={0.5}
-                      value={editingRole.maxCostUsd}
+                  </Field>
+                  <Field>
+                    <FieldLabel>执行位置</FieldLabel>
+                    <Input
+                      value={editingRole.executionTarget}
                       onChange={(e) =>
-                        setEditingRole({ ...editingRole, maxCostUsd: Number(e.target.value) })
+                        setEditingRole({ ...editingRole, executionTarget: e.target.value })
                       }
-                      className="pipa-field pipa-num w-20 py-1"
+                      className="font-mono text-xs"
                     />
-                    <span>USD</span>
-                  </div>
+                  </Field>
+                  <Field>
+                    <FieldLabel>覆盖模型（可选）</FieldLabel>
+                    <Input
+                      value={editingRole.modelRef}
+                      onChange={(e) => setEditingRole({ ...editingRole, modelRef: e.target.value })}
+                      placeholder="provider/model"
+                      className="font-mono text-xs"
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel>思考等级</FieldLabel>
+                    <Select
+                      items={THINKING_ITEMS}
+                      value={editingRole.thinkingLevel}
+                      onValueChange={(v) => {
+                        if (v) {
+                          setEditingRole({
+                            ...editingRole,
+                            thinkingLevel: v as "off" | "low" | "medium" | "high",
+                          });
+                        }
+                      }}
+                    >
+                      <SelectTrigger aria-label="思考等级" className="min-w-0">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectPopup>
+                        {THINKING_ITEMS.map((opt) => (
+                          <SelectItem key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </SelectItem>
+                        ))}
+                      </SelectPopup>
+                    </Select>
+                  </Field>
                 </div>
-                {editingRole.allowShell && (
-                  <label className="block space-y-1">
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      允许工作目录（逗号或换行分隔）
+
+                <div className="flex flex-col gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                    <span className="font-medium text-foreground">内置工具白名单</span>
+                    <span className="text-muted-foreground">
+                      Worker 派生深度恒为 1，任何角色不可标 done 或删档
                     </span>
-                    <input
-                      type="text"
-                      value={editingRole.allowedWorkdirsText}
-                      onChange={(e) =>
-                        setEditingRole({ ...editingRole, allowedWorkdirsText: e.target.value })
-                      }
-                      placeholder="/workspace/project-a"
-                      className="pipa-field pipa-mono w-full text-[12px]"
-                    />
-                  </label>
-                )}
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2">
-                <Button variant="secondary" size="sm" onClick={() => setEditingRole(null)}>
-                  取消
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  loading={saving}
-                  disabled={!editingRole.name.trim() || !editingRole.slug.trim()}
-                  onClick={() => void handleSaveRole()}
-                >
-                  保存角色
-                </Button>
-              </div>
-            </div>
-          )}
-        </DialogContent>
-      </Dialog>
-
-      {/* Skill 编辑弹窗（Arc Dialog） */}
-      <Dialog open={Boolean(editingSkill)} onOpenChange={(next) => !next && setEditingSkill(null)}>
-        <DialogContent
-          title={editingSkill?.id ? `编辑技能：${editingSkill.name}` : "新建技能（SKILL.md）"}
-          description="配置技能元数据与 Markdown 规范正文。"
-          className="!max-w-xl"
-        >
-          {editingSkill && (
-            <div className="space-y-3 text-[13px]">
-              <div className="grid gap-3 sm:grid-cols-2">
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">名称 *</span>
-                  <input
-                    type="text"
-                    value={editingSkill.name}
-                    onChange={(e) => setEditingSkill({ ...editingSkill, name: e.target.value })}
-                    className="pipa-field w-full"
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">Slug *</span>
-                  <input
-                    type="text"
-                    value={editingSkill.slug}
-                    onChange={(e) => setEditingSkill({ ...editingSkill, slug: e.target.value })}
-                    className="pipa-field pipa-mono w-full"
-                  />
-                </label>
-              </div>
-              <div className="grid items-end gap-3 sm:grid-cols-2">
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">注入模式</span>
-                  <Select
-                    label=""
-                    aria-label="注入模式"
-                    value={editingSkill.injectMode}
-                    onValueChange={(v) =>
-                      setEditingSkill({
-                        ...editingSkill,
-                        injectMode: v as "on_demand" | "always",
-                      })
-                    }
-                    options={[
-                      { value: "on_demand", label: "on_demand（渐进披露，推荐）" },
-                      { value: "always", label: "always（常驻系统提示词）" },
-                    ]}
-                  />
-                </label>
-                <div className="pb-1">
-                  <Checkbox
-                    label="启用此技能"
-                    checked={editingSkill.enabled}
-                    onCheckedChange={(v) =>
-                      setEditingSkill({ ...editingSkill, enabled: Boolean(v) })
-                    }
-                  />
+                  </div>
+                  <div className="grid gap-2 sm:grid-cols-3">
+                    {BUILTIN_TOOL_OPTIONS.filter(
+                      (opt) => !opt.conciergeOnly || editingRole.kind === "concierge",
+                    ).map((opt) => {
+                      const checked = editingRole.builtinTools.includes(opt.id);
+                      return (
+                        <label
+                          key={opt.id}
+                          title={opt.hint}
+                          className="flex cursor-pointer items-center gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-xs"
+                        >
+                          <Checkbox
+                            checked={checked}
+                            onCheckedChange={() =>
+                              setEditingRole({
+                                ...editingRole,
+                                builtinTools: checked
+                                  ? editingRole.builtinTools.filter((t) => t !== opt.id)
+                                  : [...editingRole.builtinTools, opt.id],
+                              })
+                            }
+                          />
+                          <span className="font-mono">{opt.label}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-              <label className="block space-y-1">
-                <span className="text-[12px] text-[var(--text-secondary)]">摘要描述</span>
-                <input
-                  type="text"
-                  value={editingSkill.description}
-                  onChange={(e) =>
-                    setEditingSkill({ ...editingSkill, description: e.target.value })
-                  }
-                  placeholder="供模型决定是否按需读取此技能"
-                  className="pipa-field w-full"
-                />
-              </label>
-              <label className="block space-y-1">
-                <span className="text-[12px] text-[var(--text-secondary)]">
-                  技能正文（Markdown）*
-                </span>
-                <textarea
-                  rows={7}
-                  value={editingSkill.contentMd}
-                  onChange={(e) => setEditingSkill({ ...editingSkill, contentMd: e.target.value })}
-                  className="pipa-field pipa-mono w-full text-[12px]"
-                />
-              </label>
-              <div className="flex justify-end gap-2 pt-2">
-                <Button variant="secondary" size="sm" onClick={() => setEditingSkill(null)}>
-                  取消
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  loading={saving}
-                  disabled={!editingSkill.name.trim() || !editingSkill.slug.trim()}
-                  onClick={() => void handleSaveSkill()}
-                >
-                  保存技能
-                </Button>
-              </div>
-            </div>
-          )}
-        </DialogContent>
-      </Dialog>
 
-      {/* MCP 编辑弹窗（Arc Dialog） */}
-      <Dialog open={Boolean(editingMcp)} onOpenChange={(next) => !next && setEditingMcp(null)}>
-        <DialogContent
-          title={editingMcp?.id ? `编辑 MCP：${editingMcp.name}` : "添加 MCP Server"}
-          description="配置 stdio 或 HTTP MCP 服务，凭证仅加密落盘不回显。"
-          className="!max-w-xl"
-        >
-          {editingMcp && (
-            <div className="max-h-[70vh] space-y-3 overflow-y-auto pr-1 text-[13px]">
-              <div className="grid gap-3 sm:grid-cols-3">
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">名称 *</span>
-                  <input
-                    type="text"
-                    value={editingMcp.name}
-                    onChange={(e) => setEditingMcp({ ...editingMcp, name: e.target.value })}
-                    className="pipa-field w-full"
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">Slug *</span>
-                  <input
-                    type="text"
-                    value={editingMcp.slug}
-                    onChange={(e) => setEditingMcp({ ...editingMcp, slug: e.target.value })}
-                    className="pipa-field pipa-mono w-full"
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">传输协议</span>
-                  <Select
-                    label=""
-                    aria-label="传输协议"
-                    value={editingMcp.transport}
-                    onValueChange={(v) =>
-                      setEditingMcp({
-                        ...editingMcp,
-                        transport: v as "stdio" | "http",
-                      })
-                    }
-                    options={[
-                      { value: "stdio", label: "stdio（子进程）" },
-                      { value: "http", label: "http（远程端点）" },
-                    ]}
-                  />
-                </label>
-              </div>
-
-              {editingMcp.transport === "stdio" ? (
                 <div className="grid gap-3 sm:grid-cols-2">
-                  <label className="block space-y-1">
-                    <span className="text-[12px] text-[var(--text-secondary)]">命令 *</span>
-                    <input
-                      type="text"
-                      value={editingMcp.command}
-                      onChange={(e) => setEditingMcp({ ...editingMcp, command: e.target.value })}
-                      placeholder="npx / uvx / bun"
-                      className="pipa-field pipa-mono w-full"
+                  <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/30 p-3">
+                    <div className="text-xs font-medium text-foreground">绑定 Skills</div>
+                    {skills.length === 0 ? (
+                      <div className="text-xs text-muted-foreground">暂无可选技能</div>
+                    ) : (
+                      <div className="flex max-h-28 flex-col gap-1.5 overflow-y-auto">
+                        {skills.map((s) => {
+                          const checked = editingRole.skillIds.includes(s.id);
+                          return (
+                            <label
+                              key={s.id}
+                              className="inline-flex cursor-pointer items-center gap-2 text-xs"
+                            >
+                              <Checkbox
+                                checked={checked}
+                                onCheckedChange={() =>
+                                  setEditingRole({
+                                    ...editingRole,
+                                    skillIds: checked
+                                      ? editingRole.skillIds.filter((id) => id !== s.id)
+                                      : [...editingRole.skillIds, s.id],
+                                  })
+                                }
+                              />
+                              <span>
+                                {s.name} ({s.injectMode})
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/30 p-3">
+                    <div className="text-xs font-medium text-foreground">绑定 MCP Servers</div>
+                    {mcps.length === 0 ? (
+                      <div className="text-xs text-muted-foreground">暂无可选 MCP 服务</div>
+                    ) : (
+                      <div className="flex max-h-28 flex-col gap-1.5 overflow-y-auto">
+                        {mcps.map((m) => {
+                          const checked = editingRole.mcpServerIds.includes(m.id);
+                          return (
+                            <label
+                              key={m.id}
+                              className="inline-flex cursor-pointer items-center gap-2 text-xs"
+                            >
+                              <Checkbox
+                                checked={checked}
+                                onCheckedChange={() =>
+                                  setEditingRole({
+                                    ...editingRole,
+                                    mcpServerIds: checked
+                                      ? editingRole.mcpServerIds.filter((id) => id !== m.id)
+                                      : [...editingRole.mcpServerIds, m.id],
+                                  })
+                                }
+                              />
+                              <span>
+                                {m.name} ({m.transport})
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-muted/30 p-3">
+                  <div className="text-xs font-medium text-foreground">安全与预算策略</div>
+                  <div className="grid gap-2.5 sm:grid-cols-2">
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs">
+                      <Checkbox
+                        checked={editingRole.enabled}
+                        onCheckedChange={(v) =>
+                          setEditingRole({ ...editingRole, enabled: Boolean(v) })
+                        }
+                      />
+                      <span>启用此角色</span>
+                    </label>
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs">
+                      <Checkbox
+                        checked={editingRole.allowExternalActions}
+                        onCheckedChange={(v) =>
+                          setEditingRole({ ...editingRole, allowExternalActions: Boolean(v) })
+                        }
+                      />
+                      <span>允许外部写动作（仍过 Gate）</span>
+                    </label>
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs">
+                      <Checkbox
+                        checked={editingRole.allowShell}
+                        onCheckedChange={(v) =>
+                          setEditingRole({ ...editingRole, allowShell: Boolean(v) })
+                        }
+                      />
+                      <span>允许受控 Shell（仅受信角色）</span>
+                    </label>
+                    <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                      <Input
+                        type="number"
+                        size="sm"
+                        min={1}
+                        value={editingRole.maxRunMinutes}
+                        onChange={(e) =>
+                          setEditingRole({ ...editingRole, maxRunMinutes: Number(e.target.value) })
+                        }
+                        className="w-20 font-mono tabular-nums"
+                      />
+                      <span>分钟</span>
+                      <Input
+                        type="number"
+                        size="sm"
+                        min={0.1}
+                        step={0.5}
+                        value={editingRole.maxCostUsd}
+                        onChange={(e) =>
+                          setEditingRole({ ...editingRole, maxCostUsd: Number(e.target.value) })
+                        }
+                        className="w-20 font-mono tabular-nums"
+                      />
+                      <span>USD</span>
+                    </div>
+                  </div>
+                  {editingRole.allowShell ? (
+                    <Field>
+                      <FieldLabel>允许工作目录（逗号或换行分隔）</FieldLabel>
+                      <Input
+                        value={editingRole.allowedWorkdirsText}
+                        onChange={(e) =>
+                          setEditingRole({ ...editingRole, allowedWorkdirsText: e.target.value })
+                        }
+                        placeholder="/workspace/project-a"
+                        className="font-mono text-xs"
+                      />
+                    </Field>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+          </DialogPanel>
+          <DialogFooter>
+            <DialogClose render={<Button variant="outline" />}>取消</DialogClose>
+            <Button
+              loading={saving}
+              disabled={!editingRole?.name.trim() || !editingRole?.slug.trim()}
+              onClick={() => void handleSaveRole()}
+            >
+              保存角色
+            </Button>
+          </DialogFooter>
+        </DialogPopup>
+      </Dialog>
+
+      {/* Skill 编辑弹窗 */}
+      <Dialog open={Boolean(editingSkill)} onOpenChange={(next) => !next && setEditingSkill(null)}>
+        <DialogPopup className="sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle>
+              {editingSkill?.id ? `编辑技能：${editingSkill.name}` : "新建技能（SKILL.md）"}
+            </DialogTitle>
+            <DialogDescription>配置技能元数据与 Markdown 规范正文。</DialogDescription>
+          </DialogHeader>
+          <DialogPanel>
+            {editingSkill ? (
+              <div className="flex flex-col gap-3">
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field>
+                    <FieldLabel>名称 *</FieldLabel>
+                    <Input
+                      value={editingSkill.name}
+                      onChange={(e) => setEditingSkill({ ...editingSkill, name: e.target.value })}
                     />
-                  </label>
-                  <label className="block space-y-1">
-                    <span className="text-[12px] text-[var(--text-secondary)]">
-                      参数（空格分隔）
-                    </span>
-                    <input
-                      type="text"
-                      value={editingMcp.argsText}
-                      onChange={(e) => setEditingMcp({ ...editingMcp, argsText: e.target.value })}
-                      placeholder="-y @modelcontextprotocol/server"
-                      className="pipa-field pipa-mono w-full"
+                  </Field>
+                  <Field>
+                    <FieldLabel>Slug *</FieldLabel>
+                    <Input
+                      value={editingSkill.slug}
+                      onChange={(e) => setEditingSkill({ ...editingSkill, slug: e.target.value })}
+                      className="font-mono"
                     />
+                  </Field>
+                </div>
+                <div className="grid items-end gap-3 sm:grid-cols-2">
+                  <Field>
+                    <FieldLabel>注入模式</FieldLabel>
+                    <Select
+                      items={INJECT_MODE_ITEMS}
+                      value={editingSkill.injectMode}
+                      onValueChange={(v) => {
+                        if (v) {
+                          setEditingSkill({
+                            ...editingSkill,
+                            injectMode: v as "on_demand" | "always",
+                          });
+                        }
+                      }}
+                    >
+                      <SelectTrigger aria-label="注入模式" className="min-w-0">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectPopup>
+                        {INJECT_MODE_ITEMS.map((opt) => (
+                          <SelectItem key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </SelectItem>
+                        ))}
+                      </SelectPopup>
+                    </Select>
+                  </Field>
+                  <label className="inline-flex cursor-pointer items-center gap-2 pb-1.5 text-xs">
+                    <Checkbox
+                      checked={editingSkill.enabled}
+                      onCheckedChange={(v) =>
+                        setEditingSkill({ ...editingSkill, enabled: Boolean(v) })
+                      }
+                    />
+                    <span>启用此技能</span>
                   </label>
                 </div>
-              ) : (
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">HTTP URL *</span>
-                  <input
-                    type="url"
-                    value={editingMcp.url}
-                    onChange={(e) => setEditingMcp({ ...editingMcp, url: e.target.value })}
-                    placeholder="https://mcp.example.com/rpc"
-                    className="pipa-field pipa-mono w-full"
-                  />
-                </label>
-              )}
-
-              <div className="grid gap-3 sm:grid-cols-2">
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">
-                    环境变量（KEY=VALUE，留空保留旧值）
-                  </span>
-                  <textarea
-                    rows={3}
-                    value={editingMcp.envText}
-                    onChange={(e) => setEditingMcp({ ...editingMcp, envText: e.target.value })}
-                    placeholder="API_TOKEN=xxx"
-                    className="pipa-field pipa-mono w-full text-[11px]"
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">
-                    Headers（Key: Value，留空保留旧值）
-                  </span>
-                  <textarea
-                    rows={3}
-                    value={editingMcp.headersText}
-                    onChange={(e) => setEditingMcp({ ...editingMcp, headersText: e.target.value })}
-                    placeholder="Authorization: Bearer xxx"
-                    className="pipa-field pipa-mono w-full text-[11px]"
-                  />
-                </label>
-              </div>
-
-              <div className="grid gap-3 sm:grid-cols-2">
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">
-                    工具白名单（逗号分隔）
-                  </span>
-                  <input
-                    type="text"
-                    value={editingMcp.toolAllowlistText}
+                <Field>
+                  <FieldLabel>摘要描述</FieldLabel>
+                  <Input
+                    value={editingSkill.description}
                     onChange={(e) =>
-                      setEditingMcp({ ...editingMcp, toolAllowlistText: e.target.value })
+                      setEditingSkill({ ...editingSkill, description: e.target.value })
                     }
-                    placeholder="留空表示全部允许"
-                    className="pipa-field pipa-mono w-full text-[12px]"
+                    placeholder="供模型决定是否按需读取此技能"
                   />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-secondary)]">
-                    强制过 Action Gate 工具（逗号分隔）
-                  </span>
-                  <input
-                    type="text"
-                    value={editingMcp.requireGateToolsText}
+                </Field>
+                <Field>
+                  <FieldLabel>技能正文（Markdown）*</FieldLabel>
+                  <Textarea
+                    rows={7}
+                    value={editingSkill.contentMd}
                     onChange={(e) =>
-                      setEditingMcp({ ...editingMcp, requireGateToolsText: e.target.value })
+                      setEditingSkill({ ...editingSkill, contentMd: e.target.value })
                     }
-                    placeholder="send_email, create_order"
-                    className="pipa-field pipa-mono w-full text-[12px]"
+                    className="font-mono text-xs"
                   />
+                </Field>
+              </div>
+            ) : null}
+          </DialogPanel>
+          <DialogFooter>
+            <DialogClose render={<Button variant="outline" />}>取消</DialogClose>
+            <Button
+              loading={saving}
+              disabled={!editingSkill?.name.trim() || !editingSkill?.slug.trim()}
+              onClick={() => void handleSaveSkill()}
+            >
+              保存技能
+            </Button>
+          </DialogFooter>
+        </DialogPopup>
+      </Dialog>
+
+      {/* MCP 编辑弹窗 */}
+      <Dialog open={Boolean(editingMcp)} onOpenChange={(next) => !next && setEditingMcp(null)}>
+        <DialogPopup className="sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle>
+              {editingMcp?.id ? `编辑 MCP：${editingMcp.name}` : "添加 MCP Server"}
+            </DialogTitle>
+            <DialogDescription>
+              配置 stdio 或 HTTP MCP 服务，凭证仅加密落盘不回显。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogPanel>
+            {editingMcp ? (
+              <div className="flex flex-col gap-3">
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <Field>
+                    <FieldLabel>名称 *</FieldLabel>
+                    <Input
+                      value={editingMcp.name}
+                      onChange={(e) => setEditingMcp({ ...editingMcp, name: e.target.value })}
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel>Slug *</FieldLabel>
+                    <Input
+                      value={editingMcp.slug}
+                      onChange={(e) => setEditingMcp({ ...editingMcp, slug: e.target.value })}
+                      className="font-mono"
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel>传输协议</FieldLabel>
+                    <Select
+                      items={MCP_TRANSPORT_ITEMS}
+                      value={editingMcp.transport}
+                      onValueChange={(v) => {
+                        if (v) {
+                          setEditingMcp({
+                            ...editingMcp,
+                            transport: v as "stdio" | "http",
+                          });
+                        }
+                      }}
+                    >
+                      <SelectTrigger aria-label="传输协议" className="min-w-0">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectPopup>
+                        {MCP_TRANSPORT_ITEMS.map((opt) => (
+                          <SelectItem key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </SelectItem>
+                        ))}
+                      </SelectPopup>
+                    </Select>
+                  </Field>
+                </div>
+
+                {editingMcp.transport === "stdio" ? (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field>
+                      <FieldLabel>命令 *</FieldLabel>
+                      <Input
+                        value={editingMcp.command}
+                        onChange={(e) => setEditingMcp({ ...editingMcp, command: e.target.value })}
+                        placeholder="npx / uvx / bun"
+                        className="font-mono"
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel>参数（空格分隔）</FieldLabel>
+                      <Input
+                        value={editingMcp.argsText}
+                        onChange={(e) => setEditingMcp({ ...editingMcp, argsText: e.target.value })}
+                        placeholder="-y @modelcontextprotocol/server"
+                        className="font-mono"
+                      />
+                    </Field>
+                  </div>
+                ) : (
+                  <Field>
+                    <FieldLabel>HTTP URL *</FieldLabel>
+                    <Input
+                      type="url"
+                      value={editingMcp.url}
+                      onChange={(e) => setEditingMcp({ ...editingMcp, url: e.target.value })}
+                      placeholder="https://mcp.example.com/rpc"
+                      className="font-mono"
+                    />
+                  </Field>
+                )}
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field>
+                    <FieldLabel>环境变量（KEY=VALUE）</FieldLabel>
+                    <Textarea
+                      rows={3}
+                      value={editingMcp.envText}
+                      onChange={(e) => setEditingMcp({ ...editingMcp, envText: e.target.value })}
+                      placeholder="API_TOKEN=xxx"
+                      className="font-mono text-xs"
+                    />
+                    <FieldDescription>留空保留旧值</FieldDescription>
+                  </Field>
+                  <Field>
+                    <FieldLabel>Headers（Key: Value）</FieldLabel>
+                    <Textarea
+                      rows={3}
+                      value={editingMcp.headersText}
+                      onChange={(e) =>
+                        setEditingMcp({ ...editingMcp, headersText: e.target.value })
+                      }
+                      placeholder="Authorization: Bearer xxx"
+                      className="font-mono text-xs"
+                    />
+                    <FieldDescription>留空保留旧值</FieldDescription>
+                  </Field>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field>
+                    <FieldLabel>工具白名单（逗号分隔）</FieldLabel>
+                    <Input
+                      value={editingMcp.toolAllowlistText}
+                      onChange={(e) =>
+                        setEditingMcp({ ...editingMcp, toolAllowlistText: e.target.value })
+                      }
+                      placeholder="留空表示全部允许"
+                      className="font-mono text-xs"
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel>强制过 Gate 工具</FieldLabel>
+                    <Input
+                      value={editingMcp.requireGateToolsText}
+                      onChange={(e) =>
+                        setEditingMcp({ ...editingMcp, requireGateToolsText: e.target.value })
+                      }
+                      placeholder="send_email, create_order"
+                      className="font-mono text-xs"
+                    />
+                  </Field>
+                </div>
+
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs">
+                  <Checkbox
+                    checked={editingMcp.enabled}
+                    onCheckedChange={(v) => setEditingMcp({ ...editingMcp, enabled: Boolean(v) })}
+                  />
+                  <span>启用此 MCP 服务</span>
                 </label>
               </div>
-
-              <Checkbox
-                label="启用此 MCP 服务"
-                checked={editingMcp.enabled}
-                onCheckedChange={(v) => setEditingMcp({ ...editingMcp, enabled: Boolean(v) })}
-              />
-
-              <div className="flex justify-end gap-2 pt-2">
-                <Button variant="secondary" size="sm" onClick={() => setEditingMcp(null)}>
-                  取消
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  loading={saving}
-                  disabled={!editingMcp.name.trim() || !editingMcp.slug.trim()}
-                  onClick={() => void handleSaveMcp()}
-                >
-                  保存 MCP
-                </Button>
-              </div>
-            </div>
-          )}
-        </DialogContent>
+            ) : null}
+          </DialogPanel>
+          <DialogFooter>
+            <DialogClose render={<Button variant="outline" />}>取消</DialogClose>
+            <Button
+              loading={saving}
+              disabled={!editingMcp?.name.trim() || !editingMcp?.slug.trim()}
+              onClick={() => void handleSaveMcp()}
+            >
+              保存 MCP
+            </Button>
+          </DialogFooter>
+        </DialogPopup>
       </Dialog>
     </div>
   );

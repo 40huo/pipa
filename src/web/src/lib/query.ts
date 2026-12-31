@@ -8,6 +8,7 @@ import type {
   ChatThread,
   ConciergeStatus,
   DocComment,
+  DocDiffLine,
   ImChannelProfile,
   LlmConfigSnapshot,
   McpServer,
@@ -48,6 +49,43 @@ export function v34Rpc<K extends keyof V34RpcMethods>(
     params as unknown as Record<string, unknown>,
     opts,
   );
+}
+
+export interface BbGetResponse {
+  entry?: BbEntry | null;
+  backlinks?: string[];
+  totalLines?: number;
+}
+
+/** 兼容解包 `bb.get` 返回值：后端返回 `{ entry: BbEntry }`，同时容错直传 BbEntry 或 null */
+export function unwrapBbGetResult(res: BbGetResponse | BbEntry | null | undefined): BbEntry | null {
+  if (!res || typeof res !== "object") return null;
+  if ("entry" in res) {
+    return res.entry ?? null;
+  }
+  if ("uri" in res && typeof res.uri === "string") {
+    return res as BbEntry;
+  }
+  return null;
+}
+
+export interface DocsDiffResponse {
+  uri?: string;
+  fromRev?: number;
+  toRev?: number;
+  lines?: DocDiffLine[];
+}
+
+/** 兼容解包 `docs.diff` 返回值：后端返回 `{ uri, fromRev, toRev, lines }`，同时容错直传数组 */
+export function unwrapDocsDiffResult(
+  res: DocsDiffResponse | DocDiffLine[] | null | undefined,
+): DocDiffLine[] {
+  if (!res) return [];
+  if (Array.isArray(res)) return res;
+  if (typeof res === "object" && Array.isArray(res.lines)) {
+    return res.lines;
+  }
+  return [];
 }
 
 /** 全站唯一 Query Key 工厂，供页面查询与 WS 增量失效精确对齐 */
@@ -106,7 +144,7 @@ export function invalidateQueriesForFrame(qc: QueryClient, frame: ServerFrame): 
     }
     case "notification": {
       void qc.invalidateQueries({ queryKey: qk.now() });
-      void qc.invalidateQueries({ queryKey: qk.chatThreads() });
+      void qc.invalidateQueries({ queryKey: ["chat", "threads"] });
       void qc.invalidateQueries({ queryKey: qk.tasksAll() });
       if (frame.notification.projectId) {
         void qc.invalidateQueries({ queryKey: qk.projectDetail(frame.notification.projectId) });
@@ -116,7 +154,7 @@ export function invalidateQueriesForFrame(qc: QueryClient, frame: ServerFrame): 
     case "chat.stream": {
       if (frame.chunk.kind === "finished") {
         void qc.invalidateQueries({ queryKey: qk.chatMessages(frame.threadId) });
-        void qc.invalidateQueries({ queryKey: qk.chatThreads() });
+        void qc.invalidateQueries({ queryKey: ["chat", "threads"] });
         void qc.invalidateQueries({ queryKey: qk.tasksAll() });
         void qc.invalidateQueries({ queryKey: qk.now() });
         if (frame.threadId.startsWith("project:")) {
@@ -175,9 +213,31 @@ export const api = {
   taskDetail: (id: string) => v34Rpc("tasks.get", { id }),
   traceByRun: (runId: string) => v34Rpc("traces.byRun", { runId }),
   docsList: () => rpcCall<BbEntrySummary[]>("bb.list", { includePreview: false, limit: 500 }),
-  docGet: (uri: string) => rpcCall<BbEntry | null>("bb.get", { uri }),
+  docGet: async (uri: string): Promise<BbEntry | null> => {
+    const res = await rpcCall<BbGetResponse | BbEntry | null>("bb.get", { uri });
+    return unwrapBbGetResult(res);
+  },
+  docDiff: async (uri: string, fromRev: number, toRev: number): Promise<DocDiffLine[]> => {
+    const res = await rpcCall<DocsDiffResponse | DocDiffLine[]>("docs.diff", {
+      uri,
+      fromRev,
+      toRev,
+    });
+    return unwrapDocsDiffResult(res);
+  },
   docComments: (uri: string) => rpcCall<DocComment[]>("docs.comments.list", { uri }),
-  docRevisions: (uri: string) => rpcCall<Array<{ uri: string; rev: number; body: string; contentHash: string; message: string; updatedBy: string; createdAt: number }>>("docs.revisions", { uri }),
+  docRevisions: (uri: string) =>
+    rpcCall<
+      Array<{
+        uri: string;
+        rev: number;
+        body: string;
+        contentHash: string;
+        message: string;
+        updatedBy: string;
+        createdAt: number;
+      }>
+    >("docs.revisions", { uri }),
   cadences: () => rpcCall<ReportCadence[]>("cadences.list"),
   cadencePresets: () => v34Rpc("cadences.presets.list", {}),
   reports: () => rpcCall<ReportRecord[]>("reports.list"),
@@ -189,11 +249,11 @@ export const api = {
       return res?.text ?? null;
     }
     if (uri.startsWith("bb://")) {
-      const entry = await rpcCall<BbEntry | null>("bb.get", { uri });
-      return entry?.body ?? null;
+      const res = await rpcCall<BbGetResponse | BbEntry | null>("bb.get", { uri });
+      return unwrapBbGetResult(res)?.body ?? null;
     }
     return null;
   },
 };
 
-export type { ChatThread, ProjectDetail, TraceStep, CadencePreset };
+export type { ChatThread, ProjectDetail, TaskDetail, TraceStep, CadencePreset, DocDiffLine };

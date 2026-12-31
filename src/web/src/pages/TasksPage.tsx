@@ -1,10 +1,7 @@
-// 任务台账页（/tasks 与 /projects/$projectId/tasks 复用）
-// - 列表视图采用 @tanstack/react-table 驱动排序与列模型
-// - 4 列看板视图容器内横向滚动，不撑破整页
-// - 筛选栏使用 UIArc SearchField + FilterToolbar（零原生 <select>）
-// - 行尾防挤占铁律：仅 in_review 显露「确认完成」，其余操作收进 DropdownMenu
+// 任务台账页（Coss UI Table + @tanstack/react-table + 4 列看板 + 右侧 Sheet 详情）
 import type { AgentRole, Project, Task } from "@pipa/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
 import {
   type ColumnDef,
   flexRender,
@@ -13,32 +10,54 @@ import {
   type SortingState,
   useReactTable,
 } from "@tanstack/react-table";
-import { useNavigate } from "@tanstack/react-router";
 import {
   ArrowUpDown,
   CheckCircle2,
   ExternalLink,
+  MoreHorizontal,
   Plus,
   Radio,
+  Search,
   Trash2,
+  X,
 } from "lucide-react";
 import { useMemo, useState } from "react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardPanel } from "@/components/ui/card";
+import {
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyTitle,
+} from "@/components/ui/empty";
+import { Frame, FramePanel } from "@/components/ui/frame";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
+import {
+  Menu,
+  MenuItem,
+  MenuPopup,
+  MenuSeparator,
+  MenuTrigger,
+} from "@/components/ui/menu";
+import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Sheet, SheetHeader, SheetPanel, SheetPopup, SheetTitle } from "@/components/ui/sheet";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { toastManager } from "@/components/ui/toast";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
+import { cn } from "@/lib/utils";
 import { CreateTaskDialog } from "../components/CreateTaskDialog.tsx";
 import { TaskDetailView } from "../components/TaskDetailView.tsx";
-import { Badge } from "../components/arc/badge/badge.tsx";
-import { Button } from "../components/arc/button/button.tsx";
-import { Drawer, DrawerContent, useDrawerItem } from "../components/arc/drawer/drawer.tsx";
-import { DropdownMenu } from "../components/arc/dropdown-menu/dropdown-menu.tsx";
-import { EmptyState } from "../components/arc/empty-state/empty-state.tsx";
-import {
-  type FilterChip,
-  type FilterField,
-  FilterToolbar,
-} from "../components/arc/filter-toolbar/filter-toolbar.tsx";
-import { SearchField } from "../components/arc/search-field/search-field.tsx";
-import SegmentedControl from "../components/arc/segmented-control/segmented-control.tsx";
-import { Skeleton } from "../components/arc/skeleton/skeleton.tsx";
-import { Tooltip } from "../components/arc/tooltip/tooltip.tsx";
 import {
   formatCountdown,
   formatDateTime,
@@ -49,22 +68,31 @@ import { api, qk } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
 
 export interface TasksPageProps {
-  /** 若传入则锁定该项目作用域 */
   lockedProjectId?: string;
 }
+
+const STATUS_FILTER_ITEMS = [
+  { value: "__all__", label: "全部状态" },
+  { value: "todo", label: "待办" },
+  { value: "doing", label: "执行中" },
+  { value: "waiting", label: "等待中" },
+  { value: "in_review", label: "待审" },
+  { value: "done", label: "已完成" },
+  { value: "cancelled", label: "已取消" },
+];
 
 export function TasksPage({ lockedProjectId }: TasksPageProps) {
   const navigate = useNavigate();
   const qc = useQueryClient();
 
-  const [scope, setScope] = useState<"active" | "done" | "all">("active");
   const [viewMode, setViewMode] = useState<"list" | "board">("list");
   const [search, setSearch] = useState("");
-  const [filters, setFilters] = useState<FilterChip[]>([]);
+  const [projectFilter, setProjectFilter] = useState("__all__");
+  const [statusFilter, setStatusFilter] = useState("__all__");
+  const [roleFilter, setRoleFilter] = useState("__all__");
   const [sorting, setSorting] = useState<SortingState>([{ id: "updatedAt", desc: true }]);
   const [createOpen, setCreateOpen] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const drawerTaskId = useDrawerItem(selectedTaskId);
 
   const tasksQuery = useQuery({
     queryKey: qk.tasks({ projectId: lockedProjectId }),
@@ -89,12 +117,29 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
     return map;
   }, [roles]);
 
+  const projectFilterItems = useMemo(
+    () => [
+      { value: "__all__", label: "全部项目" },
+      ...projects.map((p) => ({ value: p.id, label: p.title })),
+    ],
+    [projects],
+  );
+
+  const roleFilterItems = useMemo(
+    () => [
+      { value: "__all__", label: "全部角色" },
+      ...roles.map((r) => ({ value: r.id, label: r.name })),
+    ],
+    [roles],
+  );
+
   const completeMutation = useMutation({
     mutationFn: (id: string) =>
       rpcCall("tasks.complete", { id, actor: "human" }, { mutate: true }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: qk.tasksAll() });
       void qc.invalidateQueries({ queryKey: qk.now() });
+      toastManager.add({ title: "已确认完成任务", type: "success" });
     },
   });
 
@@ -104,66 +149,31 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: qk.tasksAll() });
       void qc.invalidateQueries({ queryKey: qk.now() });
+      toastManager.add({ title: "已取消任务", type: "info" });
     },
   });
 
-  const filterFields = useMemo<FilterField[]>(() => {
-    const fields: FilterField[] = [
-      {
-        id: "status",
-        label: "状态",
-        options: ["待办", "执行中", "等待中", "待审", "已完成", "已取消"],
-      },
-      {
-        id: "role",
-        label: "负责角色",
-        options: roles.map((r) => r.name),
-      },
-    ];
-    if (!lockedProjectId && projects.length > 0) {
-      fields.unshift({
-        id: "project",
-        label: "项目",
-        options: projects.map((p) => p.title),
-      });
-    }
-    return fields;
-  }, [lockedProjectId, projects, roles]);
-
-  const statusLabelToKey: Record<string, Task["status"]> = {
-    待办: "todo",
-    执行中: "doing",
-    等待中: "waiting",
-    待审: "in_review",
-    已完成: "done",
-    已取消: "cancelled",
-  };
+  const hasFilters =
+    Boolean(search.trim()) ||
+    projectFilter !== "__all__" ||
+    statusFilter !== "__all__" ||
+    roleFilter !== "__all__";
 
   const filteredTasks = useMemo(() => {
     const q = search.trim().toLowerCase();
     return tasks.filter((t) => {
-      if (scope === "active" && (t.status === "done" || t.status === "cancelled")) return false;
-      if (scope === "done" && t.status !== "done") return false;
+      if (projectFilter !== "__all__" && t.projectId !== projectFilter) return false;
+      if (statusFilter !== "__all__" && t.status !== statusFilter) return false;
+      if (roleFilter !== "__all__" && t.roleId !== roleFilter) return false;
       if (q) {
         const hitTitle = t.title.toLowerCase().includes(q);
         const hitNote = (t.note ?? "").toLowerCase().includes(q);
         const hitReq = (t.requestText ?? "").toLowerCase().includes(q);
         if (!hitTitle && !hitNote && !hitReq) return false;
       }
-      for (const chip of filters) {
-        if (chip.id === "status" && chip.value && t.status !== statusLabelToKey[chip.value]) return false;
-        if (chip.id === "project" && chip.value) {
-          const p = projectMap.get(t.projectId);
-          if (p?.title !== chip.value) return false;
-        }
-        if (chip.id === "role" && chip.value) {
-          const r = t.roleId ? roleMap.get(t.roleId) : null;
-          if (r?.name !== chip.value) return false;
-        }
-      }
       return true;
     });
-  }, [tasks, scope, search, filters, projectMap, roleMap]);
+  }, [tasks, projectFilter, statusFilter, roleFilter, search]);
 
   const columns = useMemo<ColumnDef<Task>[]>(
     () => [
@@ -171,10 +181,11 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
         id: "status",
         header: "状态",
         accessorKey: "status",
+        size: 108,
         cell: ({ row }) => {
           const meta = getTaskStatusMeta(row.original);
           return (
-            <Badge size="sm" tone={meta.tone} dot>
+            <Badge size="sm" variant={meta.variant}>
               {meta.label}
             </Badge>
           );
@@ -186,64 +197,64 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
         accessorKey: "title",
         cell: ({ row }) => {
           const t = row.original;
+          const proj = projectMap.get(t.projectId);
           const isFailed = t.waitReason === "failed";
           const hasWatch = (t.activeWatchCount ?? 0) > 0;
           return (
-            <button
-              type="button"
-              onClick={() => setSelectedTaskId(t.id)}
-              className="block w-full min-w-0 cursor-pointer text-left"
-            >
-              <div className="truncate text-sm font-medium text-[var(--foreground)] hover:underline">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="truncate text-[13px] font-medium text-foreground">
                 {t.title}
-              </div>
-              {isFailed && t.lastFailureSummary ? (
-                <div className="truncate text-xs text-[var(--danger)]">{t.lastFailureSummary}</div>
-              ) : hasWatch ? (
-                <div className="inline-flex items-center gap-1 text-xs text-[var(--info)]">
-                  <Radio className="h-3 w-3 shrink-0" />
-                  <span className="pipa-num">
-                    监听中{t.nextWatchAt ? ` · ${formatCountdown(t.nextWatchAt)}` : ""}
-                  </span>
-                </div>
-              ) : t.note ? (
-                <div className="truncate text-xs text-[var(--text-muted)]">{t.note}</div>
-              ) : null}
-            </button>
-          );
-        },
-      },
-      {
-        id: "owner",
-        header: "项目与角色",
-        accessorFn: (row) => `${projectMap.get(row.projectId)?.title ?? ""} ${row.roleId ?? ""}`,
-        cell: ({ row }) => {
-          const t = row.original;
-          const proj = projectMap.get(t.projectId);
-          const role = t.roleId ? roleMap.get(t.roleId) : null;
-          return (
-            <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
+              </span>
               {!lockedProjectId && proj ? (
-                <span className="truncate max-w-[120px] text-[var(--text-secondary)]">
+                <Badge size="sm" variant="outline" className="hidden shrink-0 md:inline-flex">
                   {proj.title}
+                </Badge>
+              ) : null}
+              {isFailed && t.lastFailureSummary ? (
+                <span className="hidden truncate text-xs text-destructive-foreground xl:inline">
+                  {t.lastFailureSummary}
+                </span>
+              ) : hasWatch ? (
+                <span className="hidden shrink-0 items-center gap-1 text-xs text-info-foreground lg:inline-flex">
+                  <Radio className="size-3" />
+                  <span className="font-mono tabular-nums">
+                    {t.nextWatchAt ? formatCountdown(t.nextWatchAt) : "监听中"}
+                  </span>
                 </span>
               ) : null}
-              <Badge size="sm" tone="neutral">
-                {role?.name ?? "待派"}
-              </Badge>
             </div>
           );
         },
       },
       {
-        id: "updatedAt",
-        header: "更新时间",
-        accessorKey: "updatedAt",
-        cell: ({ row }) => (
-          <Tooltip content={formatDateTime(row.original.updatedAt)}>
-            <span className="pipa-num text-xs text-[var(--text-muted)]">
-              {formatRelativeTime(row.original.updatedAt)}
+        id: "role",
+        header: "角色",
+        accessorFn: (row) => (row.roleId ? (roleMap.get(row.roleId)?.name ?? row.roleId) : ""),
+        size: 132,
+        cell: ({ row }) => {
+          const role = row.original.roleId ? roleMap.get(row.original.roleId) : null;
+          return (
+            <span className="truncate text-xs text-muted-foreground">
+              {role?.name ?? "待派"}
             </span>
+          );
+        },
+      },
+      {
+        id: "updatedAt",
+        header: "更新",
+        accessorKey: "updatedAt",
+        size: 112,
+        cell: ({ row }) => (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <span className="font-mono text-xs tabular-nums text-muted-foreground" />
+              }
+            >
+              {formatRelativeTime(row.original.updatedAt)}
+            </TooltipTrigger>
+            <TooltipPopup>{formatDateTime(row.original.updatedAt)}</TooltipPopup>
           </Tooltip>
         ),
       },
@@ -251,46 +262,64 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
         id: "actions",
         header: "操作",
         enableSorting: false,
+        size: 116,
         cell: ({ row }) => {
           const t = row.original;
           return (
-            <div className="flex items-center justify-end gap-1.5">
+            <div
+              className="flex items-center justify-end gap-1"
+              onClick={(e) => e.stopPropagation()}
+            >
               {t.status === "in_review" ? (
                 <Button
-                  variant="secondary"
-                  size="sm"
+                  variant="outline"
+                  size="xs"
                   loading={completeMutation.isPending && completeMutation.variables === t.id}
                   onClick={() => completeMutation.mutate(t.id)}
                 >
-                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  <CheckCircle2 />
                   <span>确认完成</span>
                 </Button>
               ) : null}
-              <DropdownMenu
-                label="更多"
-                items={[
-                  {
-                    label: "查看详情与 Trace",
-                    onSelect: () => setSelectedTaskId(t.id),
-                  },
-                  {
-                    label: "独立页打开",
-                    icon: <ExternalLink className="h-3.5 w-3.5" />,
-                    onSelect: () => void navigate({ to: "/tasks/$taskId", params: { taskId: t.id } }),
-                  },
-                  ...(t.status !== "cancelled" && t.status !== "done"
-                    ? [
-                        {
-                          label: "取消任务",
-                          icon: <Trash2 className="h-3.5 w-3.5" />,
-                          destructive: true,
-                          separatorBefore: true,
-                          onSelect: () => cancelMutation.mutate(t.id),
-                        },
-                      ]
-                    : []),
-                ]}
-              />
+              <Menu>
+                <MenuTrigger
+                  render={<Button variant="ghost" size="icon-xs" aria-label="任务操作" />}
+                >
+                  <MoreHorizontal />
+                </MenuTrigger>
+                <MenuPopup align="end">
+                  <MenuItem onClick={() => setSelectedTaskId(t.id)}>
+                    查看详情与 Trace
+                  </MenuItem>
+                  <MenuItem
+                    onClick={() =>
+                      void navigate({ to: "/tasks/$taskId", params: { taskId: t.id } })
+                    }
+                  >
+                    <ExternalLink />
+                    <span>独立页打开</span>
+                  </MenuItem>
+                  {t.docUri ? (
+                    <MenuItem
+                      onClick={() => void navigate({ to: "/docs", search: { uri: t.docUri } })}
+                    >
+                      打开任务文档
+                    </MenuItem>
+                  ) : null}
+                  {t.status !== "cancelled" && t.status !== "done" ? (
+                    <>
+                      <MenuSeparator />
+                      <MenuItem
+                        variant="destructive"
+                        onClick={() => cancelMutation.mutate(t.id)}
+                      >
+                        <Trash2 />
+                        <span>取消任务</span>
+                      </MenuItem>
+                    </>
+                  ) : null}
+                </MenuPopup>
+              </Menu>
             </div>
           );
         },
@@ -308,18 +337,15 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
     getSortedRowModel: getSortedRowModel(),
   });
 
+  // 严格 4 列看板：todo / doing / waiting+in_review / done
   const boardColumns = useMemo(
     () => [
       { key: "todo", title: "待办", items: filteredTasks.filter((t) => t.status === "todo") },
+      { key: "doing", title: "执行中", items: filteredTasks.filter((t) => t.status === "doing") },
       {
-        key: "active",
-        title: "执行中 · 等待",
-        items: filteredTasks.filter((t) => t.status === "doing" || t.status === "waiting"),
-      },
-      {
-        key: "in_review",
-        title: "待审",
-        items: filteredTasks.filter((t) => t.status === "in_review"),
+        key: "wait_review",
+        title: "等待与待审",
+        items: filteredTasks.filter((t) => t.status === "waiting" || t.status === "in_review"),
       },
       { key: "done", title: "已完成", items: filteredTasks.filter((t) => t.status === "done") },
     ],
@@ -332,251 +358,348 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
   };
 
   return (
-    <div className="h-full overflow-y-auto pipa-scroll-thin">
-      <div className={`mx-auto space-y-4 px-4 py-5 sm:px-6 ${lockedProjectId ? "max-w-[1160px]" : "max-w-[1240px]"}`}>
-        {/* 页头 */}
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-3">
-            {!lockedProjectId ? (
-              <h1 className="font-[var(--font-display)] text-xl font-medium text-[var(--foreground)]">
-                任务台账
-              </h1>
-            ) : null}
-            <SegmentedControl
-              label="任务范围"
-              options={[
-                { value: "active", label: "活跃" },
-                { value: "done", label: "已完成" },
-                { value: "all", label: "全部" },
-              ]}
-              value={scope}
-              onValueChange={(v) => setScope(v as "active" | "done" | "all")}
-            />
+    <div className="flex h-full min-h-0 flex-col bg-background">
+      {/* 顶栏 44px 齐平 */}
+      {!lockedProjectId ? (
+        <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-4 sm:px-5">
+          <div className="flex items-center gap-2">
+            <h1 className="text-sm font-semibold tracking-tight text-foreground">任务</h1>
+            <Badge variant="secondary" size="sm" className="font-mono tabular-nums">
+              {filteredTasks.length}
+            </Badge>
           </div>
-
           <div className="flex shrink-0 items-center gap-2">
-            <SegmentedControl
-              label="任务视图"
-              options={[
-                { value: "list", label: "列表" },
-                { value: "board", label: "看板" },
-              ]}
-              value={viewMode}
-              onValueChange={(v) => setViewMode(v as "list" | "board")}
-            />
-            {!lockedProjectId ? (
-              <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
-                <Plus className="h-3.5 w-3.5" />
-                <span>新建任务</span>
-              </Button>
-            ) : null}
+            <SegmentedControl size="sm">
+              <SegmentedControlItem
+                aria-pressed={viewMode === "list"}
+                data-pressed={viewMode === "list" ? "" : undefined}
+                onClick={() => setViewMode("list")}
+              >
+                列表
+              </SegmentedControlItem>
+              <SegmentedControlItem
+                aria-pressed={viewMode === "board"}
+                data-pressed={viewMode === "board" ? "" : undefined}
+                onClick={() => setViewMode("board")}
+              >
+                看板
+              </SegmentedControlItem>
+            </SegmentedControl>
+            <Button size="sm" onClick={() => setCreateOpen(true)}>
+              <Plus />
+              <span>新建任务</span>
+            </Button>
           </div>
-        </div>
+        </header>
+      ) : null}
 
-        {/* 检索与多维筛选 */}
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="w-full sm:w-[260px]">
-            <SearchField
-              label="搜索任务"
+      {/* 紧凑单行筛选条 */}
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-4 py-2 sm:px-5">
+        <div className="w-full sm:w-56">
+          <InputGroup className="h-7">
+            <InputGroupAddon align="inline-start">
+              <Search className="size-3.5 text-muted-foreground" />
+            </InputGroupAddon>
+            <InputGroupInput
               value={search}
-              onValueChange={setSearch}
-              placeholder="搜索标题或备注…"
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="搜索任务标题或备注…"
+              aria-label="搜索任务"
+              className="h-7 text-xs"
             />
-          </div>
-          <div className="min-w-0 flex-1">
-            <FilterToolbar
-              filters={filters}
-              onRemove={(id) => setFilters((prev) => prev.filter((f) => f.id !== id))}
-              onClearAll={() => setFilters([])}
-              addFilter={{
-                label: "添加筛选",
-                fields: filterFields,
-                onAdd: (chip) => {
-                  setFilters((prev) => [
-                    ...prev.filter((f) => f.id !== chip.id),
-                    chip,
-                  ]);
-                },
-              }}
-            />
-          </div>
+          </InputGroup>
         </div>
 
-        {/* 内容区 */}
+        {!lockedProjectId ? (
+          <div className="w-36 shrink-0">
+            <Select
+              items={projectFilterItems}
+              value={projectFilter}
+              onValueChange={(v) => {
+                if (v) setProjectFilter(v);
+              }}
+            >
+              <SelectTrigger size="sm" aria-label="按项目筛选" className="min-w-0">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectPopup>
+                {projectFilterItems.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+          </div>
+        ) : null}
+
+        <div className="w-28 shrink-0">
+          <Select
+            items={STATUS_FILTER_ITEMS}
+            value={statusFilter}
+            onValueChange={(v) => {
+              if (v) setStatusFilter(v);
+            }}
+          >
+            <SelectTrigger size="sm" aria-label="按状态筛选" className="min-w-0">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectPopup>
+              {STATUS_FILTER_ITEMS.map((opt) => (
+                <SelectItem key={opt.value} value={opt.value}>
+                  {opt.label}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        </div>
+
+        <div className="w-32 shrink-0">
+          <Select
+            items={roleFilterItems}
+            value={roleFilter}
+            onValueChange={(v) => {
+              if (v) setRoleFilter(v);
+            }}
+          >
+            <SelectTrigger size="sm" aria-label="按角色筛选" className="min-w-0">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectPopup>
+              {roleFilterItems.map((opt) => (
+                <SelectItem key={opt.value} value={opt.value}>
+                  {opt.label}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        </div>
+
+        {hasFilters ? (
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={() => {
+              setSearch("");
+              setProjectFilter("__all__");
+              setStatusFilter("__all__");
+              setRoleFilter("__all__");
+            }}
+          >
+            <X />
+            <span>清除筛选</span>
+          </Button>
+        ) : null}
+
+        {lockedProjectId ? (
+          <div className="ms-auto flex items-center gap-2">
+            <SegmentedControl size="sm">
+              <SegmentedControlItem
+                aria-pressed={viewMode === "list"}
+                data-pressed={viewMode === "list" ? "" : undefined}
+                onClick={() => setViewMode("list")}
+              >
+                列表
+              </SegmentedControlItem>
+              <SegmentedControlItem
+                aria-pressed={viewMode === "board"}
+                data-pressed={viewMode === "board" ? "" : undefined}
+                onClick={() => setViewMode("board")}
+              >
+                看板
+              </SegmentedControlItem>
+            </SegmentedControl>
+          </div>
+        ) : null}
+      </div>
+
+      {/* 内容区 */}
+      <div className="pipa-scroll-thin min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-5">
         {tasksQuery.isLoading ? (
-          <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5">
-            <Skeleton lines={6} />
+          <div className="flex flex-col gap-2">
+            <Skeleton className="h-9 w-full" />
+            <Skeleton className="h-9 w-full" />
+            <Skeleton className="h-9 w-full" />
+            <Skeleton className="h-9 w-full" />
           </div>
         ) : filteredTasks.length === 0 ? (
-          <EmptyState
-            title="当前筛选下暂无任务"
-            description="你可以新建任务并交由项目主管自动派活，或清空筛选查看全部记录。"
-            action={
-              filters.length > 0 || search ? (
+          <Empty>
+            <EmptyHeader>
+              <EmptyTitle>当前筛选下暂无任务</EmptyTitle>
+              <EmptyDescription>
+                你可以新建任务并交由项目主管自动派活，或清除筛选查看全部记录。
+              </EmptyDescription>
+            </EmptyHeader>
+            <EmptyContent>
+              {hasFilters ? (
                 <Button
-                  variant="secondary"
+                  variant="outline"
                   onClick={() => {
-                    setFilters([]);
                     setSearch("");
+                    setProjectFilter("__all__");
+                    setStatusFilter("__all__");
+                    setRoleFilter("__all__");
                   }}
                 >
-                  清空筛选
+                  清除筛选
                 </Button>
               ) : (
-                <Button variant="primary" onClick={() => setCreateOpen(true)}>
-                  <Plus className="h-4 w-4" />
+                <Button onClick={() => setCreateOpen(true)}>
+                  <Plus />
                   <span>新建任务</span>
                 </Button>
-              )
-            }
-          />
+              )}
+            </EmptyContent>
+          </Empty>
         ) : viewMode === "list" ? (
-          <div className="overflow-x-auto rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
-            <table className="w-full min-w-[680px] border-collapse text-left">
-              <thead>
-                {table.getHeaderGroups().map((hg) => (
-                  <tr
-                    key={hg.id}
-                    className="border-b border-[var(--border)] bg-[var(--surface-muted)]"
-                  >
-                    {hg.headers.map((header) => (
-                      <th
-                        key={header.id}
-                        className={`px-4 py-2.5 text-xs font-medium text-[var(--text-secondary)] ${
-                          header.id === "actions" || header.id === "updatedAt" ? "text-right" : ""
-                        }`}
-                      >
-                        {header.column.getCanSort() ? (
-                          <button
-                            type="button"
-                            onClick={header.column.getToggleSortingHandler()}
-                            className="inline-flex cursor-pointer items-center gap-1 hover:text-[var(--foreground)]"
-                          >
-                            {flexRender(header.column.columnDef.header, header.getContext())}
-                            <ArrowUpDown className="h-3 w-3 opacity-60" />
-                          </button>
-                        ) : (
-                          flexRender(header.column.columnDef.header, header.getContext())
-                        )}
-                      </th>
-                    ))}
-                  </tr>
-                ))}
-              </thead>
-              <tbody className="divide-y divide-[var(--border-subtle)]">
-                {table.getRowModel().rows.map((row) => (
-                  <tr
-                    key={row.id}
-                    className="transition-colors hover:bg-[var(--surface-muted)]/50"
-                  >
-                    {row.getVisibleCells().map((cell) => (
-                      <td
-                        key={cell.id}
-                        className={`px-4 py-3 align-middle ${
-                          cell.column.id === "title" ? "max-w-[420px]" : ""
-                        } ${cell.column.id === "updatedAt" ? "text-right whitespace-nowrap" : ""} ${
-                          cell.column.id === "actions" ? "text-right whitespace-nowrap" : ""
-                        }`}
-                      >
-                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <Frame>
+            <FramePanel className="overflow-x-auto p-0">
+              <Table className="min-w-[680px]">
+                <TableHeader>
+                  {table.getHeaderGroups().map((hg) => (
+                    <TableRow key={hg.id}>
+                      {hg.headers.map((header) => (
+                        <TableHead
+                          key={header.id}
+                          className={cn(
+                            header.id === "status" && "w-[108px]",
+                            header.id === "role" && "w-[132px]",
+                            header.id === "updatedAt" && "w-[112px] text-right",
+                            header.id === "actions" && "w-[120px] text-right",
+                          )}
+                        >
+                          {header.column.getCanSort() ? (
+                            <button
+                              type="button"
+                              onClick={header.column.getToggleSortingHandler()}
+                              className="inline-flex cursor-pointer items-center gap-1 hover:text-foreground"
+                            >
+                              {flexRender(header.column.columnDef.header, header.getContext())}
+                              <ArrowUpDown className="size-3 opacity-60" />
+                            </button>
+                          ) : (
+                            flexRender(header.column.columnDef.header, header.getContext())
+                          )}
+                        </TableHead>
+                      ))}
+                    </TableRow>
+                  ))}
+                </TableHeader>
+                <TableBody>
+                  {table.getRowModel().rows.map((row) => (
+                    <TableRow
+                      key={row.id}
+                      onClick={() => setSelectedTaskId(row.original.id)}
+                      className="h-10 cursor-pointer"
+                    >
+                      {row.getVisibleCells().map((cell) => (
+                        <TableCell
+                          key={cell.id}
+                          className={cn(
+                            "py-1.5",
+                            cell.column.id === "title" && "max-w-[440px]",
+                            cell.column.id === "updatedAt" && "text-right whitespace-nowrap",
+                            cell.column.id === "actions" && "text-right whitespace-nowrap",
+                          )}
+                        >
+                          {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                        </TableCell>
+                      ))}
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </FramePanel>
+          </Frame>
         ) : (
-          <div className="overflow-x-auto pb-2">
-            <div className="grid min-w-[1060px] grid-cols-4 gap-4">
+          <div className="pipa-scroll-thin overflow-x-auto pb-2">
+            <div className="flex min-w-[1160px] gap-3">
               {boardColumns.map((col) => (
-                <div
-                  key={col.key}
-                  className="flex flex-col gap-2.5 rounded-2xl border border-[var(--border)] bg-[var(--surface-muted)]/50 p-3"
-                >
-                  <div className="flex items-center justify-between px-1">
-                    <span className="text-xs font-medium text-[var(--text-secondary)]">
-                      {col.title}
-                    </span>
-                    <Badge size="sm" tone="neutral">
-                      <span className="pipa-num">{col.items.length}</span>
+                <Frame key={col.key} className="min-w-[280px] flex-1 bg-muted/50 p-2">
+                  <div className="mb-2 flex items-center justify-between px-1.5 pt-0.5">
+                    <span className="text-xs font-medium text-muted-foreground">{col.title}</span>
+                    <Badge size="sm" variant="secondary" className="font-mono tabular-nums">
+                      {col.items.length}
                     </Badge>
                   </div>
-                  <div className="space-y-2.5">
+                  <div className="flex flex-col gap-2">
                     {col.items.map((t) => {
                       const sm = getTaskStatusMeta(t);
                       const proj = projectMap.get(t.projectId);
                       const role = t.roleId ? roleMap.get(t.roleId) : null;
                       return (
-                        <article
+                        <Card
                           key={t.id}
-                          className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 space-y-2 transition-colors hover:border-[var(--border-strong)]"
+                          onClick={() => setSelectedTaskId(t.id)}
+                          className="cursor-pointer gap-2 py-2.5 transition-colors hover:border-input"
                         >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="truncate text-xs text-[var(--text-muted)]">
-                              {proj?.title ?? t.projectId}
-                            </span>
-                            <Badge size="sm" tone={sm.tone} dot>
-                              {sm.label}
-                            </Badge>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => setSelectedTaskId(t.id)}
-                            className="line-clamp-2 w-full cursor-pointer text-left text-sm font-medium text-[var(--foreground)] hover:underline"
-                          >
-                            {t.title}
-                          </button>
-                          <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
-                            <span className="truncate">{role?.name ?? "待派"}</span>
-                            <span className="pipa-num shrink-0">
-                              {formatRelativeTime(t.updatedAt)}
-                            </span>
-                          </div>
-                          {t.status === "in_review" ? (
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              className="w-full"
-                              loading={completeMutation.isPending && completeMutation.variables === t.id}
-                              onClick={() => completeMutation.mutate(t.id)}
-                            >
-                              <CheckCircle2 className="h-3.5 w-3.5" />
-                              <span>确认完成</span>
-                            </Button>
-                          ) : null}
-                        </article>
+                          <CardPanel className="flex flex-col gap-1.5 py-0">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate text-[11px] text-muted-foreground">
+                                {proj?.title ?? t.projectId}
+                              </span>
+                              <Badge size="sm" variant={sm.variant}>
+                                {sm.label}
+                              </Badge>
+                            </div>
+                            <div className="line-clamp-2 text-[13px] font-medium text-foreground">
+                              {t.title}
+                            </div>
+                            <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                              <span className="truncate">{role?.name ?? "待派"}</span>
+                              <span className="shrink-0 font-mono tabular-nums">
+                                {formatRelativeTime(t.updatedAt)}
+                              </span>
+                            </div>
+                            {t.status === "in_review" ? (
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                className="mt-1 w-full"
+                                loading={
+                                  completeMutation.isPending && completeMutation.variables === t.id
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  completeMutation.mutate(t.id);
+                                }}
+                              >
+                                <CheckCircle2 />
+                                <span>确认完成</span>
+                              </Button>
+                            ) : null}
+                          </CardPanel>
+                        </Card>
                       );
                     })}
                   </div>
-                </div>
+                </Frame>
               ))}
             </div>
           </div>
         )}
       </div>
 
-      {/* 右侧任务详情宽抽屉 */}
-      <Drawer open={Boolean(selectedTaskId)} onOpenChange={(o) => !o && setSelectedTaskId(null)}>
-        <DrawerContent
-          title="任务详情与执行轨迹"
-          side="right"
-          className="w-full sm:max-w-[720px]"
-        >
-          {drawerTaskId ? (
-            <div className="h-full overflow-y-auto px-1 pb-6 pipa-scroll-thin">
+      {/* 右侧详情 Sheet */}
+      <Sheet open={Boolean(selectedTaskId)} onOpenChange={(o) => !o && setSelectedTaskId(null)}>
+        <SheetPopup side="right" className="w-full sm:max-w-2xl">
+          <SheetHeader className="border-b border-border pb-3">
+            <SheetTitle>任务详情与执行轨迹</SheetTitle>
+          </SheetHeader>
+          <SheetPanel className="pt-4">
+            {selectedTaskId ? (
               <TaskDetailView
-                taskId={drawerTaskId}
+                taskId={selectedTaskId}
                 projects={projects}
                 roles={roles}
                 inDrawer
                 onOpenDoc={handleOpenDoc}
                 onCloseDrawer={() => setSelectedTaskId(null)}
               />
-            </div>
-          ) : null}
-        </DrawerContent>
-      </Drawer>
+            ) : null}
+          </SheetPanel>
+        </SheetPopup>
+      </Sheet>
 
       <CreateTaskDialog
         open={createOpen}

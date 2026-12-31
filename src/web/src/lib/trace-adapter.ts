@@ -363,3 +363,160 @@ export function resolveSpillUriKind(uri: string): "trace" | "bb" | "unknown" {
   if (uri.startsWith("bb://")) return "bb";
   return "unknown";
 }
+
+// ── Multica 风格 Trace 展示归并（build-steps / step-grouping） ──
+
+const READ_ONLY_TOOLS = new Set([
+  "bb_read",
+  "bb_list",
+  "bb_search",
+  "read_file",
+  "read",
+  "docs_read",
+  "docs_list",
+  "docs_search",
+  "list_files",
+  "glob",
+  "grep",
+]);
+
+export function isReadOnlyToolName(toolName: string): boolean {
+  const lower = toolName.toLowerCase();
+  if (READ_ONLY_TOOLS.has(lower)) return true;
+  return lower.endsWith("_read") || lower.endsWith("_list") || lower.endsWith("_search");
+}
+
+/** 提取工具调用对应的短文件名或目标标识，用于紧凑文件药丸显示 */
+export function extractToolTargetLabel(call: NormalizedToolStep): string {
+  const input = call.parsedInput;
+  if (input) {
+    for (const key of ["uri", "path", "file", "filePath", "target", "query"]) {
+      const val = input[key];
+      if (typeof val === "string" && val.trim()) {
+        const clean = val.trim().replace(/[?#].*$/, "");
+        const parts = clean.split("/").filter(Boolean);
+        return parts[parts.length - 1] ?? clean;
+      }
+    }
+  }
+  const summary = call.summary.trim();
+  if (summary && summary !== call.toolName) {
+    const uriMatch = summary.match(/(?:bb|trace):\/\/[^\s]+/);
+    if (uriMatch) {
+      const parts = uriMatch[0].split("/").filter(Boolean);
+      return parts[parts.length - 1] ?? uriMatch[0];
+    }
+    return summary.length > 28 ? `${summary.slice(0, 27)}…` : summary;
+  }
+  return call.toolName;
+}
+
+/** 提取单行紧凑参数摘要（用于普通工具调用行） */
+export function formatToolCompactArgs(call: NormalizedToolStep): string {
+  const input = call.parsedInput;
+  if (input) {
+    const parts: string[] = [];
+    for (const [k, v] of Object.entries(input)) {
+      if (v === undefined || v === null || v === "") continue;
+      if (typeof v === "string") {
+        const trimmed = v.length > 36 ? `${v.slice(0, 35)}…` : v;
+        parts.push(parts.length === 0 && (k === "title" || k === "command" || k === "cmd") ? `"${trimmed}"` : `${k}=${trimmed}`);
+      } else if (typeof v === "number" || typeof v === "boolean") {
+        parts.push(`${k}=${String(v)}`);
+      }
+      if (parts.length >= 3) break;
+    }
+    if (parts.length > 0) return parts.join(" · ");
+  }
+  if (call.summary && call.summary !== call.toolName) return call.summary;
+  return "";
+}
+
+export type TraceDisplayRow =
+  | {
+      kind: "thinking";
+      id: string;
+      text: string;
+      status: "thinking" | "done" | "stopped" | "error";
+      durationSec?: number;
+    }
+  | {
+      kind: "read_group";
+      id: string;
+      calls: NormalizedToolStep[];
+      durationMs: number;
+      hasError: boolean;
+      isRunning: boolean;
+    }
+  | {
+      kind: "tool";
+      id: string;
+      call: NormalizedToolStep;
+    }
+  | {
+      kind: "error";
+      id: string;
+      text: string;
+    };
+
+/**
+ * 将归约后的 TraceSegment[] 扁平化为 Multica 风格单行展示列表：
+ * 连续的只读查阅调用自动合并为 read_group（带文件药丸），常规工具保持单一逻辑行。
+ */
+export function buildTraceDisplayRows(segments: TraceSegment[]): {
+  rows: TraceDisplayRow[];
+  logicalStepCount: number;
+} {
+  const rows: TraceDisplayRow[] = [];
+  for (const seg of segments) {
+    if (seg.kind === "thinking") {
+      rows.push({
+        kind: "thinking",
+        id: seg.id,
+        text: seg.text,
+        status: seg.status,
+        durationSec: seg.durationSec,
+      });
+    } else if (seg.kind === "error") {
+      rows.push({
+        kind: "error",
+        id: seg.id,
+        text: seg.text,
+      });
+    } else {
+      let readBuffer: NormalizedToolStep[] = [];
+      const flushReads = () => {
+        if (readBuffer.length === 0) return;
+        const first = readBuffer[0]!;
+        const durationMs = readBuffer.reduce((sum, c) => sum + (c.durationMs ?? 0), 0);
+        const hasError = readBuffer.some((c) => c.status === "error");
+        const isRunning = readBuffer.some((c) => c.status === "running");
+        rows.push({
+          kind: "read_group",
+          id: `reads-${first.callId}`,
+          calls: readBuffer,
+          durationMs,
+          hasError,
+          isRunning,
+        });
+        readBuffer = [];
+      };
+
+      for (const call of seg.calls) {
+        if (isReadOnlyToolName(call.toolName) && call.status !== "error") {
+          readBuffer.push(call);
+        } else {
+          flushReads();
+          rows.push({
+            kind: "tool",
+            id: `tool-${call.callId}`,
+            call,
+          });
+        }
+      }
+      flushReads();
+    }
+  }
+
+  return { rows, logicalStepCount: rows.length };
+}

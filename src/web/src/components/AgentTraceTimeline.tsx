@@ -1,78 +1,61 @@
-// ADE 级统一执行轨迹组件（总管家 / 项目主管 / Worker 任务详情三处 100% 复用）
-// 基于 UIArc Pro ReasoningBlock + ToolCall/ToolCallGroup + JsonViewer + CodeBlock + CopyButton。
-// 实时流与刷新后的历史持久化账本经过同一 reduceTraceSteps() 归约，视觉与交互完全同构。
+// Multica 风格 Flush-Left 可整块折叠 ADE 执行轨迹组件
+// 总管家对话、项目主管对话、Worker 任务详情（实时流与历史回放）三处 100% 复用。
+// 遵循用户已定稿基准：
+// - 无左侧头像列、无大块左缩进（pl-0 与正文完全左对齐），仅 16px 图标/圆点细纵线轨道
+// - 顶层「已工作 Xs · N 步」一键整块折叠/展开，底部「思考完成 / 执行中断」封口
+// - 连续只读查阅按 read_group 归并为「查阅 N 个文件」+ 行内文件药丸
+// - 单步点击就地展开（pl-6），无双重卡片/双重缩进
 import type { TraceStep } from "@pipa/protocol";
 import {
   AlertCircle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   ExternalLink,
-  FilePenLine,
+  FileSearch,
   FileText,
-  GitBranch,
-  MessageSquare,
-  Plug,
-  Radio,
-  Send,
+  LayoutGrid,
   Sparkles,
-  Terminal,
-  Wrench,
 } from "lucide-react";
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { cn } from "@/lib/utils";
 import { api } from "../lib/query.ts";
 import {
+  buildTraceDisplayRows,
+  extractToolTargetLabel,
+  formatToolCompactArgs,
   type NormalizedToolStep,
   reduceTraceSteps,
   resolveSpillUriKind,
 } from "../lib/trace-adapter.ts";
-import { Alert } from "./arc/alert/alert.tsx";
-import { Button } from "./arc/button/button.tsx";
-import { CodeBlock } from "./arc/code-block/code-block.tsx";
-import { CopyButton } from "./arc/copy-button/copy-button.tsx";
-import { Dialog, DialogContent } from "./arc/dialog/dialog.tsx";
-import { JsonViewer } from "./arc/json-viewer/json-viewer.tsx";
-import { ReasoningBlock } from "./arc/reasoning-block/reasoning-block.tsx";
-import SegmentedControl from "./arc/segmented-control/segmented-control.tsx";
-import { ToolCallGroup } from "./arc/tool-call/tool-call.tsx";
-import type { ToolCallData, ToolCallInput, ToolCallOutput } from "./arc/tool-call/tool-call-types.ts";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
+import {
+  Dialog,
+  DialogClose,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { Spinner } from "@/components/ui/spinner";
+import { CodeBlock } from "./CodeBlock.tsx";
+import { CopyButton } from "./CopyButton.tsx";
+import { JsonTree } from "./JsonTree.tsx";
 
 export interface AgentTraceTimelineProps {
   steps: TraceStep[];
   isLive?: boolean;
-  /** 模型或角色名称，用于 ReasoningBlock 标题 */
   actorName?: string;
   onOpenDoc?: (uri: string) => void;
-  /** 没有思考或工具步骤时是否静默隐藏（默认 true） */
   hideWhenEmpty?: boolean;
+  /** 可选：右侧辅助元信息（如角色名 · 时间 · 状态徽标） */
+  trailing?: ReactNode;
   className?: string;
-}
-
-function getToolMark(toolName: string): ReactNode {
-  const name = toolName.toLowerCase();
-  const iconCls = "h-3.5 w-3.5";
-  if (name.includes("read") || name.includes("list") || name.includes("search") || name.includes("bb_get")) {
-    return <FileText className={iconCls} strokeWidth={1.75} />;
-  }
-  if (name.includes("write") || name.includes("put") || name.includes("charter")) {
-    return <FilePenLine className={iconCls} strokeWidth={1.75} />;
-  }
-  if (name.includes("dispatch")) {
-    return <GitBranch className={iconCls} strokeWidth={1.75} />;
-  }
-  if (name.includes("task")) {
-    return <Send className={iconCls} strokeWidth={1.75} />;
-  }
-  if (name.includes("watch")) {
-    return <Radio className={iconCls} strokeWidth={1.75} />;
-  }
-  if (name.includes("shell") || name.includes("bash") || name.includes("exec") || name.includes("sandbox")) {
-    return <Terminal className={iconCls} strokeWidth={1.75} />;
-  }
-  if (name.includes("message") || name.includes("silent") || name.includes("reply") || name.includes("notify")) {
-    return <MessageSquare className={iconCls} strokeWidth={1.75} />;
-  }
-  if (name.includes("mcp") || name.includes("__")) {
-    return <Plug className={iconCls} strokeWidth={1.75} />;
-  }
-  return <Wrench className={iconCls} strokeWidth={1.75} />;
 }
 
 function isDeepJson(obj: Record<string, unknown> | null): boolean {
@@ -85,55 +68,144 @@ function isDeepJson(obj: Record<string, unknown> | null): boolean {
   });
 }
 
-function toToolCallOutput(call: NormalizedToolStep): ToolCallOutput | undefined {
-  if (call.status === "error" && call.errorText) {
-    return { type: "text", text: call.errorText };
-  }
-  const preview = call.resultPreview?.trim();
-  if (!preview) return undefined;
-  try {
-    const parsed = JSON.parse(preview) as unknown;
-    if (parsed && typeof parsed === "object") {
-      return { type: "json", value: parsed };
-    }
-  } catch {
-    // 非 JSON 回执按纯文本安全展示
-  }
-  return { type: "text", text: preview };
+function formatTotalSeconds(ms: number): string {
+  if (ms <= 0) return "0.1";
+  const sec = ms / 1000;
+  return sec >= 10 ? sec.toFixed(0) : sec.toFixed(1);
 }
 
-function ToolInputInspector({ argsJson, parsed }: { argsJson: string; parsed: Record<string, unknown> | null }) {
-  const [mode, setMode] = useState<"tree" | "raw">(() => (isDeepJson(parsed) ? "tree" : "raw"));
-  if (!parsed) {
-    return <CodeBlock code={argsJson || "{}"} language="text" maxLines={10} />;
+function formatMs(ms?: number): string {
+  if (ms === undefined || ms <= 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function extractBbUri(call: NormalizedToolStep): string | null {
+  const input = call.parsedInput;
+  if (input && typeof input.uri === "string" && input.uri.startsWith("bb://")) {
+    return input.uri;
   }
+  const match = call.summary.match(/bb:\/\/[^\s)]+/);
+  return match ? match[0] : null;
+}
+
+function ToolDetailBody({
+  call,
+  onOpenSpill,
+}: {
+  call: NormalizedToolStep;
+  onOpenSpill: (uri: string) => void;
+}) {
+  const deep = isDeepJson(call.parsedInput);
+  const [inputMode, setInputMode] = useState<"raw" | "tree">(deep ? "tree" : "raw");
+  const isErr = call.status === "error";
+  const outputText = isErr
+    ? (call.errorText ?? call.resultPreview ?? "")
+    : (call.resultPreview ?? "");
+
   return (
-    <div className="space-y-2">
-      {isDeepJson(parsed) ? (
-        <div className="flex items-center justify-end">
-          <SegmentedControl
-            label="入参视图"
-            options={[
-              { value: "tree", label: "树形检索" },
-              { value: "raw", label: "原始 JSON" },
-            ]}
-            value={mode}
-            onValueChange={(v) => setMode(v as "tree" | "raw")}
+    <div className="flex flex-col gap-2 py-1.5">
+      {/* 入参（已脱敏） */}
+      <div className="flex flex-col gap-1">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-mono text-[11px] text-muted-foreground">入参（已脱敏）</span>
+          <div className="flex items-center gap-1">
+            {deep ? (
+              <SegmentedControl size="sm">
+                <SegmentedControlItem
+                  aria-pressed={inputMode === "raw"}
+                  data-pressed={inputMode === "raw" ? "" : undefined}
+                  onClick={() => setInputMode("raw")}
+                >
+                  原始 JSON
+                </SegmentedControlItem>
+                <SegmentedControlItem
+                  aria-pressed={inputMode === "tree"}
+                  data-pressed={inputMode === "tree" ? "" : undefined}
+                  onClick={() => setInputMode("tree")}
+                >
+                  树形检索
+                </SegmentedControlItem>
+              </SegmentedControl>
+            ) : null}
+            <CopyButton value={call.argsJson || "{}"} label="复制入参" />
+          </div>
+        </div>
+        {call.parsedInput && inputMode === "tree" ? (
+          <JsonTree data={call.parsedInput} rootName="args" defaultExpandDepth={2} />
+        ) : (
+          <CodeBlock
+            code={call.parsedInput ? JSON.stringify(call.parsedInput, null, 2) : call.argsJson || "{}"}
+            language="json"
+            maxLines={12}
           />
+        )}
+      </div>
+
+      {/* 输出 / 报错 */}
+      {isErr ? (
+        <Alert variant="error">
+          <AlertCircle />
+          <AlertTitle>调用失败</AlertTitle>
+          <AlertDescription className="font-mono text-xs whitespace-pre-wrap">
+            {outputText || "未知错误"}
+          </AlertDescription>
+        </Alert>
+      ) : outputText ? (
+        <div className="flex flex-col gap-1">
+          <span className="font-mono text-[11px] text-muted-foreground">输出预览</span>
+          <CodeBlock code={outputText} language="text" maxLines={10} />
         </div>
       ) : null}
-      {mode === "tree" ? (
-        <JsonViewer
-          data={parsed}
-          rootName="args"
-          defaultExpandDepth={2}
-          searchable
-          copyable
-          maxHeight={280}
-        />
-      ) : (
-        <CodeBlock code={JSON.stringify(parsed, null, 2)} language="json" maxLines={12} />
-      )}
+
+      {/* 外溢全文条 */}
+      {call.spillUri ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/50 px-2.5 py-1.5 text-xs">
+          <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground">
+            外溢：{call.spillUri}
+          </span>
+          <div className="flex shrink-0 items-center gap-1">
+            <CopyButton value={call.spillUri} label="复制 URI" />
+            <Button variant="outline" size="xs" onClick={() => onOpenSpill(call.spillUri!)}>
+              <ExternalLink />
+              <span>查看全文</span>
+            </Button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** 单条时间线行：统一 16px 纵线轨道，pl-0 Flush-Left */
+function TimelineRow({
+  marker,
+  isLastLine = false,
+  children,
+}: {
+  marker: ReactNode;
+  isLastLine?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <div className="relative grid grid-cols-[16px_minmax(0,1fr)] gap-x-2">
+      <div className="relative flex justify-center">
+        {!isLastLine ? (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute top-0 bottom-0 left-[7.5px] w-px bg-border"
+          />
+        ) : (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute top-0 left-[7.5px] h-3 w-px bg-border"
+          />
+        )}
+        <span className="relative z-10 mt-1 flex size-4 items-center justify-center bg-background">
+          {marker}
+        </span>
+      </div>
+      <div className="min-w-0 pb-1">{children}</div>
     </div>
   );
 }
@@ -144,8 +216,27 @@ export function AgentTraceTimeline({
   actorName = "Agent",
   onOpenDoc,
   hideWhenEmpty = true,
-  className = "",
+  trailing,
+  className,
 }: AgentTraceTimelineProps) {
+  const vm = useMemo(() => reduceTraceSteps(steps, { isLive }), [steps, isLive]);
+  const { rows, logicalStepCount } = useMemo(
+    () => buildTraceDisplayRows(vm.segments),
+    [vm.segments],
+  );
+
+  const shouldDefaultOpen = isLive || vm.hasError;
+  const [outerOpen, setOuterOpen] = useState(shouldDefaultOpen);
+  const [expandedRowIds, setExpandedRowIds] = useState<Set<string>>(() => {
+    const initial = new Set<string>();
+    for (const r of rows) {
+      if (r.kind === "tool" && r.call.status === "error") {
+        initial.add(r.id);
+      }
+    }
+    return initial;
+  });
+  const [selectedReadCall, setSelectedReadCall] = useState<NormalizedToolStep | null>(null);
   const [spillModal, setSpillModal] = useState<{
     uri: string;
     loading: boolean;
@@ -153,16 +244,21 @@ export function AgentTraceTimeline({
     error: string | null;
   } | null>(null);
 
-  const vm = useMemo(() => reduceTraceSteps(steps, { isLive }), [steps, isLive]);
-
-  const callById = useMemo(() => {
-    const map = new Map<string, NormalizedToolStep>();
-    for (const seg of vm.segments) {
-      if (seg.kind !== "tools") continue;
-      for (const c of seg.calls) map.set(c.callId, c);
+  // 运行中或新出现错误时自动展开外层 Trace，避免隐藏故障
+  useEffect(() => {
+    if (isLive || vm.hasError) {
+      setOuterOpen(true);
     }
-    return map;
-  }, [vm.segments]);
+  }, [isLive, vm.hasError]);
+
+  const toggleRow = (id: string) => {
+    setExpandedRowIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const openSpill = async (uri: string) => {
     const kind = resolveSpillUriKind(uri);
@@ -189,143 +285,308 @@ export function AgentTraceTimeline({
     }
   };
 
-  if (hideWhenEmpty && vm.segments.length === 0) return null;
+  if (hideWhenEmpty && rows.length === 0) return null;
+
+  const isRunning = isLive && (vm.state === "running" || vm.state === "waiting_gate");
+  const isAbortedOrFailed =
+    vm.hasError || vm.state === "failed" || vm.state === "aborted" || vm.state === "cancelled";
+
+  const summaryText = isRunning
+    ? `正在工作 · ${logicalStepCount} 步`
+    : `已工作 ${formatTotalSeconds(vm.totalDurationMs)}s · ${logicalStepCount} 步`;
 
   return (
-    <div className={`space-y-2.5 min-w-0 ${className}`}>
-      {vm.segments.map((seg) => {
-        if (seg.kind === "thinking") {
-          return (
-            <ReasoningBlock
-              key={seg.id}
-              reasoning={seg.text}
-              status={seg.status}
-              seconds={seg.durationSec}
-              variant="plain"
-              model={{
-                name: actorName,
-                mark: <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} />,
-              }}
-            />
-          );
-        }
+    <div className={cn("min-w-0 pl-0", className)}>
+      <Collapsible open={outerOpen} onOpenChange={setOuterOpen}>
+        {/* 顶层一键整块折叠摘要头：与正文 Flush-Left 左对齐 */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <CollapsibleTrigger
+            className="inline-flex h-7 cursor-pointer items-center gap-2 rounded-md text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            aria-label={outerOpen ? "折叠执行过程" : "展开执行过程"}
+          >
+            <span className="flex size-4 shrink-0 items-center justify-center">
+              {isRunning ? (
+                <Spinner className="size-3.5 text-info" />
+              ) : (
+                <LayoutGrid className="size-3.5 opacity-80" />
+              )}
+            </span>
+            <span className="font-mono tabular-nums">{summaryText}</span>
+            {outerOpen ? (
+              <ChevronDown className="size-3.5 opacity-70" />
+            ) : (
+              <ChevronRight className="size-3.5 opacity-70" />
+            )}
+          </CollapsibleTrigger>
+          {trailing ? <div className="flex min-w-0 items-center gap-2">{trailing}</div> : null}
+        </div>
 
-        if (seg.kind === "error") {
-          return (
-            <Alert key={seg.id} tone="danger" title="执行错误">
-              <div className="pipa-mono whitespace-pre-wrap text-xs">{seg.text}</div>
-            </Alert>
-          );
-        }
-
-        const callsData: ToolCallData[] = seg.calls.map((c) => ({
-          id: c.callId,
-          tool: { name: c.toolName, mark: getToolMark(c.toolName) },
-          title: c.summary || c.toolName,
-          titles: {
-            running: `正在执行 ${c.summary || c.toolName}`,
-          },
-          status: c.status,
-          input: c.parsedInput ? (c.parsedInput as ToolCallInput) : undefined,
-          output: toToolCallOutput(c),
-          durationMs: c.durationMs,
-          message: c.status === "error" ? (c.errorText || "调用失败") : undefined,
-        }));
-
-        const hasErrorInGroup = seg.calls.some((c) => c.status === "error");
-        const isGroupActive = isLive && seg.calls.some((c) => c.status === "running");
-
-        return (
-          <ToolCallGroup
-            key={seg.id}
-            calls={callsData}
-            variant="card"
-            active={isGroupActive || hasErrorInGroup}
-            autoCollapse={!hasErrorInGroup}
-            renderInput={(call) => {
-              const raw = callById.get(call.id);
-              if (!raw) return undefined;
-              return {
-                label: "入参（已脱敏）",
-                copy: raw.argsJson,
-                bare: true,
-                body: <ToolInputInspector argsJson={raw.argsJson} parsed={raw.parsedInput} />,
-              };
-            }}
-            renderOutput={(call) => {
-              const raw = callById.get(call.id);
-              if (!raw) return undefined;
-              const isErr = raw.status === "error";
-              const outputText = isErr ? (raw.errorText ?? raw.resultPreview ?? "") : (raw.resultPreview ?? "");
-              if (!outputText && !raw.spillUri) return undefined;
-              return (
-                <div className="space-y-2">
-                  {outputText ? (
-                    <div
-                      className={
-                        isErr
-                          ? "rounded-lg border border-[color-mix(in_oklab,var(--danger)_35%,transparent)] bg-[color-mix(in_oklab,var(--danger)_8%,var(--surface))] p-1.5"
-                          : undefined
-                      }
+        <CollapsiblePanel>
+          <div className="pt-0.5">
+            {rows.map((row) => {
+              if (row.kind === "thinking") {
+                const isOpen = expandedRowIds.has(row.id) || (isRunning && row.status === "thinking");
+                const singleLine = row.text.replace(/\s+/g, " ").trim();
+                const preview =
+                  singleLine.length > 64 ? `${singleLine.slice(0, 63)}…` : singleLine;
+                return (
+                  <TimelineRow
+                    key={row.id}
+                    marker={
+                      row.status === "thinking" ? (
+                        <Spinner className="size-3 text-info" />
+                      ) : (
+                        <Sparkles className="size-3.5 text-muted-foreground" />
+                      )
+                    }
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleRow(row.id)}
+                      className="flex w-full cursor-pointer items-baseline gap-2 rounded-md py-0.5 text-left text-xs transition-colors hover:bg-accent/50"
                     >
-                      {isErr ? (
-                        <div className="mb-1 flex items-center gap-1.5 px-1 text-xs font-medium text-[var(--danger)]">
-                          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                          <span>错误详情</span>
+                      <span className="shrink-0 font-medium text-muted-foreground">思考</span>
+                      <span className="min-w-0 flex-1 truncate text-muted-foreground/90">
+                        {preview || `${actorName} 推理中…`}
+                      </span>
+                      {row.durationSec && row.durationSec > 0 ? (
+                        <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
+                          {row.durationSec}s
+                        </span>
+                      ) : null}
+                      {isOpen ? (
+                        <ChevronDown className="size-3 shrink-0 self-center text-muted-foreground" />
+                      ) : (
+                        <ChevronRight className="size-3 shrink-0 self-center text-muted-foreground" />
+                      )}
+                    </button>
+                    {isOpen ? (
+                      <div className="mt-1 mb-1.5 rounded-md border border-border bg-muted/35 px-3 py-2 text-xs leading-relaxed text-muted-foreground whitespace-pre-wrap">
+                        {row.text}
+                      </div>
+                    ) : null}
+                  </TimelineRow>
+                );
+              }
+
+              if (row.kind === "error") {
+                return (
+                  <TimelineRow
+                    key={row.id}
+                    marker={<AlertCircle className="size-3.5 text-destructive-foreground" />}
+                  >
+                    <Alert variant="error" className="my-1">
+                      <AlertCircle />
+                      <AlertTitle>执行错误</AlertTitle>
+                      <AlertDescription className="font-mono text-xs whitespace-pre-wrap">
+                        {row.text}
+                      </AlertDescription>
+                    </Alert>
+                  </TimelineRow>
+                );
+              }
+
+              if (row.kind === "read_group") {
+                const dur = formatMs(row.durationMs);
+                return (
+                  <TimelineRow
+                    key={row.id}
+                    marker={
+                      row.isRunning ? (
+                        <Spinner className="size-3 text-info" />
+                      ) : (
+                        <FileSearch className="size-3.5 text-muted-foreground" />
+                      )
+                    }
+                  >
+                    <div className="flex flex-col gap-1.5 py-0.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="text-muted-foreground">
+                          查阅{" "}
+                          <span className="font-mono font-medium tabular-nums text-foreground">
+                            {row.calls.length}
+                          </span>{" "}
+                          个文件
+                        </span>
+                        {dur ? (
+                          <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
+                            {dur}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {row.calls.map((c) => {
+                          const target = extractToolTargetLabel(c);
+                          const bbUri = extractBbUri(c);
+                          const isSelected = selectedReadCall?.callId === c.callId;
+                          return (
+                            <button
+                              key={c.callId}
+                              type="button"
+                              title={bbUri ? `${bbUri}（点击查看详情）` : c.summary}
+                              onClick={() => {
+                                if (isSelected) setSelectedReadCall(null);
+                                else setSelectedReadCall(c);
+                              }}
+                              className={cn(
+                                "inline-flex h-[22px] max-w-full cursor-pointer items-center gap-1 rounded-md border px-2 font-mono text-[11px] transition-colors",
+                                isSelected
+                                  ? "border-ring bg-accent text-foreground"
+                                  : "border-border bg-muted/60 text-foreground hover:bg-accent",
+                              )}
+                            >
+                              <FileText className="size-3 shrink-0 text-muted-foreground" />
+                              <span className="truncate">{target}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {selectedReadCall &&
+                      row.calls.some((c) => c.callId === selectedReadCall.callId) ? (
+                        <div className="pt-1">
+                          <div className="mb-1 flex items-center justify-between gap-2">
+                            <span className="font-mono text-[11px] text-foreground">
+                              {selectedReadCall.toolName} · {extractToolTargetLabel(selectedReadCall)}
+                            </span>
+                            {extractBbUri(selectedReadCall) && onOpenDoc ? (
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                onClick={() => onOpenDoc(extractBbUri(selectedReadCall)!)}
+                              >
+                                <ExternalLink />
+                                <span>在文档库打开</span>
+                              </Button>
+                            ) : null}
+                          </div>
+                          <ToolDetailBody call={selectedReadCall} onOpenSpill={openSpill} />
                         </div>
                       ) : null}
-                      <CodeBlock code={outputText} language="text" maxLines={12} />
                     </div>
-                  ) : null}
-                  {raw.spillUri ? (
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-muted)] px-2.5 py-1.5 text-xs">
-                      <span className="pipa-mono min-w-0 truncate text-[var(--text-secondary)]">
-                        完整输出已外溢：{raw.spillUri}
-                      </span>
-                      <div className="flex shrink-0 items-center gap-1">
-                        <CopyButton value={raw.spillUri} label="复制 URI" />
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => void openSpill(raw.spillUri!)}
-                        >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                          <span>查看全文</span>
-                        </Button>
-                      </div>
-                    </div>
-                  ) : null}
-                </div>
-              );
-            }}
-          />
-        );
-      })}
+                  </TimelineRow>
+                );
+              }
 
-      {/* trace:// 外溢纯文本安全查看弹窗（禁止直接渲染工具返回的 HTML） */}
-      <Dialog open={Boolean(spillModal)} onOpenChange={(o) => !o && setSpillModal(null)}>
-        <DialogContent
-          title="工具外溢全文"
-          description={spillModal?.uri ?? ""}
-        >
-          {spillModal?.loading ? (
-            <div className="py-6 text-center text-sm text-[var(--text-muted)]">正在加载外溢全文…</div>
-          ) : spillModal?.error ? (
-            <Alert tone="danger" title="加载失败">
-              {spillModal.error}
-            </Alert>
-          ) : (
-            <div className="max-h-[60vh] overflow-auto">
-              <CodeBlock code={spillModal?.text ?? ""} language="text" maxLines={200} />
-            </div>
-          )}
-          <div className="mt-4 flex justify-end gap-2">
-            {spillModal?.text ? <CopyButton value={spillModal.text} label="复制全文" /> : null}
-            <Button variant="secondary" onClick={() => setSpillModal(null)}>
-              关闭
-            </Button>
+              // 常规工具调用单行
+              const { call } = row;
+              const isOpen = expandedRowIds.has(row.id);
+              const compactArgs = formatToolCompactArgs(call);
+              const dur = formatMs(call.durationMs);
+              const isErr = call.status === "error";
+
+              return (
+                <TimelineRow
+                  key={row.id}
+                  marker={
+                    call.status === "running" ? (
+                      <Spinner className="size-3 text-info" />
+                    ) : (
+                      <span
+                        className={cn(
+                          "size-1 rounded-full",
+                          isErr ? "bg-destructive" : "bg-muted-foreground/75",
+                        )}
+                      />
+                    )
+                  }
+                >
+                  <button
+                    type="button"
+                    onClick={() => toggleRow(row.id)}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-md py-0.5 text-left text-xs transition-colors hover:bg-accent/50"
+                  >
+                    <span className="shrink-0 text-muted-foreground">运行</span>
+                    <span
+                      className={cn(
+                        "shrink-0 font-mono font-medium",
+                        isErr ? "text-destructive-foreground" : "text-foreground",
+                      )}
+                    >
+                      {call.toolName}
+                    </span>
+                    {compactArgs ? (
+                      <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">
+                        {compactArgs}
+                      </span>
+                    ) : (
+                      <span className="flex-1" />
+                    )}
+                    {dur ? (
+                      <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
+                        {dur}
+                      </span>
+                    ) : null}
+                    {isOpen ? (
+                      <ChevronDown className="size-3 shrink-0 text-muted-foreground" />
+                    ) : (
+                      <ChevronRight className="size-3 shrink-0 text-muted-foreground" />
+                    )}
+                  </button>
+                  {isOpen ? (
+                    <ToolDetailBody call={call} onOpenSpill={openSpill} />
+                  ) : null}
+                </TimelineRow>
+              );
+            })}
+
+            {/* 底部封口行：干净收束 1px 纵线 */}
+            <TimelineRow
+              isLastLine
+              marker={
+                isRunning ? (
+                  <Spinner className="size-3 text-info" />
+                ) : isAbortedOrFailed ? (
+                  <AlertCircle className="size-3.5 text-destructive-foreground" />
+                ) : (
+                  <CheckCircle2 className="size-3.5 text-muted-foreground" />
+                )
+              }
+            >
+              <span
+                className={cn(
+                  "inline-block py-0.5 text-xs",
+                  isAbortedOrFailed ? "text-destructive-foreground" : "text-muted-foreground",
+                )}
+              >
+                {isRunning ? "执行中…" : isAbortedOrFailed ? "执行中断" : "思考完成"}
+              </span>
+            </TimelineRow>
           </div>
-        </DialogContent>
+        </CollapsiblePanel>
+      </Collapsible>
+
+      {/* trace:// 外溢纯文本安全查看弹窗（禁止按 HTML 渲染） */}
+      <Dialog open={Boolean(spillModal)} onOpenChange={(o) => !o && setSpillModal(null)}>
+        <DialogPopup className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>工具外溢全文</DialogTitle>
+            <DialogDescription className="font-mono text-xs break-all">
+              {spillModal?.uri ?? ""}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogPanel>
+            {spillModal?.loading ? (
+              <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
+                <Spinner />
+                <span>正在加载外溢全文…</span>
+              </div>
+            ) : spillModal?.error ? (
+              <Alert variant="error">
+                <AlertCircle />
+                <AlertTitle>加载失败</AlertTitle>
+                <AlertDescription>{spillModal.error}</AlertDescription>
+              </Alert>
+            ) : (
+              <CodeBlock code={spillModal?.text ?? ""} language="text" maxLines={200} />
+            )}
+          </DialogPanel>
+          <DialogFooter>
+            {spillModal?.text ? (
+              <CopyButton value={spillModal.text} label="复制全文" size="sm" />
+            ) : null}
+            <DialogClose render={<Button variant="outline" />}>关闭</DialogClose>
+          </DialogFooter>
+        </DialogPopup>
       </Dialog>
     </div>
   );

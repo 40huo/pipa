@@ -1,19 +1,18 @@
 // 统一 GFM Markdown 只读渲染器（Chat 消息 / Docs 预览 / 项目概览复用）
-// 基于 react-markdown + remark-gfm，代码块走 UIArc CodeBlock，表格走容器内横向滚动，
+// 基于 react-markdown + remark-gfm，代码块走 Coss CodeBlock，表格走容器内横向滚动，
 // 支持 bb:// 文档引用芯片与 <!-- human-locked --> 人工锁定段落可视化标记。
 import { FileText, Lock } from "lucide-react";
 import { useMemo } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { cn } from "@/lib/utils";
 import { parseHumanLockedSections, stripLockCommentMarkers } from "../lib/markdown-doc.ts";
-import { CodeBlock } from "./arc/code-block/code-block.tsx";
+import { CodeBlock } from "./CodeBlock.tsx";
 
 export interface MarkdownRendererProps {
   content: string;
   onOpenDoc?: (uri: string) => void;
-  /** 高亮展示 <!-- human-locked --> 人工锁定段落（默认 true） */
   highlightHumanLocked?: boolean;
-  /** 代码块最大默认折叠行数 */
   codeMaxLines?: number;
   className?: string;
 }
@@ -21,8 +20,8 @@ export interface MarkdownRendererProps {
 function BbUriChip({ uri, onOpenDoc }: { uri: string; onOpenDoc?: (uri: string) => void }) {
   if (!onOpenDoc) {
     return (
-      <span className="pipa-mono inline-flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface-muted)] px-1.5 py-0.5 text-xs text-[var(--foreground)]">
-        <FileText className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+      <span className="inline-flex items-center gap-1 rounded-md border border-border bg-muted px-1.5 py-0.5 font-mono text-xs text-foreground">
+        <FileText className="size-3 shrink-0 text-muted-foreground" />
         {uri}
       </span>
     );
@@ -31,10 +30,10 @@ function BbUriChip({ uri, onOpenDoc }: { uri: string; onOpenDoc?: (uri: string) 
     <button
       type="button"
       onClick={() => onOpenDoc(uri)}
-      className="pipa-mono inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface-muted)] px-1.5 py-0.5 text-xs text-[var(--foreground)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-raised)]"
+      className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-border bg-muted px-1.5 py-0.5 font-mono text-xs text-foreground transition-colors hover:border-input hover:bg-accent"
       title={`在文档库打开 ${uri}`}
     >
-      <FileText className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+      <FileText className="size-3 shrink-0 text-muted-foreground" />
       <span className="truncate">{uri}</span>
     </button>
   );
@@ -54,7 +53,7 @@ export function MarkdownRenderer({
   onOpenDoc,
   highlightHumanLocked = true,
   codeMaxLines = 24,
-  className = "",
+  className,
 }: MarkdownRendererProps) {
   const components = useMemo<Components>(
     () => ({
@@ -121,14 +120,14 @@ export function MarkdownRenderer({
   if (!content.trim()) return null;
 
   return (
-    <div className={`pipa-markdown ${className}`}>
+    <div className={cn("pipa-markdown", className)}>
       {segments.map((seg, idx) => {
         if (seg.kind === "locked") {
           const inner = stripLockCommentMarkers(seg.text);
           return (
             <div key={idx} className="pipa-locked-block">
               <div className="pipa-locked-label">
-                <Lock className="h-3 w-3 shrink-0" />
+                <Lock className="size-3 shrink-0" />
                 <span>人工锁定段落 · Agent 只读不可覆盖</span>
               </div>
               <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>

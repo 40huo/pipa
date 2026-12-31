@@ -4,13 +4,12 @@ import {
   createRootRoute,
   createRoute,
   createRouter,
-  Link,
   Outlet,
   redirect,
 } from "@tanstack/react-router";
 import { AppShell } from "./components/AppShell.tsx";
-import { ArcProvider, type ArcLinkProps } from "./components/arc/lib/arc-provider.tsx";
-import { ToastStack, ToastStackProvider } from "./components/arc/toast-stack/toast-stack.tsx";
+import { ToastProvider } from "./components/ui/toast";
+import { TooltipProvider } from "./components/ui/tooltip";
 import { queryClient } from "./lib/query.ts";
 import { WsProvider } from "./lib/ws-context.tsx";
 import { ChatPage } from "./pages/ChatPage.tsx";
@@ -22,23 +21,18 @@ import { StudioPage, type StudioTab } from "./pages/StudioPage.tsx";
 import { TaskDetailPage } from "./pages/TaskDetailPage.tsx";
 import { TasksPage } from "./pages/TasksPage.tsx";
 
-function RouterArcLink({ href, ...rest }: ArcLinkProps) {
-  return <Link to={href} {...rest} />;
-}
-
 const rootRoute = createRootRoute({
   component: () => (
     <QueryClientProvider client={queryClient}>
-      <ArcProvider link={RouterArcLink}>
-        <ToastStackProvider>
+      <TooltipProvider delay={300}>
+        <ToastProvider position="bottom-right">
           <WsProvider>
             <AppShell>
               <Outlet />
             </AppShell>
-            <ToastStack position="bottom-right" label="通知" />
           </WsProvider>
-        </ToastStackProvider>
-      </ArcProvider>
+        </ToastProvider>
+      </TooltipProvider>
     </QueryClientProvider>
   ),
 });

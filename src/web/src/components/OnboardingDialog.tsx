@@ -1,21 +1,31 @@
-// 首次启动 3 步引导流（全 UIArc 组件与语义令牌，无原生 <select>）
+// 首次启动 3 步引导流（全 Coss UI 原语与语义 Token，DialogPanel 滚动 + 底部固定）
 import type {
   AgentRole,
   LlmApiProtocol,
   LlmProbeResult,
   LlmProviderUpsertInput,
 } from "@pipa/protocol";
-import { ArrowRight, Check, Sparkles } from "lucide-react";
+import { AlertCircle, ArrowRight, Check, CheckCircle2, Sparkles } from "lucide-react";
 import { useState } from "react";
+import { cn } from "@/lib/utils";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
+import { Frame, FramePanel } from "@/components/ui/frame";
+import { Input } from "@/components/ui/input";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { rpcCall } from "../lib/rpc.ts";
-import { Alert } from "./arc/alert/alert.tsx";
-import { Badge } from "./arc/badge/badge.tsx";
-import { Button } from "./arc/button/button.tsx";
-import { Dialog, DialogContent } from "./arc/dialog/dialog.tsx";
-import { FormField } from "./arc/form-field/form-field.tsx";
-import { Input } from "./arc/input/input.tsx";
-import { PasswordField } from "./arc/password-field/password-field.tsx";
-import { Select } from "./arc/select/select.tsx";
+import { SecretInput } from "./SecretInput.tsx";
 
 export const ONBOARDING_STORAGE_KEY = "pipa_v3_onboarding_done";
 
@@ -42,6 +52,11 @@ const PROTOCOL_DEFAULTS: Record<LlmApiProtocol, { baseUrl: string; model: string
   },
 };
 
+const PROTOCOL_ITEMS = (Object.keys(PROTOCOL_DEFAULTS) as LlmApiProtocol[]).map((k) => ({
+  value: k,
+  label: PROTOCOL_DEFAULTS[k].label,
+}));
+
 export interface OnboardingDialogProps {
   open: boolean;
   roles: AgentRole[];
@@ -66,7 +81,7 @@ export function OnboardingDialog({
   const [busy, setBusy] = useState(false);
   const [savedModel, setSavedModel] = useState(false);
   const [feedback, setFeedback] = useState<{
-    tone: "success" | "danger" | "info";
+    variant: "success" | "error" | "info";
     title: string;
     detail?: string;
   } | null>(null);
@@ -90,13 +105,13 @@ export function OnboardingDialog({
         model: model.trim(),
       });
       setFeedback({
-        tone: res.ok ? "success" : "danger",
+        variant: res.ok ? "success" : "error",
         title: res.ok ? `连通成功（${res.latencyMs}ms）` : "连通失败",
         detail: res.message,
       });
     } catch (err) {
       setFeedback({
-        tone: "danger",
+        variant: "error",
         title: "测试失败",
         detail: err instanceof Error ? err.message : String(err),
       });
@@ -107,7 +122,7 @@ export function OnboardingDialog({
 
   const handleSaveModel = async () => {
     if (!name.trim() || !baseUrl.trim() || !model.trim()) {
-      setFeedback({ tone: "danger", title: "请填写完整名称、端点与模型名" });
+      setFeedback({ variant: "error", title: "请填写完整名称、端点与模型名" });
       return;
     }
     setBusy(true);
@@ -128,7 +143,7 @@ export function OnboardingDialog({
       setStep(2);
     } catch (err) {
       setFeedback({
-        tone: "danger",
+        variant: "error",
         title: "保存失败",
         detail: err instanceof Error ? err.message : String(err),
       });
@@ -149,156 +164,188 @@ export function OnboardingDialog({
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && finish()}>
-      <DialogContent
-        title="欢迎使用 PiPa"
-        description="3 步完成初始化：配置模型、确认角色阵容、发起第一条对话。"
-      >
-        <div className="mb-4 flex items-center gap-2 text-xs">
-          {[
-            { n: 1 as const, label: "配置模型" },
-            { n: 2 as const, label: "确认角色" },
-            { n: 3 as const, label: "开始对话" },
-          ].map((item) => (
-            <div
-              key={item.n}
-              className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 ${
-                step === item.n
-                  ? "border-[var(--accent)] bg-[var(--accent-subtle)] text-[var(--foreground)] font-medium"
-                  : step > item.n
-                    ? "border-[var(--border)] bg-[var(--surface-muted)] text-[var(--foreground)]"
-                    : "border-[var(--border-subtle)] text-[var(--text-muted)]"
-              }`}
-            >
-              {step > item.n ? <Check className="h-3 w-3 text-[var(--success)]" /> : <span className="pipa-num">{item.n}</span>}
-              <span>{item.label}</span>
-            </div>
-          ))}
-        </div>
+      <DialogPopup className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>欢迎使用 PiPa</DialogTitle>
+          <DialogDescription>
+            3 步完成初始化：配置模型、确认角色阵容、发起第一条对话。
+          </DialogDescription>
+        </DialogHeader>
+        <DialogPanel>
+          <div className="mb-4 flex flex-wrap items-center gap-2 text-xs">
+            {[
+              { n: 1 as const, label: "配置模型" },
+              { n: 2 as const, label: "确认角色" },
+              { n: 3 as const, label: "开始对话" },
+            ].map((item) => (
+              <div
+                key={item.n}
+                className={cn(
+                  "flex items-center gap-1.5 rounded-md border px-2 py-1",
+                  step === item.n
+                    ? "border-ring bg-accent font-medium text-foreground"
+                    : step > item.n
+                      ? "border-border bg-muted text-foreground"
+                      : "border-border text-muted-foreground",
+                )}
+              >
+                {step > item.n ? (
+                  <Check className="size-3 text-success-foreground" />
+                ) : (
+                  <span className="font-mono tabular-nums">{item.n}</span>
+                )}
+                <span>{item.label}</span>
+              </div>
+            ))}
+          </div>
 
-        {step === 1 ? (
-          <div className="space-y-3.5">
-            {feedback ? (
-              <Alert tone={feedback.tone} title={feedback.title}>
-                {feedback.detail}
-              </Alert>
-            ) : null}
+          {step === 1 ? (
+            <div className="flex flex-col gap-3.5">
+              {feedback ? (
+                <Alert variant={feedback.variant}>
+                  {feedback.variant === "success" ? <CheckCircle2 /> : <AlertCircle />}
+                  <AlertTitle>{feedback.title}</AlertTitle>
+                  {feedback.detail ? <AlertDescription>{feedback.detail}</AlertDescription> : null}
+                </Alert>
+              ) : null}
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <FormField label="供应商名称" required>
-                <Input label="" value={name} onChange={(e) => setName(e.target.value)} />
-              </FormField>
-              <FormField label="接口协议" required>
-                <Select
-                  label=""
-                  aria-label="接口协议"
-                  value={protocol}
-                  onValueChange={(v) => handleProtocolChange(v as LlmApiProtocol)}
-                  options={(Object.keys(PROTOCOL_DEFAULTS) as LlmApiProtocol[]).map((k) => ({
-                    value: k,
-                    label: PROTOCOL_DEFAULTS[k].label,
-                  }))}
-                />
-              </FormField>
-            </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field>
+                  <FieldLabel>供应商名称 *</FieldLabel>
+                  <Input value={name} onChange={(e) => setName(e.target.value)} />
+                </Field>
+                <Field>
+                  <FieldLabel>接口协议 *</FieldLabel>
+                  <Select
+                    items={PROTOCOL_ITEMS}
+                    value={protocol}
+                    onValueChange={(v) => {
+                      if (v) handleProtocolChange(v as LlmApiProtocol);
+                    }}
+                  >
+                    <SelectTrigger aria-label="接口协议">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectPopup>
+                      {PROTOCOL_ITEMS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                </Field>
+              </div>
 
-            <FormField label="Base URL" required>
-              <Input
-                label=""
-                value={baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
-                className="pipa-mono"
-              />
-            </FormField>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <FormField label="默认模型" required>
+              <Field>
+                <FieldLabel>Base URL *</FieldLabel>
                 <Input
-                  label=""
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  className="pipa-mono"
+                  value={baseUrl}
+                  onChange={(e) => setBaseUrl(e.target.value)}
+                  className="font-mono"
                 />
-              </FormField>
-              <FormField label="API Key" optional hint="仅写入本机加密存储，可稍后在工作台配置">
-                <PasswordField
-                  label=""
-                  aria-label="API Key"
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  placeholder="sk-..."
-                  messages={{ showPassword: "显示密钥", hidePassword: "隐藏密钥" }}
-                />
-              </FormField>
-            </div>
+              </Field>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field>
+                  <FieldLabel>默认模型 *</FieldLabel>
+                  <Input
+                    value={model}
+                    onChange={(e) => setModel(e.target.value)}
+                    className="font-mono"
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel>API Key</FieldLabel>
+                  <SecretInput
+                    aria-label="API Key"
+                    value={apiKey}
+                    onChange={(e) => setApiKey(e.target.value)}
+                    placeholder="sk-..."
+                    showLabel="显示密钥"
+                    hideLabel="隐藏密钥"
+                  />
+                  <FieldDescription>仅写入本机存储，可稍后在工作台配置。</FieldDescription>
+                </Field>
+              </div>
+            </div>
+          ) : null}
+
+          {step === 2 ? (
+            <div className="flex flex-col gap-3">
+              <p className="text-sm text-muted-foreground">
+                {savedModel ? "默认模型已就绪。" : ""}
+                以下是当前工作台可用的角色阵容，可在「工作台」随时新增或编辑。
+              </p>
+              <Frame>
+                <FramePanel className="divide-y divide-border p-0">
+                  {roles.slice(0, 6).map((role) => (
+                    <div
+                      key={role.id}
+                      className="flex items-center justify-between gap-3 px-3 py-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="truncate text-sm font-medium text-foreground">
+                            {role.name}
+                          </span>
+                          <Badge size="sm" variant={role.kind === "concierge" ? "info" : "secondary"}>
+                            {role.kind === "concierge" ? "总管家" : "Worker"}
+                          </Badge>
+                        </div>
+                        <div className="truncate text-xs text-muted-foreground">
+                          {role.description || role.slug}
+                        </div>
+                      </div>
+                      <Badge size="sm" variant={role.enabled ? "success" : "secondary"}>
+                        {role.enabled ? "已启用" : "停用"}
+                      </Badge>
+                    </div>
+                  ))}
+                </FramePanel>
+              </Frame>
+            </div>
+          ) : null}
+
+          {step === 3 ? (
+            <div className="flex items-center gap-2.5 rounded-lg border border-border bg-muted/40 p-4 text-sm text-foreground">
+              <Sparkles className="size-4 shrink-0 text-info-foreground" />
+              <span>准备就绪，可以立即开始对话或创建你的第一个项目空间。</span>
+            </div>
+          ) : null}
+        </DialogPanel>
+        <DialogFooter className="justify-between">
+          {step === 1 ? (
+            <>
               <Button variant="ghost" onClick={() => setStep(2)}>
                 稍后配置
               </Button>
               <div className="flex items-center gap-2">
-                <Button variant="secondary" onClick={() => void handleTest()} disabled={busy}>
+                <Button variant="outline" onClick={() => void handleTest()} disabled={busy}>
                   测试连通
                 </Button>
-                <Button variant="primary" onClick={() => void handleSaveModel()} loading={busy}>
+                <Button onClick={() => void handleSaveModel()} loading={busy}>
                   <span>保存并下一步</span>
-                  <ArrowRight className="h-3.5 w-3.5" />
+                  <ArrowRight />
                 </Button>
               </div>
-            </div>
-          </div>
-        ) : null}
-
-        {step === 2 ? (
-          <div className="space-y-4">
-            <p className="text-sm text-[var(--text-secondary)]">
-              {savedModel ? "默认模型已就绪。" : ""}以下是当前工作台可用的角色阵容，可在「工作台」随时新增或编辑。
-            </p>
-            <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border)] bg-[var(--surface)]">
-              {roles.slice(0, 6).map((role) => (
-                <div key={role.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="truncate text-sm font-medium text-[var(--foreground)]">
-                        {role.name}
-                      </span>
-                      <Badge size="sm" tone={role.kind === "concierge" ? "info" : "neutral"}>
-                        {role.kind === "concierge" ? "总管家" : "Worker"}
-                      </Badge>
-                    </div>
-                    <div className="truncate text-xs text-[var(--text-muted)]">
-                      {role.description || role.slug}
-                    </div>
-                  </div>
-                  <Badge size="sm" tone={role.enabled ? "success" : "neutral"}>
-                    {role.enabled ? "已启用" : "停用"}
-                  </Badge>
-                </div>
-              ))}
-            </div>
-            <div className="flex items-center justify-between gap-2 pt-2">
+            </>
+          ) : step === 2 ? (
+            <>
               <Button variant="ghost" onClick={() => setStep(1)}>
                 上一步
               </Button>
-              <Button variant="primary" onClick={() => setStep(3)}>
+              <Button onClick={() => setStep(3)}>
                 <span>下一步</span>
-                <ArrowRight className="h-3.5 w-3.5" />
+                <ArrowRight />
               </Button>
-            </div>
-          </div>
-        ) : null}
-
-        {step === 3 ? (
-          <div className="space-y-4">
-            <div className="flex items-center gap-2 text-sm text-[var(--foreground)]">
-              <Sparkles className="h-4 w-4 text-[var(--accent)]" />
-              <span>准备就绪，可以立即开始对话或创建你的第一个项目空间。</span>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-              <Button variant="secondary" onClick={() => finish()}>
+            </>
+          ) : (
+            <>
+              <Button variant="outline" onClick={() => finish()}>
                 先随便看看
               </Button>
               <Button
-                variant="primary"
                 onClick={() =>
                   finish({
                     openChat: true,
@@ -308,10 +355,10 @@ export function OnboardingDialog({
               >
                 打开总管家对话
               </Button>
-            </div>
-          </div>
-        ) : null}
-      </DialogContent>
+            </>
+          )}
+        </DialogFooter>
+      </DialogPopup>
     </Dialog>
   );
 }

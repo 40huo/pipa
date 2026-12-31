@@ -1,4 +1,4 @@
-// 项目列表空间（/projects · 对标 Claude Projects + Multica Project）
+// 项目列表空间（/projects · Coss UI 高密度卡片网格 + 列表切换）
 import type { AgentRole, Project, ProjectStatus } from "@pipa/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
@@ -8,27 +8,44 @@ import {
   LayoutGrid,
   List,
   MessageSquare,
+  MoreHorizontal,
   Plus,
   RotateCcw,
+  Search,
 } from "lucide-react";
 import { useMemo, useState } from "react";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardFooter, CardHeader, CardPanel, CardTitle } from "@/components/ui/card";
+import {
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from "@/components/ui/empty";
+import { Frame, FramePanel } from "@/components/ui/frame";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
+import {
+  Menu,
+  MenuItem,
+  MenuPopup,
+  MenuSeparator,
+  MenuTrigger,
+} from "@/components/ui/menu";
+import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { Skeleton } from "@/components/ui/skeleton";
+import { toastManager } from "@/components/ui/toast";
 import { CreateProjectDialog } from "../components/CreateProjectDialog.tsx";
-import { Avatar } from "../components/arc/avatar/avatar.tsx";
-import { Badge } from "../components/arc/badge/badge.tsx";
-import { Button } from "../components/arc/button/button.tsx";
-import { DropdownMenu } from "../components/arc/dropdown-menu/dropdown-menu.tsx";
-import { EmptyState } from "../components/arc/empty-state/empty-state.tsx";
-import { SearchField } from "../components/arc/search-field/search-field.tsx";
-import SegmentedControl from "../components/arc/segmented-control/segmented-control.tsx";
-import { Skeleton } from "../components/arc/skeleton/skeleton.tsx";
-import { ToggleGroup, ToggleGroupItem } from "../components/arc/toggle-group/toggle-group.tsx";
 import { formatRelativeTime } from "../lib/format.ts";
 import { api, qk, v34Rpc } from "../lib/query.ts";
 
-const STATUS_META: Record<ProjectStatus, { label: string; tone: "success" | "warning" | "neutral" }> = {
-  active: { label: "活跃", tone: "success" },
-  paused: { label: "已暂停", tone: "warning" },
-  archived: { label: "已归档", tone: "neutral" },
+const STATUS_META: Record<ProjectStatus, { label: string; variant: "success" | "warning" | "secondary" }> = {
+  active: { label: "进行中", variant: "success" },
+  paused: { label: "已暂停", variant: "warning" },
+  archived: { label: "已归档", variant: "secondary" },
 };
 
 export function ProjectsPage() {
@@ -52,7 +69,13 @@ export function ProjectsPage() {
       v34Rpc("projects.update", { id: input.id, status: input.status }, { mutate: true }),
     onSuccess: (updated) => {
       void qc.invalidateQueries({ queryKey: qk.projects() });
-      if (updated) void qc.invalidateQueries({ queryKey: qk.projectDetail(updated.id) });
+      if (updated) {
+        void qc.invalidateQueries({ queryKey: qk.projectDetail(updated.id) });
+        toastManager.add({
+          title: updated.status === "archived" ? "已归档项目" : "已恢复项目",
+          type: "success",
+        });
+      }
     },
   });
 
@@ -94,138 +117,151 @@ export function ProjectsPage() {
   }, [projects, statusFilter, search]);
 
   return (
-    <div className="h-full overflow-y-auto pipa-scroll-thin">
-      <div className="mx-auto max-w-[1160px] space-y-5 px-4 py-6 sm:px-7">
-        {/* 页头 */}
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="space-y-0.5">
-            <h1 className="font-[var(--font-display)] text-xl font-medium text-[var(--foreground)]">
-              项目空间
-            </h1>
-            <p className="text-sm text-[var(--text-secondary)]">
-              每个项目拥有独立主管、独立对话流、任务台账与知识文档
-            </p>
+    <div className="flex h-full min-h-0 flex-col bg-background">
+      {/* 顶栏 44px 齐平 */}
+      <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-border px-4 sm:px-5">
+        <div className="flex items-center gap-2">
+          <h1 className="text-sm font-semibold tracking-tight text-foreground">项目</h1>
+          <Badge variant="secondary" size="sm" className="font-mono tabular-nums">
+            {filtered.length}
+          </Badge>
+        </div>
+        <div className="flex items-center gap-2">
+          <div className="hidden w-52 sm:block">
+            <InputGroup className="h-7">
+              <InputGroupAddon align="inline-start">
+                <Search className="size-3.5 text-muted-foreground" />
+              </InputGroupAddon>
+              <InputGroupInput
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="搜索项目…"
+                aria-label="搜索项目"
+                className="h-7 text-xs"
+              />
+            </InputGroup>
           </div>
-          <Button variant="primary" onClick={() => setCreateOpen(true)}>
-            <Plus className="h-4 w-4" />
+          <Button size="sm" onClick={() => setCreateOpen(true)}>
+            <Plus />
             <span>新建项目</span>
           </Button>
         </div>
+      </header>
 
-        {/* 检索与切换栏 */}
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
-            <div className="w-full sm:w-[260px]">
-              <SearchField
-                label="搜索项目"
-                value={search}
-                onValueChange={setSearch}
-                placeholder="搜索项目名称或说明…"
-              />
-            </div>
-            <SegmentedControl
-              label="项目状态筛选"
-              options={[
-                { value: "active", label: "活跃" },
-                { value: "paused", label: "已暂停" },
-                { value: "archived", label: "已归档" },
-                { value: "all", label: "全部" },
-              ]}
-              value={statusFilter}
-              onValueChange={(v) => setStatusFilter(v as ProjectStatus | "all")}
-            />
-          </div>
+      {/* 状态与视图切换栏 */}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2 sm:px-5">
+        <SegmentedControl size="sm">
+          {(
+            [
+              ["active", "进行中"],
+              ["paused", "已暂停"],
+              ["archived", "已归档"],
+              ["all", "全部"],
+            ] as const
+          ).map(([val, label]) => (
+            <SegmentedControlItem
+              key={val}
+              aria-pressed={statusFilter === val}
+              data-pressed={statusFilter === val ? "" : undefined}
+              onClick={() => setStatusFilter(val)}
+            >
+              {label}
+            </SegmentedControlItem>
+          ))}
+        </SegmentedControl>
 
-          <ToggleGroup
-            type="single"
-            size="sm"
-            label="视图切换"
-            value={viewMode}
-            onValueChange={(v) => v && setViewMode(v as "grid" | "list")}
+        <SegmentedControl size="sm">
+          <SegmentedControlItem
+            aria-label="卡片网格"
+            aria-pressed={viewMode === "grid"}
+            data-pressed={viewMode === "grid" ? "" : undefined}
+            onClick={() => setViewMode("grid")}
           >
-            <ToggleGroupItem value="grid" label="卡片网格">
-              <LayoutGrid className="h-3.5 w-3.5" />
-            </ToggleGroupItem>
-            <ToggleGroupItem value="list" label="列表">
-              <List className="h-3.5 w-3.5" />
-            </ToggleGroupItem>
-          </ToggleGroup>
-        </div>
+            <LayoutGrid />
+          </SegmentedControlItem>
+          <SegmentedControlItem
+            aria-label="列表视图"
+            aria-pressed={viewMode === "list"}
+            data-pressed={viewMode === "list" ? "" : undefined}
+            onClick={() => setViewMode("list")}
+          >
+            <List />
+          </SegmentedControlItem>
+        </SegmentedControl>
+      </div>
 
-        {/* 内容区 */}
+      {/* 内容区 */}
+      <div className="pipa-scroll-thin min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-5">
         {projectsQuery.isLoading ? (
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5">
-              <Skeleton lines={3} avatar />
-            </div>
-            <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5">
-              <Skeleton lines={3} avatar />
-            </div>
-            <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5">
-              <Skeleton lines={3} avatar />
-            </div>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+            <Skeleton className="h-36 rounded-xl" />
+            <Skeleton className="h-36 rounded-xl" />
+            <Skeleton className="h-36 rounded-xl" />
           </div>
         ) : filtered.length === 0 ? (
-          <EmptyState
-            icon={<FolderKanban className="h-5 w-5" />}
-            title={search ? "未找到匹配的项目" : "当前分类下暂无项目"}
-            description={search ? "尝试更换关键词或清空筛选条件。" : "创建你的第一个项目空间，配置专属主管与独立对话。"}
-            action={
-              <Button variant="primary" onClick={() => setCreateOpen(true)}>
-                <Plus className="h-4 w-4" />
+          <Empty>
+            <EmptyHeader>
+              <EmptyMedia variant="icon">
+                <FolderKanban />
+              </EmptyMedia>
+              <EmptyTitle>{search ? "未找到匹配的项目" : "当前分类下暂无项目"}</EmptyTitle>
+              <EmptyDescription>
+                {search
+                  ? "尝试更换关键词或切换筛选状态。"
+                  : "创建第一个项目空间，配置专属主管与独立对话。"}
+              </EmptyDescription>
+            </EmptyHeader>
+            <EmptyContent>
+              <Button onClick={() => setCreateOpen(true)}>
+                <Plus />
                 <span>新建项目</span>
               </Button>
-            }
-          />
+            </EmptyContent>
+          </Empty>
         ) : viewMode === "grid" ? (
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
             {filtered.map((proj) => {
               const sm = STATUS_META[proj.status];
               const lead = resolveLead(proj.leadRoleId);
               const activeTasks = statsMap.taskCounts.get(proj.id) ?? 0;
               const docCount = statsMap.docCounts.get(proj.id) ?? 0;
               return (
-                <article
-                  key={proj.id}
-                  className="flex flex-col justify-between gap-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 transition-colors hover:border-[var(--border-strong)]"
-                >
+                <Card key={proj.id} className="justify-between gap-3 py-4 transition-colors hover:border-input">
                   <Link
                     to="/projects/$projectId/overview"
                     params={{ projectId: proj.id }}
-                    className="block space-y-2.5 no-underline text-inherit min-w-0"
+                    className="flex min-w-0 flex-col gap-2 text-inherit no-underline"
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <h2 className="min-w-0 truncate text-base font-medium text-[var(--foreground)]">
-                        {proj.title}
-                      </h2>
-                      <Badge size="sm" tone={sm.tone}>
-                        {sm.label}
-                      </Badge>
-                    </div>
-                    <p className="line-clamp-2 min-h-[2.6em] text-sm text-[var(--text-secondary)]">
-                      {proj.description || "暂无项目说明"}
-                    </p>
-                    <div className="flex items-center gap-2 pt-1">
-                      <Avatar name={lead.name} size="sm" />
-                      <span className="min-w-0 truncate text-xs text-[var(--text-secondary)]">
-                        主管：{lead.name}
-                      </span>
-                      {!lead.isDefault ? (
-                        <Badge size="sm" tone="info">
-                          专属
+                    <CardHeader className="py-0">
+                      <div className="flex items-start justify-between gap-2">
+                        <CardTitle className="min-w-0 truncate text-sm font-semibold">
+                          {proj.title}
+                        </CardTitle>
+                        <Badge size="sm" variant={sm.variant}>
+                          {sm.label}
                         </Badge>
-                      ) : null}
-                    </div>
+                      </div>
+                    </CardHeader>
+                    <CardPanel className="py-0">
+                      <p className="line-clamp-2 min-h-[2.6em] text-xs text-muted-foreground">
+                        {proj.description || "暂无项目说明"}
+                      </p>
+                    </CardPanel>
                   </Link>
-
-                  <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
-                    <span className="pipa-num truncate text-xs text-[var(--text-muted)]">
-                      {activeTasks} 活跃任务 · {docCount} 文档 · {formatRelativeTime(proj.updatedAt)}
-                    </span>
+                  <CardFooter className="flex-wrap justify-between gap-2 border-t border-border pt-3 pb-0">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <Avatar className="size-5 text-[10px]">
+                        <AvatarFallback>{lead.name.slice(0, 1)}</AvatarFallback>
+                      </Avatar>
+                      <span className="truncate text-xs text-muted-foreground">{lead.name}</span>
+                      <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                        {activeTasks}任务 · {docCount}文档
+                      </span>
+                    </div>
                     <div className="flex shrink-0 items-center gap-1">
                       <Button
-                        variant="secondary"
-                        size="sm"
+                        variant="ghost"
+                        size="xs"
                         onClick={() =>
                           void navigate({
                             to: "/projects/$projectId/chat",
@@ -233,96 +269,112 @@ export function ProjectsPage() {
                           })
                         }
                       >
-                        <MessageSquare className="h-3.5 w-3.5" />
+                        <MessageSquare />
                         <span>对话</span>
                       </Button>
-                      <DropdownMenu
-                        label="操作"
-                        items={[
-                          {
-                            label: "打开项目概览",
-                            onSelect: () =>
+                      <Menu>
+                        <MenuTrigger
+                          render={<Button variant="ghost" size="icon-xs" aria-label="项目操作" />}
+                        >
+                          <MoreHorizontal />
+                        </MenuTrigger>
+                        <MenuPopup align="end">
+                          <MenuItem
+                            onClick={() =>
                               void navigate({
                                 to: "/projects/$projectId/overview",
                                 params: { projectId: proj.id },
-                              }),
-                          },
-                          proj.status === "archived"
-                            ? {
-                                label: "恢复为活跃",
-                                icon: <RotateCcw className="h-3.5 w-3.5" />,
-                                onSelect: () =>
-                                  updateStatusMutation.mutate({ id: proj.id, status: "active" }),
+                              })
+                            }
+                          >
+                            打开项目概览
+                          </MenuItem>
+                          <MenuSeparator />
+                          {proj.status === "archived" ? (
+                            <MenuItem
+                              onClick={() =>
+                                updateStatusMutation.mutate({ id: proj.id, status: "active" })
                               }
-                            : {
-                                label: "归档项目",
-                                icon: <Archive className="h-3.5 w-3.5" />,
-                                separatorBefore: true,
-                                onSelect: () =>
-                                  updateStatusMutation.mutate({ id: proj.id, status: "archived" }),
-                              },
-                        ]}
-                      />
+                            >
+                              <RotateCcw />
+                              <span>恢复为进行中</span>
+                            </MenuItem>
+                          ) : (
+                            <MenuItem
+                              onClick={() =>
+                                updateStatusMutation.mutate({ id: proj.id, status: "archived" })
+                              }
+                            >
+                              <Archive />
+                              <span>归档项目</span>
+                            </MenuItem>
+                          )}
+                        </MenuPopup>
+                      </Menu>
                     </div>
-                  </div>
-                </article>
+                  </CardFooter>
+                </Card>
               );
             })}
           </div>
         ) : (
-          <div className="divide-y divide-[var(--border-subtle)] rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
-            {filtered.map((proj) => {
-              const sm = STATUS_META[proj.status];
-              const lead = resolveLead(proj.leadRoleId);
-              const activeTasks = statsMap.taskCounts.get(proj.id) ?? 0;
-              const docCount = statsMap.docCounts.get(proj.id) ?? 0;
-              return (
-                <div
-                  key={proj.id}
-                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5"
-                >
-                  <Link
-                    to="/projects/$projectId/overview"
-                    params={{ projectId: proj.id }}
-                    className="flex min-w-0 flex-1 items-center gap-3 no-underline text-inherit"
+          <Frame>
+            <FramePanel className="divide-y divide-border p-0">
+              {filtered.map((proj) => {
+                const sm = STATUS_META[proj.status];
+                const lead = resolveLead(proj.leadRoleId);
+                const activeTasks = statsMap.taskCounts.get(proj.id) ?? 0;
+                const docCount = statsMap.docCounts.get(proj.id) ?? 0;
+                return (
+                  <div
+                    key={proj.id}
+                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 transition-colors hover:bg-accent/40"
                   >
-                    <Avatar name={lead.name} size="sm" />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate text-sm font-medium text-[var(--foreground)]">
-                          {proj.title}
-                        </span>
-                        <Badge size="sm" tone={sm.tone}>
-                          {sm.label}
-                        </Badge>
-                      </div>
-                      <div className="truncate text-xs text-[var(--text-secondary)]">
-                        主管：{lead.name} · {proj.description || "暂无项目说明"}
-                      </div>
-                    </div>
-                  </Link>
-
-                  <div className="flex shrink-0 items-center gap-3">
-                    <span className="pipa-num hidden text-xs text-[var(--text-muted)] md:inline">
-                      {activeTasks} 任务 · {docCount} 文档 · {formatRelativeTime(proj.updatedAt)}
-                    </span>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() =>
-                        void navigate({
-                          to: "/projects/$projectId/chat",
-                          params: { projectId: proj.id },
-                        })
-                      }
+                    <Link
+                      to="/projects/$projectId/overview"
+                      params={{ projectId: proj.id }}
+                      className="flex min-w-0 flex-1 items-center gap-3 text-inherit no-underline"
                     >
-                      进入对话
-                    </Button>
+                      <Avatar className="size-6 text-[11px]">
+                        <AvatarFallback>{lead.name.slice(0, 1)}</AvatarFallback>
+                      </Avatar>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="truncate text-sm font-medium text-foreground">
+                            {proj.title}
+                          </span>
+                          <Badge size="sm" variant={sm.variant}>
+                            {sm.label}
+                          </Badge>
+                        </div>
+                        <div className="truncate text-xs text-muted-foreground">
+                          主管：{lead.name} · {proj.description || "暂无项目说明"}
+                        </div>
+                      </div>
+                    </Link>
+
+                    <div className="flex shrink-0 items-center gap-3">
+                      <span className="hidden font-mono text-xs tabular-nums text-muted-foreground md:inline">
+                        {activeTasks} 任务 · {docCount} 文档 · {formatRelativeTime(proj.updatedAt)}
+                      </span>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        onClick={() =>
+                          void navigate({
+                            to: "/projects/$projectId/chat",
+                            params: { projectId: proj.id },
+                          })
+                        }
+                      >
+                        项目对话
+                      </Button>
+                    </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </FramePanel>
+          </Frame>
         )}
       </div>
 

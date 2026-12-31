@@ -1,15 +1,26 @@
-// 新建项目弹窗（支持指定项目主管 leadRoleId，默认总管家）
+// 新建项目弹窗（Coss UI DialogPanel 内部滚动 + DialogFooter 固定不裁切）
 import type { AgentRole, Project } from "@pipa/protocol";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { AlertCircle } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogClose,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Textarea } from "@/components/ui/textarea";
+import { toastManager } from "@/components/ui/toast";
 import { qk, v34Rpc } from "../lib/query.ts";
-import { Alert } from "./arc/alert/alert.tsx";
-import { Button } from "./arc/button/button.tsx";
-import { Combobox } from "./arc/combobox/combobox.tsx";
-import { Dialog, DialogContent } from "./arc/dialog/dialog.tsx";
-import { FormField } from "./arc/form-field/form-field.tsx";
-import { Input } from "./arc/input/input.tsx";
-import { Textarea } from "./arc/textarea/textarea.tsx";
 
 export interface CreateProjectDialogProps {
   open: boolean;
@@ -48,14 +59,9 @@ export function CreateProjectDialog({
     const items = enabled.map((r) => ({
       value: r.kind === "concierge" ? "concierge" : r.id,
       label: r.kind === "concierge" ? `${r.name}（默认）` : r.name,
-      keywords: [r.slug, r.description, r.kind],
     }));
     if (!hasConcierge) {
-      items.unshift({
-        value: "concierge",
-        label: "总管家（默认）",
-        keywords: ["concierge", "default"],
-      });
+      items.unshift({ value: "concierge", label: "总管家（默认）" });
     }
     return items;
   }, [roles]);
@@ -78,7 +84,8 @@ export function CreateProjectDialog({
     onSuccess: (project) => {
       void qc.invalidateQueries({ queryKey: qk.projects() });
       void qc.invalidateQueries({ queryKey: qk.now() });
-      void qc.invalidateQueries({ queryKey: qk.chatThreads() });
+      void qc.invalidateQueries({ queryKey: ["chat", "threads"] });
+      toastManager.add({ title: `已创建项目「${project.title}」`, type: "success" });
       onCreated?.(project);
       onOpenChange(false);
     },
@@ -89,93 +96,110 @@ export function CreateProjectDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        title="新建项目空间"
-        description="每个项目拥有独立的对话流、任务台账、文档库与可选项目主管。"
-      >
-        <form
-          className="space-y-4"
-          onSubmit={(e) => {
-            e.preventDefault();
-            setError(null);
-            mutation.mutate();
-          }}
-        >
-          {error ? (
-            <Alert tone="danger" title="创建失败">
-              {error}
-            </Alert>
-          ) : null}
+      <DialogPopup className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>新建项目空间</DialogTitle>
+          <DialogDescription>
+            每个项目拥有独立的对话流、任务台账、文档库与可选项目主管。
+          </DialogDescription>
+        </DialogHeader>
+        <DialogPanel>
+          <form
+            id="create-project-form"
+            className="flex flex-col gap-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              setError(null);
+              mutation.mutate();
+            }}
+          >
+            {error ? (
+              <Alert variant="error">
+                <AlertCircle />
+                <AlertTitle>创建失败</AlertTitle>
+                <AlertDescription>{error}</AlertDescription>
+              </Alert>
+            ) : null}
 
-          <FormField label="项目名称" required>
-            <Input
-              label=""
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="例如：API 性能优化"
-              autoFocus
-            />
-          </FormField>
+            <Field>
+              <FieldLabel>项目名称 *</FieldLabel>
+              <Input
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="例如：API 性能优化"
+                autoFocus
+              />
+            </Field>
 
-          <FormField label="项目标识（Slug）" optional hint="留空时由服务端自动生成，仅含小写字母、数字与连字符">
-            <Input
-              label=""
-              value={slug}
-              onChange={(e) => setSlug(e.target.value)}
-              placeholder="api-perf"
-              className="pipa-mono"
-            />
-          </FormField>
+            <Field>
+              <FieldLabel>项目标识（Slug）</FieldLabel>
+              <Input
+                value={slug}
+                onChange={(e) => setSlug(e.target.value)}
+                placeholder="api-perf"
+                className="font-mono"
+              />
+              <FieldDescription>
+                留空时由服务端自动生成，仅含小写字母、数字与连字符。
+              </FieldDescription>
+            </Field>
 
-          <FormField label="项目主管" hint="负责本项目的独立对话与任务自动派活">
-            <Combobox
-              label=""
-              aria-label="项目主管"
-              options={roleOptions}
-              value={leadRoleId}
-              onValueChange={(v) => setLeadRoleId(v || "concierge")}
-              placeholder="选择项目主管…"
-              emptyMessage="未找到匹配角色"
-            />
-          </FormField>
+            <Field>
+              <FieldLabel>项目主管</FieldLabel>
+              <Select
+                items={roleOptions}
+                value={leadRoleId}
+                onValueChange={(v) => {
+                  if (v) setLeadRoleId(v);
+                }}
+              >
+                <SelectTrigger aria-label="项目主管">
+                  <SelectValue placeholder="选择项目主管…" />
+                </SelectTrigger>
+                <SelectPopup>
+                  {roleOptions.map((opt) => (
+                    <SelectItem key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+              <FieldDescription>负责本项目的独立对话与任务自动派活。</FieldDescription>
+            </Field>
 
-          <FormField label="项目简介" optional>
-            <Textarea
-              label=""
-              aria-label="项目简介"
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              placeholder="一句话说明本项目目标"
-              rows={2}
-            />
-          </FormField>
+            <Field>
+              <FieldLabel>项目简介</FieldLabel>
+              <Textarea
+                aria-label="项目简介"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="一句话说明本项目目标"
+                rows={2}
+              />
+            </Field>
 
-          <FormField label="项目专属指令（Instructions）" optional hint="自动注入本项目独立对话上下文">
-            <Textarea
-              label=""
-              aria-label="项目专属指令"
-              value={instructionsMd}
-              onChange={(e) => setInstructionsMd(e.target.value)}
-              placeholder="例如：代码变更需补充单测；回答优先给出排查命令与代码位置。"
-              rows={3}
-            />
-          </FormField>
-
-          <div className="flex items-center justify-end gap-2 pt-2">
-            <Button
-              type="button"
-              variant="secondary"
-              onClick={() => onOpenChange(false)}
-              disabled={mutation.isPending}
-            >
-              取消
-            </Button>
-            <Button type="submit" variant="primary" loading={mutation.isPending}>
-              创建项目
-            </Button>
-          </div>
-        </form>
-      </DialogContent>
+            <Field>
+              <FieldLabel>项目专属指令（Instructions）</FieldLabel>
+              <Textarea
+                aria-label="项目专属指令"
+                value={instructionsMd}
+                onChange={(e) => setInstructionsMd(e.target.value)}
+                placeholder="例如：代码变更需补充单测；回答优先给出排查命令与代码位置。"
+                rows={3}
+              />
+              <FieldDescription>自动注入本项目独立对话上下文。</FieldDescription>
+            </Field>
+          </form>
+        </DialogPanel>
+        <DialogFooter>
+          <DialogClose render={<Button variant="outline" disabled={mutation.isPending} />}>
+            取消
+          </DialogClose>
+          <Button type="submit" form="create-project-form" loading={mutation.isPending}>
+            创建项目
+          </Button>
+        </DialogFooter>
+      </DialogPopup>
     </Dialog>
   );
 }

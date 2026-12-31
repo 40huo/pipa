@@ -1,8 +1,15 @@
 // 独立任务详情页（/tasks/$taskId · 深链接刷新完整恢复 Worker 实时与历史 Trace）
 import { useQuery } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
+import {
+  Breadcrumb,
+  BreadcrumbItem,
+  BreadcrumbLink,
+  BreadcrumbList,
+  BreadcrumbPage,
+  BreadcrumbSeparator,
+} from "@/components/ui/breadcrumb";
 import { TaskDetailView } from "../components/TaskDetailView.tsx";
-import { Breadcrumb } from "../components/arc/breadcrumb/breadcrumb.tsx";
 import { api, qk } from "../lib/query.ts";
 
 export function TaskDetailPage({
@@ -22,22 +29,32 @@ export function TaskDetailPage({
   });
 
   return (
-    <div className="h-full overflow-y-auto pipa-scroll-thin">
-      <div className="mx-auto max-w-[960px] space-y-5 px-4 py-6 sm:px-7">
-        <Breadcrumb
-          ariaLabel="任务路径"
-          items={[
-            { label: "任务台账", href: "/tasks" },
-            { label: detailQuery.data?.task.title ?? taskId },
-          ]}
-        />
-        <TaskDetailView
-          taskId={taskId}
-          projects={projectsQuery.data ?? []}
-          roles={rolesQuery.data ?? []}
-          highlightRunId={highlightRunId}
-          onOpenDoc={(uri) => void navigate({ to: "/docs", search: { uri } })}
-        />
+    <div className="flex h-full min-h-0 flex-col bg-background">
+      <header className="flex h-11 shrink-0 items-center border-b border-border px-4 sm:px-5">
+        <Breadcrumb>
+          <BreadcrumbList>
+            <BreadcrumbItem>
+              <BreadcrumbLink render={<Link to="/tasks" />}>任务</BreadcrumbLink>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <BreadcrumbPage className="max-w-[360px] truncate">
+                {detailQuery.data?.task.title ?? taskId}
+              </BreadcrumbPage>
+            </BreadcrumbItem>
+          </BreadcrumbList>
+        </Breadcrumb>
+      </header>
+      <div className="pipa-scroll-thin min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto max-w-4xl px-4 py-5 sm:px-6">
+          <TaskDetailView
+            taskId={taskId}
+            projects={projectsQuery.data ?? []}
+            roles={rolesQuery.data ?? []}
+            highlightRunId={highlightRunId}
+            onOpenDoc={(uri) => void navigate({ to: "/docs", search: { uri } })}
+          />
+        </div>
       </div>
     </div>
   );

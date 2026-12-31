@@ -10,20 +10,21 @@ import type {
   UrlWatchStatus,
   WakeKind,
 } from "@pipa/protocol";
-import type { BadgeTone } from "../components/arc/badge/badge.tsx";
+
+export type StatusBadgeVariant = "secondary" | "outline" | "info" | "success" | "warning" | "error";
 
 export interface StatusMeta {
   label: string;
-  tone: BadgeTone;
+  variant: StatusBadgeVariant;
 }
 
 export const TASK_STATUS_META: Record<TaskStatus, StatusMeta> = {
-  todo: { label: "待办", tone: "neutral" },
-  doing: { label: "执行中", tone: "info" },
-  waiting: { label: "等待中", tone: "warning" },
-  in_review: { label: "待审", tone: "warning" },
-  done: { label: "已完成", tone: "success" },
-  cancelled: { label: "已取消", tone: "neutral" },
+  todo: { label: "待办", variant: "secondary" },
+  doing: { label: "执行中", variant: "info" },
+  waiting: { label: "等待中", variant: "warning" },
+  in_review: { label: "待审", variant: "warning" },
+  done: { label: "已完成", variant: "success" },
+  cancelled: { label: "已取消", variant: "secondary" },
 };
 
 /** v3.3 按任务状态与 waitReason 细化展示语义，区分人工介入、外部监听与执行受阻 */
@@ -33,18 +34,18 @@ export function getTaskStatusMeta(
   if (task.status === "waiting") {
     switch (task.waitReason) {
       case "needs_human":
-        return { label: "需你介入", tone: "danger" };
+        return { label: "需你介入", variant: "error" };
       case "failed":
-        return { label: "执行受阻", tone: "danger" };
+        return { label: "执行受阻", variant: "error" };
       case "watch_url":
-        return { label: "等待外部事件", tone: "info" };
+        return { label: "等待外部事件", variant: "info" };
       case "action_gate":
-        return { label: "等待审批", tone: "warning" };
+        return { label: "等待审批", variant: "warning" };
       case "runner_offline":
-        return { label: "节点离线", tone: "warning" };
+        return { label: "节点离线", variant: "warning" };
       default:
         if ((task.activeWatchCount ?? 0) > 0) {
-          return { label: "等待外部事件", tone: "info" };
+          return { label: "等待外部事件", variant: "info" };
         }
         return TASK_STATUS_META.waiting;
     }
@@ -53,34 +54,34 @@ export function getTaskStatusMeta(
 }
 
 export const RUN_STATUS_META: Record<TaskRunStatus, StatusMeta> = {
-  running: { label: "运行中", tone: "info" },
-  done: { label: "完成", tone: "success" },
-  failed: { label: "失败", tone: "danger" },
-  cancelled: { label: "已取消", tone: "neutral" },
-  retried: { label: "已重试", tone: "warning" },
+  running: { label: "运行中", variant: "info" },
+  done: { label: "完成", variant: "success" },
+  failed: { label: "失败", variant: "error" },
+  cancelled: { label: "已取消", variant: "secondary" },
+  retried: { label: "已重试", variant: "warning" },
 };
 
 export const PRESENCE_STATE_META: Record<
   PresenceState,
-  { label: string; shortHint: string; tooltip: string; tone: BadgeTone }
+  { label: string; shortHint: string; tooltip: string; variant: StatusBadgeVariant }
 > = {
   active: {
     label: "Active",
     shortHint: "免插播",
     tooltip: "在线专注（<1min）：避免插播普通进展，重要事项结束后合并汇报",
-    tone: "info",
+    variant: "info",
   },
   present: {
     label: "Present",
     shortHint: "按需合并",
     tooltip: "轻度在场：单任务及时反馈，多任务进展按需合并",
-    tone: "success",
+    variant: "success",
   },
   away: {
     label: "Away",
     shortHint: "回归汇总",
     tooltip: "离线静默（>30min）：暂缓推送，回归时触发 Catch-up 集中汇报",
-    tone: "neutral",
+    variant: "secondary",
   },
 };
 
@@ -98,9 +99,9 @@ export const WAKE_KIND_LABEL: Record<WakeKind, string> = {
 };
 
 export const CONCIERGE_CATEGORY_META: Record<ConciergeMessageCategory, StatusMeta | null> = {
-  needs_you: { label: "需你拍板", tone: "warning" },
-  finished: { label: "已完成交付", tone: "success" },
-  failed: { label: "执行受阻", tone: "danger" },
+  needs_you: { label: "需你拍板", variant: "warning" },
+  finished: { label: "已完成交付", variant: "success" },
+  failed: { label: "执行受阻", variant: "error" },
   general: null,
 };
 
@@ -114,11 +115,11 @@ export const ORIGIN_CHANNEL_LABEL: Record<OriginChannel, string> = {
 };
 
 export const WATCH_STATUS_META: Record<UrlWatchStatus, StatusMeta> = {
-  active: { label: "监听中", tone: "info" },
-  triggered: { label: "已触发唤醒", tone: "success" },
-  expired: { label: "已超时", tone: "warning" },
-  cancelled: { label: "已退订", tone: "neutral" },
-  failed: { label: "失败受阻", tone: "danger" },
+  active: { label: "监听中", variant: "info" },
+  triggered: { label: "已触发唤醒", variant: "success" },
+  expired: { label: "已超时", variant: "warning" },
+  cancelled: { label: "已退订", variant: "secondary" },
+  failed: { label: "失败受阻", variant: "error" },
 };
 
 export interface BuiltinToolOption {

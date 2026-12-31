@@ -1,7 +1,4 @@
-// 彻底重写的 TipTap + GFM 表格 + YAML Front Matter 双模式块编辑器（100% UIArc Pro 语义令牌）
-// - 富文本模式：支持 h1-h3、加粗/斜体/删除线/行内代码、无序/有序/任务清单、引用、代码块、GFM 表格增删行列
-// - 源码模式：等宽无损编辑完整 YAML Front Matter + 正文（含 <!-- human-locked --> 人工锁定注释）
-// - 划词批注：选中 >= 2 字符时出现语义强调色「批注选中文本」按钮
+// TipTap + GFM 表格 + YAML Front Matter 双模式块编辑器（Coss UI Toolbar + Menu + SegmentedControl）
 import Link from "@tiptap/extension-link";
 import Placeholder from "@tiptap/extension-placeholder";
 import Table from "@tiptap/extension-table";
@@ -31,16 +28,24 @@ import {
   Undo2,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import {
+  Menu,
+  MenuItem,
+  MenuPopup,
+  MenuSeparator,
+  MenuTrigger,
+} from "@/components/ui/menu";
+import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { Textarea } from "@/components/ui/textarea";
+import { Toggle } from "@/components/ui/toggle";
+import { Toolbar, ToolbarSeparator } from "@/components/ui/toolbar";
 import { joinFrontMatter, splitFrontMatter } from "../lib/markdown-doc.ts";
 import {
   markdownToTipTapDoc,
   tipTapDocToMarkdown,
   type TipTapNode,
 } from "../lib/tiptap-markdown.ts";
-import { Button } from "./arc/button/button.tsx";
-import { DropdownMenu } from "./arc/dropdown-menu/dropdown-menu.tsx";
-import SegmentedControl from "./arc/segmented-control/segmented-control.tsx";
-import { ToggleGroup, ToggleGroupItem } from "./arc/toggle-group/toggle-group.tsx";
 import { FrontMatterCard } from "./FrontMatterCard.tsx";
 
 export interface TipTapDocEditorProps {
@@ -70,7 +75,6 @@ export function TipTapDocEditor({
   const [selectionQuote, setSelectionQuote] = useState("");
   const [selectionContext, setSelectionContext] = useState("");
 
-  // 记录当前文档的 Front Matter 切片状态，避免未改动 YAML 时丢失原始注释或缩进
   const parsedInitial = useMemo(() => splitFrontMatter(markdown), [docKey]);
   const [fmState, setFmState] = useState<{
     hasFrontMatter: boolean;
@@ -133,7 +137,6 @@ export function TipTapDocEditor({
     },
   });
 
-  // 切换文档或外部强制刷新（如回滚版本 / 刷新远端）时重新载入
   useEffect(() => {
     const parsed = splitFrontMatter(markdown);
     setFmState({
@@ -146,11 +149,9 @@ export function TipTapDocEditor({
       editor.commands.setContent(markdownToTipTapDoc(parsed.body), false);
     }
     setSelectionQuote("");
-    // 仅在切换文档 key 时强制全量重载，普通输入不打断光标
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [docKey]);
 
-  // 外部内容变更（例如版本恢复或冲突刷新）同步到编辑器
   useEffect(() => {
     if (markdown === lastEmittedRef.current) return;
     const parsed = splitFrontMatter(markdown);
@@ -196,85 +197,6 @@ export function TipTapDocEditor({
 
   const inTable = Boolean(editor?.isActive("table"));
 
-  const headingValue = editor?.isActive("heading", { level: 1 })
-    ? "h1"
-    : editor?.isActive("heading", { level: 2 })
-      ? "h2"
-      : editor?.isActive("heading", { level: 3 })
-        ? "h3"
-        : "";
-
-  const inlineActive: string[] = [];
-  if (editor?.isActive("bold")) inlineActive.push("bold");
-  if (editor?.isActive("italic")) inlineActive.push("italic");
-  if (editor?.isActive("strike")) inlineActive.push("strike");
-  if (editor?.isActive("code")) inlineActive.push("code");
-
-  const blockActive: string[] = [];
-  if (editor?.isActive("bulletList")) blockActive.push("bulletList");
-  if (editor?.isActive("orderedList")) blockActive.push("orderedList");
-  if (editor?.isActive("taskList")) blockActive.push("taskList");
-  if (editor?.isActive("blockquote")) blockActive.push("blockquote");
-  if (editor?.isActive("codeBlock")) blockActive.push("codeBlock");
-
-  const tableMenuItems = useMemo(() => {
-    if (!editor) return [];
-    return [
-      {
-        label: "插入 3×3 表格",
-        onSelect: () => {
-          editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run();
-        },
-      },
-      {
-        label: "上方插入行",
-        disabled: !inTable,
-        separatorBefore: true,
-        onSelect: () => editor.chain().focus().addRowBefore().run(),
-      },
-      {
-        label: "下方插入行",
-        disabled: !inTable,
-        onSelect: () => editor.chain().focus().addRowAfter().run(),
-      },
-      {
-        label: "左侧插入列",
-        disabled: !inTable,
-        onSelect: () => editor.chain().focus().addColumnBefore().run(),
-      },
-      {
-        label: "右侧插入列",
-        disabled: !inTable,
-        onSelect: () => editor.chain().focus().addColumnAfter().run(),
-      },
-      {
-        label: "切换表头行",
-        disabled: !inTable,
-        separatorBefore: true,
-        onSelect: () => editor.chain().focus().toggleHeaderRow().run(),
-      },
-      {
-        label: "删除当前行",
-        disabled: !inTable,
-        destructive: true,
-        separatorBefore: true,
-        onSelect: () => editor.chain().focus().deleteRow().run(),
-      },
-      {
-        label: "删除当前列",
-        disabled: !inTable,
-        destructive: true,
-        onSelect: () => editor.chain().focus().deleteColumn().run(),
-      },
-      {
-        label: "删除整个表格",
-        disabled: !inTable,
-        destructive: true,
-        onSelect: () => editor.chain().focus().deleteTable().run(),
-      },
-    ];
-  }, [editor, inTable]);
-
   return (
     <div className="flex min-w-0 flex-col">
       {mode === "edit" ? (
@@ -285,149 +207,208 @@ export function TipTapDocEditor({
         />
       ) : null}
 
-      {/* 工具栏（全 UIArc 组件 + 窄屏自动折行不挤占） */}
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] px-2.5 py-1.5">
+      {/* 工具栏（Coss Toolbar + Toggle + Menu，窄屏自然折行不挤占） */}
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-2 py-1">
         {mode === "edit" && editor ? (
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <ToggleGroup
-              type="single"
+          <Toolbar className="flex min-w-0 flex-wrap items-center gap-0.5 border-0 bg-transparent p-0">
+            <Toggle
               size="sm"
-              label="标题层级"
-              value={headingValue}
-              onValueChange={(v) => {
-                if (!v) editor.chain().focus().setParagraph().run();
-                else if (v === "h1") editor.chain().focus().toggleHeading({ level: 1 }).run();
-                else if (v === "h2") editor.chain().focus().toggleHeading({ level: 2 }).run();
-                else if (v === "h3") editor.chain().focus().toggleHeading({ level: 3 }).run();
-              }}
+              aria-label="一级标题"
+              pressed={editor.isActive("heading", { level: 1 })}
+              onPressedChange={() => editor.chain().focus().toggleHeading({ level: 1 }).run()}
             >
-              <ToggleGroupItem value="h1" label="一级标题">
-                <Heading1 className="h-3.5 w-3.5" />
-              </ToggleGroupItem>
-              <ToggleGroupItem value="h2" label="二级标题">
-                <Heading2 className="h-3.5 w-3.5" />
-              </ToggleGroupItem>
-              <ToggleGroupItem value="h3" label="三级标题">
-                <Heading3 className="h-3.5 w-3.5" />
-              </ToggleGroupItem>
-            </ToggleGroup>
-
-            <ToggleGroup
-              type="multiple"
+              <Heading1 />
+            </Toggle>
+            <Toggle
               size="sm"
-              label="行内样式"
-              value={inlineActive}
-              onValueChange={() => {
-                // 各按钮由 onClick 精准切换对应 mark
-              }}
+              aria-label="二级标题"
+              pressed={editor.isActive("heading", { level: 2 })}
+              onPressedChange={() => editor.chain().focus().toggleHeading({ level: 2 }).run()}
             >
-              <ToggleGroupItem
-                value="bold"
-                label="加粗"
-                onClick={() => editor.chain().focus().toggleBold().run()}
-              >
-                <Bold className="h-3.5 w-3.5" />
-              </ToggleGroupItem>
-              <ToggleGroupItem
-                value="italic"
-                label="斜体"
-                onClick={() => editor.chain().focus().toggleItalic().run()}
-              >
-                <Italic className="h-3.5 w-3.5" />
-              </ToggleGroupItem>
-              <ToggleGroupItem
-                value="strike"
-                label="删除线"
-                onClick={() => editor.chain().focus().toggleStrike().run()}
-              >
-                <Strikethrough className="h-3.5 w-3.5" />
-              </ToggleGroupItem>
-              <ToggleGroupItem
-                value="code"
-                label="行内代码"
-                onClick={() => editor.chain().focus().toggleCode().run()}
-              >
-                <Code className="h-3.5 w-3.5" />
-              </ToggleGroupItem>
-            </ToggleGroup>
-
-            <ToggleGroup
-              type="multiple"
+              <Heading2 />
+            </Toggle>
+            <Toggle
               size="sm"
-              label="块结构"
-              value={blockActive}
-              onValueChange={() => {
-                // 各按钮由 onClick 精准切换对应块节点
-              }}
+              aria-label="三级标题"
+              pressed={editor.isActive("heading", { level: 3 })}
+              onPressedChange={() => editor.chain().focus().toggleHeading({ level: 3 }).run()}
             >
-              <ToggleGroupItem
-                value="bulletList"
-                label="无序列表"
-                onClick={() => editor.chain().focus().toggleBulletList().run()}
-              >
-                <List className="h-3.5 w-3.5" />
-              </ToggleGroupItem>
-              <ToggleGroupItem
-                value="orderedList"
-                label="有序列表"
-                onClick={() => editor.chain().focus().toggleOrderedList().run()}
-              >
-                <ListOrdered className="h-3.5 w-3.5" />
-              </ToggleGroupItem>
-              <ToggleGroupItem
-                value="taskList"
-                label="任务清单"
-                onClick={() => editor.chain().focus().toggleTaskList().run()}
-              >
-                <ListTodo className="h-3.5 w-3.5" />
-              </ToggleGroupItem>
-              <ToggleGroupItem
-                value="blockquote"
-                label="引用"
-                onClick={() => editor.chain().focus().toggleBlockquote().run()}
-              >
-                <Quote className="h-3.5 w-3.5" />
-              </ToggleGroupItem>
-              <ToggleGroupItem
-                value="codeBlock"
-                label="代码块"
-                onClick={() => editor.chain().focus().toggleCodeBlock().run()}
-              >
-                <FileCode2 className="h-3.5 w-3.5" />
-              </ToggleGroupItem>
-            </ToggleGroup>
+              <Heading3 />
+            </Toggle>
 
-            <DropdownMenu
-              label="表格"
-              icon={<Table2 className="h-3.5 w-3.5" />}
-              items={tableMenuItems}
-            />
+            <ToolbarSeparator className="mx-1 h-4" />
+
+            <Toggle
+              size="sm"
+              aria-label="加粗"
+              pressed={editor.isActive("bold")}
+              onPressedChange={() => editor.chain().focus().toggleBold().run()}
+            >
+              <Bold />
+            </Toggle>
+            <Toggle
+              size="sm"
+              aria-label="斜体"
+              pressed={editor.isActive("italic")}
+              onPressedChange={() => editor.chain().focus().toggleItalic().run()}
+            >
+              <Italic />
+            </Toggle>
+            <Toggle
+              size="sm"
+              aria-label="删除线"
+              pressed={editor.isActive("strike")}
+              onPressedChange={() => editor.chain().focus().toggleStrike().run()}
+            >
+              <Strikethrough />
+            </Toggle>
+            <Toggle
+              size="sm"
+              aria-label="行内代码"
+              pressed={editor.isActive("code")}
+              onPressedChange={() => editor.chain().focus().toggleCode().run()}
+            >
+              <Code />
+            </Toggle>
+
+            <ToolbarSeparator className="mx-1 h-4" />
+
+            <Toggle
+              size="sm"
+              aria-label="无序列表"
+              pressed={editor.isActive("bulletList")}
+              onPressedChange={() => editor.chain().focus().toggleBulletList().run()}
+            >
+              <List />
+            </Toggle>
+            <Toggle
+              size="sm"
+              aria-label="有序列表"
+              pressed={editor.isActive("orderedList")}
+              onPressedChange={() => editor.chain().focus().toggleOrderedList().run()}
+            >
+              <ListOrdered />
+            </Toggle>
+            <Toggle
+              size="sm"
+              aria-label="任务清单"
+              pressed={editor.isActive("taskList")}
+              onPressedChange={() => editor.chain().focus().toggleTaskList().run()}
+            >
+              <ListTodo />
+            </Toggle>
+            <Toggle
+              size="sm"
+              aria-label="引用"
+              pressed={editor.isActive("blockquote")}
+              onPressedChange={() => editor.chain().focus().toggleBlockquote().run()}
+            >
+              <Quote />
+            </Toggle>
+            <Toggle
+              size="sm"
+              aria-label="代码块"
+              pressed={editor.isActive("codeBlock")}
+              onPressedChange={() => editor.chain().focus().toggleCodeBlock().run()}
+            >
+              <FileCode2 />
+            </Toggle>
+
+            <ToolbarSeparator className="mx-1 h-4" />
+
+            <Menu>
+              <MenuTrigger render={<Button variant="ghost" size="xs" />}>
+                <Table2 />
+                <span>表格</span>
+              </MenuTrigger>
+              <MenuPopup>
+                <MenuItem
+                  onClick={() =>
+                    editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()
+                  }
+                >
+                  插入 3×3 表格
+                </MenuItem>
+                <MenuSeparator />
+                <MenuItem
+                  disabled={!inTable}
+                  onClick={() => editor.chain().focus().addRowBefore().run()}
+                >
+                  上方插入行
+                </MenuItem>
+                <MenuItem
+                  disabled={!inTable}
+                  onClick={() => editor.chain().focus().addRowAfter().run()}
+                >
+                  下方插入行
+                </MenuItem>
+                <MenuItem
+                  disabled={!inTable}
+                  onClick={() => editor.chain().focus().addColumnBefore().run()}
+                >
+                  左侧插入列
+                </MenuItem>
+                <MenuItem
+                  disabled={!inTable}
+                  onClick={() => editor.chain().focus().addColumnAfter().run()}
+                >
+                  右侧插入列
+                </MenuItem>
+                <MenuSeparator />
+                <MenuItem
+                  disabled={!inTable}
+                  onClick={() => editor.chain().focus().toggleHeaderRow().run()}
+                >
+                  切换表头行
+                </MenuItem>
+                <MenuSeparator />
+                <MenuItem
+                  variant="destructive"
+                  disabled={!inTable}
+                  onClick={() => editor.chain().focus().deleteRow().run()}
+                >
+                  删除当前行
+                </MenuItem>
+                <MenuItem
+                  variant="destructive"
+                  disabled={!inTable}
+                  onClick={() => editor.chain().focus().deleteColumn().run()}
+                >
+                  删除当前列
+                </MenuItem>
+                <MenuItem
+                  variant="destructive"
+                  disabled={!inTable}
+                  onClick={() => editor.chain().focus().deleteTable().run()}
+                >
+                  删除整个表格
+                </MenuItem>
+              </MenuPopup>
+            </Menu>
 
             <div className="flex items-center gap-0.5">
               <Button
                 variant="ghost"
-                size="sm"
-                iconOnly
+                size="icon-xs"
                 disabled={!editor.can().undo()}
                 onClick={() => editor.chain().focus().undo().run()}
                 aria-label="撤销"
               >
-                <Undo2 className="h-3.5 w-3.5" />
+                <Undo2 />
               </Button>
               <Button
                 variant="ghost"
-                size="sm"
-                iconOnly
+                size="icon-xs"
                 disabled={!editor.can().redo()}
                 onClick={() => editor.chain().focus().redo().run()}
                 aria-label="重做"
               >
-                <Redo2 className="h-3.5 w-3.5" />
+                <Redo2 />
               </Button>
             </div>
-          </div>
+          </Toolbar>
         ) : (
-          <div className="text-xs text-[var(--text-secondary)]">
+          <div className="px-1 text-xs text-muted-foreground">
             源码模式（无损保留 YAML Front Matter 与人工锁定注释）
           </div>
         )}
@@ -435,33 +416,39 @@ export function TipTapDocEditor({
         <div className="flex shrink-0 items-center gap-2">
           {mode === "edit" && selectionQuote && onRequestComment ? (
             <Button
-              variant="primary"
-              size="sm"
+              size="xs"
               onClick={() => onRequestComment(selectionQuote, selectionContext)}
             >
-              <MessageSquarePlus className="h-3.5 w-3.5" />
+              <MessageSquarePlus />
               <span>批注选中文本</span>
             </Button>
           ) : null}
-          <SegmentedControl
-            label="编辑模式"
-            options={[
-              { value: "edit", label: "富文本" },
-              { value: "raw", label: "源码" },
-            ]}
-            value={mode}
-            onValueChange={(v) => handleModeSwitch(v as "edit" | "raw")}
-          />
+          <SegmentedControl size="sm">
+            <SegmentedControlItem
+              aria-pressed={mode === "edit"}
+              data-pressed={mode === "edit" ? "" : undefined}
+              onClick={() => handleModeSwitch("edit")}
+            >
+              富文本
+            </SegmentedControlItem>
+            <SegmentedControlItem
+              aria-pressed={mode === "raw"}
+              data-pressed={mode === "raw" ? "" : undefined}
+              onClick={() => handleModeSwitch("raw")}
+            >
+              源码
+            </SegmentedControlItem>
+          </SegmentedControl>
         </div>
       </div>
 
       {/* 编辑画布 */}
       {mode === "edit" ? (
-        <div className="min-w-0 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-5 py-4 sm:px-7 sm:py-5">
+        <div className="min-w-0 rounded-xl border border-border bg-card px-5 py-4 sm:px-7 sm:py-5">
           <EditorContent editor={editor} />
         </div>
       ) : (
-        <textarea
+        <Textarea
           aria-label="Markdown 源码编辑器"
           value={markdown}
           onChange={(e) => {
@@ -483,7 +470,7 @@ export function TipTapDocEditor({
             }
           }}
           spellCheck={false}
-          className="pipa-mono min-h-[480px] w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-4 text-[13px] leading-relaxed text-[var(--foreground)] focus:border-[var(--border-strong)] focus:outline-none"
+          className="min-h-[480px] w-full resize-y bg-code font-mono text-[13px] leading-relaxed"
         />
       )}
     </div>

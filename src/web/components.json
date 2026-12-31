@@ -1,6 +1,6 @@
 {
-  "$schema": "https://ui.shadcn.com/schema.json",
-  "style": "new-york",
+  "$schema": "https://ui.shadcn.com/schema/registry.json",
+  "style": "default",
   "rsc": false,
   "tsx": true,
   "tailwind": {
@@ -9,17 +9,15 @@
     "baseColor": "neutral",
     "cssVariables": true
   },
+  "iconLibrary": "lucide",
   "aliases": {
     "components": "@/components",
-    "utils": "@/lib/utils"
+    "utils": "@/lib/utils",
+    "ui": "@/components/ui",
+    "lib": "@/lib",
+    "hooks": "@/hooks"
   },
   "registries": {
-    "@uiarc": "https://uiarc.dev/r/{name}.json",
-    "@uiarc-pro": {
-      "url": "https://uiarc.dev/r/pro/{name}.json",
-      "headers": {
-        "Authorization": "Bearer ${ARC_PRO_TOKEN}"
-      }
-    }
+    "@coss": "https://coss.com/ui/r/{name}.json"
   }
 }

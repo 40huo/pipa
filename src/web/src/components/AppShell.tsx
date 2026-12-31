@@ -1,8 +1,9 @@
-// 全站单壳层 App Shell（左侧可折叠 Sidebar Rail + 移动端抽屉/底栏 + ⌘K 命令面板）
-// 严格遵循 v3.4 规范：
+// 全站单壳层 App Shell（Coss UI · T3 Code / Multica 超紧凑工作台）
+// 严格遵循已审批定稿基准：
+// - 一级主侧栏 216px（折叠 Rail 52px，行高 28px，顶栏统一 44px 齐平）
+// - 768px..1279px 窄桌面默认自动收起为 52px Icon Rail，防止挤压双栏主画布
+// - < 768px 隐藏侧栏，转为精简 44px 顶栏 + Sheet 抽屉 + 底部 5 项 Tab 栏
 // - 全站仅「待决 (Now)」保留唯一强提醒数字徽标
-// - 展开 248px / 折叠 Rail 64px（快捷键 [ 切换，持久化至 localStorage）
-// - < 768px 隐藏侧栏，转为精简顶栏 + 滑出 Drawer + 底部 5 项 Tab 栏
 import type { AgentRole, Project } from "@pipa/protocol";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
@@ -21,23 +22,48 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useMediaQuery } from "@/hooks/use-media-query";
+import { cn } from "@/lib/utils";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Command,
+  CommandDialog,
+  CommandDialogPopup,
+  CommandEmpty,
+  CommandFooter,
+  CommandGroup,
+  CommandGroupLabel,
+  CommandInput,
+  CommandItem,
+  CommandList,
+  CommandPanel,
+  CommandSeparator,
+} from "@/components/ui/command";
+import {
+  Dialog,
+  DialogClose,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Field, FieldLabel } from "@/components/ui/field";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Sheet, SheetPopup } from "@/components/ui/sheet";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, qk } from "../lib/query.ts";
 import { getStoredToken, RpcError, setStoredToken } from "../lib/rpc.ts";
 import { useWs } from "../lib/ws-context.tsx";
-import { Badge } from "./arc/badge/badge.tsx";
-import { Button } from "./arc/button/button.tsx";
-import { CommandPalette, type CommandItem } from "./arc/command-palette/command-palette.tsx";
-import { Dialog, DialogContent } from "./arc/dialog/dialog.tsx";
-import { Drawer, DrawerContent } from "./arc/drawer/drawer.tsx";
-import { FormField } from "./arc/form-field/form-field.tsx";
-import { Kbd } from "./arc/kbd/kbd.tsx";
-import { PasswordField } from "./arc/password-field/password-field.tsx";
-import { StatusDot } from "./arc/status-dot/status-dot.tsx";
-import { ThemeSwitch, type Theme } from "./arc/theme-switch/theme-switch.tsx";
-import { Tooltip } from "./arc/tooltip/tooltip.tsx";
 import { CreateProjectDialog } from "./CreateProjectDialog.tsx";
 import { CreateTaskDialog } from "./CreateTaskDialog.tsx";
 import { ONBOARDING_STORAGE_KEY, OnboardingDialog } from "./OnboardingDialog.tsx";
+import { SecretInput } from "./SecretInput.tsx";
+import { StatusDot } from "./StatusDot.tsx";
+import { type ThemeMode, ThemeToggle } from "./ThemeToggle.tsx";
 
 const SIDEBAR_KEY = "pipa_v34_sidebar_collapsed";
 const THEME_KEY = "pipa_v3_theme";
@@ -68,6 +94,14 @@ function setSidebarCollapsed(next: boolean): void {
   }
 }
 
+interface CommandEntry {
+  id: string;
+  label: string;
+  group: "导航" | "快捷操作" | "项目" | "文档";
+  keywords: string;
+  icon: ReactNode;
+}
+
 export interface AppShellProps {
   children: ReactNode;
 }
@@ -78,41 +112,63 @@ export function AppShell({ children }: AppShellProps) {
   const { connected, chatStreams, updatePresenceContext } = useWs();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
 
-  const collapsed = useSyncExternalStore(
+  const isWideDesktop = useMediaQuery("(min-width: 1280px)");
+  const storedCollapsed = useSyncExternalStore(
     subscribeSidebar,
     readSidebarCollapsed,
     () => false,
   );
+  // 窄桌面 (768px..1279px) 默认收起为 52px Icon Rail，允许当前会话临时手动展开
+  const [narrowExpandOverride, setNarrowExpandOverride] = useState(false);
+
+  useEffect(() => {
+    if (isWideDesktop) {
+      setNarrowExpandOverride(false);
+    }
+  }, [isWideDesktop]);
+
+  const collapsed = isWideDesktop ? storedCollapsed : !narrowExpandOverride;
+
+  const toggleSidebar = () => {
+    if (isWideDesktop) {
+      setSidebarCollapsed(!storedCollapsed);
+    } else {
+      setNarrowExpandOverride((v) => !v);
+    }
+  };
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
+  const [commandQuery, setCommandQuery] = useState("");
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [tokenInput, setTokenInput] = useState(() => getStoredToken());
   const [onboardingOpen, setOnboardingOpen] = useState(false);
-  const [theme, setTheme] = useState<Theme>("light");
+  const [theme, setTheme] = useState<ThemeMode>("light");
 
-  // 初始化主题
+  // 初始化主题（与 index.html 防闪烁脚本同步）
   useEffect(() => {
     try {
       const saved = localStorage.getItem(THEME_KEY);
-      const next: Theme =
+      const next: ThemeMode =
         saved === "dark" || saved === "light"
           ? saved
           : window.matchMedia("(prefers-color-scheme: dark)").matches
             ? "dark"
             : "light";
       setTheme(next);
-      document.documentElement.dataset.theme = next;
+      document.documentElement.classList.toggle("dark", next === "dark");
+      document.documentElement.style.colorScheme = next;
     } catch {
       // 忽略存储限制
     }
   }, []);
 
-  const handleThemeChange = (next: Theme) => {
+  const handleThemeChange = (next: ThemeMode) => {
     setTheme(next);
-    document.documentElement.dataset.theme = next;
+    document.documentElement.classList.toggle("dark", next === "dark");
+    document.documentElement.style.colorScheme = next;
     try {
       localStorage.setItem(THEME_KEY, next);
     } catch {
@@ -120,7 +176,6 @@ export function AppShell({ children }: AppShellProps) {
     }
   };
 
-  // 全局核心快照查询
   const nowQuery = useQuery({
     queryKey: qk.now(),
     queryFn: api.now,
@@ -153,7 +208,6 @@ export function AppShell({ children }: AppShellProps) {
   const authNeeded =
     nowQuery.error instanceof RpcError && nowQuery.error.status === 401;
 
-  // 首次启动且无模型时弹出轻量引导
   useEffect(() => {
     if (!llmQuery.data || !rolesQuery.data) return;
     try {
@@ -166,26 +220,25 @@ export function AppShell({ children }: AppShellProps) {
     }
   }, [llmQuery.data, rolesQuery.data]);
 
-  // 同步当前所在视图给后端在场感知（含 v3.4 新增 chat / projects）
   useEffect(() => {
-    const view: "chat" | "projects" | "now" | "docs" | "tasks" | "studio" = pathname.startsWith("/projects")
-      ? "projects"
-      : pathname.startsWith("/now")
-        ? "now"
-        : pathname.startsWith("/docs")
-          ? "docs"
-          : pathname.startsWith("/tasks")
-            ? "tasks"
-            : pathname.startsWith("/studio")
-              ? "studio"
-              : "chat";
+    const view: "chat" | "projects" | "now" | "docs" | "tasks" | "studio" =
+      pathname.startsWith("/projects")
+        ? "projects"
+        : pathname.startsWith("/now")
+          ? "now"
+          : pathname.startsWith("/docs")
+            ? "docs"
+            : pathname.startsWith("/tasks")
+              ? "tasks"
+              : pathname.startsWith("/studio")
+                ? "studio"
+                : "chat";
     updatePresenceContext({
       activeView: view,
       conciergeOpen: view === "chat",
     });
   }, [pathname, updatePresenceContext]);
 
-  // 全局快捷键：⌘K / Ctrl+K 打开命令面板；[ 折叠侧栏
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -205,7 +258,11 @@ export function AppShell({ children }: AppShellProps) {
           return;
         }
         e.preventDefault();
-        setSidebarCollapsed(!readSidebarCollapsed());
+        if (window.matchMedia("(min-width: 1280px)").matches) {
+          setSidebarCollapsed(!readSidebarCollapsed());
+        } else {
+          setNarrowExpandOverride((v) => !v);
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -248,386 +305,472 @@ export function AppShell({ children }: AppShellProps) {
   );
 
   const navItems = [
-    { key: "chat", label: "对话", to: "/chat" as const, icon: MessageSquare, active: pathname === "/" || pathname.startsWith("/chat") },
-    { key: "now", label: "待决", to: "/now" as const, icon: BellDot, active: pathname.startsWith("/now") },
-    { key: "tasks", label: "任务", to: "/tasks" as const, icon: CheckSquare, active: pathname.startsWith("/tasks") },
-    { key: "docs", label: "文档", to: "/docs" as const, icon: BookOpen, active: pathname.startsWith("/docs") },
+    {
+      key: "chat",
+      label: "对话",
+      to: "/chat" as const,
+      icon: MessageSquare,
+      active: pathname === "/" || pathname.startsWith("/chat"),
+    },
+    {
+      key: "now",
+      label: "待决",
+      to: "/now" as const,
+      icon: BellDot,
+      active: pathname.startsWith("/now"),
+    },
+    {
+      key: "tasks",
+      label: "任务",
+      to: "/tasks" as const,
+      icon: CheckSquare,
+      active: pathname.startsWith("/tasks"),
+    },
+    {
+      key: "docs",
+      label: "文档",
+      to: "/docs" as const,
+      icon: BookOpen,
+      active: pathname.startsWith("/docs"),
+    },
   ];
 
-  const commandItems = useMemo<CommandItem[]>(() => {
-    const items: CommandItem[] = [
-      { id: "nav-chat", label: "对话（总管家）", group: "导航", keywords: ["chat", "concierge"], icon: <MessageSquare className="h-4 w-4" /> },
-      { id: "nav-now", label: "今日待决", group: "导航", keywords: ["now", "gates", "approve"], icon: <BellDot className="h-4 w-4" /> },
-      { id: "nav-projects", label: "全部项目空间", group: "导航", keywords: ["projects"], icon: <FolderKanban className="h-4 w-4" /> },
-      { id: "nav-tasks", label: "全部任务台账", group: "导航", keywords: ["tasks", "board"], icon: <CheckSquare className="h-4 w-4" /> },
-      { id: "nav-docs", label: "通用知识库", group: "导航", keywords: ["docs", "markdown"], icon: <BookOpen className="h-4 w-4" /> },
-      { id: "nav-studio", label: "工作台配置", group: "导航", keywords: ["studio", "roles", "models"], icon: <SlidersHorizontal className="h-4 w-4" /> },
-      { id: "act-new-task", label: "新建任务", group: "快捷操作", keywords: ["create", "task"], icon: <Plus className="h-4 w-4" /> },
-      { id: "act-new-project", label: "新建项目空间", group: "快捷操作", keywords: ["create", "project"], icon: <Plus className="h-4 w-4" /> },
-      { id: "act-theme", label: theme === "dark" ? "切换为亮色主题" : "切换为暗色主题", group: "快捷操作", keywords: ["theme", "dark", "light"] },
-      { id: "act-token", label: "配置访问令牌", group: "快捷操作", keywords: ["token", "auth"], icon: <KeyRound className="h-4 w-4" /> },
+  const commandGroups = useMemo(() => {
+    const q = commandQuery.trim().toLowerCase();
+    const all: CommandEntry[] = [
+      { id: "nav-chat", label: "对话（总管家）", group: "导航", keywords: "chat concierge 对话 总管家", icon: <MessageSquare className="size-4" /> },
+      { id: "nav-now", label: "今日待决", group: "导航", keywords: "now gates approve 待决", icon: <BellDot className="size-4" /> },
+      { id: "nav-projects", label: "全部项目空间", group: "导航", keywords: "projects 项目", icon: <FolderKanban className="size-4" /> },
+      { id: "nav-tasks", label: "全部任务台账", group: "导航", keywords: "tasks board 任务", icon: <CheckSquare className="size-4" /> },
+      { id: "nav-docs", label: "通用知识库", group: "导航", keywords: "docs markdown 文档", icon: <BookOpen className="size-4" /> },
+      { id: "nav-studio", label: "工作台配置", group: "导航", keywords: "studio roles models 工作台 配置", icon: <SlidersHorizontal className="size-4" /> },
+      { id: "act-new-task", label: "新建任务", group: "快捷操作", keywords: "create task 新建任务", icon: <Plus className="size-4" /> },
+      { id: "act-new-project", label: "新建项目空间", group: "快捷操作", keywords: "create project 新建项目", icon: <Plus className="size-4" /> },
+      { id: "act-theme", label: theme === "dark" ? "切换为亮色主题" : "切换为暗色主题", group: "快捷操作", keywords: "theme dark light 主题", icon: <SlidersHorizontal className="size-4" /> },
+      { id: "act-token", label: "配置访问令牌", group: "快捷操作", keywords: "token auth 令牌", icon: <KeyRound className="size-4" /> },
     ];
     for (const p of activeProjects.slice(0, 12)) {
-      items.push({
+      all.push({
         id: `proj:${p.id}`,
         label: p.title,
         group: "项目",
-        keywords: [p.slug, p.description],
-        icon: <FolderKanban className="h-4 w-4" />,
+        keywords: `${p.slug} ${p.description} ${p.title}`.toLowerCase(),
+        icon: <FolderKanban className="size-4" />,
       });
     }
     for (const d of (docsQuery.data ?? []).slice(0, 20)) {
-      items.push({
+      all.push({
         id: `doc:${d.uri}`,
         label: d.title || d.uri,
         group: "文档",
-        keywords: [d.uri, ...d.tags],
-        icon: <BookOpen className="h-4 w-4" />,
+        keywords: `${d.uri} ${d.title} ${d.tags.join(" ")}`.toLowerCase(),
+        icon: <BookOpen className="size-4" />,
       });
     }
-    return items;
-  }, [activeProjects, docsQuery.data, theme]);
+    const filtered = q
+      ? all.filter(
+          (item) =>
+            item.label.toLowerCase().includes(q) ||
+            item.keywords.toLowerCase().includes(q),
+        )
+      : all;
+    const groups: Array<{ name: CommandEntry["group"]; items: CommandEntry[] }> = [];
+    for (const name of ["导航", "快捷操作", "项目", "文档"] as const) {
+      const items = filtered.filter((i) => i.group === name);
+      if (items.length > 0) groups.push({ name, items });
+    }
+    return groups;
+  }, [activeProjects, commandQuery, docsQuery.data, theme]);
 
-  const handleCommandSelect = (item: CommandItem) => {
+  const handleCommandSelect = (id: string) => {
     setCommandOpen(false);
-    if (item.id === "nav-chat") void navigate({ to: "/chat" });
-    else if (item.id === "nav-now") void navigate({ to: "/now" });
-    else if (item.id === "nav-projects") void navigate({ to: "/projects" });
-    else if (item.id === "nav-tasks") void navigate({ to: "/tasks" });
-    else if (item.id === "nav-docs") void navigate({ to: "/docs" });
-    else if (item.id === "nav-studio") void navigate({ to: "/studio/$tab", params: { tab: "agents" } });
-    else if (item.id === "act-new-task") setNewTaskOpen(true);
-    else if (item.id === "act-new-project") setNewProjectOpen(true);
-    else if (item.id === "act-theme") handleThemeChange(theme === "dark" ? "light" : "dark");
-    else if (item.id === "act-token") setAuthOpen(true);
-    else if (item.id.startsWith("proj:")) {
-      void navigate({ to: "/projects/$projectId/overview", params: { projectId: item.id.slice(5) } });
-    } else if (item.id.startsWith("doc:")) {
-      void navigate({ to: "/docs", search: { uri: item.id.slice(4) } });
+    setCommandQuery("");
+    if (id === "nav-chat") void navigate({ to: "/chat" });
+    else if (id === "nav-now") void navigate({ to: "/now" });
+    else if (id === "nav-projects") void navigate({ to: "/projects" });
+    else if (id === "nav-tasks") void navigate({ to: "/tasks" });
+    else if (id === "nav-docs") void navigate({ to: "/docs" });
+    else if (id === "nav-studio") void navigate({ to: "/studio/$tab", params: { tab: "agents" } });
+    else if (id === "act-new-task") setNewTaskOpen(true);
+    else if (id === "act-new-project") setNewProjectOpen(true);
+    else if (id === "act-theme") handleThemeChange(theme === "dark" ? "light" : "dark");
+    else if (id === "act-token") setAuthOpen(true);
+    else if (id.startsWith("proj:")) {
+      void navigate({
+        to: "/projects/$projectId/overview",
+        params: { projectId: id.slice(5) },
+      });
+    } else if (id.startsWith("doc:")) {
+      void navigate({ to: "/docs", search: { uri: id.slice(4) } });
     }
   };
 
   const renderSidebarBody = (isRail: boolean, inMobileDrawer = false) => (
-    <div className="flex h-full flex-col bg-[var(--surface)]">
-      {/* 顶栏 Brand */}
+    <div className="flex h-full flex-col bg-sidebar text-sidebar-foreground">
+      {/* 顶栏 Brand：全站统一 h-11 (44px) 齐平底线 */}
       <div
-        className={`flex h-[52px] shrink-0 items-center border-b border-[var(--border-subtle)] ${
-          isRail ? "justify-center px-2" : "justify-between px-3.5"
-        }`}
+        className={cn(
+          "flex h-11 shrink-0 items-center border-b border-sidebar-border",
+          isRail ? "justify-center px-1.5" : "justify-between px-2.5",
+        )}
       >
         <Link
           to="/chat"
           onClick={() => inMobileDrawer && setMobileMenuOpen(false)}
-          className="flex min-w-0 items-center gap-2.5 text-[var(--foreground)] no-underline"
+          className="flex min-w-0 items-center gap-2 text-foreground no-underline"
         >
-          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-sm font-medium text-[var(--accent-foreground)]">
+          <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-primary text-xs font-semibold text-primary-foreground">
             P
           </span>
           {!isRail ? (
-            <span className="truncate font-[var(--font-display)] text-[15px] font-medium">
-              PiPa
-            </span>
+            <span className="truncate text-[13.5px] font-semibold tracking-tight">PiPa</span>
           ) : null}
         </Link>
 
-        {!isRail ? (
-          <div className="flex items-center gap-1">
-            {!inMobileDrawer ? (
-              <Tooltip content="命令面板 (⌘K)">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  iconOnly
-                  onClick={() => setCommandOpen(true)}
-                  aria-label="打开命令面板"
-                >
-                  <Search className="h-4 w-4" />
-                </Button>
-              </Tooltip>
-            ) : null}
-            {!inMobileDrawer ? (
-              <Tooltip content="折叠侧栏 ([)">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  iconOnly
-                  onClick={() => setSidebarCollapsed(true)}
-                  aria-label="折叠侧栏"
-                >
-                  <PanelLeftClose className="h-4 w-4" />
-                </Button>
-              </Tooltip>
-            ) : null}
+        {!isRail && !inMobileDrawer ? (
+          <div className="flex items-center gap-0.5">
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="打开命令面板"
+                    onClick={() => setCommandOpen(true)}
+                  />
+                }
+              >
+                <Search />
+              </TooltipTrigger>
+              <TooltipPopup side="bottom">命令面板 (⌘K)</TooltipPopup>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="折叠侧栏"
+                    onClick={toggleSidebar}
+                  />
+                }
+              >
+                <PanelLeftClose />
+              </TooltipTrigger>
+              <TooltipPopup side="bottom">折叠侧栏 ([)</TooltipPopup>
+            </Tooltip>
           </div>
         ) : null}
       </div>
 
-      {/* 展开按钮（Rail 态） */}
+      {/* Rail 态展开按钮 */}
       {isRail ? (
-        <div className="flex justify-center py-2">
-          <Tooltip content="展开侧栏 ([)" side="right">
-            <Button
-              variant="ghost"
-              size="sm"
-              iconOnly
-              onClick={() => setSidebarCollapsed(false)}
-              aria-label="展开侧栏"
+        <div className="flex justify-center border-b border-sidebar-border py-1.5">
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="展开侧栏"
+                  onClick={toggleSidebar}
+                />
+              }
             >
-              <PanelLeftOpen className="h-4 w-4" />
-            </Button>
+              <PanelLeftOpen />
+            </TooltipTrigger>
+            <TooltipPopup side="right">展开侧栏 ([)</TooltipPopup>
           </Tooltip>
         </div>
       ) : null}
 
-      {/* 主导航区 */}
-      <nav aria-label="主导航" className="flex-1 overflow-y-auto px-2 py-2 pipa-scroll-thin space-y-5">
-        <div className="space-y-0.5">
-          {navItems.map((item) => {
-            const IconComp = item.icon;
-            const linkEl = (
-              <Link
-                key={item.key}
-                to={item.to}
-                onClick={() => inMobileDrawer && setMobileMenuOpen(false)}
-                aria-current={item.active ? "page" : undefined}
-                className={`relative flex items-center rounded-lg text-sm transition-colors no-underline ${
-                  isRail ? "mx-auto h-10 w-10 justify-center" : "h-9 gap-2.5 px-2.5"
-                } ${
-                  item.active
-                    ? "bg-[var(--surface-muted)] font-medium text-[var(--foreground)]"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--surface-muted)]/60 hover:text-[var(--foreground)]"
-                }`}
-              >
-                <IconComp className="h-4 w-4 shrink-0" strokeWidth={1.75} />
-                {!isRail ? <span className="min-w-0 flex-1 truncate">{item.label}</span> : null}
-                {item.key === "chat" && anyChatRunning ? (
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full bg-[var(--info)] ${isRail ? "absolute top-2 right-2" : ""}`}
-                    aria-label="运行中"
-                  />
-                ) : null}
-                {item.key === "now" && nowBadgeCount > 0 ? (
-                  isRail ? (
+      {/* 紧凑主导航区 */}
+      <ScrollArea className="min-h-0 flex-1">
+        <nav aria-label="主导航" className="flex flex-col px-2 py-1.5">
+          <div className="flex flex-col gap-0.5">
+            {navItems.map((item) => {
+              const IconComp = item.icon;
+              const linkEl = (
+                <Link
+                  key={item.key}
+                  to={item.to}
+                  onClick={() => inMobileDrawer && setMobileMenuOpen(false)}
+                  aria-current={item.active ? "page" : undefined}
+                  className={cn(
+                    "relative flex items-center rounded-md text-[13px] no-underline transition-colors",
+                    isRail ? "mx-auto size-8 justify-center" : "h-7 gap-2 px-2",
+                    item.active
+                      ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
+                      : "text-sidebar-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground",
+                  )}
+                >
+                  <IconComp className="size-3.5 shrink-0" strokeWidth={1.75} />
+                  {!isRail ? <span className="min-w-0 flex-1 truncate">{item.label}</span> : null}
+                  {item.key === "chat" && anyChatRunning ? (
                     <span
-                      className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-[var(--danger)]"
-                      aria-label={`${nowBadgeCount} 项待决`}
+                      className={cn(
+                        "size-1.5 rounded-full bg-info",
+                        isRail && "absolute top-1.5 right-1.5",
+                      )}
+                      aria-label="运行中"
                     />
-                  ) : (
-                    <Badge size="sm" tone="danger">
-                      <span className="pipa-num">{nowBadgeCount}</span>
-                    </Badge>
-                  )
-                ) : null}
-              </Link>
-            );
-            return isRail ? (
-              <Tooltip key={item.key} content={item.label} side="right">
-                {linkEl}
+                  ) : null}
+                  {item.key === "now" && nowBadgeCount > 0 ? (
+                    isRail ? (
+                      <span
+                        className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-destructive"
+                        aria-label={`${nowBadgeCount} 项待决`}
+                      />
+                    ) : (
+                      <Badge
+                        variant="destructive"
+                        size="sm"
+                        className="ms-auto font-mono tabular-nums"
+                      >
+                        {nowBadgeCount}
+                      </Badge>
+                    )
+                  ) : null}
+                </Link>
+              );
+
+              if (isRail) {
+                return (
+                  <Tooltip key={item.key}>
+                    <TooltipTrigger render={linkEl} />
+                    <TooltipPopup side="right">{item.label}</TooltipPopup>
+                  </Tooltip>
+                );
+              }
+              return linkEl;
+            })}
+          </div>
+
+          {/* 项目分区 */}
+          <div className="mt-3 flex flex-col gap-0.5">
+            {isRail ? (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Link
+                      to="/projects"
+                      aria-current={pathname.startsWith("/projects") ? "page" : undefined}
+                      className={cn(
+                        "mx-auto flex size-8 items-center justify-center rounded-md no-underline transition-colors",
+                        pathname.startsWith("/projects")
+                          ? "bg-sidebar-accent text-sidebar-accent-foreground"
+                          : "text-sidebar-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground",
+                      )}
+                    />
+                  }
+                >
+                  <FolderKanban className="size-3.5" strokeWidth={1.75} />
+                </TooltipTrigger>
+                <TooltipPopup side="right">项目</TooltipPopup>
               </Tooltip>
             ) : (
-              linkEl
-            );
-          })}
-        </div>
-
-        {/* 项目快速区 */}
-        <div className="space-y-1">
-          {isRail ? (
-            <Tooltip content="项目" side="right">
-              <Link
-                to="/projects"
-                aria-current={pathname.startsWith("/projects") ? "page" : undefined}
-                className={`mx-auto flex h-10 w-10 items-center justify-center rounded-lg no-underline transition-colors ${
-                  pathname.startsWith("/projects")
-                    ? "bg-[var(--surface-muted)] text-[var(--foreground)]"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--surface-muted)]/60 hover:text-[var(--foreground)]"
-                }`}
-              >
-                <FolderKanban className="h-4 w-4" strokeWidth={1.75} />
-              </Link>
-            </Tooltip>
-          ) : (
-            <>
-              <div className="flex items-center justify-between px-2.5 py-1">
-                <Link
-                  to="/projects"
-                  onClick={() => inMobileDrawer && setMobileMenuOpen(false)}
-                  className="text-xs font-medium text-[var(--text-muted)] hover:text-[var(--foreground)] no-underline"
-                >
-                  项目
-                </Link>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (inMobileDrawer) setMobileMenuOpen(false);
-                    setNewProjectOpen(true);
-                  }}
-                  aria-label="新建项目"
-                  className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--foreground)]"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                </button>
-              </div>
-              <div className="space-y-0.5">
-                {activeProjects.slice(0, 6).map((proj) => {
+              <>
+                <div className="mb-1 flex items-center justify-between px-2">
+                  <Link
+                    to="/projects"
+                    onClick={() => inMobileDrawer && setMobileMenuOpen(false)}
+                    className="text-[11px] font-medium text-muted-foreground no-underline hover:text-foreground"
+                  >
+                    项目
+                  </Link>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    className="size-5"
+                    aria-label="新建项目"
+                    onClick={() => {
+                      if (inMobileDrawer) setMobileMenuOpen(false);
+                      setNewProjectOpen(true);
+                    }}
+                  >
+                    <Plus />
+                  </Button>
+                </div>
+                {activeProjects.slice(0, 8).map((proj) => {
                   const isActive = pathname.startsWith(`/projects/${proj.id}`);
                   const threadRunning = Boolean(chatStreams[`project:${proj.id}`]?.active);
                   return (
                     <div
                       key={proj.id}
-                      className={`group flex h-8 items-center justify-between rounded-lg px-2.5 text-sm transition-colors ${
+                      className={cn(
+                        "group flex h-7 items-center justify-between rounded-md px-2 text-[13px] transition-colors",
                         isActive
-                          ? "bg-[var(--surface-muted)] font-medium text-[var(--foreground)]"
-                          : "text-[var(--text-secondary)] hover:bg-[var(--surface-muted)]/60 hover:text-[var(--foreground)]"
-                      }`}
+                          ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
+                          : "text-sidebar-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground",
+                      )}
                     >
                       <Link
                         to="/projects/$projectId/overview"
                         params={{ projectId: proj.id }}
                         onClick={() => inMobileDrawer && setMobileMenuOpen(false)}
-                        className="flex min-w-0 flex-1 items-center gap-2 no-underline text-inherit"
+                        className="flex min-w-0 flex-1 items-center gap-2 text-inherit no-underline"
                       >
-                        <FolderKanban className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                        <FolderKanban className="size-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
                         <span className="truncate">{proj.title}</span>
                         {threadRunning ? (
-                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--info)]" />
+                          <span className="size-1.5 shrink-0 rounded-full bg-info" />
                         ) : null}
                       </Link>
                       <Link
                         to="/projects/$projectId/chat"
                         params={{ projectId: proj.id }}
                         onClick={() => inMobileDrawer && setMobileMenuOpen(false)}
-                        className="hidden h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--surface-raised)] hover:text-[var(--foreground)] group-hover:inline-flex"
+                        className="hidden size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground group-hover:inline-flex"
                         aria-label={`进入 ${proj.title} 对话`}
                         title="打开项目对话"
                       >
-                        <MessageSquare className="h-3 w-3" />
+                        <MessageSquare className="size-3" />
                       </Link>
                     </div>
                   );
                 })}
-                {activeProjects.length > 6 ? (
+                {activeProjects.length > 8 ? (
                   <Link
                     to="/projects"
                     onClick={() => inMobileDrawer && setMobileMenuOpen(false)}
-                    className="block px-2.5 py-1 text-xs text-[var(--text-muted)] hover:text-[var(--foreground)] no-underline"
+                    className="flex h-7 items-center px-2 text-xs text-muted-foreground no-underline hover:text-foreground"
                   >
-                    全部项目（<span className="pipa-num">{activeProjects.length}</span>）
+                    全部项目（<span className="font-mono tabular-nums">{activeProjects.length}</span>）
                   </Link>
                 ) : activeProjects.length === 0 ? (
                   <button
                     type="button"
                     onClick={() => setNewProjectOpen(true)}
-                    className="w-full cursor-pointer rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text-muted)] hover:bg-[var(--surface-muted)]/60 hover:text-[var(--foreground)]"
+                    className="flex h-7 w-full cursor-pointer items-center rounded-md px-2 text-left text-xs text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground"
                   >
                     新建第一个项目…
                   </button>
                 ) : null}
-              </div>
-            </>
-          )}
-        </div>
+              </>
+            )}
+          </div>
 
-        {/* 配置区 */}
-        <div className="space-y-0.5">
-          {!isRail ? (
-            <div className="px-2.5 py-1 text-xs font-medium text-[var(--text-muted)]">配置</div>
-          ) : null}
-          {(() => {
-            const studioEl = (
-              <Link
-                to="/studio/$tab"
-                params={{ tab: "agents" }}
-                onClick={() => inMobileDrawer && setMobileMenuOpen(false)}
-                aria-current={pathname.startsWith("/studio") ? "page" : undefined}
-                className={`flex items-center rounded-lg text-sm transition-colors no-underline ${
-                  isRail ? "mx-auto h-10 w-10 justify-center" : "h-9 gap-2.5 px-2.5"
-                } ${
-                  pathname.startsWith("/studio")
-                    ? "bg-[var(--surface-muted)] font-medium text-[var(--foreground)]"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--surface-muted)]/60 hover:text-[var(--foreground)]"
-                }`}
-              >
-                <SlidersHorizontal className="h-4 w-4 shrink-0" strokeWidth={1.75} />
-                {!isRail ? <span className="truncate">工作台</span> : null}
-              </Link>
-            );
-            return isRail ? (
-              <Tooltip content="工作台" side="right">
-                {studioEl}
-              </Tooltip>
-            ) : (
-              studioEl
-            );
-          })()}
-        </div>
-      </nav>
+          {/* 配置分区 */}
+          <div className="mt-3 flex flex-col gap-0.5">
+            {!isRail ? (
+              <div className="mb-1 px-2 text-[11px] font-medium text-muted-foreground">配置</div>
+            ) : null}
+            {(() => {
+              const studioLink = (
+                <Link
+                  to="/studio/$tab"
+                  params={{ tab: "agents" }}
+                  onClick={() => inMobileDrawer && setMobileMenuOpen(false)}
+                  aria-current={pathname.startsWith("/studio") ? "page" : undefined}
+                  className={cn(
+                    "flex items-center rounded-md text-[13px] no-underline transition-colors",
+                    isRail ? "mx-auto size-8 justify-center" : "h-7 gap-2 px-2",
+                    pathname.startsWith("/studio")
+                      ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
+                      : "text-sidebar-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground",
+                  )}
+                >
+                  <SlidersHorizontal className="size-3.5 shrink-0" strokeWidth={1.75} />
+                  {!isRail ? <span className="truncate">工作台</span> : null}
+                </Link>
+              );
+              return isRail ? (
+                <Tooltip>
+                  <TooltipTrigger render={studioLink} />
+                  <TooltipPopup side="right">工作台</TooltipPopup>
+                </Tooltip>
+              ) : (
+                studioLink
+              );
+            })()}
+          </div>
+        </nav>
+      </ScrollArea>
 
-      {/* 底部状态与工具栏 */}
-      <div className="shrink-0 border-t border-[var(--border-subtle)] px-2.5 py-2.5">
+      {/* 底部精简状态条 */}
+      <div className="shrink-0 border-t border-sidebar-border px-2.5 py-2">
         {isRail ? (
-          <div className="flex flex-col items-center gap-2">
-            <Tooltip content={connected ? "实时连接正常" : "正在重连"} side="right">
-              <div>
-                <StatusDot
-                  status={connected ? "online" : "degraded"}
-                  label={connected ? "已连接" : "重连中"}
-                  showLabel={false}
-                  size="sm"
-                  pulse={!connected}
-                />
-              </div>
+          <div className="flex flex-col items-center gap-1.5">
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <span className="flex size-6 items-center justify-center">
+                    <StatusDot
+                      status={connected ? "online" : "degraded"}
+                      showLabel={false}
+                      pulse={!connected}
+                    />
+                  </span>
+                }
+              />
+              <TooltipPopup side="right">
+                {connected ? "实时连接正常" : "正在重连"}
+              </TooltipPopup>
             </Tooltip>
-            <ThemeSwitch theme={theme} onThemeChange={(next) => handleThemeChange(next)} iconOnly />
-            <Tooltip content={authNeeded ? "需要访问令牌" : "访问令牌"} side="right">
-              <Button
-                variant="ghost"
-                size="sm"
-                iconOnly
-                onClick={() => setAuthOpen(true)}
-                aria-label="访问令牌"
+            <ThemeToggle theme={theme} onChange={handleThemeChange} size="icon-xs" side="right" />
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="配置访问令牌"
+                    onClick={() => setAuthOpen(true)}
+                  />
+                }
               >
-                <KeyRound className={`h-4 w-4 ${authNeeded ? "text-[var(--warning)]" : ""}`} />
-              </Button>
+                <KeyRound className={authNeeded ? "text-warning-foreground" : undefined} />
+              </TooltipTrigger>
+              <TooltipPopup side="right">
+                {authNeeded ? "需要访问令牌" : "访问令牌"}
+              </TooltipPopup>
             </Tooltip>
           </div>
         ) : (
-          <div className="space-y-2">
+          <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
               <StatusDot
                 status={connected ? "online" : "degraded"}
                 label={connected ? "已连接" : "重连中"}
-                size="sm"
                 pulse={!connected}
               />
               <div className="flex items-center gap-0.5">
-                <ThemeSwitch theme={theme} onThemeChange={(next) => handleThemeChange(next)} iconOnly />
-                <Tooltip content={authNeeded ? "需要配置访问令牌" : "访问令牌"}>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    iconOnly
-                    onClick={() => setAuthOpen(true)}
-                    aria-label="配置访问令牌"
+                <ThemeToggle theme={theme} onChange={handleThemeChange} size="icon-xs" side="top" />
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label="配置访问令牌"
+                        onClick={() => setAuthOpen(true)}
+                      />
+                    }
                   >
-                    <KeyRound className={`h-4 w-4 ${authNeeded ? "text-[var(--warning)]" : ""}`} />
-                  </Button>
+                    <KeyRound className={authNeeded ? "text-warning-foreground" : undefined} />
+                  </TooltipTrigger>
+                  <TooltipPopup side="top">
+                    {authNeeded ? "需要配置访问令牌" : "访问令牌"}
+                  </TooltipPopup>
                 </Tooltip>
               </div>
             </div>
             {!inMobileDrawer ? (
-              <div className="flex items-center gap-2 px-0.5 text-xs text-[var(--text-muted)]">
+              <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
                 <span className="inline-flex items-center gap-1">
-                  <Kbd keys="[" />
+                  <Kbd>[</Kbd>
                   <span>折叠</span>
                 </span>
                 <span>·</span>
                 <button
                   type="button"
                   onClick={() => setCommandOpen(true)}
-                  className="inline-flex cursor-pointer items-center gap-1 hover:text-[var(--foreground)]"
+                  className="inline-flex cursor-pointer items-center gap-1 hover:text-foreground"
                 >
-                  <Kbd keys="mod+k" />
+                  <KbdGroup>
+                    <Kbd>⌘</Kbd>
+                    <Kbd>K</Kbd>
+                  </KbdGroup>
                   <span>命令</span>
                 </button>
               </div>
@@ -639,50 +782,48 @@ export function AppShell({ children }: AppShellProps) {
   );
 
   return (
-    <div className="flex h-[100dvh] w-full overflow-hidden bg-[var(--background)] text-[var(--foreground)]">
-      {/* 桌面可折叠 Sidebar */}
+    <div className="flex h-[100dvh] w-full overflow-hidden bg-background text-foreground">
+      {/* 桌面可折叠 Sidebar：216px 展开 / 52px Rail */}
       <aside
-        className={`hidden shrink-0 border-r border-[var(--border)] md:block transition-[width] duration-200 ${
-          collapsed ? "w-16" : "w-[248px]"
-        }`}
+        className={cn(
+          "hidden shrink-0 border-r border-sidebar-border transition-[width] duration-150 md:block",
+          collapsed ? "w-[52px]" : "w-[216px]",
+        )}
       >
         {renderSidebarBody(collapsed)}
       </aside>
 
       {/* 主内容区域 */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* 移动端精简顶栏 */}
-        <header className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--border)] bg-[var(--surface)] px-3 md:hidden">
+        {/* 移动端精简 44px 顶栏 */}
+        <header className="flex h-11 shrink-0 items-center justify-between border-b border-border bg-sidebar px-3 md:hidden">
           <div className="flex items-center gap-2">
             <Button
               variant="ghost"
-              size="sm"
-              iconOnly
-              onClick={() => setMobileMenuOpen(true)}
+              size="icon-sm"
               aria-label="打开菜单"
+              onClick={() => setMobileMenuOpen(true)}
             >
-              <Menu className="h-4 w-4" />
+              <Menu />
             </Button>
-            <span className="font-[var(--font-display)] text-sm font-medium">PiPa</span>
+            <span className="text-sm font-semibold tracking-tight">PiPa</span>
           </div>
           <div className="flex items-center gap-1">
             <Button
               variant="ghost"
-              size="sm"
-              iconOnly
-              onClick={() => setCommandOpen(true)}
+              size="icon-sm"
               aria-label="搜索命令"
+              onClick={() => setCommandOpen(true)}
             >
-              <Search className="h-4 w-4" />
+              <Search />
             </Button>
             <Button
               variant="ghost"
-              size="sm"
-              iconOnly
-              onClick={() => setNewTaskOpen(true)}
+              size="icon-sm"
               aria-label="新建任务"
+              onClick={() => setNewTaskOpen(true)}
             >
-              <Plus className="h-4 w-4" />
+              <Plus />
             </Button>
           </div>
         </header>
@@ -691,13 +832,13 @@ export function AppShell({ children }: AppShellProps) {
         <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           {authNeeded ? (
             <div className="flex h-full items-center justify-center p-6">
-              <div className="max-w-sm space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-6 text-center">
-                <KeyRound className="mx-auto h-6 w-6 text-[var(--warning)]" />
-                <h2 className="text-base font-medium">需要访问令牌</h2>
-                <p className="text-sm text-[var(--text-secondary)]">
+              <div className="flex max-w-sm flex-col items-center gap-3 rounded-xl border border-border bg-card p-6 text-center">
+                <KeyRound className="size-6 text-warning-foreground" />
+                <h2 className="text-base font-semibold">需要访问令牌</h2>
+                <p className="text-sm text-muted-foreground">
                   当前服务端已启用主密钥鉴权，请输入令牌以继续访问 PiPa 工作台。
                 </p>
-                <Button variant="primary" onClick={() => setAuthOpen(true)}>
+                <Button variant="default" onClick={() => setAuthOpen(true)}>
                   输入访问令牌
                 </Button>
               </div>
@@ -710,28 +851,55 @@ export function AppShell({ children }: AppShellProps) {
         {/* 移动端底部 5 项 Tab 栏 */}
         <nav
           aria-label="移动端主导航"
-          className="grid h-14 shrink-0 grid-cols-5 border-t border-[var(--border)] bg-[var(--surface)] md:hidden"
+          className="grid h-13 shrink-0 grid-cols-5 border-t border-border bg-sidebar md:hidden"
         >
           {[
-            { label: "对话", to: "/chat" as const, icon: MessageSquare, active: pathname === "/" || pathname.startsWith("/chat") },
-            { label: "待决", to: "/now" as const, icon: BellDot, active: pathname.startsWith("/now"), badge: nowBadgeCount },
-            { label: "项目", to: "/projects" as const, icon: FolderKanban, active: pathname.startsWith("/projects") },
-            { label: "任务", to: "/tasks" as const, icon: CheckSquare, active: pathname.startsWith("/tasks") },
-            { label: "文档", to: "/docs" as const, icon: BookOpen, active: pathname.startsWith("/docs") },
+            {
+              label: "对话",
+              to: "/chat" as const,
+              icon: MessageSquare,
+              active: pathname === "/" || pathname.startsWith("/chat"),
+            },
+            {
+              label: "待决",
+              to: "/now" as const,
+              icon: BellDot,
+              active: pathname.startsWith("/now"),
+              badge: nowBadgeCount,
+            },
+            {
+              label: "项目",
+              to: "/projects" as const,
+              icon: FolderKanban,
+              active: pathname.startsWith("/projects"),
+            },
+            {
+              label: "任务",
+              to: "/tasks" as const,
+              icon: CheckSquare,
+              active: pathname.startsWith("/tasks"),
+            },
+            {
+              label: "文档",
+              to: "/docs" as const,
+              icon: BookOpen,
+              active: pathname.startsWith("/docs"),
+            },
           ].map((tab) => {
             const IconComp = tab.icon;
             return (
               <Link
                 key={tab.to}
                 to={tab.to}
-                className={`relative flex flex-col items-center justify-center gap-0.5 text-[12px] no-underline ${
-                  tab.active ? "font-medium text-[var(--foreground)]" : "text-[var(--text-muted)]"
-                }`}
+                className={cn(
+                  "relative flex flex-col items-center justify-center gap-0.5 text-[11px] no-underline",
+                  tab.active ? "font-medium text-foreground" : "text-muted-foreground",
+                )}
               >
-                <IconComp className="h-4 w-4" strokeWidth={1.75} />
+                <IconComp className="size-4" strokeWidth={1.75} />
                 <span>{tab.label}</span>
                 {tab.badge && tab.badge > 0 ? (
-                  <span className="absolute top-1.5 right-[22%] h-2 w-2 rounded-full bg-[var(--danger)]" />
+                  <span className="absolute top-1.5 right-[24%] size-1.5 rounded-full bg-destructive" />
                 ) : null}
               </Link>
             );
@@ -740,61 +908,102 @@ export function AppShell({ children }: AppShellProps) {
       </div>
 
       {/* 移动端侧栏抽屉 */}
-      <Drawer open={mobileMenuOpen} onOpenChange={setMobileMenuOpen}>
-        <DrawerContent title="导航" side="left" className="p-0">
-          <div className="h-full">{renderSidebarBody(false, true)}</div>
-        </DrawerContent>
-      </Drawer>
+      <Sheet open={mobileMenuOpen} onOpenChange={setMobileMenuOpen}>
+        <SheetPopup side="left" showCloseButton={false} className="w-[248px] max-w-[82vw] p-0">
+          {renderSidebarBody(false, true)}
+        </SheetPopup>
+      </Sheet>
 
-      {/* ⌘K 全局命令面板 */}
-      <Dialog open={commandOpen} onOpenChange={setCommandOpen}>
-        <DialogContent title="命令面板" description="快速跳转页面、项目空间或知识文档">
-          <CommandPalette
-            items={commandItems}
-            placeholder="搜索页面、项目、文档或操作…"
-            onSelect={handleCommandSelect}
-            onClose={() => setCommandOpen(false)}
-            autoFocus
-          />
-        </DialogContent>
-      </Dialog>
+      {/* ⌘K 全局命令面板（Coss CommandDialog） */}
+      <CommandDialog open={commandOpen} onOpenChange={setCommandOpen}>
+        <CommandDialogPopup>
+          <Command value={commandQuery} onValueChange={setCommandQuery}>
+            <CommandInput placeholder="搜索页面、项目、文档或操作…" />
+            <CommandPanel>
+              <CommandEmpty>没有找到匹配的结果</CommandEmpty>
+              <CommandList>
+                {commandGroups.map((group, gi) => (
+                  <div key={group.name}>
+                    {gi > 0 ? <CommandSeparator /> : null}
+                    <CommandGroup>
+                      <CommandGroupLabel>{group.name}</CommandGroupLabel>
+                      {group.items.map((item) => (
+                        <CommandItem
+                          key={item.id}
+                          value={item.label}
+                          onClick={() => handleCommandSelect(item.id)}
+                        >
+                          <span className="text-muted-foreground">{item.icon}</span>
+                          <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                        </CommandItem>
+                      ))}
+                    </CommandGroup>
+                  </div>
+                ))}
+              </CommandList>
+            </CommandPanel>
+            <CommandFooter>
+              <div className="flex items-center gap-3">
+                <span className="inline-flex items-center gap-1">
+                  <Kbd>↑</Kbd>
+                  <Kbd>↓</Kbd>
+                  <span>选择</span>
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <Kbd>↵</Kbd>
+                  <span>打开</span>
+                </span>
+              </div>
+              <span className="inline-flex items-center gap-1">
+                <Kbd>Esc</Kbd>
+                <span>关闭</span>
+              </span>
+            </CommandFooter>
+          </Command>
+        </CommandDialogPopup>
+      </CommandDialog>
 
       {/* 访问令牌弹层 */}
       <Dialog open={authOpen} onOpenChange={setAuthOpen}>
-        <DialogContent
-          title="访问令牌"
-          description="仅保存在当前浏览器本地存储，用于请求 /rpc 与 /ws。"
-        >
-          <form
-            className="space-y-4"
-            onSubmit={(e) => {
-              e.preventDefault();
-              setStoredToken(tokenInput);
-              setAuthOpen(false);
-              void qc.invalidateQueries();
-              window.location.reload();
-            }}
-          >
-            <FormField label="Bearer Token">
-              <PasswordField
-                label=""
-                aria-label="Bearer Token"
-                value={tokenInput}
-                onChange={(e) => setTokenInput(e.target.value)}
-                placeholder="输入 PIPA_MASTER_SECRET"
-                messages={{ showPassword: "显示令牌", hidePassword: "隐藏令牌" }}
-              />
-            </FormField>
-            <div className="flex justify-end gap-2">
-              <Button type="button" variant="secondary" onClick={() => setAuthOpen(false)}>
-                取消
-              </Button>
-              <Button type="submit" variant="primary">
-                保存并重连
-              </Button>
-            </div>
-          </form>
-        </DialogContent>
+        <DialogPopup className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>访问令牌</DialogTitle>
+            <DialogDescription>
+              仅保存在当前浏览器本地存储，用于请求 /rpc 与 /ws。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogPanel>
+            <form
+              id="auth-token-form"
+              className="flex flex-col gap-4"
+              onSubmit={(e) => {
+                e.preventDefault();
+                setStoredToken(tokenInput);
+                setAuthOpen(false);
+                void qc.invalidateQueries();
+                window.location.reload();
+              }}
+            >
+              <Field>
+                <FieldLabel>Bearer Token</FieldLabel>
+                <SecretInput
+                  aria-label="Bearer Token"
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  placeholder="输入 PIPA_MASTER_SECRET"
+                  showLabel="显示令牌"
+                  hideLabel="隐藏令牌"
+                />
+              </Field>
+            </form>
+          </DialogPanel>
+          <DialogFooter>
+            <DialogClose render={<Button variant="outline" />}>取消</DialogClose>
+            <Button type="submit" form="auth-token-form" variant="default">
+              保存并重连
+            </Button>
+          </DialogFooter>
+        </DialogPopup>
       </Dialog>
 
       {/* 全局快捷新建项目与任务 */}

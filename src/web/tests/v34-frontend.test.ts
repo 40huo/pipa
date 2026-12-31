@@ -11,12 +11,15 @@ import {
 import { markdownToTipTapDoc, tipTapDocToMarkdown } from "../src/lib/tiptap-markdown.ts";
 import {
   appendStreamChunk,
+  buildTraceDisplayRows,
   chunkToTraceStep,
   createEmptyStreamTrace,
+  extractToolTargetLabel,
   mergeTraceSteps,
   reduceTraceSteps,
   resolveSpillUriKind,
 } from "../src/lib/trace-adapter.ts";
+import { unwrapBbGetResult, unwrapDocsDiffResult } from "../src/lib/query.ts";
 
 describe("YAML Front Matter lossless round-trip", () => {
   test("preserves exact raw YAML (comments & order) when unchanged", () => {
@@ -297,5 +300,117 @@ describe("Trace adapter & reducer (live ExecutionChunk + persisted TraceStep)", 
     expect(resolveSpillUriKind("trace://spill/abc")).toBe("trace");
     expect(resolveSpillUriKind("bb://scratch/spill-1.log")).toBe("bb");
     expect(resolveSpillUriKind("https://example.com")).toBe("unknown");
+  });
+
+  test("groups consecutive read-only tools into a single read_group display row", () => {
+    const steps: TraceStep[] = [
+      {
+        seq: 1,
+        createdAt: 1000,
+        kind: "tool_start",
+        callId: "r1",
+        toolName: "bb_read",
+        argsJson: JSON.stringify({ uri: "bb://projects/p1/charter.md" }),
+        summary: "read charter",
+      },
+      {
+        seq: 2,
+        createdAt: 1010,
+        kind: "tool_end",
+        callId: "r1",
+        toolName: "bb_read",
+        ok: true,
+        resultPreview: "ok",
+        durationMs: 10,
+      },
+      {
+        seq: 3,
+        createdAt: 1012,
+        kind: "tool_start",
+        callId: "r2",
+        toolName: "bb_read",
+        argsJson: JSON.stringify({ uri: "bb://docs/v3.4-protocol.md" }),
+        summary: "read protocol",
+      },
+      {
+        seq: 4,
+        createdAt: 1030,
+        kind: "tool_end",
+        callId: "r2",
+        toolName: "bb_read",
+        ok: true,
+        resultPreview: "ok",
+        durationMs: 18,
+      },
+      {
+        seq: 5,
+        createdAt: 1040,
+        kind: "tool_start",
+        callId: "t1",
+        toolName: "manage_task",
+        argsJson: JSON.stringify({ title: "优化 Trace" }),
+        summary: "create task",
+      },
+      {
+        seq: 6,
+        createdAt: 1082,
+        kind: "tool_end",
+        callId: "t1",
+        toolName: "manage_task",
+        ok: true,
+        resultPreview: '{"id":"t1"}',
+        durationMs: 42,
+      },
+    ];
+    const vm = reduceTraceSteps(steps, { isLive: false });
+    const display = buildTraceDisplayRows(vm.segments);
+    expect(display.logicalStepCount).toBe(2);
+    expect(display.rows[0]?.kind).toBe("read_group");
+    if (display.rows[0]?.kind === "read_group") {
+      expect(display.rows[0].calls.length).toBe(2);
+      expect(display.rows[0].durationMs).toBe(28);
+      expect(display.rows[0].calls.map(extractToolTargetLabel)).toEqual([
+        "charter.md",
+        "v3.4-protocol.md",
+      ]);
+    }
+    expect(display.rows[1]?.kind).toBe("tool");
+  });
+});
+
+describe("P0 RPC response unwrapping (bb.get & docs.diff)", () => {
+  test("unwrapBbGetResult unwraps wrapped { entry } payload and tolerates null/direct entry", () => {
+    const entry = {
+      uri: "bb://global/guide.md",
+      projectId: null,
+      docKind: "global" as const,
+      title: "使用指南",
+      body: "# Hello",
+      tags: [],
+      rev: 3,
+      versionToken: "v3-abcd1234",
+      contentHash: "abcd1234",
+      updatedBy: "human",
+      updatedAt: 1000,
+    };
+    expect(unwrapBbGetResult({ entry, backlinks: [], totalLines: 1 })).toEqual(entry);
+    expect(unwrapBbGetResult({ entry: null })).toBeNull();
+    expect(unwrapBbGetResult(entry)).toEqual(entry);
+    expect(unwrapBbGetResult(null)).toBeNull();
+    expect(unwrapBbGetResult(undefined)).toBeNull();
+  });
+
+  test("unwrapDocsDiffResult unwraps { uri, fromRev, toRev, lines } payload and tolerates array", () => {
+    const lines = [
+      { kind: "context" as const, text: "# Title" },
+      { kind: "removed" as const, text: "old" },
+      { kind: "added" as const, text: "new" },
+    ];
+    expect(
+      unwrapDocsDiffResult({ uri: "bb://global/a.md", fromRev: 1, toRev: 2, lines }),
+    ).toEqual(lines);
+    expect(unwrapDocsDiffResult(lines)).toEqual(lines);
+    expect(unwrapDocsDiffResult(null)).toEqual([]);
+    expect(unwrapDocsDiffResult({})).toEqual([]);
   });
 });

@@ -1,7 +1,7 @@
-// 对话工作台（v3.4 一级全宽主入口 + 项目独立对话复用）
-// - 全局模式（/chat, /chat/$threadId）：左侧可折叠会话列表（全局总管家 + 按项目分组）+ 主对话画布
-// - 项目锁定模式（/projects/$projectId/chat）：仅展示该项目独立对话，上下文与全局总管家严格隔离
-// - ADE 级 Trace：实时 chat.stream 与刷新后的持久化 message.traceSteps 统一复用 <AgentTraceTimeline />
+// 对话工作台（Coss UI · T3 Code / Multica Flush-Left 风格）
+// - 全局模式（/chat, /chat/$threadId）：236px 会话侧栏并发聚合 global 与所有项目 project:<id> 独立线程
+// - 项目锁定模式（/projects/$projectId/chat）：仅展示该项目独立对话，上下文严格隔离
+// - 助手消息完全 Flush-Left（无左侧头像占位列），顶层直接紧贴 <AgentTraceTimeline /> 与 <MarkdownRenderer />
 import type {
   AgentRole,
   BbEntrySummary,
@@ -10,7 +10,7 @@ import type {
   ConciergeMessageItem,
   Project,
 } from "@pipa/protocol";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
   ArrowDown,
@@ -18,16 +18,47 @@ import {
   FileText,
   FolderKanban,
   MessageSquare,
+  MoreHorizontal,
   PanelLeft,
   Plus,
   RefreshCw,
-  Send,
+  Search,
   Sparkles,
-  Square,
+  SquarePen,
   VolumeX,
-  Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { cn } from "@/lib/utils";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import {
+  Breadcrumb,
+  BreadcrumbItem,
+  BreadcrumbLink,
+  BreadcrumbList,
+  BreadcrumbPage,
+  BreadcrumbSeparator,
+} from "@/components/ui/breadcrumb";
+import { Button } from "@/components/ui/button";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupInput,
+} from "@/components/ui/input-group";
+import { Kbd } from "@/components/ui/kbd";
+import {
+  Menu,
+  MenuItem,
+  MenuPopup,
+  MenuSeparator,
+  MenuTrigger,
+} from "@/components/ui/menu";
+import { Popover, PopoverPopup, PopoverTrigger } from "@/components/ui/popover";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Sheet, SheetPopup } from "@/components/ui/sheet";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Spinner } from "@/components/ui/spinner";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   CONCIERGE_CATEGORY_META,
   formatDateTime,
@@ -41,28 +72,28 @@ import { rpcCall } from "../lib/rpc.ts";
 import { reduceTraceSteps } from "../lib/trace-adapter.ts";
 import { useWs } from "../lib/ws-context.tsx";
 import { AgentTraceTimeline } from "../components/AgentTraceTimeline.tsx";
-import { AgentStatus } from "../components/arc/agent-status/agent-status.tsx";
-import { Alert } from "../components/arc/alert/alert.tsx";
-import { Avatar } from "../components/arc/avatar/avatar.tsx";
-import { Badge } from "../components/arc/badge/badge.tsx";
-import { Button } from "../components/arc/button/button.tsx";
-import { CopyButton } from "../components/arc/copy-button/copy-button.tsx";
-import { Drawer, DrawerContent } from "../components/arc/drawer/drawer.tsx";
-import { DropdownMenu } from "../components/arc/dropdown-menu/dropdown-menu.tsx";
-import { Popover, PopoverContent, PopoverTrigger } from "../components/arc/popover/popover.tsx";
-import { SearchField } from "../components/arc/search-field/search-field.tsx";
-import { Skeleton } from "../components/arc/skeleton/skeleton.tsx";
-import { StatusDot } from "../components/arc/status-dot/status-dot.tsx";
-import { Tooltip } from "../components/arc/tooltip/tooltip.tsx";
+import { CopyButton } from "../components/CopyButton.tsx";
 import { MarkdownRenderer } from "../components/MarkdownRenderer.tsx";
+import { StatusDot } from "../components/StatusDot.tsx";
 
 export interface ChatWorkspaceProps {
-  /** 指定当前打开的线程 ID（缺省则选中全局 concierge 或项目默认线程） */
   activeThreadId?: string;
-  /** 若传入则锁定为项目独立对话视图 */
   lockedProjectId?: string;
-  /** 预设输入草稿 */
   initialDraft?: string;
+}
+
+/** 聚合全局与各项目独立线程列表，按 id 去重并保持最新活跃排序 */
+export function mergeChatThreads(lists: ChatThread[][]): ChatThread[] {
+  const byId = new Map<string, ChatThread>();
+  for (const list of lists) {
+    for (const t of list) {
+      const prev = byId.get(t.id);
+      if (!prev || t.updatedAt >= prev.updatedAt) {
+        byId.set(t.id, t);
+      }
+    }
+  }
+  return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 export function ChatWorkspace({
@@ -97,14 +128,6 @@ export function ChatWorkspace({
     if (initialDraft) setDraft(initialDraft);
   }, [initialDraft]);
 
-  const scopeFilter: ChatScope | undefined = lockedProjectId
-    ? (`project:${lockedProjectId}` as ChatScope)
-    : undefined;
-
-  const threadsQuery = useQuery({
-    queryKey: qk.chatThreads(scopeFilter),
-    queryFn: () => api.chatThreads(scopeFilter),
-  });
   const projectsQuery = useQuery({
     queryKey: qk.projects(),
     queryFn: api.projects,
@@ -122,14 +145,42 @@ export function ChatWorkspace({
     queryFn: api.conciergeStatus,
   });
 
-  const threads: ChatThread[] = threadsQuery.data ?? [];
   const projects: Project[] = projectsQuery.data ?? [];
   const roles: AgentRole[] = rolesQuery.data ?? [];
   const docs: BbEntrySummary[] = docsQuery.data ?? [];
 
+  const scopeFilter: ChatScope | undefined = lockedProjectId
+    ? (`project:${lockedProjectId}` as ChatScope)
+    : undefined;
+
+  // P0 修复 #3：全局模式并发拉取 global + 每个项目的 project:<id> 独立线程，确保「项目独立对话」分组完整呈现
+  const threadScopesToFetch = useMemo<ChatScope[]>(() => {
+    if (scopeFilter) return [scopeFilter];
+    const scopes: ChatScope[] = ["global"];
+    for (const p of projects) {
+      if (p.status !== "archived") {
+        scopes.push(`project:${p.id}` as ChatScope);
+      }
+    }
+    return scopes;
+  }, [scopeFilter, projects]);
+
+  const threadQueries = useQueries({
+    queries: threadScopesToFetch.map((scope) => ({
+      queryKey: qk.chatThreads(scope),
+      queryFn: () => api.chatThreads(scope),
+    })),
+  });
+
+  const threadsLoading = threadQueries.some((q) => q.isLoading);
+  const threads = useMemo(
+    () => mergeChatThreads(threadQueries.map((q) => q.data ?? [])),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [threadQueries.map((q) => q.dataUpdatedAt).join(",")],
+  );
+
   const resolvedThreadId =
-    activeThreadId ||
-    (lockedProjectId ? `project:${lockedProjectId}` : "concierge");
+    activeThreadId || (lockedProjectId ? `project:${lockedProjectId}` : "concierge");
 
   const activeThread = useMemo(
     () => threads.find((t) => t.id === resolvedThreadId) ?? null,
@@ -138,14 +189,16 @@ export function ChatWorkspace({
 
   const currentProjectId = lockedProjectId ?? activeThread?.projectId ?? null;
   const currentProject = useMemo(
-    () => (currentProjectId ? projects.find((p) => p.id === currentProjectId) ?? null : null),
+    () => (currentProjectId ? (projects.find((p) => p.id === currentProjectId) ?? null) : null),
     [projects, currentProjectId],
   );
 
   const activeRole = useMemo(() => {
     if (currentProject?.leadRoleId && currentProject.leadRoleId !== "concierge") {
       return (
-        roles.find((r) => r.id === currentProject.leadRoleId || r.slug === currentProject.leadRoleId) ??
+        roles.find(
+          (r) => r.id === currentProject.leadRoleId || r.slug === currentProject.leadRoleId,
+        ) ??
         roles.find((r) => r.kind === "concierge") ??
         null
       );
@@ -163,7 +216,6 @@ export function ChatWorkspace({
     [docs, currentProjectId],
   );
 
-  // 先订阅实时流再查询历史（严格遵循协议文档要求）
   useEffect(() => {
     if (!resolvedThreadId) return;
     return subscribeChatThread(resolvedThreadId);
@@ -185,7 +237,6 @@ export function ChatWorkspace({
     [liveStream],
   );
 
-  // 流结束时刷新归档消息并清空已完成流缓冲
   const prevActiveRef = useRef(isRunning);
   useEffect(() => {
     const was = prevActiveRef.current;
@@ -197,7 +248,6 @@ export function ChatWorkspace({
     }
   }, [isRunning, qc, resolvedThreadId, clearChatStream]);
 
-  // 过滤后台静默事件：仅用户触发的 silent_ack 展示 1 行静音提示
   const visibleMessages: ConciergeMessageItem[] = useMemo(() => {
     const raw = messagesQuery.data?.messages ?? [];
     return raw.filter((m) => {
@@ -206,7 +256,6 @@ export function ChatWorkspace({
     });
   }, [messagesQuery.data?.messages]);
 
-  // 自动滚动跟随到底部（当用户上滑浏览历史时解除锁定）
   const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
     const el = scrollViewportRef.current;
     if (!el) return;
@@ -220,7 +269,6 @@ export function ChatWorkspace({
     }
   }, [visibleMessages.length, liveVm?.text, liveVm?.segments.length, pinnedBottom, scrollToBottom]);
 
-  // 切换会话时重置草稿错误与滚动
   useEffect(() => {
     setSendError(null);
     setPinnedBottom(true);
@@ -250,7 +298,7 @@ export function ChatWorkspace({
         textareaRef.current.style.height = "auto";
       }
       void qc.invalidateQueries({ queryKey: qk.chatMessages(resolvedThreadId) });
-      void qc.invalidateQueries({ queryKey: qk.chatThreads() });
+      void qc.invalidateQueries({ queryKey: ["chat", "threads"] });
       setPinnedBottom(true);
     },
     onError: (err) => {
@@ -290,8 +338,7 @@ export function ChatWorkspace({
       );
     },
     onSuccess: (thread) => {
-      void qc.invalidateQueries({ queryKey: qk.chatThreads() });
-      void qc.invalidateQueries({ queryKey: qk.chatThreads(thread.scope) });
+      void qc.invalidateQueries({ queryKey: ["chat", "threads"] });
       setMobileThreadsOpen(false);
       if (lockedProjectId) {
         void navigate({
@@ -315,14 +362,12 @@ export function ChatWorkspace({
     [navigate],
   );
 
-  // 分组会话列表
   const filteredThreads = useMemo(() => {
     const q = threadSearch.trim().toLowerCase();
     if (!q) return threads;
     return threads.filter(
       (t) =>
-        t.title.toLowerCase().includes(q) ||
-        (t.lastMessage ?? "").toLowerCase().includes(q),
+        t.title.toLowerCase().includes(q) || (t.lastMessage ?? "").toLowerCase().includes(q),
     );
   }, [threads, threadSearch]);
 
@@ -334,10 +379,12 @@ export function ChatWorkspace({
   const threadsByProject = useMemo(() => {
     const map = new Map<string, ChatThread[]>();
     for (const t of filteredThreads) {
-      if (!t.projectId) continue;
-      const list = map.get(t.projectId) ?? [];
+      const pid =
+        t.projectId ?? (t.scope.startsWith("project:") ? t.scope.slice("project:".length) : null);
+      if (!pid) continue;
+      const list = map.get(pid) ?? [];
       list.push(t);
-      map.set(t.projectId, list);
+      map.set(pid, list);
     }
     return map;
   }, [filteredThreads]);
@@ -381,25 +428,29 @@ export function ChatWorkspace({
         key={thread.id}
         type="button"
         onClick={() => selectThread(thread)}
-        className={`flex h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 text-left transition-colors ${
+        className={cn(
+          "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors",
           selected
-            ? "bg-[var(--surface-muted)] text-[var(--foreground)] font-medium"
-            : "text-[var(--text-secondary)] hover:bg-[var(--surface-muted)]/60 hover:text-[var(--foreground)]"
-        }`}
+            ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
+            : "text-sidebar-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground",
+        )}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <span
-            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-              running
-                ? "bg-[var(--info)]"
-                : selected
-                  ? "bg-[var(--accent)]"
-                  : "bg-transparent"
-            }`}
-          />
-          <span className="truncate text-sm">{thread.title || "未命名对话"}</span>
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          {running ? (
+            <span className="size-1.5 shrink-0 rounded-full bg-info" />
+          ) : (
+            <span
+              className={cn(
+                "size-1.5 shrink-0 rounded-full",
+                selected ? "bg-foreground" : "bg-transparent",
+              )}
+            />
+          )}
+          <span className="truncate text-[12.5px] leading-snug">
+            {thread.title || "未命名对话"}
+          </span>
         </div>
-        <span className="pipa-num shrink-0 text-[12px] text-[var(--text-muted)]">
+        <span className="shrink-0 font-mono text-[11px] tabular-nums leading-snug text-muted-foreground">
           {formatRelativeTime(thread.updatedAt)}
         </span>
       </button>
@@ -407,82 +458,108 @@ export function ChatWorkspace({
   };
 
   const renderThreadSidebar = () => (
-    <div className="flex h-full flex-col bg-[var(--surface)]">
-      <div className="space-y-2 border-b border-[var(--border-subtle)] p-3">
-        <SearchField
-          label="搜索会话"
-          value={threadSearch}
-          onValueChange={setThreadSearch}
-          placeholder="搜索会话标题…"
-        />
-        <Button
-          variant="secondary"
-          size="sm"
-          className="w-full"
-          loading={createThreadMutation.isPending}
-          onClick={() => createThreadMutation.mutate(scopeFilter ?? "global")}
-        >
-          <Plus className="h-3.5 w-3.5" />
-          <span>{lockedProjectId ? "新建项目对话" : "新建对话"}</span>
-        </Button>
+    <div className="flex h-full flex-col bg-sidebar text-sidebar-foreground">
+      {/* 顶栏 44px 与主侧栏、主画布齐平 */}
+      <div className="flex h-11 shrink-0 items-center justify-between border-b border-sidebar-border px-2.5">
+        <span className="text-[13px] font-medium text-foreground">
+          {lockedProjectId ? "项目会话" : "会话"}
+        </span>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label={lockedProjectId ? "新建项目对话" : "新建对话"}
+                loading={createThreadMutation.isPending}
+                onClick={() => createThreadMutation.mutate(scopeFilter ?? "global")}
+              />
+            }
+          >
+            <SquarePen />
+          </TooltipTrigger>
+          <TooltipPopup side="bottom">
+            {lockedProjectId ? "新建项目对话" : "新建对话"}
+          </TooltipPopup>
+        </Tooltip>
       </div>
 
-      <div className="flex-1 space-y-4 overflow-y-auto p-2 pipa-scroll-thin">
-        {threadsQuery.isLoading ? (
-          <div className="space-y-2 p-2">
-            <Skeleton lines={4} />
-          </div>
-        ) : (
-          <>
-            {!lockedProjectId ? (
-              <div className="space-y-0.5">
-                <div className="px-2.5 py-1 text-xs font-medium text-[var(--text-muted)]">
-                  全局总管家
-                </div>
-                {globalThreads.map(renderThreadItem)}
-              </div>
-            ) : null}
+      {/* 紧凑搜索框 */}
+      <div className="border-b border-sidebar-border px-2 py-1.5">
+        <InputGroup className="h-[26px]">
+          <InputGroupAddon align="inline-start">
+            <Search className="size-3.5 text-muted-foreground" />
+          </InputGroupAddon>
+          <InputGroupInput
+            value={threadSearch}
+            onChange={(e) => setThreadSearch(e.target.value)}
+            placeholder="搜索会话…"
+            aria-label="搜索会话"
+            className="h-[26px] text-xs"
+          />
+        </InputGroup>
+      </div>
 
-            <div className="space-y-2">
-              {!lockedProjectId ? (
-                <div className="px-2.5 pt-1 text-xs font-medium text-[var(--text-muted)]">
-                  项目对话
-                </div>
-              ) : (
-                <div className="px-2.5 pt-1 text-xs font-medium text-[var(--text-muted)]">
-                  本项目对话线程
-                </div>
-              )}
-
-              {lockedProjectId ? (
-                <div className="space-y-0.5">
-                  {filteredThreads.map(renderThreadItem)}
-                </div>
-              ) : (
-                [...threadsByProject.entries()].map(([pid, list]) => {
-                  const proj = projects.find((p) => p.id === pid);
-                  return (
-                    <div key={pid} className="space-y-0.5">
-                      <div className="flex items-center justify-between px-2.5 py-0.5 text-xs text-[var(--text-secondary)]">
-                        <Link
-                          to="/projects/$projectId/overview"
-                          params={{ projectId: pid }}
-                          className="flex min-w-0 items-center gap-1.5 hover:text-[var(--foreground)] no-underline text-inherit"
-                        >
-                          <FolderKanban className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                          <span className="truncate">{proj?.title ?? pid}</span>
-                        </Link>
-                        <span className="pipa-num text-[var(--text-muted)]">{list.length}</span>
-                      </div>
-                      {list.map(renderThreadItem)}
-                    </div>
-                  );
-                })
-              )}
+      <ScrollArea className="min-h-0 flex-1">
+        <div className="flex flex-col gap-2.5 px-2 py-2">
+          {threadsLoading ? (
+            <div className="flex flex-col gap-1.5 px-1">
+              <Skeleton className="h-6 w-full" />
+              <Skeleton className="h-6 w-4/5" />
+              <Skeleton className="h-6 w-full" />
             </div>
-          </>
-        )}
-      </div>
+          ) : (
+            <>
+              {!lockedProjectId ? (
+                <div className="flex flex-col gap-0.5">
+                  <div className="px-2 pb-0.5 text-[11px] font-medium text-muted-foreground">
+                    全局总管家
+                  </div>
+                  {globalThreads.length > 0 ? (
+                    globalThreads.map(renderThreadItem)
+                  ) : (
+                    <div className="px-2 py-1 text-xs text-muted-foreground">暂无全局会话</div>
+                  )}
+                </div>
+              ) : null}
+
+              <div className="flex flex-col gap-2">
+                <div className="px-2 text-[11px] font-medium text-muted-foreground">
+                  {lockedProjectId ? "本项目对话线程" : "项目独立对话"}
+                </div>
+
+                {lockedProjectId ? (
+                  <div className="flex flex-col gap-0.5">
+                    {filteredThreads.map(renderThreadItem)}
+                  </div>
+                ) : threadsByProject.size === 0 ? (
+                  <div className="px-2 py-1 text-xs text-muted-foreground">暂无项目会话</div>
+                ) : (
+                  [...threadsByProject.entries()].map(([pid, list]) => {
+                    const proj = projects.find((p) => p.id === pid);
+                    return (
+                      <div key={pid} className="flex flex-col gap-0.5">
+                        <div className="flex items-center justify-between px-2 py-0.5 text-[11px] text-muted-foreground">
+                          <Link
+                            to="/projects/$projectId/overview"
+                            params={{ projectId: pid }}
+                            className="flex min-w-0 items-center gap-1 text-inherit no-underline hover:text-foreground"
+                          >
+                            <FolderKanban className="size-3 shrink-0 opacity-75" />
+                            <span className="truncate">{proj?.title ?? pid}</span>
+                          </Link>
+                          <span className="font-mono tabular-nums">{list.length}</span>
+                        </div>
+                        {list.map(renderThreadItem)}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      </ScrollArea>
     </div>
   );
 
@@ -504,190 +581,161 @@ export function ChatWorkspace({
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 overflow-hidden">
-      {/* 桌面可折叠会话列 */}
+      {/* 桌面紧凑会话栏：236px */}
       {threadListOpen ? (
-        <aside className="hidden w-[260px] shrink-0 border-r border-[var(--border)] lg:block">
+        <aside className="hidden w-[236px] shrink-0 border-r border-border lg:block">
           {renderThreadSidebar()}
         </aside>
       ) : null}
 
       {/* 主对话画布 */}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--background)]">
-        {/* 顶栏（52px，严格 <= 3 组右侧控件） */}
-        <div className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3 sm:px-4">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
+        {/* 顶栏 44px 与左侧栏齐平 */}
+        <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3 sm:px-4">
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <Button
               variant="ghost"
-              size="sm"
-              iconOnly
+              size="icon-xs"
               className="hidden lg:inline-flex"
-              onClick={() => setThreadListOpen((v) => !v)}
               aria-label={threadListOpen ? "收起会话列表" : "展开会话列表"}
+              onClick={() => setThreadListOpen((v) => !v)}
             >
-              <PanelLeft className="h-4 w-4" />
+              <PanelLeft />
             </Button>
             <Button
               variant="ghost"
-              size="sm"
-              iconOnly
+              size="icon-xs"
               className="lg:hidden"
-              onClick={() => setMobileThreadsOpen(true)}
               aria-label="打开会话列表"
+              onClick={() => setMobileThreadsOpen(true)}
             >
-              <MessageSquare className="h-4 w-4" />
+              <MessageSquare />
             </Button>
 
             {currentProject ? (
-              <Link
-                to="/projects/$projectId/overview"
-                params={{ projectId: currentProject.id }}
-                className="hidden shrink-0 items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface-muted)] px-2 py-0.5 text-xs text-[var(--text-secondary)] hover:text-[var(--foreground)] sm:inline-flex no-underline"
-              >
-                <FolderKanban className="h-3 w-3" />
-                <span className="max-w-[140px] truncate">{currentProject.title}</span>
-              </Link>
+              <Breadcrumb className="min-w-0">
+                <BreadcrumbList>
+                  <BreadcrumbItem className="hidden sm:inline-flex">
+                    <BreadcrumbLink render={<Link to="/projects/$projectId/overview" params={{ projectId: currentProject.id }} />}>
+                      <span className="max-w-[140px] truncate">{currentProject.title}</span>
+                    </BreadcrumbLink>
+                  </BreadcrumbItem>
+                  <BreadcrumbSeparator className="hidden sm:inline-flex" />
+                  <BreadcrumbItem>
+                    <BreadcrumbPage className="max-w-[180px] truncate">
+                      {activeThread?.title ?? "独立对话"}
+                    </BreadcrumbPage>
+                  </BreadcrumbItem>
+                </BreadcrumbList>
+              </Breadcrumb>
             ) : (
-              <Badge size="sm" tone="neutral">
-                <span className="inline-flex items-center gap-1">
-                  <Sparkles className="h-3 w-3" />
-                  总管家
-                </span>
-              </Badge>
+              <div className="flex min-w-0 items-center gap-2">
+                <Badge variant="outline" size="sm" className="shrink-0">
+                  <Sparkles className="size-3" />
+                  <span>总管家</span>
+                </Badge>
+                <h1 className="min-w-0 truncate text-[13.5px] font-medium text-foreground">
+                  {activeThread?.title ?? "默认工作流对话"}
+                </h1>
+              </div>
             )}
 
-            <h1 className="min-w-0 truncate text-sm font-medium text-[var(--foreground)]">
-              {activeThread?.title ?? (currentProject ? `${currentProject.title} · 项目对话` : "默认工作流对话")}
-            </h1>
-            {currentProject ? (
-              <span className="hidden text-xs text-[var(--text-muted)] xl:inline">
-                （与全局对话隔离 · 主管：{actorName}）
-              </span>
-            ) : null}
+            <Badge variant="secondary" size="sm" className="hidden shrink-0 xl:inline-flex">
+              {actorName}
+            </Badge>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
-            {/* 上下文摘要 Popover */}
-            <Popover>
-              <PopoverTrigger asChild>
-                <Button variant="secondary" size="sm">
-                  <FileText className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">
-                    上下文 <span className="pipa-num">{projectDocs.length}</span>
-                  </span>
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent align="end" className="w-72 p-3">
-                <div className="space-y-2">
-                  <div className="text-xs font-medium text-[var(--foreground)]">
-                    {currentProject ? `「${currentProject.title}」注入上下文` : "全局常用知识索引"}
-                  </div>
-                  <div className="text-xs text-[var(--text-muted)]">
-                    当前主管：{actorName}
-                  </div>
-                  {projectDocs.length === 0 ? (
-                    <div className="py-2 text-xs text-[var(--text-muted)]">暂无关联文档</div>
-                  ) : (
-                    <div className="max-h-48 space-y-1 overflow-y-auto pipa-scroll-thin">
-                      {projectDocs.map((doc) => (
-                        <button
-                          key={doc.uri}
-                          type="button"
-                          onClick={() => handleOpenDoc(doc.uri)}
-                          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-xs hover:bg-[var(--surface-muted)]"
-                        >
-                          <span className="truncate text-[var(--foreground)]">
-                            {doc.title || doc.uri}
-                          </span>
-                          <span className="pipa-mono shrink-0 text-[var(--text-muted)]">
-                            v{doc.rev}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </PopoverContent>
-            </Popover>
-
-            {/* 全局在场感知 */}
-            {!currentProject ? (
-              <Tooltip
-                content={`${presenceMeta.tooltip}${
-                  statusQuery.data?.nextWakeHint
-                    ? ` · 下次：${WAKE_KIND_LABEL[statusQuery.data.nextWakeHint.kind]}`
-                    : ""
-                }`}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {!currentProject && effectiveHolding > 0 ? (
+              <Button
+                variant="outline"
+                size="xs"
+                loading={flushMutation.isPending}
+                onClick={() => flushMutation.mutate()}
               >
-                <div className="hidden sm:flex items-center px-1">
-                  <StatusDot
-                    status={
-                      effectivePresence === "active"
-                        ? "online"
-                        : effectivePresence === "present"
-                          ? "away"
-                          : "offline"
-                    }
-                    label={presenceMeta.label}
-                    size="sm"
-                  />
-                </div>
+                立即汇报 <span className="font-mono tabular-nums">{effectiveHolding}</span> 项
+              </Button>
+            ) : null}
+
+            {/* 全局在场状态 */}
+            {!currentProject ? (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <span className="hidden cursor-default items-center px-1 sm:inline-flex">
+                      <StatusDot
+                        status={
+                          effectivePresence === "active"
+                            ? "online"
+                            : effectivePresence === "present"
+                              ? "degraded"
+                              : "idle"
+                        }
+                        label={presenceMeta.label}
+                      />
+                    </span>
+                  }
+                />
+                <TooltipPopup side="bottom">
+                  {presenceMeta.tooltip}
+                  {statusQuery.data?.nextWakeHint
+                    ? ` · 下次：${WAKE_KIND_LABEL[statusQuery.data.nextWakeHint.kind]}`
+                    : ""}
+                </TooltipPopup>
               </Tooltip>
             ) : null}
 
-            <DropdownMenu
-              label="更多"
-              items={[
-                {
-                  label: "刷新对话历史",
-                  icon: <RefreshCw className="h-3.5 w-3.5" />,
-                  onSelect: () => {
+            <Menu>
+              <MenuTrigger
+                render={
+                  <Button variant="ghost" size="icon-xs" aria-label="会话操作" />
+                }
+              >
+                <MoreHorizontal />
+              </MenuTrigger>
+              <MenuPopup align="end">
+                <MenuItem
+                  onClick={() => {
                     void qc.invalidateQueries({ queryKey: qk.chatMessages(resolvedThreadId) });
-                    void qc.invalidateQueries({ queryKey: qk.chatThreads() });
-                  },
-                },
-                {
-                  label: "新建同域对话",
-                  icon: <Plus className="h-3.5 w-3.5" />,
-                  onSelect: () => createThreadMutation.mutate(scopeFilter ?? (currentProjectId ? (`project:${currentProjectId}` as ChatScope) : "global")),
-                },
-                ...(currentProject
-                  ? [
-                      {
-                        label: "返回项目概览",
-                        icon: <FolderKanban className="h-3.5 w-3.5" />,
-                        separatorBefore: true,
-                        onSelect: () => {
-                          void navigate({
-                            to: "/projects/$projectId/overview",
-                            params: { projectId: currentProject.id },
-                          });
-                        },
-                      },
-                    ]
-                  : []),
-              ]}
-            />
+                    void qc.invalidateQueries({ queryKey: ["chat", "threads"] });
+                  }}
+                >
+                  <RefreshCw />
+                  <span>刷新对话历史</span>
+                </MenuItem>
+                <MenuItem
+                  onClick={() =>
+                    createThreadMutation.mutate(
+                      scopeFilter ??
+                        (currentProjectId ? (`project:${currentProjectId}` as ChatScope) : "global"),
+                    )
+                  }
+                >
+                  <Plus />
+                  <span>新建同域对话</span>
+                </MenuItem>
+                {currentProject ? (
+                  <>
+                    <MenuSeparator />
+                    <MenuItem
+                      onClick={() =>
+                        void navigate({
+                          to: "/projects/$projectId/overview",
+                          params: { projectId: currentProject.id },
+                        })
+                      }
+                    >
+                      <FolderKanban />
+                      <span>跳转到项目概览</span>
+                    </MenuItem>
+                  </>
+                ) : null}
+              </MenuPopup>
+            </Menu>
           </div>
         </div>
 
-        {/* holdingUpdates 柔和暂存条（仅全局总管家） */}
-        {!currentProject && effectiveHolding > 0 ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-muted)] px-4 py-2 text-xs">
-            <span className="text-[var(--text-secondary)]">
-              后台有 <span className="pipa-num font-medium text-[var(--foreground)]">{effectiveHolding}</span> 条低打扰进展暂存待合并
-            </span>
-            <Button
-              variant="secondary"
-              size="sm"
-              loading={flushMutation.isPending}
-              onClick={() => flushMutation.mutate()}
-            >
-              立即查看
-            </Button>
-          </div>
-        ) : null}
-
-        {/* 消息阅读流（居中 780px） */}
+        {/* 居中 Flush-Left 消息阅读流 */}
         <div
           ref={scrollViewportRef}
           onScroll={(e) => {
@@ -695,23 +743,25 @@ export function ChatWorkspace({
             const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
             setPinnedBottom(dist < 90);
           }}
-          className="relative flex-1 overflow-y-auto px-4 py-6 pipa-scroll-thin"
+          className="pipa-scroll-thin relative flex-1 overflow-y-auto px-4 py-5"
         >
-          <div className="mx-auto flex w-full max-w-[780px] flex-col gap-6">
+          <div className="mx-auto flex w-full max-w-3xl flex-col gap-5">
             {messagesQuery.isLoading ? (
-              <div className="space-y-5">
-                <Skeleton lines={2} avatar />
-                <Skeleton lines={3} avatar />
-                <Skeleton lines={2} avatar />
+              <div className="flex flex-col gap-4">
+                <Skeleton className="h-10 w-2/3 self-end" />
+                <Skeleton className="h-5 w-40" />
+                <Skeleton className="h-16 w-full" />
               </div>
             ) : visibleMessages.length === 0 && !isRunning ? (
-              <div className="flex flex-col items-center justify-center py-14 text-center space-y-5">
-                <Avatar name={actorName} size="lg" />
-                <div className="space-y-1.5">
-                  <h2 className="font-[var(--font-display)] text-xl font-medium text-[var(--foreground)]">
-                    {currentProject ? `${currentProject.title}` : "总管家已就绪"}
+              <div className="flex flex-col items-center justify-center gap-4 py-14 text-center">
+                <div className="flex size-10 items-center justify-center rounded-xl border border-border bg-muted text-foreground">
+                  <Sparkles className="size-4" />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <h2 className="text-lg font-semibold tracking-tight text-foreground">
+                    {currentProject ? currentProject.title : "总管家已就绪"}
                   </h2>
-                  <p className="text-sm text-[var(--text-secondary)]">
+                  <p className="text-sm text-muted-foreground">
                     {currentProject
                       ? `独立项目空间 · 当前主管：${actorName} · 对话与全局总管家互不干扰`
                       : "全站对话主入口，支持跨项目统筹、任务派工与知识文档读写"}
@@ -726,7 +776,7 @@ export function ChatWorkspace({
                         setDraft(s);
                         textareaRef.current?.focus();
                       }}
-                      className="cursor-pointer rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-left text-sm text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--foreground)]"
+                      className="cursor-pointer rounded-lg border border-border bg-card px-3.5 py-2 text-left text-sm text-muted-foreground transition-colors hover:border-input hover:bg-accent/50 hover:text-foreground"
                     >
                       {s}
                     </button>
@@ -739,11 +789,13 @@ export function ChatWorkspace({
                   return (
                     <div
                       key={msg.id}
-                      className="flex items-center justify-center gap-2 py-1 text-xs text-[var(--text-muted)]"
+                      className="flex items-center gap-2 border-l-2 border-border pl-2.5 text-xs text-muted-foreground"
                     >
-                      <VolumeX className="h-3.5 w-3.5 shrink-0" />
+                      <VolumeX className="size-3.5 shrink-0" />
                       <span>
-                        {msg.silentReason ? SILENT_REASON_TEXT[msg.silentReason] : "已收到，当前无需回复"}
+                        {msg.silentReason
+                          ? SILENT_REASON_TEXT[msg.silentReason]
+                          : "已收到，当前无需回复"}
                       </span>
                     </div>
                   );
@@ -752,11 +804,11 @@ export function ChatWorkspace({
                 if (msg.role === "user") {
                   return (
                     <div key={msg.id} className="group flex flex-col items-end gap-1">
-                      <div className="max-w-[82%] rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-muted)] px-4 py-2.5 text-sm whitespace-pre-wrap text-[var(--foreground)]">
+                      <div className="max-w-[85%] rounded-xl border border-border bg-muted/60 px-3.5 py-2.5 text-sm whitespace-pre-wrap text-foreground">
                         {msg.text}
                       </div>
-                      <div className="flex items-center gap-1.5 opacity-0 transition-opacity group-hover:opacity-100">
-                        <span className="pipa-num text-[12px] text-[var(--text-muted)]">
+                      <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+                        <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
                           {formatDateTime(msg.createdAt)}
                         </span>
                         <CopyButton value={msg.text} label="复制" />
@@ -766,127 +818,128 @@ export function ChatWorkspace({
                 }
 
                 const catMeta = msg.category ? CONCIERGE_CATEGORY_META[msg.category] : null;
+                const hasTrace = Boolean(msg.traceSteps && msg.traceSteps.length > 0);
+
                 return (
-                  <article key={msg.id} className="flex flex-col gap-2 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Avatar name={actorName} size="sm" />
-                      <span className="text-sm font-medium text-[var(--foreground)]">
-                        {actorName}
-                      </span>
-                      {catMeta ? (
-                        <Badge size="sm" tone={catMeta.tone}>
-                          {catMeta.label}
-                        </Badge>
-                      ) : null}
-                      <span className="pipa-num text-xs text-[var(--text-muted)]">
-                        {formatDateTime(msg.createdAt)}
-                      </span>
-                    </div>
-
-                    <div className="space-y-3 pl-9 min-w-0">
-                      {msg.traceSteps && msg.traceSteps.length > 0 ? (
-                        <AgentTraceTimeline
-                          steps={msg.traceSteps}
-                          isLive={false}
-                          actorName={actorName}
-                          onOpenDoc={handleOpenDoc}
-                        />
-                      ) : null}
-
-                      {msg.text ? (
-                        <MarkdownRenderer content={msg.text} onOpenDoc={handleOpenDoc} />
-                      ) : null}
-
-                      {msg.attachedOutputs && msg.attachedOutputs.length > 0 ? (
-                        <div className="flex flex-wrap gap-1.5 pt-1">
-                          {msg.attachedOutputs.map((uri) => (
-                            <button
-                              key={uri}
-                              type="button"
-                              onClick={() => handleOpenDoc(uri)}
-                              className="pipa-mono inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface-muted)] px-2 py-0.5 text-xs text-[var(--foreground)] hover:border-[var(--border-strong)]"
-                            >
-                              <FileText className="h-3 w-3 text-[var(--text-muted)]" />
-                              <span className="max-w-[260px] truncate">{uri}</span>
-                            </button>
-                          ))}
-                        </div>
-                      ) : null}
-
-                      <div className="flex items-center gap-2 pt-0.5">
-                        {msg.text ? <CopyButton value={msg.text} label="复制回答" /> : null}
+                  <article key={msg.id} className="flex min-w-0 flex-col gap-2 pl-0">
+                    {/* 顶层 Trace 与正文完全左对齐（pl-0）；无 Trace 时显示紧凑单行元信息 */}
+                    {hasTrace ? (
+                      <AgentTraceTimeline
+                        steps={msg.traceSteps!}
+                        isLive={false}
+                        actorName={actorName}
+                        onOpenDoc={handleOpenDoc}
+                        trailing={
+                          <div className="flex items-center gap-2">
+                            <span className="text-[11px] text-muted-foreground">{actorName}</span>
+                            <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                              {formatDateTime(msg.createdAt)}
+                            </span>
+                            {catMeta ? (
+                              <Badge size="sm" variant={catMeta.variant}>
+                                {catMeta.label}
+                              </Badge>
+                            ) : null}
+                            {msg.text ? <CopyButton value={msg.text} label="复制回答" /> : null}
+                          </div>
+                        }
+                      />
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="font-medium text-foreground">{actorName}</span>
+                        <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                          {formatDateTime(msg.createdAt)}
+                        </span>
+                        {catMeta ? (
+                          <Badge size="sm" variant={catMeta.variant}>
+                            {catMeta.label}
+                          </Badge>
+                        ) : null}
+                        {msg.text ? (
+                          <CopyButton value={msg.text} label="复制回答" className="ms-auto" />
+                        ) : null}
                       </div>
-                    </div>
+                    )}
+
+                    {msg.text ? (
+                      <MarkdownRenderer content={msg.text} onOpenDoc={handleOpenDoc} />
+                    ) : null}
+
+                    {msg.attachedOutputs && msg.attachedOutputs.length > 0 ? (
+                      <div className="flex flex-wrap gap-1.5 pt-0.5">
+                        {msg.attachedOutputs.map((uri) => (
+                          <button
+                            key={uri}
+                            type="button"
+                            onClick={() => handleOpenDoc(uri)}
+                            className="inline-flex h-[22px] max-w-full cursor-pointer items-center gap-1 rounded-md border border-border bg-muted/60 px-2 font-mono text-[11px] text-foreground transition-colors hover:bg-accent"
+                          >
+                            <FileText className="size-3 shrink-0 text-muted-foreground" />
+                            <span className="max-w-[260px] truncate">{uri}</span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
                   </article>
                 );
               })
             )}
 
-            {/* 实时流式输出 */}
+            {/* 实时流式输出（Flush-Left） */}
             {isRunning && liveStream ? (
-              <article className="flex flex-col gap-2 min-w-0">
-                <div className="flex items-center gap-2">
-                  <Avatar name={actorName} size="sm" status="online" />
-                  <span className="text-sm font-medium text-[var(--foreground)]">{actorName}</span>
-                  <Badge size="sm" tone="info" dot>
-                    回复中
-                  </Badge>
-                </div>
-                <div className="space-y-3 pl-9 min-w-0">
-                  {liveStream.trace.steps.length > 0 ? (
-                    <AgentTraceTimeline
-                      steps={liveStream.trace.steps}
-                      isLive
-                      actorName={actorName}
-                      onOpenDoc={handleOpenDoc}
-                    />
-                  ) : null}
-                  {liveVm?.text ? (
-                    <MarkdownRenderer content={liveVm.text} onOpenDoc={handleOpenDoc} />
-                  ) : null}
-                </div>
+              <article className="flex min-w-0 flex-col gap-2 pl-0">
+                {liveStream.trace.steps.length > 0 ? (
+                  <AgentTraceTimeline
+                    steps={liveStream.trace.steps}
+                    isLive
+                    actorName={actorName}
+                    onOpenDoc={handleOpenDoc}
+                    trailing={
+                      <Badge size="sm" variant="info">
+                        <Spinner className="size-2.5" />
+                        <span>回复中</span>
+                      </Badge>
+                    }
+                  />
+                ) : (
+                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                    <Spinner className="size-3.5 text-info" />
+                    <span>{actorName} 正在思考…</span>
+                  </div>
+                )}
+                {liveVm?.text ? (
+                  <MarkdownRenderer content={liveVm.text} onOpenDoc={handleOpenDoc} />
+                ) : null}
               </article>
             ) : null}
           </div>
 
           {!pinnedBottom ? (
             <div className="sticky bottom-3 mt-4 flex justify-center">
-              <Button variant="secondary" size="sm" onClick={() => scrollToBottom("smooth")}>
-                <ArrowDown className="h-3.5 w-3.5" />
+              <Button variant="outline" size="xs" onClick={() => scrollToBottom("smooth")}>
+                <ArrowDown />
                 <span>回到底部</span>
               </Button>
             </div>
           ) : null}
         </div>
 
-        {/* 底部输入区 */}
-        <div className="shrink-0 bg-[var(--background)] px-4 pb-4 pt-2">
-          <div className="mx-auto w-full max-w-[780px] space-y-2">
+        {/* 底部高质感 Coss Composer */}
+        <div className="shrink-0 bg-background px-4 pt-1 pb-3">
+          <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
             {sendError ? (
-              <Alert tone="danger" title="发送失败">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+              <Alert variant="error">
+                <AlertTitle>发送失败</AlertTitle>
+                <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
                   <span>{sendError}</span>
-                  <Button variant="secondary" size="sm" onClick={() => handleSubmit("queue")}>
+                  <Button variant="outline" size="xs" onClick={() => handleSubmit("queue")}>
                     重试
                   </Button>
-                </div>
+                </AlertDescription>
               </Alert>
             ) : null}
 
-            {isRunning ? (
-              <div className="flex items-center justify-between gap-2 px-1">
-                <AgentStatus
-                  status="working"
-                  agent={{ name: actorName }}
-                  activity={{ label: `${actorName} 正在思考与执行` }}
-                  idleLabel="就绪"
-                  emptyText="暂无活动"
-                  openLabel="展开详情"
-                />
-              </div>
-            ) : null}
-
-            <div className="rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-raised)] p-2.5">
+            <div className="rounded-xl border border-input bg-card shadow-xs/5 transition-shadow focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/20">
               <textarea
                 ref={textareaRef}
                 aria-label="输入消息"
@@ -894,7 +947,7 @@ export function ChatWorkspace({
                 onChange={(e) => {
                   setDraft(e.target.value);
                   e.currentTarget.style.height = "auto";
-                  e.currentTarget.style.height = `${Math.min(180, e.currentTarget.scrollHeight)}px`;
+                  e.currentTarget.style.height = `${Math.min(200, e.currentTarget.scrollHeight)}px`;
                 }}
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing) return;
@@ -914,73 +967,88 @@ export function ChatWorkspace({
                     ? `给「${currentProject.title}」主管 ${actorName} 发消息…`
                     : "给总管家发消息，Enter 发送，Shift+Enter 换行…"
                 }
-                className="w-full resize-none bg-transparent px-1.5 py-1 text-[var(--text-field)] leading-relaxed text-[var(--foreground)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                className="min-h-[44px] max-h-[200px] w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1.5 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none"
               />
 
-              <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 pt-1 pb-2">
                 <div className="flex min-w-0 items-center gap-1.5">
                   <Popover open={docPickerOpen} onOpenChange={setDocPickerOpen}>
-                    <PopoverTrigger asChild>
-                      <Button variant="ghost" size="sm">
-                        <AtSign className="h-3.5 w-3.5" />
-                        <span>引用文档</span>
-                      </Button>
+                    <PopoverTrigger
+                      render={<Button variant="ghost" size="xs" />}
+                    >
+                      <AtSign />
+                      <span>引用文档</span>
                     </PopoverTrigger>
-                    <PopoverContent align="start" className="w-72 p-2.5 space-y-2">
-                      <SearchField
-                        label="搜索文档"
-                        value={docSearch}
-                        onValueChange={setDocSearch}
-                        placeholder="搜索文档标题或 URI…"
-                      />
-                      <div className="max-h-52 space-y-0.5 overflow-y-auto pipa-scroll-thin">
-                        {filteredDocRefs.map((d) => (
-                          <button
-                            key={d.uri}
-                            type="button"
-                            onClick={() => {
-                              setDraft((prev) => `${prev}${prev && !prev.endsWith(" ") ? " " : ""}${d.uri} `);
-                              setDocPickerOpen(false);
-                              textareaRef.current?.focus();
-                            }}
-                            className="flex w-full cursor-pointer flex-col rounded-md px-2 py-1.5 text-left hover:bg-[var(--surface-muted)]"
-                          >
-                            <span className="truncate text-xs font-medium text-[var(--foreground)]">
-                              {d.title || d.uri}
-                            </span>
-                            <span className="pipa-mono truncate text-[12px] text-[var(--text-muted)]">
-                              {d.uri}
-                            </span>
-                          </button>
-                        ))}
+                    <PopoverPopup align="start" className="w-72 p-2.5">
+                      <div className="flex flex-col gap-2">
+                        <InputGroup className="h-7">
+                          <InputGroupAddon align="inline-start">
+                            <Search className="size-3.5 text-muted-foreground" />
+                          </InputGroupAddon>
+                          <InputGroupInput
+                            value={docSearch}
+                            onChange={(e) => setDocSearch(e.target.value)}
+                            placeholder="搜索文档标题或 URI…"
+                            aria-label="搜索文档"
+                            className="h-7 text-xs"
+                          />
+                        </InputGroup>
+                        <div className="pipa-scroll-thin flex max-h-52 flex-col gap-0.5 overflow-y-auto">
+                          {filteredDocRefs.map((d) => (
+                            <button
+                              key={d.uri}
+                              type="button"
+                              onClick={() => {
+                                setDraft(
+                                  (prev) =>
+                                    `${prev}${prev && !prev.endsWith(" ") ? " " : ""}${d.uri} `,
+                                );
+                                setDocPickerOpen(false);
+                                textareaRef.current?.focus();
+                              }}
+                              className="flex w-full cursor-pointer flex-col rounded-md px-2 py-1.5 text-left hover:bg-accent"
+                            >
+                              <span className="truncate text-xs font-medium text-foreground">
+                                {d.title || d.uri}
+                              </span>
+                              <span className="truncate font-mono text-[11px] text-muted-foreground">
+                                {d.uri}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                    </PopoverContent>
+                    </PopoverPopup>
                   </Popover>
 
                   {!currentProject && resolvedThreadId === "concierge" && projects.length > 0 ? (
-                    <DropdownMenu
-                      label={
-                        contextProjectId
-                          ? `上下文：${projects.find((p) => p.id === contextProjectId)?.title ?? "项目"}`
-                          : "全局上下文"
-                      }
-                      items={[
-                        {
-                          label: "全局上下文（不限定项目）",
-                          onSelect: () => setContextProjectId(""),
-                        },
-                        ...projects
+                    <Menu>
+                      <MenuTrigger render={<Button variant="ghost" size="xs" />}>
+                        <FolderKanban />
+                        <span className="max-w-[140px] truncate">
+                          {contextProjectId
+                            ? `上下文：${projects.find((p) => p.id === contextProjectId)?.title ?? "项目"}`
+                            : "全局上下文"}
+                        </span>
+                      </MenuTrigger>
+                      <MenuPopup align="start">
+                        <MenuItem onClick={() => setContextProjectId("")}>
+                          全局上下文（不限定项目）
+                        </MenuItem>
+                        <MenuSeparator />
+                        {projects
                           .filter((p) => p.status === "active")
-                          .map((p) => ({
-                            label: `关联：${p.title}`,
-                            onSelect: () => setContextProjectId(p.id),
-                          })),
-                      ]}
-                    />
+                          .map((p) => (
+                            <MenuItem key={p.id} onClick={() => setContextProjectId(p.id)}>
+                              {p.title}
+                            </MenuItem>
+                          ))}
+                      </MenuPopup>
+                    </Menu>
                   ) : currentProject ? (
-                    <span className="truncate rounded-md bg-[var(--surface-muted)] px-2 py-1 text-xs text-[var(--text-secondary)]">
-                      作用域：{currentProject.title}
-                    </span>
+                    <Badge variant="outline" size="sm" className="max-w-[160px] truncate">
+                      隔离：{currentProject.title}
+                    </Badge>
                   ) : null}
                 </div>
 
@@ -988,35 +1056,35 @@ export function ChatWorkspace({
                   {isRunning ? (
                     <>
                       <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={!draft.trim() || sendMutation.isPending}
-                        onClick={() => handleSubmit("steer")}
-                      >
-                        <Zap className="h-3.5 w-3.5" />
-                        <span>插话</span>
-                      </Button>
-                      <Button
-                        variant="secondary"
+                        variant="destructive-outline"
                         size="sm"
                         loading={abortMutation.isPending}
                         onClick={() => abortMutation.mutate()}
                       >
-                        <Square className="h-3 w-3" />
-                        <span>停止</span>
+                        中止
+                      </Button>
+                      <Button
+                        variant="default"
+                        size="sm"
+                        disabled={!draft.trim() || sendMutation.isPending}
+                        onClick={() => handleSubmit("steer")}
+                      >
+                        追加纠偏
                       </Button>
                     </>
                   ) : (
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      disabled={!draft.trim()}
-                      loading={sendMutation.isPending}
-                      onClick={() => handleSubmit("queue")}
-                    >
-                      <Send className="h-3.5 w-3.5" />
-                      <span>发送</span>
-                    </Button>
+                    <>
+                      <Kbd className="hidden sm:inline-flex">↵</Kbd>
+                      <Button
+                        variant="default"
+                        size="sm"
+                        disabled={!draft.trim()}
+                        loading={sendMutation.isPending}
+                        onClick={() => handleSubmit("queue")}
+                      >
+                        发送
+                      </Button>
+                    </>
                   )}
                 </div>
               </div>
@@ -1025,12 +1093,12 @@ export function ChatWorkspace({
         </div>
       </div>
 
-      {/* 移动端会话列表抽屉 */}
-      <Drawer open={mobileThreadsOpen} onOpenChange={setMobileThreadsOpen}>
-        <DrawerContent title="会话列表" side="left" className="p-0">
-          <div className="h-full">{renderThreadSidebar()}</div>
-        </DrawerContent>
-      </Drawer>
+      {/* 移动端会话抽屉 */}
+      <Sheet open={mobileThreadsOpen} onOpenChange={setMobileThreadsOpen}>
+        <SheetPopup side="left" showCloseButton={false} className="w-[260px] max-w-[82vw] p-0">
+          {renderThreadSidebar()}
+        </SheetPopup>
+      </Sheet>
     </div>
   );
 }
