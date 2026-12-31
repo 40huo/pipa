@@ -1,0 +1,2098 @@
+<!doctype html>
+<html lang="zh-CN" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PiPa v3.5 · Coss UI 高保真视觉参考原型</title>
+  <style>
+    /* =========================================================================
+     * PiPa v3.5 · Coss UI (@coss/style + @coss/colors-neutral) 1:1 视觉基准令牌
+     * 延续 v3.4 T3 Code / Multica 高密度开发者工作台美学 + 平铺侧栏配置 5 项 + 无 JsonTree
+     * ========================================================================= */
+    :root {
+      --font-sans: "Inter Variable", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+      --font-mono: "Geist Mono Variable", "Geist Mono", "SF Mono", "JetBrains Mono", Menlo, Consolas, ui-monospace, monospace;
+
+      --radius-sm: 4px;
+      --radius-md: 6px;
+      --radius-lg: 8px;
+      --radius-xl: 12px;
+
+      /* Light Theme · @coss/colors-neutral */
+      --background: #ffffff;
+      --foreground: #171717;
+      --card: #ffffff;
+      --card-foreground: #171717;
+      --popover: #ffffff;
+      --popover-foreground: #171717;
+      --primary: #171717;
+      --primary-foreground: #fafafa;
+      --secondary: rgba(0, 0, 0, 0.045);
+      --secondary-foreground: #262626;
+      --muted: rgba(0, 0, 0, 0.038);
+      --muted-foreground: #666666;
+      --accent: rgba(0, 0, 0, 0.048);
+      --accent-foreground: #171717;
+
+      --border: rgba(0, 0, 0, 0.085);
+      --input: rgba(0, 0, 0, 0.12);
+      --ring: rgba(115, 115, 115, 0.35);
+
+      --code: #fafafa;
+      --code-foreground: #171717;
+
+      --sidebar: #fafafa;
+      --sidebar-foreground: #525252;
+      --sidebar-accent: rgba(0, 0, 0, 0.055);
+      --sidebar-accent-foreground: #171717;
+      --sidebar-border: rgba(0, 0, 0, 0.075);
+
+      --frame-bg: rgba(0, 0, 0, 0.028);
+
+      --info: #3b82f6;
+      --info-fg: #1d4ed8;
+      --info-soft: rgba(59, 130, 246, 0.085);
+      --info-border: rgba(59, 130, 246, 0.28);
+
+      --success: #10b981;
+      --success-fg: #047857;
+      --success-soft: rgba(16, 185, 129, 0.09);
+      --success-border: rgba(16, 185, 129, 0.28);
+
+      --warning: #f59e0b;
+      --warning-fg: #b45309;
+      --warning-soft: rgba(245, 158, 11, 0.10);
+      --warning-border: rgba(245, 158, 11, 0.30);
+
+      --destructive: #ef4444;
+      --destructive-fg: #b91c1c;
+      --destructive-soft: rgba(239, 68, 68, 0.085);
+      --destructive-border: rgba(239, 68, 68, 0.30);
+
+      --coss-control-bg: #ffffff;
+      --coss-control-shadow: 0 1px 2px rgba(0, 0, 0, 0.045), inset 0 -1px 0 rgba(0, 0, 0, 0.04);
+      --coss-primary-shadow: 0 1px 2px rgba(0, 0, 0, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+      --coss-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.035), inset 0 -1px 0 rgba(0, 0, 0, 0.025);
+
+      --syn-key: #171717;
+      --syn-str: #047857;
+      --syn-num: #1d4ed8;
+      --syn-kw: #7c3aed;
+    }
+
+    html.dark {
+      --background: #141416;
+      --foreground: #f4f4f5;
+      --card: #19191c;
+      --card-foreground: #f4f4f5;
+      --popover: #1c1c20;
+      --popover-foreground: #f4f4f5;
+      --primary: #f4f4f5;
+      --primary-foreground: #171717;
+      --secondary: rgba(255, 255, 255, 0.06);
+      --secondary-foreground: #f4f4f5;
+      --muted: rgba(255, 255, 255, 0.04);
+      --muted-foreground: #8f8f97;
+      --accent: rgba(255, 255, 255, 0.055);
+      --accent-foreground: #f4f4f5;
+
+      --border: rgba(255, 255, 255, 0.075);
+      --input: rgba(255, 255, 255, 0.11);
+      --ring: rgba(163, 163, 163, 0.32);
+
+      --code: #17171a;
+      --code-foreground: #e4e4e7;
+
+      --sidebar: #0e0e10;
+      --sidebar-foreground: #a1a1aa;
+      --sidebar-accent: rgba(255, 255, 255, 0.068);
+      --sidebar-accent-foreground: #f4f4f5;
+      --sidebar-border: rgba(255, 255, 255, 0.065);
+
+      --frame-bg: rgba(255, 255, 255, 0.03);
+
+      --info: #3b82f6;
+      --info-fg: #60a5fa;
+      --info-soft: rgba(59, 130, 246, 0.14);
+      --info-border: rgba(59, 130, 246, 0.30);
+
+      --success: #10b981;
+      --success-fg: #34d399;
+      --success-soft: rgba(16, 185, 129, 0.14);
+      --success-border: rgba(16, 185, 129, 0.30);
+
+      --warning: #f59e0b;
+      --warning-fg: #fbbf24;
+      --warning-soft: rgba(245, 158, 11, 0.14);
+      --warning-border: rgba(245, 158, 11, 0.30);
+
+      --destructive: #ef4444;
+      --destructive-fg: #f87171;
+      --destructive-soft: rgba(239, 68, 68, 0.14);
+      --destructive-border: rgba(239, 68, 68, 0.32);
+
+      --coss-control-bg: rgba(255, 255, 255, 0.038);
+      --coss-control-shadow: 0 1px 2px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      --coss-primary-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+      --coss-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.045);
+
+      --syn-key: #e4e4e7;
+      --syn-str: #34d399;
+      --syn-num: #60a5fa;
+      --syn-kw: #c084fc;
+    }
+
+    * { box-sizing: border-box; border-color: var(--border); }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: var(--background);
+      color: var(--foreground);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      overflow: hidden;
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .truncate {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* =========================================================================
+     * App Shell (216px Sidebar + 44px Unified Topbar)
+     * ========================================================================= */
+    .app-shell {
+      display: flex;
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    .sidebar {
+      width: 216px;
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--sidebar);
+      border-right: 1px solid var(--sidebar-border);
+      user-select: none;
+    }
+
+    .sidebar-brand {
+      height: 44px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      border-bottom: 1px solid var(--sidebar-border);
+    }
+
+    .brand-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 13.5px;
+      color: var(--foreground);
+      letter-spacing: -0.01em;
+    }
+
+    .brand-mark {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      background: var(--primary);
+      color: var(--primary-foreground);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .sidebar-nav {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 8px 8px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .nav-group {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .nav-section {
+      margin-top: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .nav-section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 8px 4px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted-foreground);
+    }
+
+    .nav-item {
+      height: 28px;
+      padding: 0 8px;
+      border-radius: var(--radius-md);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--sidebar-foreground);
+      cursor: pointer;
+      transition: background-color 120ms ease, color 120ms ease;
+      text-decoration: none;
+    }
+
+    .nav-item svg { width: 14px; height: 14px; flex-shrink: 0; opacity: 0.78; }
+    .nav-item:hover { background: var(--sidebar-accent); color: var(--sidebar-accent-foreground); }
+    .nav-item.active {
+      background: var(--sidebar-accent);
+      color: var(--sidebar-accent-foreground);
+      font-weight: 500;
+    }
+    .nav-item.active svg { opacity: 1; }
+    .nav-right { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; }
+
+    .sidebar-foot {
+      flex-shrink: 0;
+      border-top: 1px solid var(--sidebar-border);
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .foot-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--muted-foreground);
+    }
+
+    .foot-hints {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--muted-foreground);
+    }
+
+    .main-area {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--background);
+      overflow: hidden;
+    }
+
+    .view-screen {
+      display: none;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .view-screen.active { display: flex; }
+
+    .topbar {
+      height: 44px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 18px;
+      border-bottom: 1px solid var(--border);
+      background: var(--background);
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .page-title {
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--foreground);
+      margin: 0;
+    }
+
+    /* =========================================================================
+     * Coss UI Primitives
+     * ========================================================================= */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      white-space: nowrap;
+      border-radius: var(--radius-lg);
+      font-family: var(--font-sans);
+      font-weight: 500;
+      font-size: 12.5px;
+      line-height: 1;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: background-color 120ms ease, border-color 120ms ease;
+    }
+    .btn svg { width: 13.5px; height: 13.5px; flex-shrink: 0; opacity: 0.85; }
+    .btn-xs { height: 24px; padding: 0 8px; font-size: 11.5px; border-radius: var(--radius-md); gap: 4px; }
+    .btn-xs svg { width: 12px; height: 12px; }
+    .btn-sm { height: 28px; padding: 0 10px; font-size: 12.5px; border-radius: var(--radius-lg); }
+    .btn-icon-xs { width: 24px; height: 24px; padding: 0; border-radius: var(--radius-md); }
+    .btn-icon-sm { width: 28px; height: 28px; padding: 0; border-radius: var(--radius-lg); }
+
+    .btn-primary {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+      box-shadow: var(--coss-primary-shadow);
+    }
+    .btn-outline {
+      background: var(--coss-control-bg);
+      color: var(--foreground);
+      border-color: var(--input);
+      box-shadow: var(--coss-control-shadow);
+    }
+    .btn-ghost {
+      background: transparent;
+      color: var(--muted-foreground);
+    }
+    .btn-ghost:hover { background: var(--accent); color: var(--foreground); }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 19px;
+      padding: 0 6px;
+      border-radius: var(--radius-sm);
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 1;
+      white-space: nowrap;
+      border: 1px solid transparent;
+    }
+    .badge svg { width: 11px; height: 11px; flex-shrink: 0; }
+    .badge-secondary { background: var(--secondary); color: var(--muted-foreground); }
+    .badge-outline { background: transparent; border-color: var(--input); color: var(--foreground); }
+    .badge-info { background: var(--info-soft); color: var(--info-fg); }
+    .badge-success { background: var(--success-soft); color: var(--success-fg); }
+    .badge-warning { background: var(--warning-soft); color: var(--warning-fg); }
+    .badge-error { background: var(--destructive-soft); color: var(--destructive-fg); }
+    .badge-destructive {
+      background: var(--destructive);
+      color: #ffffff;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      height: 17px;
+      min-width: 17px;
+      padding: 0 5px;
+      font-size: 10.5px;
+      justify-content: center;
+    }
+
+    .dot { width: 6px; height: 6px; border-radius: 999px; flex-shrink: 0; display: inline-block; }
+    .dot-info { background: var(--info); }
+    .dot-success { background: var(--success); }
+    .dot-warning { background: var(--warning); }
+    .dot-error { background: var(--destructive); }
+    .dot-muted { background: var(--muted-foreground); }
+
+    .kbd {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 18px;
+      min-width: 18px;
+      padding: 0 4px;
+      border-radius: 4px;
+      border: 1px solid var(--input);
+      background: var(--secondary);
+      color: var(--muted-foreground);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      line-height: 1;
+    }
+
+    .segmented {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 2px;
+      border-radius: var(--radius-lg);
+      background: var(--muted);
+      border: 1px solid var(--border);
+    }
+
+    .seg-item {
+      height: 22px;
+      padding: 0 9px;
+      border-radius: 5px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted-foreground);
+      cursor: pointer;
+    }
+
+    .seg-item.active {
+      background: var(--card);
+      color: var(--foreground);
+      box-shadow: var(--coss-control-shadow);
+    }
+
+    .select-pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--input);
+      background: var(--coss-control-bg);
+      box-shadow: var(--coss-control-shadow);
+      font-size: 11.5px;
+      color: var(--foreground);
+      white-space: nowrap;
+    }
+    .select-pill svg { width: 11px; height: 11px; opacity: 0.6; }
+
+    .input-group {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      height: 30px;
+      padding: 0 9px;
+      border-radius: var(--radius-lg);
+      border: 1px solid var(--input);
+      background: var(--coss-control-bg);
+      box-shadow: var(--coss-control-shadow);
+      color: var(--muted-foreground);
+      font-size: 12.5px;
+    }
+    .input-group svg { width: 13.5px; height: 13.5px; flex-shrink: 0; }
+
+    .checkbox {
+      width: 15px;
+      height: 15px;
+      border-radius: 4px;
+      border: 1px solid var(--input);
+      background: var(--coss-control-bg);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .checkbox.checked {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: var(--primary-foreground);
+    }
+    .checkbox svg { width: 10.5px; height: 10.5px; }
+
+    .switch {
+      width: 28px;
+      height: 16px;
+      border-radius: 999px;
+      background: var(--input);
+      padding: 2px;
+      display: inline-flex;
+      align-items: center;
+      flex-shrink: 0;
+    }
+    .switch.on { background: var(--primary); justify-content: flex-end; }
+    .switch-thumb {
+      width: 12px;
+      height: 12px;
+      border-radius: 999px;
+      background: var(--background);
+    }
+
+    /* Coss Frame */
+    .frame {
+      border-radius: var(--radius-xl);
+      background: var(--frame-bg);
+      border: 1px solid var(--border);
+      padding: 3px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .frame-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 10px 7px;
+      font-size: 12px;
+    }
+
+    .frame-panel {
+      border-radius: 9px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      box-shadow: var(--coss-card-shadow);
+      overflow: hidden;
+    }
+
+    .frame-row {
+      padding: 10px 12px;
+      border-top: 1px solid var(--border);
+    }
+    .frame-row:first-child { border-top: none; }
+
+    /* =========================================================================
+     * VIEW 1: INBOX WORKSPACE (Dark)
+     * ========================================================================= */
+    .decision-banner {
+      height: 33px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 18px;
+      background: var(--destructive-soft);
+      border-bottom: 1px solid var(--destructive-border);
+      font-size: 12px;
+    }
+
+    .inbox-split {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      overflow: hidden;
+    }
+
+    .triage-col {
+      width: 432px;
+      flex-shrink: 0;
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      background: var(--background);
+    }
+
+    .triage-capture {
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .triage-filter {
+      padding: 7px 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .triage-list {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+    }
+
+    .triage-item {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .triage-item.linked {
+      background: color-mix(in srgb, var(--info) 6%, transparent);
+      border-left: 2px solid var(--info);
+      padding-left: 10px;
+    }
+
+    .triage-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+    }
+
+    .triage-title {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--foreground);
+      line-height: 1.35;
+    }
+
+    .triage-desc {
+      font-size: 11.5px;
+      color: var(--muted-foreground);
+      line-height: 1.4;
+      display: -webkit-box;
+      -webkit-line-clamp: 1;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .triage-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-top: 2px;
+    }
+
+    .plan-col {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--background);
+    }
+
+    .plan-header {
+      padding: 10px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .plan-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 12px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .concierge-summary {
+      border-radius: var(--radius-lg);
+      border: 1px solid var(--border);
+      background: var(--muted);
+      padding: 9px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .plan-action-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 10px 12px;
+      border-top: 1px solid var(--border);
+    }
+    .plan-action-row:first-child { border-top: none; }
+    .plan-action-row.active-focus {
+      background: color-mix(in srgb, var(--info) 4.5%, transparent);
+    }
+
+    .plan-action-main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .substage-box {
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--muted);
+      padding: 7px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .substage-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 11.5px;
+      color: var(--foreground);
+    }
+
+    .plan-sticky-foot {
+      height: 46px;
+      flex-shrink: 0;
+      border-top: 1px solid var(--border);
+      background: var(--card);
+      padding: 0 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    /* =========================================================================
+     * VIEW 2: TASK DETAIL + STAGES PIPELINE + WAKEUPS (Light)
+     * ========================================================================= */
+    .task-detail-split {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      overflow: hidden;
+    }
+
+    .task-main-pane {
+      flex: 1;
+      min-width: 0;
+      overflow-y: auto;
+      padding: 14px 20px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .task-side-pane {
+      width: 418px;
+      flex-shrink: 0;
+      border-left: 1px solid var(--border);
+      background: var(--sidebar);
+      overflow-y: auto;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .pipeline-stepper {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .step-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--card);
+    }
+
+    .step-pill.done { border-color: var(--success-border); background: var(--success-soft); color: var(--success-fg); }
+    .step-pill.active { border-color: var(--info-border); background: var(--info-soft); color: var(--info-fg); }
+    .step-pill.locked { background: var(--muted); color: var(--muted-foreground); }
+
+    .subtask-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 12px;
+      border-top: 1px solid var(--border);
+    }
+    .subtask-row:first-child { border-top: none; }
+
+    .inline-add-box {
+      border-radius: var(--radius-lg);
+      border: 1px dashed var(--input);
+      background: var(--card);
+      padding: 8px 11px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    /* Flush-Left Agent Trace (No JsonTree, pure monospace CodeBlock) */
+    .trace-root {
+      display: flex;
+      flex-direction: column;
+      position: relative;
+    }
+    .trace-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 24px;
+      font-size: 12px;
+      color: var(--muted-foreground);
+    }
+    .trace-row {
+      display: grid;
+      grid-template-columns: 16px minmax(0, 1fr);
+      column-gap: 8px;
+      position: relative;
+      padding: 4px 0;
+    }
+    .trace-row::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 7.5px;
+      width: 1px;
+      background: var(--border);
+      z-index: 0;
+    }
+    .trace-row.first::before { top: 10px; }
+    .trace-row.last::before { bottom: calc(100% - 12px); }
+    .trace-rail {
+      position: relative;
+      display: flex;
+      align-items: flex-start;
+      justify-content: center;
+      padding-top: 2px;
+    }
+    .trace-node {
+      position: relative;
+      z-index: 1;
+      background: var(--sidebar);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .trace-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--muted-foreground);
+    }
+    .code-block {
+      margin-top: 5px;
+      border-radius: var(--radius-lg);
+      border: 1px solid var(--border);
+      background: var(--code);
+      overflow: hidden;
+    }
+    .code-head {
+      height: 24px;
+      padding: 0 9px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--muted-foreground);
+    }
+    .code-pre {
+      margin: 0;
+      padding: 7px 9px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.48;
+      color: var(--code-foreground);
+      white-space: pre;
+      overflow-x: auto;
+    }
+
+    /* =========================================================================
+     * VIEW 3: AUTOMATIONS UNIFIED (Wakeups + Collectors + Cadence Presets, Dark)
+     * ========================================================================= */
+    .auto-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 14px 22px 18px;
+    }
+
+    .auto-container {
+      max-width: 1120px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .sec-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 7px;
+    }
+
+    .sec-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--foreground);
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .stat-strip {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 11.5px;
+      color: var(--muted-foreground);
+    }
+
+    .wakeup-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 9px 13px;
+      border-top: 1px solid var(--border);
+    }
+    .wakeup-row:first-child { border-top: none; }
+
+    .preset-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .preset-card {
+      border-radius: var(--radius-xl);
+      border: 1px solid var(--border);
+      background: var(--card);
+      box-shadow: var(--coss-card-shadow);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .preset-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .file-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 20px;
+      padding: 0 7px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--foreground);
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- =======================================================================
+         SHARED 216px COMPACT SIDEBAR (v3.5: Inbox + Flattened 5 Config Items)
+         ======================================================================= -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-left">
+          <span class="brand-mark">P</span>
+          <span>PiPa</span>
+          <span class="badge badge-secondary mono" style="height:16px;font-size:10px;padding:0 4px;">v3.5</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:4px;">
+          <span class="kbd">⌘K</span>
+          <button class="btn btn-ghost btn-icon-xs" aria-label="折叠侧栏">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="m16 15-3-3 3-3"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <nav class="sidebar-nav">
+        <!-- Main 4 Items -->
+        <div class="nav-group">
+          <a class="nav-item" data-nav="chat" onclick="switchView('inbox')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            <span>对话</span>
+            <span class="nav-right"><span class="dot dot-info"></span></span>
+          </a>
+          <a class="nav-item" data-nav="inbox" onclick="switchView('inbox')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+            <span>收件箱</span>
+            <span class="nav-right"><span class="badge badge-destructive">3</span></span>
+          </a>
+          <a class="nav-item" data-nav="task-stages" onclick="switchView('task-stages')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="m9 12 2 2 4-4"/></svg>
+            <span>任务</span>
+          </a>
+          <a class="nav-item" data-nav="docs">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+            <span>文档</span>
+          </a>
+        </div>
+
+        <!-- Projects Shortcut -->
+        <div class="nav-section">
+          <div class="nav-section-head">
+            <span>项目</span>
+            <svg style="width:12px;height:12px;opacity:.75;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+          </div>
+          <a class="nav-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+            <span class="truncate">PiPa v3</span>
+            <span class="nav-right"><span class="dot dot-info"></span></span>
+          </a>
+          <a class="nav-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+            <span class="truncate">VPS 运维</span>
+          </a>
+          <a class="nav-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+            <span class="truncate">个人知识库</span>
+          </a>
+        </div>
+
+        <!-- Config Flattened 5 Items (No Studio Sub-Nesting!) -->
+        <div class="nav-section">
+          <div class="nav-section-head"><span>配置</span></div>
+          <a class="nav-item" data-nav="agents">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>
+            <span>角色与能力</span>
+          </a>
+          <a class="nav-item" data-nav="automations" onclick="switchView('automations')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>
+            <span>自动化</span>
+          </a>
+          <a class="nav-item" data-nav="models">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg>
+            <span>模型与节点</span>
+          </a>
+          <a class="nav-item" data-nav="integrations">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/></svg>
+            <span>外部通道</span>
+          </a>
+          <a class="nav-item" data-nav="system">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg>
+            <span>系统与导出</span>
+          </a>
+        </div>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="foot-row">
+          <span class="status-pill"><span class="dot dot-success"></span>已连接</span>
+          <div style="display:flex;align-items:center;gap:2px;">
+            <button class="btn btn-ghost btn-icon-xs" onclick="toggleTheme()" title="切换明暗主题">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/></svg>
+            </button>
+            <button class="btn btn-ghost btn-icon-xs" title="访问令牌">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="foot-hints">
+          <span class="kbd">[</span><span>折叠</span>
+          <span>·</span>
+          <span class="kbd">⌘K</span><span>命令</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- =======================================================================
+         MAIN WORKSPACE AREA
+         ======================================================================= -->
+    <main class="main-area">
+
+      <!-- =====================================================================
+           VIEW 1: INBOX 收件箱 + 总管家今日规划 + 一键勾选派发 (Dark)
+           ===================================================================== -->
+      <section id="view-inbox" class="view-screen active">
+        <header class="topbar">
+          <div class="topbar-left">
+            <h1 class="page-title">收件箱</h1>
+            <div class="segmented">
+              <span class="seg-item active">线索与规划</span>
+              <span class="seg-item">待决拍板 <span class="badge badge-destructive" style="height:15px;min-width:15px;font-size:10px;padding:0 4px;">3</span></span>
+            </div>
+          </div>
+          <div class="topbar-right">
+            <button class="btn btn-outline btn-sm">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2"/><path d="m6 17 3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06"/><path d="m12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8"/></svg>
+              <span>采集源</span>
+              <span class="badge badge-secondary mono" style="height:16px;padding:0 4px;font-size:10.5px;">4</span>
+            </button>
+            <button class="btn btn-primary btn-sm">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>
+              <span>触发总管家生成今日规划</span>
+            </button>
+          </div>
+        </header>
+
+        <!-- Decision Reminder Strip (Only shown when decisionCount > 0) -->
+        <div class="decision-banner">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="dot dot-error"></span>
+            <span style="color:var(--foreground);font-weight:500;">当前有 <span class="mono">2</span> 项审批门控、<span class="mono">1</span> 项待验收任务等待你拍板</span>
+            <span style="color:var(--muted-foreground);">· 涉及 PiPa v3 生产脚本放行与外部 Webhook 审批</span>
+          </div>
+          <button class="btn btn-ghost btn-xs" style="color:var(--destructive-fg);">前往待决拍板 →</button>
+        </div>
+
+        <div class="inbox-split">
+          <!-- Left: Triage Queue -->
+          <div class="triage-col">
+            <div class="triage-capture">
+              <div class="input-group">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+                <span style="flex:1;color:var(--muted-foreground);">快速投入待处理线索、贴入链接或想法…</span>
+                <span class="kbd">↵</span>
+              </div>
+            </div>
+
+            <div class="triage-filter">
+              <div class="segmented">
+                <span class="seg-item active" style="padding:0 7px;font-size:11.5px;">待处理 <span class="mono">7</span></span>
+                <span class="seg-item" style="padding:0 7px;font-size:11.5px;">已规划</span>
+                <span class="seg-item" style="padding:0 7px;font-size:11.5px;">延后</span>
+              </div>
+              <span class="select-pill">
+                <span>全部来源</span>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+              </span>
+            </div>
+
+            <div class="triage-list">
+              <!-- Item 1 (Linked to Plan #1) -->
+              <div class="triage-item linked">
+                <div class="triage-meta">
+                  <span class="badge badge-outline">Jira</span>
+                  <span class="mono" style="color:var(--muted-foreground);">PLAT-1842</span>
+                  <span class="badge badge-warning">外部来源</span>
+                  <span class="mono" style="margin-left:auto;color:var(--muted-foreground);">08:31</span>
+                </div>
+                <div class="triage-title">Webhook 网关 401 偶发抖动与验签重放窗口排查</div>
+                <div class="triage-desc">凌晨 02:14–04:30 出现 17 次签名校验失败，疑似时钟偏移与重放缓存未幂等…</div>
+                <div class="triage-foot">
+                  <div style="display:flex;align-items:center;gap:5px;">
+                    <span class="badge badge-info">已归入建议 #1</span>
+                    <span class="badge badge-secondary">PiPa v3</span>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:4px;">
+                    <button class="btn btn-outline btn-xs">直转</button>
+                    <button class="btn btn-ghost btn-icon-xs" title="延后"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></button>
+                    <button class="btn btn-ghost btn-icon-xs" title="忽略"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Item 2 (Linked to Plan #1) -->
+              <div class="triage-item linked">
+                <div class="triage-meta">
+                  <span class="badge badge-outline">飞书</span>
+                  <span class="mono" style="color:var(--muted-foreground);">值班告警群</span>
+                  <span class="badge badge-warning">外部来源</span>
+                  <span class="mono" style="margin-left:auto;color:var(--muted-foreground);">08:34</span>
+                </div>
+                <div class="triage-title">线上告警：飞书入站回调偶发 401 自动重试 3 次</div>
+                <div class="triage-desc">与 PLAT-1842 落在同一时间窗，建议总管家合并为同一排障主任务处理。</div>
+                <div class="triage-foot">
+                  <div style="display:flex;align-items:center;gap:5px;">
+                    <span class="badge badge-info">已归入建议 #1</span>
+                    <span class="badge badge-secondary">已去重合并</span>
+                  </div>
+                  <span class="mono" style="font-size:10.5px;color:var(--muted-foreground);">dedupe:feishu-401</span>
+                </div>
+              </div>
+
+              <!-- Item 3 -->
+              <div class="triage-item">
+                <div class="triage-meta">
+                  <span class="badge badge-outline">GitHub</span>
+                  <span class="mono" style="color:var(--muted-foreground);">#419</span>
+                  <span class="badge badge-warning">外部来源</span>
+                  <span class="mono" style="margin-left:auto;color:var(--muted-foreground);">08:30</span>
+                </div>
+                <div class="triage-title">数据主权导出支持附带 Markdown 附件清单与 SHA-256 校验</div>
+                <div class="triage-desc">用户反馈 tar.gz 导出包缺少 attachments/manifest.json 方便二次迁移校验。</div>
+                <div class="triage-foot">
+                  <span class="badge badge-secondary">已归入建议 #2</span>
+                  <button class="btn btn-ghost btn-xs">直转任务</button>
+                </div>
+              </div>
+
+              <!-- Item 4 -->
+              <div class="triage-item">
+                <div class="triage-meta">
+                  <span class="badge badge-outline">定时采集</span>
+                  <span class="mono" style="color:var(--muted-foreground);">08:30 晨巡</span>
+                  <span class="badge badge-warning">外部来源</span>
+                  <span class="mono" style="margin-left:auto;color:var(--muted-foreground);">08:30</span>
+                </div>
+                <div class="triage-title">SQLite WAL 文件长批处理后膨胀至 420MB 触发磁盘阈值</div>
+                <div class="triage-desc">节点 prod-vps-01 巡检：busy_timeout 期间 autocheckpoint 延迟，需调优阈值。</div>
+                <div class="triage-foot">
+                  <span class="badge badge-secondary">已归入建议 #3</span>
+                  <button class="btn btn-ghost btn-xs">直转任务</button>
+                </div>
+              </div>
+
+              <!-- Item 5 (Human trust) -->
+              <div class="triage-item">
+                <div class="triage-meta">
+                  <span class="badge badge-outline">手动</span>
+                  <span class="badge badge-secondary">人工</span>
+                  <span class="mono" style="margin-left:auto;color:var(--muted-foreground);">09:12</span>
+                </div>
+                <div class="triage-title">整理 1 月份 VPS TLS 证书自动续期与冷备恢复演练清单</div>
+                <div class="triage-desc">下周五前核对 Caddy 自动续期日志并跑一次 VACUUM INTO 热备恢复。</div>
+                <div class="triage-foot">
+                  <span class="badge badge-secondary">已归入建议 #4</span>
+                  <button class="btn btn-ghost btn-xs">直转任务</button>
+                </div>
+              </div>
+
+              <!-- Item 6 -->
+              <div class="triage-item">
+                <div class="triage-meta">
+                  <span class="badge badge-outline">Webhook</span>
+                  <span class="mono" style="color:var(--muted-foreground);">sentry-991</span>
+                  <span class="badge badge-warning">外部来源</span>
+                  <span class="mono" style="margin-left:auto;color:var(--muted-foreground);">昨天</span>
+                </div>
+                <div class="triage-title">移动端 390px 窄屏长代码块偶发横向滚动条抖动</div>
+                <div class="triage-desc">低频样式反馈，已建议归类为待办观察项。</div>
+                <div class="triage-foot">
+                  <span class="badge badge-secondary">待处理</span>
+                  <button class="btn btn-ghost btn-xs">直转任务</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Daily Plan · Concierge Digest -->
+          <div class="plan-col">
+            <div class="plan-header">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                <span style="font-size:13.5px;font-weight:600;color:var(--foreground);">今日任务规划</span>
+                <span class="mono" style="font-size:12px;color:var(--muted-foreground);">2026-12-31</span>
+                <span class="badge badge-warning">待确认草案</span>
+                <span class="select-pill mono" style="font-size:11px;">
+                  <span>09:00 批次</span>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+                </span>
+              </div>
+              <button class="btn btn-ghost btn-xs">查看总管家推理 →</button>
+            </div>
+
+            <div class="plan-body">
+              <div class="concierge-summary">
+                <div style="display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--muted-foreground);">
+                  <span style="font-weight:500;color:var(--foreground);">总管家归纳摘要</span>
+                  <span class="mono">归纳 7 条线索 → 去重合并为 4 项建议 · 涉及 2 个项目</span>
+                </div>
+                <div style="font-size:12px;color:var(--muted-foreground);line-height:1.45;">
+                  已将 <span class="mono" style="color:var(--foreground);">PLAT-1842</span> 与飞书告警合并为同一排障主任务，建议按 2 阶段流水线推进并保留人工终审卡点；SQLite WAL 膨胀建议高优交由 VPS 运维主管直接排查。
+                </div>
+              </div>
+
+              <!-- Project Cluster 1: PiPa v3 -->
+              <div class="frame">
+                <div class="frame-header">
+                  <div style="display:flex;align-items:center;gap:7px;">
+                    <span style="font-weight:600;color:var(--foreground);">PiPa v3</span>
+                    <span class="badge badge-secondary">主管：总管家</span>
+                  </div>
+                  <span class="mono" style="font-size:11px;color:var(--muted-foreground);">2 项建议</span>
+                </div>
+                <div class="frame-panel">
+                  <!-- Proposal 1 (Active Focus + Subtasks & Stages) -->
+                  <div class="plan-action-row active-focus">
+                    <span class="checkbox checked" style="margin-top:2px;">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg>
+                    </span>
+                    <div class="plan-action-main">
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <span style="font-size:13px;font-weight:500;color:var(--foreground);">修复 Webhook 网关 401 抖动与验签重放窗口</span>
+                        <span class="badge badge-error">高优</span>
+                        <span class="badge badge-info">来自 2 条线索：PLAT-1842 · 飞书告警</span>
+                      </div>
+                      <div style="font-size:11.5px;color:var(--muted-foreground);">
+                        理由：两处报错落于同一 02:14 时间窗，合并建主任务并分阶段推进可避免重复排查。
+                      </div>
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <span class="select-pill"><span>项目：PiPa v3</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></span>
+                        <span class="select-pill"><span>派发：主管自动派活</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></span>
+                        <span class="badge badge-secondary">主/子任务 · 2 阶段</span>
+                      </div>
+                      <div class="substage-box">
+                        <div style="display:flex;align-items:center;justify-content:space-between;font-size:11px;">
+                          <span style="font-weight:500;color:var(--foreground);">预计拆分 3 个子任务（Stage 1 并行 → Stage 2 终验）</span>
+                          <span style="display:inline-flex;align-items:center;gap:6px;color:var(--muted-foreground);">保留分阶段 <span class="switch on"><span class="switch-thumb"></span></span></span>
+                        </div>
+                        <div class="substage-row">
+                          <span class="badge badge-outline mono">S1</span>
+                          <span style="flex:1;">复现 401 验签路径与重放窗口边界取证</span>
+                          <span class="badge badge-secondary">服务端扫地僧</span>
+                        </div>
+                        <div class="substage-row">
+                          <span class="badge badge-outline mono">S1</span>
+                          <span style="flex:1;">补齐时钟容错与幂等重放离线单测</span>
+                          <span class="badge badge-secondary">服务端扫地僧</span>
+                        </div>
+                        <div class="substage-row">
+                          <span class="badge badge-outline mono">S2</span>
+                          <span style="flex:1;">灰度发版验证与线上告警静默观测</span>
+                          <span class="badge badge-warning">需人工终审</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Proposal 2 -->
+                  <div class="plan-action-row">
+                    <span class="checkbox checked" style="margin-top:2px;">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg>
+                    </span>
+                    <div class="plan-action-main">
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <span style="font-size:13px;font-weight:500;color:var(--foreground);">数据主权导出支持 Markdown 附件清单与 SHA-256 校验</span>
+                        <span class="badge badge-warning">中优</span>
+                        <span class="badge badge-secondary">来自 1 条线索：GitHub #419</span>
+                      </div>
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <span class="select-pill"><span>项目：PiPa v3</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></span>
+                        <span class="select-pill"><span>派发：直派角色</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></span>
+                        <span class="select-pill"><span>P5开发工程师</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Project Cluster 2: VPS 运维 -->
+              <div class="frame">
+                <div class="frame-header">
+                  <div style="display:flex;align-items:center;gap:7px;">
+                    <span style="font-weight:600;color:var(--foreground);">VPS 运维</span>
+                    <span class="badge badge-secondary">主管：运维专家</span>
+                  </div>
+                  <span class="mono" style="font-size:11px;color:var(--muted-foreground);">2 项建议</span>
+                </div>
+                <div class="frame-panel">
+                  <!-- Proposal 3 -->
+                  <div class="plan-action-row">
+                    <span class="checkbox checked" style="margin-top:2px;">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg>
+                    </span>
+                    <div class="plan-action-main">
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <span style="font-size:13px;font-weight:500;color:var(--foreground);">排查 SQLite WAL 膨胀并调优自动 Checkpoint 阈值</span>
+                        <span class="badge badge-error">高优</span>
+                        <span class="badge badge-secondary">来自 1 条线索：08:30 晨巡</span>
+                      </div>
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <span class="select-pill"><span>项目：VPS 运维</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></span>
+                        <span class="select-pill"><span>派发：主管自动派活</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Proposal 4 (Unchecked) -->
+                  <div class="plan-action-row" style="opacity:.78;">
+                    <span class="checkbox" style="margin-top:2px;"></span>
+                    <div class="plan-action-main">
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <span style="font-size:13px;font-weight:500;color:var(--foreground);">整理 1 月份 VPS TLS 证书续期与冷备演练清单</span>
+                        <span class="badge badge-secondary">低优</span>
+                        <span class="badge badge-warning">需拍板</span>
+                        <span class="badge badge-secondary">来自 1 条线索：手动</span>
+                      </div>
+                      <div style="display:flex;align-items:center;gap:6px;">
+                        <span class="select-pill"><span>项目：VPS 运维</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></span>
+                        <span class="select-pill"><span>派发：仅建待办</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Sticky Action Footer -->
+            <div class="plan-sticky-foot">
+              <div style="display:flex;align-items:center;gap:9px;font-size:12px;">
+                <span class="checkbox checked">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg>
+                </span>
+                <span style="color:var(--foreground);">已选 <span class="mono" style="font-weight:600;">3 / 4</span> 项</span>
+                <span class="mono" style="color:var(--muted-foreground);">将创建 3 个主任务、3 个子任务 · 归档 4 条线索</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <button class="btn btn-ghost btn-sm">归档草案</button>
+                <button class="btn btn-primary btn-sm">一键转化并派发 (<span class="mono">3</span>)</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- =====================================================================
+           VIEW 2: TASK DETAIL + STAGE 1 / 2 / 3 PIPELINE + WAKEUPS (Light)
+           ===================================================================== -->
+      <section id="view-task-stages" class="view-screen">
+        <header class="topbar">
+          <div class="topbar-left">
+            <span style="font-size:12.5px;color:var(--muted-foreground);">任务</span>
+            <span style="color:var(--muted-foreground);">/</span>
+            <span style="font-size:12.5px;color:var(--muted-foreground);">PiPa v3</span>
+            <span style="color:var(--muted-foreground);">/</span>
+            <span class="mono" style="font-size:12.5px;font-weight:600;color:var(--foreground);">ALNI-39</span>
+            <span class="badge badge-info"><span class="dot dot-info"></span>执行中</span>
+            <span class="badge badge-outline">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg>
+              顶层任务 · 终审归人
+            </span>
+          </div>
+          <div class="topbar-right">
+            <button class="btn btn-outline btn-sm">任务文档</button>
+            <button class="btn btn-outline btn-sm">新建条件唤醒</button>
+          </div>
+        </header>
+
+        <div class="task-detail-split">
+          <!-- Left Primary Column: Task Title + Stage 1 / 2 / 3 Subtask Pipeline -->
+          <div class="task-main-pane">
+            <!-- Title + Progress Stepper -->
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;">
+                <div>
+                  <h2 style="margin:0;font-size:16px;font-weight:600;letter-spacing:-0.015em;color:var(--foreground);">
+                    PiPa v3.5 工作流编排：Inbox 收集规划、主/子任务分阶段与通用 Wakeups 引擎
+                  </h2>
+                  <div style="margin-top:4px;display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--muted-foreground);">
+                    <span>负责人：<strong style="color:var(--foreground);font-weight:500;">总管家</strong></span>
+                    <span>·</span>
+                    <span class="mono">子任务 2/5 已完成 · 当前 Stage 2</span>
+                    <span>·</span>
+                    <span>顶层任务禁止任何 Agent 自动标完成，须由人工拍板</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Horizontal Stage Stepper -->
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:2px;">
+                <div class="pipeline-stepper">
+                  <span class="step-pill done"><span class="mono">Stage 1</span> · 2/2 已完成 ✓</span>
+                  <span style="color:var(--muted-foreground);font-size:11px;">→</span>
+                  <span class="step-pill active"><span class="mono">Stage 2</span> · 0/2 待验收 ●</span>
+                  <span style="color:var(--muted-foreground);font-size:11px;">→</span>
+                  <span class="step-pill locked"><svg style="width:11px;height:11px;opacity:.75;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span class="mono">Stage 3</span> · 0/1 等待前置</span>
+                </div>
+                <button class="btn btn-outline btn-xs">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+                  <span>新增子任务</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- STAGE 1 (Completed) -->
+            <div class="frame">
+              <div class="frame-header">
+                <div style="display:flex;align-items:center;gap:7px;">
+                  <span class="mono" style="font-weight:600;color:var(--foreground);">Stage 1</span>
+                  <span class="badge badge-success">已完成 · 已自动解锁 Stage 2</span>
+                  <span class="mono" style="font-size:11px;color:var(--muted-foreground);">2 / 2</span>
+                </div>
+                <span style="font-size:11px;color:var(--muted-foreground);">同阶段并行 · 全部终结自动放行</span>
+              </div>
+              <div class="frame-panel">
+                <div class="subtask-row">
+                  <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                    <span class="badge badge-success">已完成</span>
+                    <span class="truncate" style="font-weight:500;color:var(--foreground);">后端核心引擎：Inbox / 分阶段屏障 / Wakeups 协议与单测</span>
+                    <span class="badge badge-secondary">服务端扫地僧</span>
+                    <span class="badge badge-info">主管已验收</span>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                    <span class="mono" style="font-size:11px;color:var(--muted-foreground);">12:14</span>
+                    <span class="select-pill mono"><span>Stage 1</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></span>
+                  </div>
+                </div>
+                <div class="subtask-row">
+                  <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                    <span class="badge badge-success">已完成</span>
+                    <span class="truncate" style="font-weight:500;color:var(--foreground);">UI 体验精简：侧栏配置平铺 5 项 + Trace 纯等宽 JSON 代码块</span>
+                    <span class="badge badge-secondary">P5开发工程师</span>
+                    <span class="badge badge-info">主管已验收</span>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                    <span class="mono" style="font-size:11px;color:var(--muted-foreground);">12:08</span>
+                    <span class="select-pill mono"><span>Stage 1</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- STAGE 2 (In Review: Regular Subtask vs Requires Human Review Gate) -->
+            <div class="frame" style="border-color:var(--info-border);">
+              <div class="frame-header">
+                <div style="display:flex;align-items:center;gap:7px;">
+                  <span class="mono" style="font-weight:600;color:var(--foreground);">Stage 2</span>
+                  <span class="badge badge-warning">待验收放行 · 2/2 已交付</span>
+                  <span class="mono" style="font-size:11px;color:var(--muted-foreground);">0 / 2 完成</span>
+                </div>
+                <button class="btn btn-ghost btn-xs">+ 添加到 Stage 2</button>
+              </div>
+              <div class="frame-panel">
+                <!-- Regular subtask: Lead agent can approve -->
+                <div class="subtask-row">
+                  <div style="display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;">
+                    <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                      <span class="badge badge-warning">待审</span>
+                      <span style="font-weight:500;color:var(--foreground);">全站前端落地：Inbox 工作台、阶段流水线与 Wakeups 面板</span>
+                      <span class="badge badge-secondary">P5开发工程师</span>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted-foreground);">
+                      <span class="badge badge-info">主 Agent 可验收推进</span>
+                      <span>· 已唤醒总管家评审，通过后自动推进阶段</span>
+                    </div>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                    <span class="select-pill mono"><span>Stage 2</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></span>
+                    <button class="btn btn-outline btn-xs">人工确认完成</button>
+                  </div>
+                </div>
+
+                <!-- High-risk subtask: requiresHumanReview=1 -->
+                <div class="subtask-row" style="background:color-mix(in srgb, var(--warning) 4%, transparent);">
+                  <div style="display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;">
+                    <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                      <span class="badge badge-warning">待审</span>
+                      <span style="font-weight:500;color:var(--foreground);">SQLite WAL 生产迁移脚本与零停机回滚校验</span>
+                      <span class="badge badge-secondary">服务端扫地僧</span>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted-foreground);">
+                      <span class="badge badge-warning">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg>
+                        需人工终审卡点
+                      </span>
+                      <span>· 主 Agent 已被硬拦截，必须由你点击确认方可解锁 Stage 3</span>
+                    </div>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                    <span class="select-pill mono"><span>Stage 2</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></span>
+                    <button class="btn btn-primary btn-xs">确认完成并放行</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- STAGE 3 (Blocked by Stage 2 + Manual Dependency) -->
+            <div class="frame">
+              <div class="frame-header">
+                <div style="display:flex;align-items:center;gap:7px;">
+                  <span class="mono" style="font-weight:600;color:var(--foreground);">Stage 3</span>
+                  <span class="badge badge-secondary">等待 Stage 2 解锁</span>
+                  <span class="mono" style="font-size:11px;color:var(--muted-foreground);">0 / 1</span>
+                </div>
+                <span style="font-size:11px;color:var(--muted-foreground);">解锁后自动按直派策略启动</span>
+              </div>
+              <div class="frame-panel">
+                <div class="subtask-row">
+                  <div style="display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;">
+                    <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                      <span class="badge badge-secondary">待办</span>
+                      <span style="font-weight:500;color:var(--foreground);">v3.5 真实浏览器端到端回归验收与 1440×900 实机截图</span>
+                      <span class="badge badge-secondary">美工</span>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:6px;">
+                      <span class="badge badge-warning">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                        等待 Stage 2
+                      </span>
+                      <span class="badge badge-outline">依赖：测试环境假模型镜像就绪</span>
+                    </div>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                    <span class="select-pill mono"><span>Stage 3</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Inline Quick Add Subtask Strip -->
+            <div class="inline-add-box">
+              <div style="display:flex;align-items:center;gap:8px;flex:1;min-width:0;">
+                <svg style="width:14px;height:14px;color:var(--muted-foreground);" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+                <span style="color:var(--muted-foreground);font-size:12px;">快速添加子任务标题…</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:7px;">
+                <span class="select-pill mono"><span>Stage 3</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></span>
+                <span class="select-pill"><span>指定角色</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></span>
+                <span style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--muted-foreground);">人工卡点 <span class="switch"><span class="switch-thumb"></span></span></span>
+                <button class="btn btn-outline btn-xs">添加</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right Context Column: Dependencies + Wakeups + Flush-Left Pure JSON Trace -->
+          <aside class="task-side-pane">
+            <!-- Dependencies Chain -->
+            <div style="display:flex;flex-direction:column;gap:6px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;">
+                <span style="font-size:12px;font-weight:600;color:var(--foreground);">依赖链（blockedBy）</span>
+                <button class="btn btn-ghost btn-xs">+ 添加依赖</button>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:5px;">
+                <span class="badge badge-success">前置：v3.4 Coss UI 验收 ✓</span>
+                <span class="badge badge-outline">手动：测试环境假模型镜像 ×</span>
+              </div>
+            </div>
+
+            <!-- Wakeups Compact Section -->
+            <div style="display:flex;flex-direction:column;gap:7px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;">
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <span style="font-size:12px;font-weight:600;color:var(--foreground);">关联条件唤醒</span>
+                  <span class="badge badge-info mono">2</span>
+                </div>
+                <button class="btn btn-outline btn-xs">+ 创建唤醒</button>
+              </div>
+
+              <div class="frame">
+                <div class="frame-panel">
+                  <div class="frame-row" style="display:flex;flex-direction:column;gap:5px;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                      <div style="display:flex;align-items:center;gap:5px;min-width:0;">
+                        <span class="dot dot-info"></span>
+                        <span class="truncate" style="font-size:12px;font-weight:500;color:var(--foreground);">Stage 2 全部交付后唤醒总管家验收</span>
+                      </div>
+                      <button class="btn btn-outline btn-xs">触发</button>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+                      <span class="badge badge-outline">等待子任务阶段</span>
+                      <span class="badge badge-secondary">→ 总管家</span>
+                      <span class="badge badge-info mono">Stage 2 · 2/2 已交付</span>
+                    </div>
+                    <div class="mono" style="font-size:10.5px;color:var(--muted-foreground);">有效期剩余 41h · 含 1 项人工终审卡点</div>
+                  </div>
+
+                  <div class="frame-row" style="display:flex;flex-direction:column;gap:5px;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                      <div style="display:flex;align-items:center;gap:5px;min-width:0;">
+                        <span class="dot dot-info"></span>
+                        <span class="truncate" style="font-size:12px;font-weight:500;color:var(--foreground);">Stage 3 验收完成后起草发版日志</span>
+                      </div>
+                      <button class="btn btn-outline btn-xs">触发</button>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+                      <span class="badge badge-outline">等待任务完成</span>
+                      <span class="badge badge-secondary">→ 项目对话</span>
+                      <span class="badge badge-warning">遇阻塞提前唤醒</span>
+                    </div>
+                    <div class="mono" style="font-size:10.5px;color:var(--muted-foreground);">0/1 已就绪 · 有效期剩余 68h</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Latest Run Trace (Flush-Left + Pure Monospace JSON CodeBlock, ZERO JsonTree!) -->
+            <div style="display:flex;flex-direction:column;gap:7px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;">
+                <span style="font-size:12px;font-weight:600;color:var(--foreground);">最新主管评审轨迹</span>
+                <span class="mono" style="font-size:11px;color:var(--muted-foreground);">总管家 · 13:18</span>
+              </div>
+
+              <div class="trace-root">
+                <div class="trace-head">
+                  <span style="display:inline-flex;align-items:center;gap:6px;color:var(--foreground);font-weight:500;">
+                    <svg style="width:13px;height:13px;opacity:.75;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>
+                    <span class="mono">已工作 2.1s · 3 步 ⌄</span>
+                  </span>
+                  <span class="badge badge-success">已验收 Stage 1</span>
+                </div>
+
+                <!-- Read Group -->
+                <div class="trace-row first">
+                  <div class="trace-rail"><span class="trace-node"><svg style="width:12px;height:12px;color:var(--muted-foreground);" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span></div>
+                  <div style="display:flex;flex-direction:column;gap:4px;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;font-size:11.5px;">
+                      <span style="color:var(--muted-foreground);">查阅 <span class="mono" style="color:var(--foreground);">2</span> 个文件</span>
+                      <span class="mono" style="font-size:10.5px;color:var(--muted-foreground);">18ms</span>
+                    </div>
+                    <div style="display:flex;flex-wrap:wrap;gap:5px;">
+                      <span class="file-pill">v3.5-protocol.md</span>
+                      <span class="file-pill">stage-barrier.test.ts</span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Tool Call with Pure Monospace JSON CodeBlock (NO JsonTree!) -->
+                <div class="trace-row">
+                  <div class="trace-rail"><span class="trace-node"><span class="trace-dot"></span></span></div>
+                  <div style="min-width:0;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;font-size:11.5px;">
+                      <span class="truncate"><span style="color:var(--muted-foreground);">运行</span> <span class="mono" style="font-weight:500;color:var(--foreground);">manage_task</span> <span class="mono" style="color:var(--muted-foreground);">approve_subtask</span></span>
+                      <span class="mono" style="font-size:10.5px;color:var(--muted-foreground);">34ms</span>
+                    </div>
+                    <div class="code-block">
+                      <div class="code-head">
+                        <span>入参（已脱敏） · json</span>
+                        <span>复制</span>
+                      </div>
+                      <pre class="code-pre">{
+  <span style="color:var(--syn-key);">"action"</span>: <span style="color:var(--syn-str);">"approve_subtask"</span>,
+  <span style="color:var(--syn-key);">"taskId"</span>: <span style="color:var(--syn-str);">"task_s1_backend"</span>,
+  <span style="color:var(--syn-key);">"unlockNextStage"</span>: <span style="color:var(--syn-kw);">true</span>
+}</pre>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Closing Cap -->
+                <div class="trace-row last">
+                  <div class="trace-rail"><span class="trace-node"><svg style="width:12.5px;height:12.5px;color:var(--success-fg);" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg></span></div>
+                  <div style="font-size:11.5px;color:var(--muted-foreground);">思考完成 · 已放行 Stage 2 并行启动</div>
+                </div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- =====================================================================
+           VIEW 3: AUTOMATIONS UNIFIED (Wakeups + Collectors + Presets, Dark)
+           ===================================================================== -->
+      <section id="view-automations" class="view-screen">
+        <!-- Flattened Topbar: ZERO duplicate 5-tab bar, single Primary CTA -->
+        <header class="topbar">
+          <div class="topbar-left">
+            <h1 class="page-title">自动化</h1>
+            <span style="font-size:12px;color:var(--muted-foreground);">条件唤醒规则、Inbox 定时采集器与周期汇报预设统一编排</span>
+          </div>
+          <div class="topbar-right">
+            <button class="btn btn-primary btn-sm">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+              <span>新建唤醒规则</span>
+            </button>
+          </div>
+        </header>
+
+        <div class="auto-scroll">
+          <div class="auto-container">
+            <!-- SECTION 1: WAKEUPS -->
+            <section>
+              <div class="sec-head">
+                <div class="sec-title">
+                  <span>条件与时间唤醒规则（Wakeups）</span>
+                  <div class="stat-strip mono">
+                    <span class="badge badge-info">监听中 4</span>
+                    <span>条件 3 · 周期 1 · 近 24h 触发 6</span>
+                  </div>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <div class="segmented">
+                    <span class="seg-item active">监听中 <span class="mono">4</span></span>
+                    <span class="seg-item">已触发 <span class="mono">6</span></span>
+                    <span class="seg-item">全部</span>
+                  </div>
+                  <span class="select-pill">
+                    <span>全部类型</span>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+                  </span>
+                </div>
+              </div>
+
+              <div class="frame">
+                <div class="frame-panel">
+                  <!-- Wakeup 1: until_tasks + wakeOnBlocked -->
+                  <div class="wakeup-row">
+                    <div style="display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;">
+                      <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                        <span class="badge badge-info"><span class="dot dot-info"></span>监听中</span>
+                        <span style="font-size:13px;font-weight:500;color:var(--foreground);">双端协议与前端联调完成后唤醒总管家收口</span>
+                        <span class="badge badge-outline">等待任务完成</span>
+                        <span class="badge badge-secondary">→ 总管家</span>
+                      </div>
+                      <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:11.5px;">
+                        <span class="badge badge-info mono">1/2 已就绪</span>
+                        <span class="badge badge-warning">遇阻塞提前唤醒</span>
+                        <span class="mono" style="color:var(--muted-foreground);">目标状态：待审或完成 · 有效期剩余 41h</span>
+                      </div>
+                      <div class="truncate" style="font-size:11.5px;color:var(--muted-foreground);">
+                        指令：汇总 ALNI-40 与 ALNI-42 交付记录，核验协议一致性后推进 Stage 2 前端全站联调。
+                      </div>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                      <button class="btn btn-outline btn-xs">手动触发</button>
+                      <button class="btn btn-ghost btn-xs">取消</button>
+                    </div>
+                  </div>
+
+                  <!-- Wakeup 2: until_children_done -->
+                  <div class="wakeup-row">
+                    <div style="display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;">
+                      <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                        <span class="badge badge-info"><span class="dot dot-info"></span>监听中</span>
+                        <span style="font-size:13px;font-weight:500;color:var(--foreground);">ALNI-39 Stage 2 子任务全部交付后提醒验收放行</span>
+                        <span class="badge badge-outline">等待子任务阶段</span>
+                        <span class="badge badge-secondary">→ 任务主管 · PiPa v3</span>
+                      </div>
+                      <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:11.5px;">
+                        <span class="badge badge-info mono">Stage 2 · 2/2 已交付</span>
+                        <span class="mono" style="color:var(--muted-foreground);">有效期剩余 23h · 含 1 项人工终审卡点</span>
+                      </div>
+                      <div class="truncate" style="font-size:11.5px;color:var(--muted-foreground);">
+                        指令：评审普通子任务并标 done，若人工卡点尚未确认则推送待决提醒。
+                      </div>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                      <button class="btn btn-outline btn-xs">手动触发</button>
+                      <button class="btn btn-ghost btn-xs">取消</button>
+                    </div>
+                  </div>
+
+                  <!-- Wakeup 3: until_url_watch -->
+                  <div class="wakeup-row">
+                    <div style="display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;">
+                      <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                        <span class="badge badge-info"><span class="dot dot-info"></span>监听中</span>
+                        <span style="font-size:13px;font-weight:500;color:var(--foreground);">监听上游 @base-ui/react 新版本发布通告</span>
+                        <span class="badge badge-outline">外部 URL 监听</span>
+                        <span class="badge badge-secondary">→ 项目对话 · PiPa v3</span>
+                      </div>
+                      <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:11.5px;">
+                        <span class="mono" style="color:var(--muted-foreground);">每 15m 轮询 · https://api.github.com/repos/mui/base-ui/releases/latest · 有效期剩余 5d</span>
+                      </div>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                      <button class="btn btn-outline btn-xs">手动触发</button>
+                      <button class="btn btn-ghost btn-xs">取消</button>
+                    </div>
+                  </div>
+
+                  <!-- Wakeup 4: recurring -->
+                  <div class="wakeup-row">
+                    <div style="display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;">
+                      <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                        <span class="badge badge-info"><span class="dot dot-info"></span>监听中</span>
+                        <span style="font-size:13px;font-weight:500;color:var(--foreground);">工作日 09:00 触发总管家归纳收件箱今日规划</span>
+                        <span class="badge badge-outline">周期循环</span>
+                        <span class="badge badge-secondary">→ 总管家</span>
+                      </div>
+                      <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:11.5px;">
+                        <span class="mono" style="color:var(--muted-foreground);">cron 0 9 * * 1-5 · 下次 明早 09:00 · 已触发 12 次</span>
+                      </div>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                      <button class="btn btn-outline btn-xs">手动触发</button>
+                      <button class="btn btn-ghost btn-xs">取消</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- SECTION 2: INBOX COLLECTORS -->
+            <section>
+              <div class="sec-head">
+                <div class="sec-title">
+                  <span>Inbox 定时采集器与入站源（Collectors）</span>
+                  <span class="badge badge-secondary mono">3 个活跃</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <button class="btn btn-outline btn-xs">+ 新建采集源</button>
+                  <button class="btn btn-ghost btn-xs">前往收件箱 →</button>
+                </div>
+              </div>
+
+              <div class="frame">
+                <div class="frame-panel">
+                  <div class="frame-row" style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+                    <div style="display:flex;flex-direction:column;gap:3px;min-width:0;">
+                      <div style="display:flex;align-items:center;gap:7px;">
+                        <span style="font-size:13px;font-weight:500;color:var(--foreground);">每日晨间拉取 Jira / GitHub 上游工单</span>
+                        <span class="badge badge-outline">定时采集</span>
+                        <span class="badge badge-secondary">进规划确认</span>
+                      </div>
+                      <div class="mono" style="font-size:11px;color:var(--muted-foreground);">cron 30 8 * * * · 角色：调研采集员 · 默认项目：PiPa v3 · 上次 08:30 · 下次 明早 08:30</div>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                      <span class="switch on"><span class="switch-thumb"></span></span>
+                      <button class="btn btn-outline btn-xs">立即运行</button>
+                    </div>
+                  </div>
+
+                  <div class="frame-row" style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+                    <div style="display:flex;flex-direction:column;gap:3px;min-width:0;">
+                      <div style="display:flex;align-items:center;gap:7px;">
+                        <span style="font-size:13px;font-weight:500;color:var(--foreground);">GitHub Issues &amp; 飞书值班群入站 Webhook</span>
+                        <span class="badge badge-outline">Webhook</span>
+                        <span class="badge badge-secondary">进规划确认</span>
+                      </div>
+                      <div class="mono" style="font-size:11px;color:var(--muted-foreground);">POST /api/inbox/ingest/col_gh_feishu · 独立令牌验签 · dedupe_key 幂等去重</div>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                      <span class="switch on"><span class="switch-thumb"></span></span>
+                      <button class="btn btn-outline btn-xs">复制地址</button>
+                    </div>
+                  </div>
+
+                  <div class="frame-row" style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+                    <div style="display:flex;flex-direction:column;gap:3px;min-width:0;">
+                      <div style="display:flex;align-items:center;gap:7px;">
+                        <span style="font-size:13px;font-weight:500;color:var(--foreground);">VPS 节点磁盘 / WAL 监控 P1 告警自动入单</span>
+                        <span class="badge badge-outline">Webhook</span>
+                        <span class="badge badge-warning">自动直转派发</span>
+                      </div>
+                      <div class="mono" style="font-size:11px;color:var(--muted-foreground);">低风险可信监控源 · 目标项目：VPS 运维 · 直走 auto_lead 主管派活</div>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                      <span class="switch on"><span class="switch-thumb"></span></span>
+                      <button class="btn btn-outline btn-xs">复制地址</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- SECTION 3: CADENCE PRESETS -->
+            <section>
+              <div class="sec-head">
+                <div class="sec-title">
+                  <span>周期汇报预设模板（Cadence Presets）</span>
+                  <span style="font-size:11.5px;font-weight:400;color:var(--muted-foreground);">按需启用，默认保持文档库干净</span>
+                </div>
+              </div>
+
+              <div class="preset-grid">
+                <div class="preset-card">
+                  <div>
+                    <div class="preset-head">
+                      <span style="font-weight:600;font-size:12.5px;color:var(--foreground);">三级级联汇总链</span>
+                      <span class="badge badge-success">已启用</span>
+                    </div>
+                    <div style="margin-top:4px;font-size:11.5px;color:var(--muted-foreground);">双周包 → 季度报 → 年报逐级锁版引用。</div>
+                  </div>
+                  <div style="display:flex;align-items:center;justify-content:space-between;">
+                    <span class="mono" style="font-size:10.5px;color:var(--muted-foreground);">cascade</span>
+                    <button class="btn btn-ghost btn-xs">管理周期</button>
+                  </div>
+                </div>
+
+                <div class="preset-card">
+                  <div>
+                    <div class="preset-head">
+                      <span style="font-weight:600;font-size:12.5px;color:var(--foreground);">标准工作周报</span>
+                      <span class="badge badge-secondary">未启用</span>
+                    </div>
+                    <div style="margin-top:4px;font-size:11.5px;color:var(--muted-foreground);">每周五自动聚合交付物与下周计划。</div>
+                  </div>
+                  <div style="display:flex;align-items:center;justify-content:space-between;">
+                    <span class="mono" style="font-size:10.5px;color:var(--muted-foreground);">weekly</span>
+                    <button class="btn btn-outline btn-xs">一键启用</button>
+                  </div>
+                </div>
+
+                <div class="preset-card">
+                  <div>
+                    <div class="preset-head">
+                      <span style="font-weight:600;font-size:12.5px;color:var(--foreground);">每日进展简报</span>
+                      <span class="badge badge-secondary">未启用</span>
+                    </div>
+                    <div style="margin-top:4px;font-size:11.5px;color:var(--muted-foreground);">每日定时汇总完成事项与待审成果。</div>
+                  </div>
+                  <div style="display:flex;align-items:center;justify-content:space-between;">
+                    <span class="mono" style="font-size:10.5px;color:var(--muted-foreground);">daily</span>
+                    <button class="btn btn-outline btn-xs">一键启用</button>
+                  </div>
+                </div>
+
+                <div class="preset-card">
+                  <div>
+                    <div class="preset-head">
+                      <span style="font-weight:600;font-size:12.5px;color:var(--foreground);">自定义单周期</span>
+                      <span class="badge badge-secondary">模板</span>
+                    </div>
+                    <div style="margin-top:4px;font-size:11.5px;color:var(--muted-foreground);">插入可编辑单周期模板草稿按需调整。</div>
+                  </div>
+                  <div style="display:flex;align-items:center;justify-content:space-between;">
+                    <span class="mono" style="font-size:10.5px;color:var(--muted-foreground);">custom</span>
+                    <button class="btn btn-outline btn-xs">创建草稿</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <script>
+    function switchView(view) {
+      const valid = ["inbox", "task-stages", "automations"];
+      const target = valid.includes(view) ? view : "inbox";
+      document.querySelectorAll(".view-screen").forEach((el) => el.classList.remove("active"));
+      const screen = document.getElementById("view-" + target);
+      if (screen) screen.classList.add("active");
+      document.querySelectorAll(".nav-item[data-nav]").forEach((el) => {
+        el.classList.toggle("active", el.getAttribute("data-nav") === target);
+      });
+    }
+
+    function applyTheme(theme) {
+      document.documentElement.classList.toggle("dark", theme === "dark");
+    }
+
+    function toggleTheme() {
+      document.documentElement.classList.toggle("dark");
+    }
+
+    const params = new URLSearchParams(window.location.search);
+    applyTheme(params.get("theme") === "light" ? "light" : "dark");
+    switchView(params.get("view") || "inbox");
+  </script>
+</body>
+</html>
