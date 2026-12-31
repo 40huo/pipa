@@ -10,15 +10,20 @@ import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import {
   BellDot,
   BookOpen,
+  Bot,
+  CalendarClock,
   CheckSquare,
+  Cpu,
   FolderKanban,
   KeyRound,
   Menu,
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
+  Plug,
   Plus,
   Search,
+  Settings,
   SlidersHorizontal,
 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState, useSyncExternalStore } from "react";
@@ -335,6 +340,57 @@ export function AppShell({ children }: AppShellProps) {
     },
   ];
 
+  const studioNavItems = [
+    {
+      tab: "agents" as const,
+      label: "角色与能力",
+      icon: Bot,
+      keywords: "studio agents roles skills mcp 角色 能力 配置",
+    },
+    {
+      tab: "automations" as const,
+      label: "自动化",
+      icon: CalendarClock,
+      keywords: "studio automations schedules cadences 自动化 日程 汇报 模板 配置",
+    },
+    {
+      tab: "models" as const,
+      label: "模型与节点",
+      icon: Cpu,
+      keywords: "studio models llm runtime 模型 节点 供应商 配置",
+    },
+    {
+      tab: "integrations" as const,
+      label: "外部通道",
+      icon: Plug,
+      keywords: "studio integrations im webhook feishu dingtalk telegram 外部 通道 配置",
+    },
+    {
+      tab: "system" as const,
+      label: "系统与导出",
+      icon: Settings,
+      keywords: "studio system export backup 系统 导出 备份 配置",
+    },
+  ];
+
+  const activeStudioTab = useMemo(() => {
+    if (pathname === "/studio" || pathname === "/studio/") return "agents";
+    if (!pathname.startsWith("/studio/")) return null;
+    const raw = pathname.slice("/studio/".length).split("/")[0];
+    if (raw === "roles") return "agents";
+    if (raw === "cadences" || raw === "automation") return "automations";
+    if (
+      raw === "agents" ||
+      raw === "automations" ||
+      raw === "models" ||
+      raw === "integrations" ||
+      raw === "system"
+    ) {
+      return raw;
+    }
+    return "agents";
+  }, [pathname]);
+
   const commandGroups = useMemo(() => {
     const q = commandQuery.trim().toLowerCase();
     const all: CommandEntry[] = [
@@ -343,7 +399,16 @@ export function AppShell({ children }: AppShellProps) {
       { id: "nav-projects", label: "全部项目空间", group: "导航", keywords: "projects 项目", icon: <FolderKanban className="size-4" /> },
       { id: "nav-tasks", label: "全部任务台账", group: "导航", keywords: "tasks board 任务", icon: <CheckSquare className="size-4" /> },
       { id: "nav-docs", label: "通用知识库", group: "导航", keywords: "docs markdown 文档", icon: <BookOpen className="size-4" /> },
-      { id: "nav-studio", label: "工作台配置", group: "导航", keywords: "studio roles models 工作台 配置", icon: <SlidersHorizontal className="size-4" /> },
+      ...studioNavItems.map((item) => {
+        const IconComp = item.icon;
+        return {
+          id: `nav-studio-${item.tab}`,
+          label: item.label,
+          group: "导航" as const,
+          keywords: item.keywords,
+          icon: <IconComp className="size-4" />,
+        };
+      }),
       { id: "act-new-task", label: "新建任务", group: "快捷操作", keywords: "create task 新建任务", icon: <Plus className="size-4" /> },
       { id: "act-new-project", label: "新建项目空间", group: "快捷操作", keywords: "create project 新建项目", icon: <Plus className="size-4" /> },
       { id: "act-theme", label: theme === "dark" ? "切换为亮色主题" : "切换为暗色主题", group: "快捷操作", keywords: "theme dark light 主题", icon: <SlidersHorizontal className="size-4" /> },
@@ -390,7 +455,15 @@ export function AppShell({ children }: AppShellProps) {
     else if (id === "nav-projects") void navigate({ to: "/projects" });
     else if (id === "nav-tasks") void navigate({ to: "/tasks" });
     else if (id === "nav-docs") void navigate({ to: "/docs" });
-    else if (id === "nav-studio") void navigate({ to: "/studio/$tab", params: { tab: "agents" } });
+    else if (id.startsWith("nav-studio-")) {
+      const tab = id.slice("nav-studio-".length) as
+        | "agents"
+        | "automations"
+        | "models"
+        | "integrations"
+        | "system";
+      void navigate({ to: "/studio/$tab", params: { tab } });
+    }
     else if (id === "act-new-task") setNewTaskOpen(true);
     else if (id === "act-new-project") setNewProjectOpen(true);
     else if (id === "act-theme") handleThemeChange(theme === "dark" ? "light" : "dark");
@@ -650,39 +723,43 @@ export function AppShell({ children }: AppShellProps) {
             )}
           </div>
 
-          {/* 配置分区 */}
+          {/* 配置分区：直接平铺 5 个一级入口 */}
           <div className="mt-3 flex flex-col gap-0.5">
             {!isRail ? (
               <div className="mb-1 px-2 text-[11px] font-medium text-muted-foreground">配置</div>
             ) : null}
-            {(() => {
+            {studioNavItems.map((item) => {
+              const IconComp = item.icon;
+              const isActive = activeStudioTab === item.tab;
               const studioLink = (
                 <Link
+                  key={item.tab}
                   to="/studio/$tab"
-                  params={{ tab: "agents" }}
+                  params={{ tab: item.tab }}
                   onClick={() => inMobileDrawer && setMobileMenuOpen(false)}
-                  aria-current={pathname.startsWith("/studio") ? "page" : undefined}
+                  aria-label={isRail ? item.label : undefined}
+                  aria-current={isActive ? "page" : undefined}
                   className={cn(
                     "flex items-center rounded-md text-[13px] no-underline transition-colors",
                     isRail ? "mx-auto size-8 justify-center" : "h-7 gap-2 px-2",
-                    pathname.startsWith("/studio")
+                    isActive
                       ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
                       : "text-sidebar-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground",
                   )}
                 >
-                  <SlidersHorizontal className="size-3.5 shrink-0" strokeWidth={1.75} />
-                  {!isRail ? <span className="truncate">工作台</span> : null}
+                  <IconComp className="size-3.5 shrink-0" strokeWidth={1.75} />
+                  {!isRail ? <span className="truncate">{item.label}</span> : null}
                 </Link>
               );
               return isRail ? (
-                <Tooltip>
+                <Tooltip key={item.tab}>
                   <TooltipTrigger render={studioLink} />
-                  <TooltipPopup side="right">工作台</TooltipPopup>
+                  <TooltipPopup side="right">{item.label}</TooltipPopup>
                 </Tooltip>
               ) : (
                 studioLink
               );
-            })()}
+            })}
           </div>
         </nav>
       </ScrollArea>
