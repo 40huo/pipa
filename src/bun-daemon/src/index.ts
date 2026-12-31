@@ -1,8 +1,9 @@
-// 单机自托管 Bun HTTP + WebSocket + Web SPA 统一入口（PiPa v3）
+// 单机自托管 Bun HTTP + 全局 SSE + 远端 Runner WebSocket + Web SPA 统一入口（PiPa v3）
 // - 仅绑回环地址，所有写 RPC 经过 clientMutationId 持久化幂等去重
 // - 托管 web-dist/ 静态产物（真实路径 + 禁止符号链接逃逸校验）与 /api/export 数据主权导出
 import type {
   ImChannelUpsertInput,
+  PresenceUpdateInput,
   ProjectFields,
   TaskCreateParams, TaskUpdateParams, InboxItemInput, InboxStatus, PlanPromotion, PlanStatus, WakeupInput,
   LlmApiProtocol,
@@ -47,7 +48,8 @@ import { extname, join, resolve } from "node:path";
 import { buildExportBundle, buildExportTarGz } from "./export.ts";
 import { acquireDataDirLock } from "./data-dir-lock.ts";
 import { PipaLocalOrchestrator } from "./orchestrator.ts";
-import { BunDaemonWsHub, type DaemonWsData } from "./ws-hub.ts";
+import type { RunnerWsData } from "./runner-hub.ts";
+import { BunDaemonSseHub } from "./sse-hub.ts";
 
 export interface BunDaemonAppOptions {
   masterSecret?: string;
@@ -61,6 +63,10 @@ export interface BunDaemonAppOptions {
   fetchImpl?: typeof fetch;
   /** 可选前端静态产物目录（默认项目根 web-dist） */
   staticDir?: string;
+  /** 可选全局 SSE 事件中心（由 createBunDaemonServer 注入） */
+  sseHub?: BunDaemonSseHub;
+  /** 可选 SSE 心跳间隔（毫秒，默认 22s） */
+  heartbeatIntervalMs?: number;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -169,6 +175,27 @@ export function createBunDaemonApp(
         "content-type": "application/gzip",
         "content-disposition": `attachment; filename="pipa-v3-export-${stamp}.tar.gz"`,
       },
+    });
+  });
+
+  // 全局 SSE 实时事件流（替代浏览器 /ws 订阅制）
+  app.get("/api/events", (c) => {
+    const tokenHeader =
+      c.req.header("authorization") ??
+      (c.req.query("token") ? `Bearer ${c.req.query("token")}` : null);
+    if (!verifyBearerAuth(tokenHeader, opts.masterSecret)) {
+      return c.json({ ok: false, error: { code: "UNAUTHORIZED", message: "无效鉴权令牌" } }, 401);
+    }
+    if (!opts.sseHub) {
+      return c.json({ ok: false, error: { code: "SSE_UNAVAILABLE", message: "实时事件流未初始化" } }, 503);
+    }
+    const rawAfter = c.req.header("last-event-id") ?? c.req.query("afterTraceSeq") ?? "";
+    const parsedAfter = rawAfter.trim() !== "" ? Number(rawAfter.trim()) : 0;
+    const afterTraceSeq =
+      Number.isFinite(parsedAfter) && parsedAfter > 0 ? Math.floor(parsedAfter) : 0;
+    return opts.sseHub.createResponse({
+      signal: c.req.raw.signal,
+      afterTraceSeq,
     });
   });
 
@@ -284,6 +311,13 @@ export function createBunDaemonApp(
             await orch.recordUserActivity();
             return orch.flushHolding();
           }));
+        // 被动在场态上报：绑定 SSE clientId，绝不刷新 last_user_activity_at
+        case "presence.update":
+          return ok(
+            opts.sseHub
+              ? opts.sseHub.updatePresence(p as unknown as PresenceUpdateInput)
+              : { applied: false },
+          );
         case "chat.threads.list":
           return ok(await orch.chat.list(chatScope(p)));
         case "chat.threads.create":
@@ -1118,23 +1152,23 @@ export function createBunDaemonApp(
   return app;
 }
 
-/** 构造带实时 WebSocket (/ws) 与静态 SPA 托管的完整 Bun.serve 处理器 */
+/** 构造带全局 SSE (/api/events)、远端节点 (/ws/runner) 与静态 SPA 托管的完整 Bun.serve 处理器 */
 export function createBunDaemonServer(
   orch: PipaLocalOrchestrator,
   opts: BunDaemonAppOptions = {},
 ): {
   app: Hono;
-  hub: BunDaemonWsHub;
+  hub: BunDaemonSseHub;
   fetch: (
     req: Request,
-    server: Server<DaemonWsData>,
+    server: Server<RunnerWsData>,
   ) => Promise<Response | undefined> | Response | undefined;
-  websocket: WebSocketHandler<DaemonWsData>;
+  websocket: WebSocketHandler<RunnerWsData>;
 } {
-  const hub = new BunDaemonWsHub(orch);
+  const hub = opts.sseHub ?? new BunDaemonSseHub(orch, { heartbeatIntervalMs: opts.heartbeatIntervalMs });
 
   orch.subscribeRealtime({
-    onWorkflow: frame => hub.broadcastClient(frame),
+    onWorkflow: (frame) => hub.broadcastClient(frame),
     onBbWritten: (summary) => {
       hub.broadcastBbDelta(summary);
     },
@@ -1152,48 +1186,31 @@ export function createBunDaemonServer(
     },
   });
 
-  const app = createBunDaemonApp(orch, opts);
+  const app = createBunDaemonApp(orch, { ...opts, sseHub: hub });
 
-  const fetch = async (req: Request, server: Server<DaemonWsData>) => {
+  const fetch = async (req: Request, server: Server<RunnerWsData>) => {
     const url = new URL(req.url);
     if (url.pathname === "/ws/runner") {
-      const nodeId = opts.masterSecret && await orch.nodes.authenticate(req);
+      const nodeId = opts.masterSecret && (await orch.nodes.authenticate(req));
       if (!nodeId) return new Response("无效节点凭证", { status: 401 });
-      const data: DaemonWsData = { kind: "runner", nodeId, watches: new Map(), seq: 0 };
+      const data: RunnerWsData = { kind: "runner", nodeId };
       if (server.upgrade(req, { data })) return;
-      return new Response("WebSocket Upgrade Required", { status: 426 });
-    }
-    if (url.pathname === "/ws") {
-      const token =
-        req.headers.get("authorization") ??
-        (url.searchParams.get("token") ? `Bearer ${url.searchParams.get("token")}` : null);
-      if (!verifyBearerAuth(token, opts.masterSecret)) {
-        return Response.json(
-          { ok: false, error: { code: "UNAUTHORIZED", message: "无效鉴权令牌" } },
-          { status: 401 },
-        );
-      }
-      const data: DaemonWsData = { kind: "client", watches: new Map(), seq: 0 };
-      const upgraded = server.upgrade(req, { data });
-      if (upgraded) return undefined;
       return new Response("WebSocket Upgrade Required", { status: 426 });
     }
     return app.fetch(req);
   };
 
-  const websocket: WebSocketHandler<DaemonWsData> = {
-    open: (ws) => ws.data.kind === "runner" ? orch.nodes.open(ws) : hub.onOpen(ws),
-    message: (ws, msg) => {
-      if (ws.data.kind === "runner") return void orch.nodes.message(ws, msg);
-      void hub.onMessage(ws, msg);
-    },
-    close: (ws) => ws.data.kind === "runner" ? orch.nodes.disconnect(ws) : hub.onClose(ws),
+  const websocket: WebSocketHandler<RunnerWsData> = {
+    open: (ws) => orch.nodes.open(ws),
+    message: (ws, msg) => void orch.nodes.message(ws, msg),
+    close: (ws) => orch.nodes.disconnect(ws),
   };
 
   return { app, hub, fetch, websocket };
 }
 
-export { BunDaemonWsHub, type DaemonWsData } from "./ws-hub.ts";
+export { BunDaemonSseHub, type SseHubOptions } from "./sse-hub.ts";
+export type { RunnerWsData } from "./runner-hub.ts";
 export { buildExportBundle, buildExportTarGz } from "./export.ts";
 export { backupSqliteFile, backupSqliteOnline, type BackupResult } from "./backup.ts";
 
@@ -1238,9 +1255,11 @@ async function startDaemon() {
 
   const host = process.env.PIPA_HOST || "127.0.0.1";
   const status = orch.getModelStatus();
-  const server = Bun.serve<DaemonWsData>({
+  const server = Bun.serve<RunnerWsData>({
     hostname: host,
     port,
+    // 全局 SSE 心跳为 22s，显式放宽 Bun 默认 10s idleTimeout 避免长连接被误断
+    idleTimeout: 120,
     fetch: srv.fetch,
     websocket: srv.websocket,
   });
@@ -1249,6 +1268,7 @@ async function startDaemon() {
   const drain = async (reload: boolean) => {
     orch.beginDrain();
     clearInterval(timer);
+    srv.hub.close();
     const stopped = server.stop(reload);
     await orch.gracefulShutdown({ timeoutMs: Number(process.env.PIPA_SHUTDOWN_TIMEOUT_MS ?? 15_000) });
     if (reload) await stopped;
@@ -1270,7 +1290,7 @@ async function startDaemon() {
   process.once("SIGINT", shutdown);
 
   console.log(
-    `PiPa v3.5 daemon listening on http://${host}:${server.port ?? port} (healthz: /healthz, ws: /ws, runner: /ws/runner, export: /api/export, model: ${status.defaultModel})`,
+    `PiPa v3.5 daemon listening on http://${host}:${server.port ?? port} (healthz: /healthz, events: /api/events, runner: /ws/runner, export: /api/export, model: ${status.defaultModel})`,
   );
   return async () => {
     process.off("SIGTERM", shutdown);

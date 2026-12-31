@@ -315,7 +315,7 @@ describe("PiPa v3.2 Stage D：/healthz、SIGTERM 优雅停机、SQLite WAL 在�
     }
   });
 
-  test("VPS 部署模板完整且显式保留 /ws、/ws/runner 与 /hooks/*", async () => {
+  test("VPS 部署模板完整且显式保留 /api/events、/ws/runner 与 /hooks/*", async () => {
     const requiredFiles = [
       "deploy/docker/Dockerfile",
       "deploy/docker/docker-compose.yml",
@@ -338,12 +338,17 @@ describe("PiPa v3.2 Stage D：/healthz、SIGTERM 优雅停机、SQLite WAL 在�
     const nginx = await Bun.file(join(REPO_ROOT, "deploy/nginx/pipa.conf")).text();
     for (const cfg of [caddy, nginx]) {
       expect(cfg).toContain("/ws/runner");
-      expect(cfg).toContain("/ws");
+      expect(cfg).toContain("/api/events");
       expect(cfg).toContain("/hooks/");
       expect(cfg).toContain("X-Pipa-Node");
     }
     expect(nginx).toContain("Upgrade $http_upgrade");
+    expect(nginx).toContain("proxy_buffering off;");
     expect(nginx).toContain("access_log off;");
+    expect(caddy).toContain("flush_interval -1");
     expect(caddy).toContain("Authorization delete");
+    // 浏览器旧 /ws 通道已移除（仅保留 /ws/runner）
+    expect(nginx).not.toMatch(/location\s*=\s*\/ws\s*\{/);
+    expect(caddy).not.toMatch(/handle\s+\/ws\s*\{/);
   });
 });

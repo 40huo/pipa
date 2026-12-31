@@ -10,7 +10,7 @@ import {
 } from "../../runtime/src/adapters/remote-node/runner.ts";
 import { resolveJob } from "../../runtime/src/adapters/acp/config.ts";
 import { PipaLocalOrchestrator } from "../src/orchestrator.ts";
-import { createBunDaemonServer, type DaemonWsData } from "../src/index.ts";
+import { createBunDaemonServer, type RunnerWsData } from "../src/index.ts";
 
 const masterSecret = "fake-control-secret";
 const nodeToken = "b".repeat(64);
@@ -61,7 +61,7 @@ async function setup() {
     builtinTools: ["bb_read", "bb_write"],
   });
   const daemon = createBunDaemonServer(orch, { masterSecret });
-  const server = Bun.serve<DaemonWsData>({
+  const server = Bun.serve<RunnerWsData>({
     hostname: "127.0.0.1",
     port: 0,
     fetch: daemon.fetch,

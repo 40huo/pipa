@@ -1,6 +1,6 @@
 // PiPa v3.3 Phase 3 离线单元测试（bypass_critical 策略）：
-// - 三态在场感知（Active <1m / Present 1-30m / Away >30m）与被动 presence.context 绝不刷新活跃时间
-// - WS presence.context 多标签页聚合 + concierge.state 实时推送 + concierge.status 扩展字段
+// - 三态在场感知（Active <1m / Present 1-30m / Away >30m）与被动 presence.update 绝不刷新活跃时间
+// - SSE presence.update 多标签页聚合 + 断连自动清理 + concierge.state 实时推送 + concierge.status 扩展字段
 // - Quiet Wake（停言 2m）、Time Limit Wake（holding_since ≥ 10m 防饿死）、Catch-up Wake（Away 回归 + 重启 Outbox 补送）
 // - 空队列 concierge.flushHolding（零 LLM 调用返回 flushed: 0）
 // - bypass_critical：Away 暂缓普通推送，仅待批 ActionGate 与 unknown_halt 穿透
@@ -22,8 +22,8 @@ import {
   TIME_LIMIT_HOLD_MS,
 } from "@pipa/core";
 import { createScriptedTestModels, RoleCompiler } from "@pipa/runtime";
-import type { ServerWebSocket } from "bun";
-import { createBunDaemonApp, createBunDaemonServer, type DaemonWsData } from "../src/index.ts";
+import { createBunDaemonApp, createBunDaemonServer } from "../src/index.ts";
+import { openSseStream } from "./helpers/sse.ts";
 import { PipaLocalOrchestrator } from "../src/orchestrator.ts";
 
 const SECRET = "v33-phase3-secret";
@@ -51,17 +51,8 @@ function rpcClient(app: ReturnType<typeof createBunDaemonApp>) {
   };
 }
 
-function makeFakeWs(sent: ServerFrame[]): ServerWebSocket<DaemonWsData> {
-  return {
-    data: { kind: "client", watches: new Map(), seq: 0 },
-    send: (raw: string) => {
-      sent.push(JSON.parse(raw) as ServerFrame);
-    },
-  } as unknown as ServerWebSocket<DaemonWsData>;
-}
-
 describe("PiPa v3.3 Phase 3: 显式沉默、三态在场感知与防打扰唤醒", () => {
-  test("三态阈值、被动 presence.context 多标签页聚合（不刷新活跃时间）与空队列 flushHolding", async () => {
+  test("三态阈值、被动 presence.update 多标签页聚合（不刷新活跃时间、断连清离）与空队列 flushHolding", async () => {
     let nowMs = 1_700_000_000_000;
     let llmCalls = 0;
     const models = createScriptedTestModels(() => {
@@ -108,64 +99,90 @@ describe("PiPa v3.3 Phase 3: 显式沉默、三态在场感知与防打扰唤醒
         (await orch.conciergeState.getSnapshot(t0 + AWAY_THRESHOLD_MS + 1)).presenceState,
       ).toBe("away");
 
-      // 推进至 Away 后，发送多个标签页的被动 presence.context：绝不能刷新 lastUserActivityAt
+      // 推进至 Away 后，建立两个全局 SSE 连接并发送被动 presence.update：绝不能刷新 lastUserActivityAt
       nowMs = t0 + AWAY_THRESHOLD_MS + 5_000;
-      const sent1: ServerFrame[] = [];
-      const sent2: ServerFrame[] = [];
-      const ws1 = makeFakeWs(sent1);
-      const ws2 = makeFakeWs(sent2);
-      srv.hub.onOpen(ws1);
-      srv.hub.onOpen(ws2);
+      const ac1 = new AbortController();
+      const ac2 = new AbortController();
+      const sse1 = await openSseStream(
+        await srv.app.request("/api/events", {
+          headers: { authorization: `Bearer ${SECRET}` },
+          signal: ac1.signal,
+        }),
+        ac1,
+      );
+      const sse2 = await openSseStream(
+        await srv.app.request("/api/events", {
+          headers: { authorization: `Bearer ${SECRET}` },
+          signal: ac2.signal,
+        }),
+        ac2,
+      );
+      try {
+        expect(
+          (
+            await rpc<{ applied: boolean }>("presence.update", {
+              clientId: sse1.clientId,
+              activeView: "docs",
+              activeUri: "bb://memory/a.md",
+              activeTaskId: null,
+              conciergeOpen: false,
+              visible: true,
+            })
+          ).result.applied,
+        ).toBe(true);
+        expect(
+          (
+            await rpc<{ applied: boolean }>("presence.update", {
+              clientId: sse2.clientId,
+              activeView: "tasks",
+              activeUri: null,
+              activeTaskId: "task-123",
+              conciergeOpen: true,
+              visible: false,
+            })
+          ).result.applied,
+        ).toBe(true);
 
-      await srv.hub.onMessage(
-        ws1,
-        JSON.stringify({
-          type: "presence.context",
+        const afterPassive = await orch.conciergeState.getSnapshot(nowMs);
+        expect(afterPassive.presenceState).toBe("away");
+        expect(afterPassive.lastUserActivityAt).toBe(t0);
+
+        // 多标签页聚合：优先取 visible=true 的 sse1
+        expect(orch.conciergeState.getViewContext()).toEqual({
+          anyVisible: true,
+          conciergeOpen: false,
           activeView: "docs",
           activeUri: "bb://memory/a.md",
           activeTaskId: null,
+        });
+
+        // 关闭 sse1 后自动清除该 Tab 在场态并回落到 sse2
+        await sse1.close();
+        expect(orch.conciergeState.getViewContext()).toEqual({
+          anyVisible: false,
           conciergeOpen: false,
-          visible: true,
-        }),
-      );
-      await srv.hub.onMessage(
-        ws2,
-        JSON.stringify({
-          type: "presence.context",
           activeView: "tasks",
           activeUri: null,
           activeTaskId: "task-123",
-          conciergeOpen: true,
-          visible: false,
-        }),
-      );
+        });
 
-      const afterPassive = await orch.conciergeState.getSnapshot(nowMs);
-      expect(afterPassive.presenceState).toBe("away");
-      expect(afterPassive.lastUserActivityAt).toBe(t0);
+        // 状态变更应实时广播 concierge.state
+        await orch.emitConciergeState();
+        await sse2.waitForMatch((f) => f.type === "concierge.state");
 
-      // 多标签页聚合：优先取 visible=true 的 ws1
-      expect(orch.conciergeState.getViewContext()).toEqual({
-        anyVisible: true,
-        conciergeOpen: false,
-        activeView: "docs",
-        activeUri: "bb://memory/a.md",
-        activeTaskId: null,
-      });
-
-      // 关闭 ws1 后自动回落到 ws2
-      srv.hub.onClose(ws1);
-      expect(orch.conciergeState.getViewContext()).toEqual({
-        anyVisible: false,
-        conciergeOpen: false,
-        activeView: "tasks",
-        activeUri: null,
-        activeTaskId: "task-123",
-      });
-
-      // 状态变更应实时广播 concierge.state
-      await orch.emitConciergeState();
-      expect(sent2.some((f) => f.type === "concierge.state")).toBe(true);
+        // 关闭 sse2 后全局在场态清空
+        await sse2.close();
+        expect(orch.conciergeState.getViewContext()).toEqual({
+          anyVisible: false,
+          conciergeOpen: false,
+          activeView: null,
+          activeUri: null,
+          activeTaskId: null,
+        });
+      } finally {
+        await sse1.close();
+        await sse2.close();
+      }
     } finally {
       await orch.close();
     }

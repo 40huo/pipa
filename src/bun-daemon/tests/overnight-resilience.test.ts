@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerFrame } from "@pipa/protocol";
 import { createScriptedTestModels } from "@pipa/runtime";
-import { createBunDaemonServer, type DaemonWsData } from "../src/index.ts";
+import { createBunDaemonServer, type RunnerWsData } from "../src/index.ts";
+import { openSseStream } from "./helpers/sse.ts";
 import { PipaLocalOrchestrator } from "../src/orchestrator.ts";
 
 interface QueuedMutation {
@@ -219,7 +220,7 @@ describe("PiPa v3 隔夜真实韧性验收：离线补发 + 冷启动调度 + �
         },
       });
       const daemon = createBunDaemonServer(orch, { masterSecret: secret });
-      const server = Bun.serve<DaemonWsData>({
+      const server = Bun.serve<RunnerWsData>({
         hostname: "127.0.0.1",
         port,
         fetch: daemon.fetch,
@@ -277,34 +278,31 @@ describe("PiPa v3 隔夜真实韧性验收：离线补发 + 冷启动调度 + �
       expect(isQueuedOfflineReceipt(offlineReceipt)).toBe(true);
       expect(persistedOutbox).toHaveLength(1);
 
-      // === 阶段 3：后台重启补发队列 -> 隔夜 03:00 闹钟唤醒 + 实时 WS 通知 + 挂起审批 ===
+      // === 阶段 3：后台重启补发队列 -> 隔夜 03:00 闹钟唤醒 + 实时 SSE 通知 + 挂起审批 ===
       const boot2 = await bootServer(port);
       const client2 = new HttpRpcTransport(boot2.endpoint, secret, {
         outboxStorage: persistentStorage,
       });
       expect(await client2.flushOutbox()).toBe(1);
 
-      const notifications: ServerFrame[] = [];
-      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${secret}`);
-      ws.onmessage = (ev) => {
-        if (typeof ev.data === "string") {
-          const f = JSON.parse(ev.data) as ServerFrame;
-          if (f.type === "notification") notifications.push(f);
-        }
-      };
-      await new Promise<void>((resolve) => {
-        ws.onopen = () => resolve();
-      });
+      const ac = new AbortController();
+      const sse = await openSseStream(
+        await fetch(`http://127.0.0.1:${port}/api/events`, {
+          headers: { authorization: `Bearer ${secret}` },
+          signal: ac.signal,
+        }),
+        ac,
+      );
 
       virtualNow = Date.parse("2026-12-12T03:00:00+08:00");
       await boot2.orch.tickAlarms(virtualNow);
 
       await waitUntil(async () => (await boot2.orch.gates.listPending()).length === 1);
       await waitUntil(async () => Boolean(await boot2.orch.bb.read("bb://reports/morning-btc.md")));
-      await waitUntil(() => notifications.length >= 1);
+      await sse.waitForMatch((f) => f.type === "notification");
       await Bun.sleep(60);
       expect(executedReceipts).toHaveLength(0);
-      ws.close();
+      await sse.close();
 
       // === 阶段 4：二次重启后批准 -> 三段式外部回执落盘 ===
       boot2.server.stop(true);

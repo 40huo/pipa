@@ -1,6 +1,6 @@
-# PiPa v3.2 Caddy HTTPS 反向代理模板
+# PiPa v3.6 Caddy HTTPS 反向代理模板
 # - 自动申请/续期 Let's Encrypt 证书
-# - 完整保留 /ws 与 /ws/runner WebSocket Upgrade 及鉴权头
+# - 完整保留 /api/events 全局 SSE（禁用缓冲 flush_interval -1）与 /ws/runner WebSocket Upgrade 及鉴权头
 # - 禁止记录 Authorization / X-Pipa-Node 鉴权头
 
 {$PIPA_DOMAIN:pipa.example.org} {
@@ -34,9 +34,12 @@
 		}
 	}
 
-	# 人类 WebSocket 实时流
-	handle /ws {
+	# 人类全局 SSE 实时事件流（禁用响应缓冲并保留鉴权与断点续传头）
+	handle /api/events {
 		reverse_proxy {$PIPA_UPSTREAM:127.0.0.1:7421} {
+			flush_interval -1
+			header_up Authorization {http.request.header.Authorization}
+			header_up Last-Event-ID {http.request.header.Last-Event-ID}
 			transport http {
 				read_timeout 3600s
 				write_timeout 3600s

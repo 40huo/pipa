@@ -1,5 +1,6 @@
-// 轻量 JSON-RPC + WebSocket 客户端（自动附带 clientMutationId 幂等键 + 可选 Bearer Token）
-import type { ClientFrame, ConciergeMessageItem, RpcResponse, ServerFrame } from "@pipa/protocol";
+// 轻量 JSON-RPC + 全局 SSE 客户端（自动附带 clientMutationId 幂等键 + Bearer Token Header）
+import type { ConciergeMessageItem, RpcResponse, ServerFrame } from "@pipa/protocol";
+import { consumeSseBuffer } from "./stream-reconcile.ts";
 
 export type { ConciergeMessageItem };
 
@@ -91,65 +92,100 @@ export function buildExportUrl(format: "tar.gz" | "json"): string {
   return `/api/export?${qs.toString()}`;
 }
 
-export function connectDaemonWs(handlers: {
+export function connectDaemonEvents(handlers: {
   onFrame: (frame: ServerFrame) => void;
   onStatus?: (connected: boolean) => void;
-}): { send: (frame: ClientFrame) => void; close: () => void } {
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const token = getStoredToken();
-  const url = token
-    ? `${proto}//${location.host}/ws?token=${encodeURIComponent(token)}`
-    : `${proto}//${location.host}/ws`;
-
-  let ws: WebSocket | null = null;
+}): { close: () => void } {
   let closed = false;
+  let lastTraceSeq = 0;
+  let backoffMs = 1000;
   let reconnectTimer: number | undefined;
+  let activeController: AbortController | null = null;
 
-  const open = () => {
+  const scheduleReconnect = (delayMs: number) => {
     if (closed) return;
-    ws = new WebSocket(url);
-    ws.onopen = () => {
-      handlers.onStatus?.(true);
-      ws?.send(
-        JSON.stringify({
-          type: "hello",
-          lastEventSeq: 0,
-          lastBbSeq: 0,
-          deviceId: "pipa-web-spa",
-        } satisfies ClientFrame),
-      );
-    };
-    ws.onmessage = (ev) => {
-      if (typeof ev.data !== "string") return;
-      try {
-        handlers.onFrame(JSON.parse(ev.data) as ServerFrame);
-      } catch {
-        // 忽略非法帧
-      }
-    };
-    ws.onclose = () => {
-      handlers.onStatus?.(false);
-      if (!closed) {
-        reconnectTimer = window.setTimeout(open, 3000);
-      }
-    };
-    ws.onerror = () => {
-      ws?.close();
-    };
+    reconnectTimer = window.setTimeout(() => {
+      void open();
+    }, delayMs);
   };
 
-  open();
+  const open = async () => {
+    if (closed) return;
+    const controller = new AbortController();
+    activeController = controller;
+    const headers: Record<string, string> = {
+      accept: "text/event-stream",
+      "cache-control": "no-cache",
+    };
+    const token = getStoredToken();
+    if (token) headers["authorization"] = `Bearer ${token}`;
+    if (lastTraceSeq > 0) headers["last-event-id"] = String(lastTraceSeq);
+
+    try {
+      const res = await fetch("/api/events", {
+        method: "GET",
+        headers,
+        signal: controller.signal,
+      });
+
+      if (!res.ok || !res.body) {
+        handlers.onStatus?.(false);
+        const delay = res.status === 401 ? 10_000 : backoffMs;
+        backoffMs = Math.min(10_000, backoffMs * 2);
+        scheduleReconnect(delay);
+        return;
+      }
+
+      backoffMs = 1000;
+      handlers.onStatus?.(true);
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (!closed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const parsed = consumeSseBuffer(buffer, decoder.decode(value, { stream: true }));
+        buffer = parsed.rest;
+        for (const ev of parsed.events) {
+          if (ev.id !== null && ev.id > lastTraceSeq) {
+            lastTraceSeq = ev.id;
+          }
+          try {
+            const frame = JSON.parse(ev.data) as ServerFrame;
+            if ((frame.type === "chat.stream" || frame.type === "task.stream") && frame.seq > lastTraceSeq) {
+              lastTraceSeq = frame.seq;
+            }
+            handlers.onFrame(frame);
+          } catch {
+            // 忽略非法帧，避免单条脏数据中断全局事件流
+          }
+        }
+      }
+    } catch {
+      // 主动 abort 或网络断连统一走下方重连清理
+    } finally {
+      if (activeController === controller) {
+        activeController = null;
+      }
+      if (!closed) {
+        handlers.onStatus?.(false);
+        const delay = backoffMs;
+        backoffMs = Math.min(10_000, backoffMs * 2);
+        scheduleReconnect(delay);
+      }
+    }
+  };
+
+  void open();
 
   return {
-    send(frame) {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify(frame));
-      }
-    },
     close() {
       closed = true;
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      ws?.close();
+      activeController?.abort();
+      activeController = null;
     },
   };
 }

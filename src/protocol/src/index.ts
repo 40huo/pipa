@@ -748,8 +748,46 @@ export type ClientFrame =
     }
   | { type: "ping"; ts: number };
 
+export interface ActiveChatRef {
+  threadId: string;
+  turnId: string;
+}
+
+export interface ActiveTaskRef {
+  taskId: string;
+  runId: string;
+}
+
+export interface PresenceUpdateInput {
+  clientId: string;
+  activeView: "chat" | "projects" | "now" | "docs" | "tasks" | "studio";
+  activeUri?: string | null;
+  activeTaskId?: string | null;
+  conciergeOpen: boolean;
+  visible: boolean;
+  deviceId?: string;
+}
+
+export interface SyncConciergeState {
+  presenceState: PresenceState;
+  holdingUpdatesCount: number;
+  nextWakeHint?: ConciergeNextWakeHint | null;
+  lastSilentReason?: SilentReason | null;
+  lastSilentAt?: number | null;
+  lastSilentUserInitiated?: boolean;
+}
+
 export type ServerFrame =
   | WorkflowFrame
+  | {
+      type: "sync";
+      clientId: string;
+      activeChats: ActiveChatRef[];
+      activeTasks: ActiveTaskRef[];
+      conciergeState: SyncConciergeState;
+      headBbSeq: number;
+      headEventSeq: number;
+    }
   | { type: "chat.stream"; threadId: string; turnId: string; seq: number; chunk: ExecutionChunk }
   | { type: "task.stream"; taskId: string; runId: string; seq: number; chunk: ExecutionChunk }
   | { type: "welcome"; headEventSeq: number; headBbSeq: number }

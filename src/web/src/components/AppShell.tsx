@@ -1043,7 +1043,7 @@ export function AppShell({ children }: AppShellProps) {
           <DialogHeader>
             <DialogTitle>访问令牌</DialogTitle>
             <DialogDescription>
-              仅保存在当前浏览器本地存储，用于请求 /rpc 与 /ws。
+              仅保存在当前浏览器本地存储，用于请求 /rpc 与 /api/events。
             </DialogDescription>
           </DialogHeader>
           <DialogPanel>

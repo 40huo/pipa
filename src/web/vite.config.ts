@@ -23,10 +23,6 @@ export default defineConfig({
       "/rpc": "http://127.0.0.1:7421",
       "/api": "http://127.0.0.1:7421",
       "/health": "http://127.0.0.1:7421",
-      "/ws": {
-        target: "ws://127.0.0.1:7421",
-        ws: true,
-      },
     },
   },
 });

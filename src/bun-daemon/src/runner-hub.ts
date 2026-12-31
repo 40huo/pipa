@@ -2,9 +2,13 @@ import type { ServerWebSocket } from "bun";
 import { constantTimeEqual, sha256Hex } from "@pipa/core";
 import type { UnifiedDB } from "@pipa/platform";
 import { RemoteNodeAdapter, type RuntimeRegistry } from "@pipa/runtime";
-import type { DaemonWsData } from "./ws-hub.ts";
 
-type Socket = ServerWebSocket<DaemonWsData>;
+export interface RunnerWsData {
+  kind: "runner";
+  nodeId: string;
+}
+
+type Socket = ServerWebSocket<RunnerWsData>;
 type Connection = {
   ws: Socket;
   deadline: ReturnType<typeof setTimeout>;

@@ -18,7 +18,8 @@ import type {
   TaskDetail,
 } from "@pipa/protocol";
 import { createScriptedTestModels } from "@pipa/runtime";
-import { createBunDaemonApp, createBunDaemonServer, type DaemonWsData } from "../src/index.ts";
+import { createBunDaemonApp, createBunDaemonServer, type RunnerWsData } from "../src/index.ts";
+import { openSseStream } from "./helpers/sse.ts";
 import { PipaLocalOrchestrator } from "../src/orchestrator.ts";
 
 const SECRET = "stage-b1-test-secret";
@@ -602,32 +603,29 @@ describe("PiPa v3.2 Stage B1：单总管家收敛、轻量任务流、日程绑�
       const r2 = await rpc<{ answerText: string }>("concierge.send", { text: "再测一次", wait: true });
       expect(r2.result.answerText).toBe("已热更新生效");
 
-      // WS concierge 流
+      // 全局 SSE concierge 流
       const srv = createBunDaemonServer(orch, { masterSecret: SECRET });
-      const server = Bun.serve<DaemonWsData>({
+      const server = Bun.serve<RunnerWsData>({
         hostname: "127.0.0.1",
         port: 0,
         fetch: srv.fetch,
         websocket: srv.websocket,
       });
       try {
-        const frames: ServerFrame[] = [];
-        const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws?token=${SECRET}`);
-        ws.onmessage = (ev) => {
-          if (typeof ev.data === "string") {
-            frames.push(JSON.parse(ev.data) as ServerFrame);
-          }
-        };
-        await new Promise<void>((resolve) => {
-          ws.onopen = () => resolve();
-        });
-        ws.send(JSON.stringify({ type: "watch.focus", projectId: "concierge", focusId: "concierge" }));
-        await Bun.sleep(40);
-        await rpc("concierge.send", { text: "WS 流测试", wait: true });
-        await Bun.sleep(60);
-        ws.close();
-        expect(frames.some((f) => f.type === "focus.stream")).toBe(true);
+        const ac = new AbortController();
+        const sse = await openSseStream(
+          await fetch(`http://127.0.0.1:${server.port}/api/events`, {
+            headers: { authorization: `Bearer ${SECRET}` },
+            signal: ac.signal,
+          }),
+          ac,
+        );
+        await rpc("concierge.send", { text: "SSE 流测试", wait: true });
+        await sse.waitForMatch((f) => f.type === "chat.stream" && f.threadId === "concierge" && f.chunk.kind === "finished");
+        await sse.close();
+        expect(sse.frames.some((f) => f.type === "chat.stream" && f.threadId === "concierge")).toBe(true);
       } finally {
+        srv.hub.close();
         server.stop(true);
       }
 

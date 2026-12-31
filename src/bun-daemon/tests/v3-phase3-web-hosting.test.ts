@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createBunDaemonServer, type DaemonWsData } from "../src/index.ts";
+import { createBunDaemonServer, type RunnerWsData } from "../src/index.ts";
 import { PipaLocalOrchestrator } from "../src/orchestrator.ts";
 
 describe("PiPa v3 Phase 3：单机托管 3 页 Web SPA、静态安全边界与首期完整周期汇报锁版闭环", () => {
@@ -26,7 +26,7 @@ describe("PiPa v3 Phase 3：单机托管 3 页 Web SPA、静态安全边界与�
       await symlink(secretFile, join(staticDir, "leak.txt"));
 
       const secDaemon = createBunDaemonServer(orch, { masterSecret: token, staticDir });
-      const secSrv = Bun.serve<DaemonWsData>({
+      const secSrv = Bun.serve<RunnerWsData>({
         hostname: "127.0.0.1",
         port: 0,
         fetch: secDaemon.fetch,
@@ -53,7 +53,7 @@ describe("PiPa v3 Phase 3：单机托管 3 页 Web SPA、静态安全边界与�
         masterSecret: token,
         staticDir: builtIndexExists ? builtDist : staticDir,
       });
-      const srv = Bun.serve<DaemonWsData>({
+      const srv = Bun.serve<RunnerWsData>({
         hostname: "127.0.0.1",
         port: 0,
         fetch: daemon.fetch,

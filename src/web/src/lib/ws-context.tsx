@@ -1,9 +1,8 @@
-// 全局单一 WebSocket 上下文：
-// - 管理连接状态与自动重连
-// - 维护 chat.stream / task.stream 的实时 TraceState（按 seq 去重）
-// - 重连后自动重发活跃订阅，并通过 invalidateQueriesForFrame 精确失效 TanStack Query
-// - 向后端同步 presence.context（activeView 包含 "chat" | "projects"）
-import type { ClientFrame, PresenceState, ServerFrame } from "@pipa/protocol";
+// 全局单一 SSE 实时上下文（PiPa v3.6）：
+// - 消费 GET /api/events（全量推送，彻底移除 subscribe/unsubscribe 退订漏洞）
+// - 收到 sync 首帧按服务端权威 activeChats / activeTasks 对账并立即收敛僵尸流
+// - 被动在场感知通过 POST /rpc presence.update 上报（绑定 SSE clientId，断连自动清离）
+import type { PresenceState, ServerFrame } from "@pipa/protocol";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   createContext,
@@ -15,22 +14,23 @@ import {
   useRef,
   useState,
 } from "react";
-import { invalidateQueriesForFrame } from "./query.ts";
-import { connectDaemonWs } from "./rpc.ts";
 import { toastManager } from "@/components/ui/toast";
+import { invalidateQueriesForFrame, qk } from "./query.ts";
+import { connectDaemonEvents, rpcCall } from "./rpc.ts";
 import {
-  appendStreamChunk,
-  createEmptyStreamTrace,
-  type StreamTraceState,
-} from "./trace-adapter.ts";
+  isTerminalServerChunk,
+  type LiveStreamRecord,
+  reconcileStreamsOnSync,
+} from "./stream-reconcile.ts";
+import { appendStreamChunk, createEmptyStreamTrace } from "./trace-adapter.ts";
 
-export interface LiveStreamEntry {
-  key: string;
-  turnId?: string;
-  taskId?: string;
-  runId?: string;
-  trace: StreamTraceState;
-  active: boolean;
+export type LiveStreamEntry = LiveStreamRecord;
+
+interface PresencePayload {
+  activeView: "chat" | "projects" | "now" | "docs" | "tasks" | "studio";
+  activeUri?: string | null;
+  activeTaskId?: string | null;
+  conciergeOpen: boolean;
 }
 
 interface WsContextValue {
@@ -39,16 +39,9 @@ interface WsContextValue {
   holdingUpdatesCount: number;
   chatStreams: Record<string, LiveStreamEntry>;
   taskStreams: Record<string, LiveStreamEntry>;
-  subscribeChatThread: (threadId: string) => () => void;
-  subscribeTask: (filter: { taskId?: string; runId?: string }) => () => void;
   clearChatStream: (threadId: string) => void;
-  sendFrame: (frame: ClientFrame) => void;
-  updatePresenceContext: (ctx: {
-    activeView: "chat" | "projects" | "now" | "docs" | "tasks" | "studio";
-    activeUri?: string | null;
-    activeTaskId?: string | null;
-    conciergeOpen: boolean;
-  }) => void;
+  clearTaskStream: (taskId: string) => void;
+  updatePresenceContext: (ctx: PresencePayload) => void;
 }
 
 const WsContext = createContext<WsContextValue | null>(null);
@@ -61,64 +54,128 @@ export function WsProvider({ children }: { children: ReactNode }) {
   const [chatStreams, setChatStreams] = useState<Record<string, LiveStreamEntry>>({});
   const [taskStreams, setTaskStreams] = useState<Record<string, LiveStreamEntry>>({});
 
-  const wsRef = useRef<{ send: (frame: ClientFrame) => void; close: () => void } | null>(null);
-  const chatSubCountsRef = useRef<Map<string, number>>(new Map());
-  const taskSubCountsRef = useRef<Map<string, { count: number; filter: { taskId?: string; runId?: string } }>>(new Map());
-  const lastPresenceRef = useRef<{
-    activeView: "chat" | "projects" | "now" | "docs" | "tasks" | "studio";
-    activeUri?: string | null;
-    activeTaskId?: string | null;
-    conciergeOpen: boolean;
-  }>({ activeView: "chat", conciergeOpen: true });
+  const clientIdRef = useRef<string | null>(null);
+  const lastPresenceKeyRef = useRef<string>("");
+  const lastPresenceRef = useRef<PresencePayload>({
+    activeView: "chat",
+    conciergeOpen: true,
+  });
 
-  const sendPresence = useCallback(() => {
+  const chatStreamsRef = useRef<Record<string, LiveStreamEntry>>({});
+  const taskStreamsRef = useRef<Record<string, LiveStreamEntry>>({});
+  chatStreamsRef.current = chatStreams;
+  taskStreamsRef.current = taskStreams;
+
+  const postPresence = useCallback((clientIdOverride?: string, force = false) => {
+    const clientId = clientIdOverride ?? clientIdRef.current;
+    if (!clientId) return;
     const ctx = lastPresenceRef.current;
-    wsRef.current?.send({
-      type: "presence.context",
+    const visible = typeof document === "undefined" || document.visibilityState === "visible";
+    const key = JSON.stringify([
+      clientId,
+      ctx.activeView,
+      ctx.activeUri ?? null,
+      ctx.activeTaskId ?? null,
+      ctx.conciergeOpen,
+      visible,
+    ]);
+    if (!force && lastPresenceKeyRef.current === key) return;
+    lastPresenceKeyRef.current = key;
+    void rpcCall("presence.update", {
+      clientId,
       activeView: ctx.activeView,
       activeUri: ctx.activeUri ?? null,
       activeTaskId: ctx.activeTaskId ?? null,
       conciergeOpen: ctx.conciergeOpen,
-      visible: typeof document === "undefined" || document.visibilityState === "visible",
+      visible,
       deviceId: "pipa-web-spa",
+    }).catch(() => {
+      // SSE 断连或服务重启瞬间的被动上报失败无需打断用户
     });
   }, []);
 
   const handleFrame = useCallback(
     (frame: ServerFrame) => {
+      if (frame.type === "sync") {
+        clientIdRef.current = frame.clientId;
+        setPresenceState(frame.conciergeState.presenceState);
+        setHoldingUpdatesCount(frame.conciergeState.holdingUpdatesCount);
+
+        const reconciled = reconcileStreamsOnSync(
+          chatStreamsRef.current,
+          taskStreamsRef.current,
+          frame.activeChats,
+          frame.activeTasks,
+        );
+        setChatStreams(reconciled.nextChats);
+        setTaskStreams(reconciled.nextTasks);
+
+        if (reconciled.staleChatThreadIds.length > 0) {
+          for (const threadId of reconciled.staleChatThreadIds) {
+            void qc.invalidateQueries({ queryKey: qk.chatMessages(threadId) });
+            if (threadId.startsWith("project:")) {
+              void qc.invalidateQueries({
+                queryKey: qk.projectDetail(threadId.slice("project:".length)),
+              });
+            }
+          }
+          void qc.invalidateQueries({ queryKey: ["chat", "threads"] });
+          void qc.invalidateQueries({ queryKey: qk.tasksAll() });
+          void qc.invalidateQueries({ queryKey: qk.now() });
+        }
+
+        if (reconciled.staleTaskIds.length > 0) {
+          for (const taskId of reconciled.staleTaskIds) {
+            void qc.invalidateQueries({ queryKey: qk.taskDetail(taskId) });
+          }
+          for (const runId of reconciled.staleRunIds) {
+            void qc.invalidateQueries({ queryKey: qk.traceByRun(runId) });
+          }
+          void qc.invalidateQueries({ queryKey: qk.tasksAll() });
+          void qc.invalidateQueries({ queryKey: qk.now() });
+        }
+
+        void qc.invalidateQueries({ queryKey: qk.conciergeStatus() });
+        postPresence(frame.clientId, true);
+        return;
+      }
+
       if (frame.type === "concierge.state") {
         setPresenceState(frame.presenceState);
         setHoldingUpdatesCount(frame.holdingUpdatesCount);
       }
 
       if (frame.type === "chat.stream") {
+        const terminal = isTerminalServerChunk(frame);
         setChatStreams((prev) => {
           const cur = prev[frame.threadId];
           const isNewTurn = cur && cur.turnId !== frame.turnId && !cur.active;
           const baseTrace =
-            !cur || isNewTurn || (cur.turnId !== frame.turnId && frame.chunk.kind === "state" && frame.chunk.state === "running")
+            !cur ||
+            isNewTurn ||
+            (cur.turnId !== frame.turnId &&
+              frame.chunk.kind === "state" &&
+              frame.chunk.state === "running")
               ? createEmptyStreamTrace()
               : cur.trace;
           const nextTrace = appendStreamChunk(baseTrace, frame.seq, frame.chunk, {
             threadId: frame.threadId,
             turnId: frame.turnId,
           });
-          const active =
-            frame.chunk.kind !== "finished" &&
-            !(frame.chunk.kind === "state" && (frame.chunk.state === "idle" || frame.chunk.state === "done" || frame.chunk.state === "aborted"));
           return {
             ...prev,
             [frame.threadId]: {
               key: frame.threadId,
               turnId: frame.turnId,
               trace: nextTrace,
-              active,
+              active: !terminal,
             },
           };
         });
       }
 
       if (frame.type === "task.stream") {
+        const terminal = isTerminalServerChunk(frame);
         setTaskStreams((prev) => {
           const streamKey = frame.taskId;
           const cur = prev[streamKey];
@@ -128,9 +185,6 @@ export function WsProvider({ children }: { children: ReactNode }) {
             taskId: frame.taskId,
             runId: frame.runId,
           });
-          const active =
-            frame.chunk.kind !== "finished" &&
-            !(frame.chunk.kind === "state" && (frame.chunk.state === "idle" || frame.chunk.state === "done" || frame.chunk.state === "aborted"));
           return {
             ...prev,
             [streamKey]: {
@@ -138,7 +192,7 @@ export function WsProvider({ children }: { children: ReactNode }) {
               taskId: frame.taskId,
               runId: frame.runId,
               trace: nextTrace,
-              active,
+              active: !terminal,
             },
           };
         });
@@ -154,101 +208,30 @@ export function WsProvider({ children }: { children: ReactNode }) {
 
       invalidateQueriesForFrame(qc, frame);
     },
-    [qc],
+    [qc, postPresence],
   );
 
   useEffect(() => {
-    const conn = connectDaemonWs({
+    const conn = connectDaemonEvents({
       onFrame: handleFrame,
       onStatus: (isUp) => {
         setConnected(isUp);
-        if (isUp) {
-          // 重连后自动重新订阅所有活跃线程与任务流
-          for (const [threadId, count] of chatSubCountsRef.current.entries()) {
-            if (count > 0) {
-              conn.send({ type: "chat.stream.subscribe", threadId });
-            }
-          }
-          for (const entry of taskSubCountsRef.current.values()) {
-            if (entry.count > 0) {
-              const f = entry.filter;
-              if (f.taskId) {
-                conn.send({ type: "task.stream.subscribe", taskId: f.taskId, ...(f.runId ? { runId: f.runId } : {}) });
-              } else if (f.runId) {
-                conn.send({ type: "task.stream.subscribe", runId: f.runId });
-              }
-            }
-          }
-          sendPresence();
+        if (!isUp) {
+          clientIdRef.current = null;
+          lastPresenceKeyRef.current = "";
         }
       },
     });
-    wsRef.current = conn;
 
-    const onVis = () => sendPresence();
+    const onVis = () => postPresence();
     document.addEventListener("visibilitychange", onVis);
 
     return () => {
       document.removeEventListener("visibilitychange", onVis);
+      clientIdRef.current = null;
       conn.close();
-      wsRef.current = null;
     };
-  }, [handleFrame, sendPresence]);
-
-  const subscribeChatThread = useCallback((threadId: string) => {
-    if (!threadId) return () => {};
-    const prev = chatSubCountsRef.current.get(threadId) ?? 0;
-    chatSubCountsRef.current.set(threadId, prev + 1);
-    if (prev === 0) {
-      wsRef.current?.send({ type: "chat.stream.subscribe", threadId });
-    }
-    return () => {
-      const cur = (chatSubCountsRef.current.get(threadId) ?? 1) - 1;
-      if (cur <= 0) {
-        chatSubCountsRef.current.delete(threadId);
-        wsRef.current?.send({ type: "chat.stream.unsubscribe", threadId });
-      } else {
-        chatSubCountsRef.current.set(threadId, cur);
-      }
-    };
-  }, []);
-
-  const subscribeTask = useCallback((filter: { taskId?: string; runId?: string }) => {
-    if (!filter.taskId && !filter.runId) return () => {};
-    const key = `${filter.taskId ?? ""}:${filter.runId ?? ""}`;
-    const existing = taskSubCountsRef.current.get(key);
-    if (existing) {
-      existing.count += 1;
-    } else {
-      taskSubCountsRef.current.set(key, { count: 1, filter });
-      if (filter.taskId) {
-        wsRef.current?.send({
-          type: "task.stream.subscribe",
-          taskId: filter.taskId,
-          ...(filter.runId ? { runId: filter.runId } : {}),
-        });
-      } else if (filter.runId) {
-        wsRef.current?.send({ type: "task.stream.subscribe", runId: filter.runId });
-      }
-    }
-    return () => {
-      const entry = taskSubCountsRef.current.get(key);
-      if (!entry) return;
-      entry.count -= 1;
-      if (entry.count <= 0) {
-        taskSubCountsRef.current.delete(key);
-        if (filter.taskId) {
-          wsRef.current?.send({
-            type: "task.stream.unsubscribe",
-            taskId: filter.taskId,
-            ...(filter.runId ? { runId: filter.runId } : {}),
-          });
-        } else if (filter.runId) {
-          wsRef.current?.send({ type: "task.stream.unsubscribe", runId: filter.runId });
-        }
-      }
-    };
-  }, []);
+  }, [handleFrame, postPresence]);
 
   const clearChatStream = useCallback((threadId: string) => {
     setChatStreams((prev) => {
@@ -259,21 +242,21 @@ export function WsProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  const sendFrame = useCallback((frame: ClientFrame) => {
-    wsRef.current?.send(frame);
+  const clearTaskStream = useCallback((taskId: string) => {
+    setTaskStreams((prev) => {
+      if (!(taskId in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[taskId];
+      return copy;
+    });
   }, []);
 
   const updatePresenceContext = useCallback(
-    (ctx: {
-      activeView: "chat" | "projects" | "now" | "docs" | "tasks" | "studio";
-      activeUri?: string | null;
-      activeTaskId?: string | null;
-      conciergeOpen: boolean;
-    }) => {
+    (ctx: PresencePayload) => {
       lastPresenceRef.current = ctx;
-      sendPresence();
+      postPresence();
     },
-    [sendPresence],
+    [postPresence],
   );
 
   const value = useMemo<WsContextValue>(
@@ -283,10 +266,8 @@ export function WsProvider({ children }: { children: ReactNode }) {
       holdingUpdatesCount,
       chatStreams,
       taskStreams,
-      subscribeChatThread,
-      subscribeTask,
       clearChatStream,
-      sendFrame,
+      clearTaskStream,
       updatePresenceContext,
     }),
     [
@@ -295,10 +276,8 @@ export function WsProvider({ children }: { children: ReactNode }) {
       holdingUpdatesCount,
       chatStreams,
       taskStreams,
-      subscribeChatThread,
-      subscribeTask,
       clearChatStream,
-      sendFrame,
+      clearTaskStream,
       updatePresenceContext,
     ],
   );

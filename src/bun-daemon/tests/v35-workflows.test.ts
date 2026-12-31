@@ -2,18 +2,21 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import type { ServerWebSocket } from "bun";
 import type { V35RpcMethods, WorkflowFrame, WakeupInput } from "@pipa/protocol";
 import { createScriptedTestModels } from "@pipa/runtime";
 import { applyCoreMigrations } from "@pipa/core";
-import { createBunDaemonServer, type DaemonWsData } from "../src/index.ts";
+import { createBunDaemonServer } from "../src/index.ts";
 import { PipaLocalOrchestrator } from "../src/orchestrator.ts";
 
 const secret = "test-master-v35";
 function client(o: PipaLocalOrchestrator) {
   const { app, hub } = createBunDaemonServer(o, { masterSecret: secret });
   const frames: WorkflowFrame[] = [];
-  hub.onOpen({ data: { kind: "client" }, send: (v: string) => frames.push(JSON.parse(v)) } as unknown as ServerWebSocket<DaemonWsData>);
+  const origBroadcast = hub.broadcastClient.bind(hub);
+  hub.broadcastClient = (frame) => {
+    frames.push(frame as WorkflowFrame);
+    origBroadcast(frame);
+  };
   async function call(method: string, params: unknown, clientMutationId: string = crypto.randomUUID()) {
     const res = await app.request("/rpc", {
       method: "POST", headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" },

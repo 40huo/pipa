@@ -8,7 +8,8 @@ import type {
   ConciergeMessageItem, ExecutionChunk, ServerFrame, Task, TraceStep, V34RpcMethods,
 } from "@pipa/protocol";
 import { createScriptedTestModels } from "@pipa/runtime";
-import { createBunDaemonApp, createBunDaemonServer, type DaemonWsData } from "../src/index.ts";
+import { createBunDaemonApp, createBunDaemonServer, type RunnerWsData } from "../src/index.ts";
+import { openSseStream } from "./helpers/sse.ts";
 import { PipaLocalOrchestrator } from "../src/orchestrator.ts";
 
 const secret = "fake-master-for-v34";
@@ -296,7 +297,7 @@ test("v3.4 总管家、主管、Worker 的轨迹原样留档，重启后按消�
   }
 });
 
-test("v3.4 实时 WS 只推订阅的线程/任务/执行，重复订阅不重复推送，退订和关闭生效", async () => {
+test("v3.4 全局 SSE 全量推送对话与任务执行流（无需 subscribe/unsubscribe），外溢全文可读取且关闭后不再推送", async () => {
   const orch = await PipaLocalOrchestrator.open({
     modelsForProject: () => createScriptedTestModels(ctx => ctx.messages.findLast(m => m.role !== "system")?.role === "user" ? {
       thinkingChunks: ["实时思考"],
@@ -305,41 +306,48 @@ test("v3.4 实时 WS 只推订阅的线程/任务/执行，重复订阅不重复
   });
   try {
     const daemon = createBunDaemonServer(orch, { masterSecret: secret });
-    const frames: ServerFrame[] = [];
-    const ws = {
-      data: { kind: "client", seq: 0, watches: new Map() },
-      send(raw: string) { frames.push(JSON.parse(raw)); },
-    } as unknown as import("bun").ServerWebSocket<DaemonWsData>;
-    daemon.hub.onOpen(ws);
-    const send = (frame: object) => daemon.hub.onMessage(ws, JSON.stringify(frame));
+    const ac = new AbortController();
+    const sse = await openSseStream(
+      await daemon.app.request("/api/events", {
+        headers: { authorization: `Bearer ${secret}` },
+        signal: ac.signal,
+      }),
+      ac,
+    );
+    const { frames } = sse;
     const threadId = `project:${projectId}`;
-    await send({ type: "chat.stream.subscribe", threadId });
-    await send({ type: "task.stream.subscribe" });
     const { rpc, call } = client(orch);
-    await call("concierge.send", { text: "不订阅全局", wait: true });
-    await rpc("chat.send", { threadId, text: "订阅项目", wait: true });
-    await send({ type: "chat.stream.unsubscribe", threadId });
-    await rpc("chat.send", { threadId, text: "已退订", wait: true });
-    const chat = frames.filter(f => f.type === "chat.stream");
-    expect(chat.every(f => f.threadId === threadId)).toBe(true);
-    expect(chat.filter(f => f.chunk.kind === "finished")).toHaveLength(1);
+    await call("concierge.send", { text: "全局并发推送", wait: true });
+    await rpc("chat.send", { threadId, text: "项目并发推送", wait: true });
+    await sse.waitForMatch(f => f.type === "chat.stream" && f.threadId === threadId && f.chunk.kind === "finished");
+    const conciergeChat = frames.filter(
+      (f): f is Extract<ServerFrame, { type: "chat.stream" }> =>
+        f.type === "chat.stream" && f.threadId === "concierge",
+    );
+    const projectChat = frames.filter(
+      (f): f is Extract<ServerFrame, { type: "chat.stream" }> =>
+        f.type === "chat.stream" && f.threadId === threadId,
+    );
+    expect(conciergeChat.filter(f => f.chunk.kind === "finished")).toHaveLength(1);
+    expect(projectChat.filter(f => f.chunk.kind === "finished")).toHaveLength(1);
+
     const create = (title: string) => rpc("tasks.create", { title, dispatchMode: "backlog_only" });
-    const a = await create("监听");
-    const b = await create("不监听");
+    const a = await create("任务A");
+    const b = await create("任务B");
     const run = (task: Task, key: string) => orch.runner.run({
       taskId: task.id, projectId, roleId: "writer", inputText: task.title, idempotencyKey: key,
     });
-    await send({ type: "task.stream.subscribe", taskId: a.id });
-    await send({ type: "task.stream.subscribe", taskId: a.id });
     await run(b, "b");
     const r = await run(a, "a");
-    await send({ type: "task.stream.unsubscribe", taskId: a.id });
-    await run(a, "a2");
-    const taskFrames = frames.filter(f => f.type === "task.stream");
-    expect(taskFrames.every(f => f.taskId === a.id && f.runId === r.id)).toBeTrue();
+    await sse.waitForMatch(f => f.type === "task.stream" && f.runId === r.id && f.chunk.kind === "finished");
+    const taskFrames = frames.filter(
+      (f): f is Extract<ServerFrame, { type: "task.stream" }> =>
+        f.type === "task.stream" && f.taskId === a.id && f.runId === r.id,
+    );
+    expect(frames.some(f => f.type === "task.stream" && f.taskId === b.id)).toBeTrue();
     expect(taskFrames.filter(f => f.chunk.kind === "finished")).toHaveLength(1);
     expect(taskFrames.map(f => f.seq)).toEqual((await orch.traces.byRun(r.id)).map(s => s.seq));
-    for (const events of [chat, taskFrames]) {
+    for (const events of [projectChat, taskFrames]) {
       for (const kind of ["state", "thinking_delta", "tool_start", "tool_end", "text_delta", "finished"]) {
         expect(events.some(f => f.chunk.kind === kind)).toBeTrue();
       }
@@ -347,25 +355,24 @@ test("v3.4 实时 WS 只推订阅的线程/任务/执行，重复订阅不重复
         argsJson: JSON.stringify({ limit: 1, password: "mock-stream" }),
       });
     }
-    await send({ type: "task.stream.subscribe", runId: r.id });
     const recorder = orch.traces.recorder({ runId: r.id, taskId: a.id });
     const resultPreview = "password=mock-stream " + "文".repeat(5000) + " Bearer mock-tail";
     recorder.record({ kind: "tool_start", tool: "mock", argsJson: '{"token":"mock-stream"}', summary: "测试", callId: "spill" });
     recorder.record({ kind: "tool_end", callId: "spill", ok: false, resultPreview });
     await recorder.flush();
-    const last = frames.at(-1)!;
-    expect(last.type).toBe("task.stream");
+    await sse.waitForMatch(f => f.type === "task.stream" && f.chunk.kind === "tool_end" && f.chunk.callId === "spill");
+    const last = [...frames].reverse().find(f => f.type === "task.stream" && f.chunk.kind === "tool_end" && f.chunk.callId === "spill")!;
     if (last.type === "task.stream" && last.chunk.kind === "tool_end") {
       expect(last.chunk.spillUri).toStartWith("trace://");
       expect(last.chunk.resultPreview).toBe(resultPreview.slice(0, 4096));
-      expect(last.chunk.errorText).toBe(last.chunk.resultPreview);
+      expect(last.chunk.errorText).toBe(resultPreview.slice(0, 4096));
       expect((await rpc("traces.byRun", { runId: r.id })).at(-1)).toMatchObject({
         seq: last.seq, spillUri: last.chunk.spillUri, resultPreview: last.chunk.resultPreview,
       });
       const full = await rpc("traces.spill", { uri: last.chunk.spillUri! });
       expect(full?.text).toBe(resultPreview);
     } else throw new Error("缺少工具结束事件");
-    daemon.hub.onClose(ws);
+    await sse.close();
     const count = frames.length;
     recorder.record({ kind: "state", state: "done" });
     await recorder.flush();
@@ -485,7 +492,7 @@ test("v3.4 中止只作用于指定线程，失败回放且下一轮可继续", 
   } finally { await orch.close(); }
 });
 
-test("v3.4 真实回环 WS 以 pong 作订阅屏障，按 taskId 接收最终产物与历史相同的序号", async () => {
+test("v3.4 真实回环 SSE 建连首帧返回 sync 快照，按 taskId 接收最终产物与历史相同的序号", async () => {
   const orch = await PipaLocalOrchestrator.open({
     modelsForProject: () => createScriptedTestModels((_ctx, i) => i
       ? { text: "已写入测试文档" }
@@ -494,39 +501,35 @@ test("v3.4 真实回环 WS 以 pong 作订阅屏障，按 taskId 接收最终产
       } }] }),
   });
   const daemon = createBunDaemonServer(orch, { masterSecret: secret });
-  const server = Bun.serve<DaemonWsData>({
+  const server = Bun.serve<RunnerWsData>({
     hostname: "127.0.0.1", port: 0, fetch: daemon.fetch, websocket: daemon.websocket,
   });
-  const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws?token=${secret}`);
+  const ac = new AbortController();
+  const sse = await openSseStream(
+    await fetch(`http://127.0.0.1:${server.port}/api/events`, {
+      headers: { authorization: `Bearer ${secret}` },
+      signal: ac.signal,
+    }),
+    ac,
+  );
   try {
-    const frames: Extract<ServerFrame, { type: "task.stream" }>[] = [];
-    const subscribed = Promise.withResolvers<void>();
-    const finished = Promise.withResolvers<void>();
+    // 浏览器旧 /ws 已彻底移除
+    expect((await fetch(`http://127.0.0.1:${server.port}/ws`)).status).toBe(404);
     const task = await orch.workspace.createTask({ projectId, title: "回环测试" });
-    ws.onmessage = event => {
-      const frame = JSON.parse(String(event.data)) as ServerFrame;
-      if (frame.type === "pong") subscribed.resolve();
-      if (frame.type !== "task.stream") return;
-      frames.push(frame);
-      if (frame.chunk.kind === "finished") finished.resolve();
-    };
-    const subscribe = () => {
-      ws.send(JSON.stringify({ type: "task.stream.subscribe", taskId: task.id }));
-      ws.send(JSON.stringify({ type: "ping", ts: 1 }));
-    };
-    if (ws.readyState === WebSocket.OPEN) subscribe();
-    else ws.onopen = subscribe;
-    await subscribed.promise;
     const run = await orch.runner.run({
       taskId: task.id, projectId, roleId: "writer", inputText: task.title, idempotencyKey: "loopback",
     });
-    await finished.promise;
+    await sse.waitForMatch(f => f.type === "task.stream" && f.runId === run.id && f.chunk.kind === "finished");
+    const frames = sse.frames.filter(
+      (f): f is Extract<ServerFrame, { type: "task.stream" }> =>
+        f.type === "task.stream" && f.taskId === task.id && f.runId === run.id,
+    );
     expect(frames.map(f => f.seq)).toEqual((await orch.traces.byRun(run.id)).map(s => s.seq));
-    expect(frames.every(f => f.taskId === task.id && f.runId === run.id)).toBeTrue();
     expect(frames.some(f => f.chunk.kind === "artifact" && f.chunk.uri === run.artifactUris[0])).toBeTrue();
     expect(frames.at(-1)?.chunk).toMatchObject({ kind: "finished", status: "done", text: run.summary });
   } finally {
-    ws.close();
+    await sse.close();
+    daemon.hub.close();
     server.stop(true);
     await orch.close();
   }

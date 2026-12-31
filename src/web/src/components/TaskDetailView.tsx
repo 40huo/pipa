@@ -57,6 +57,7 @@ import {
 } from "../lib/format.ts";
 import { api, qk, v35Rpc } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
+import { inspectLiveTaskStream } from "../lib/stream-reconcile.ts";
 import { mergeTraceSteps } from "../lib/trace-adapter.ts";
 import {
   describeTaskPermission,
@@ -223,7 +224,7 @@ export function TaskDetailView({
   onSelectTask,
 }: TaskDetailViewProps) {
   const qc = useQueryClient();
-  const { taskStreams, subscribeTask } = useWs();
+  const { taskStreams, clearTaskStream } = useWs();
   const [noteDraft, setNoteDraft] = useState("");
   const [rerunRoleId, setRerunRoleId] = useState("");
   const [rerunInstruction, setRerunInstruction] = useState("");
@@ -242,16 +243,23 @@ export function TaskDetailView({
   });
 
   useEffect(() => {
-    if (!taskId) return;
-    return subscribeTask({ taskId });
-  }, [taskId, subscribeTask]);
-
-  useEffect(() => {
     if (detail?.task) {
       setNoteDraft(detail.task.note ?? "");
       setRerunRoleId(detail.task.roleId ?? "");
     }
   }, [detail?.task?.id, detail?.task?.note, detail?.task?.roleId]);
+
+  const liveEntry = taskStreams[taskId];
+  const liveTaskInspection = useMemo(
+    () => inspectLiveTaskStream(liveEntry, detail?.runs ?? []),
+    [liveEntry, detail?.runs],
+  );
+
+  useEffect(() => {
+    if (liveTaskInspection.shouldClear) {
+      clearTaskStream(taskId);
+    }
+  }, [liveTaskInspection.shouldClear, clearTaskStream, taskId]);
 
   const roleMap = useMemo(() => {
     const map = new Map<string, AgentRole>();
@@ -400,8 +408,7 @@ export function TaskDetailView({
     id: w.id,
     label: w.displayTarget,
   }));
-  const liveEntry = taskStreams[task.id];
-  const hasActiveLive = Boolean(liveEntry?.active && liveEntry.trace.steps.length > 0);
+  const hasActiveLive = liveTaskInspection.showLiveBlock;
   const sortedRuns = [...runs].sort((a, b) => b.startedAt - a.startedAt);
   const parsedRequest = parseInboxContextFromRequestText(task.requestText ?? "");
 
@@ -717,7 +724,7 @@ export function TaskDetailView({
               <span>{assignedRole?.name ?? "Worker"} 执行中</span>
             </Badge>
           </div>
-          {liveEntry && liveEntry.trace.steps.length > 0 ? (
+          {hasActiveLive && liveEntry && liveEntry.trace.steps.length > 0 ? (
             <div className="rounded-xl border border-border bg-card p-3.5">
               <AgentTraceTimeline
                 steps={liveEntry.trace.steps}
@@ -729,7 +736,7 @@ export function TaskDetailView({
             </div>
           ) : (
             <div className="rounded-lg border border-border bg-muted/40 px-3.5 py-2.5 text-xs text-muted-foreground">
-              已订阅实时执行流，等待下一条推理或工具调用事件…
+              等待下一条推理或工具调用事件…
             </div>
           )}
         </section>
@@ -750,8 +757,13 @@ export function TaskDetailView({
               const rRole = run.roleId
                 ? (roleMap.get(run.roleId)?.name ?? run.roleId)
                 : "Worker";
-              const isRunLive = Boolean(liveEntry?.active && liveEntry.runId === run.id);
-              const liveSteps = liveEntry?.runId === run.id ? liveEntry.trace.steps : undefined;
+              const isRunLive = Boolean(
+                liveTaskInspection.activeRunId && liveTaskInspection.activeRunId === run.id,
+              );
+              const liveSteps =
+                liveTaskInspection.activeRunId && liveEntry?.runId === run.id
+                  ? liveEntry.trace.steps
+                  : undefined;
               return (
                 <RunTraceCard
                   key={run.id}

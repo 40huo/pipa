@@ -69,6 +69,7 @@ import {
 } from "../lib/format.ts";
 import { api, qk, v34Rpc } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
+import { inspectLiveChatStream } from "../lib/stream-reconcile.ts";
 import { reduceTraceSteps } from "../lib/trace-adapter.ts";
 import { useWs } from "../lib/ws-context.tsx";
 import { AgentTraceTimeline } from "../components/AgentTraceTimeline.tsx";
@@ -106,7 +107,6 @@ export function ChatWorkspace({
   const qc = useQueryClient();
   const {
     chatStreams,
-    subscribeChatThread,
     clearChatStream,
     presenceState,
     holdingUpdatesCount,
@@ -217,37 +217,11 @@ export function ChatWorkspace({
     [docs, currentProjectId],
   );
 
-  useEffect(() => {
-    if (!resolvedThreadId) return;
-    return subscribeChatThread(resolvedThreadId);
-  }, [resolvedThreadId, subscribeChatThread]);
-
   const messagesQuery = useQuery({
     queryKey: qk.chatMessages(resolvedThreadId),
     queryFn: () => api.chatMessages(resolvedThreadId, 120),
     enabled: Boolean(resolvedThreadId),
   });
-
-  const liveStream = chatStreams[resolvedThreadId];
-  const isRunning = Boolean(liveStream?.active);
-  const liveVm = useMemo(
-    () =>
-      liveStream && liveStream.trace.steps.length > 0
-        ? reduceTraceSteps(liveStream.trace.steps, { isLive: liveStream.active })
-        : null,
-    [liveStream],
-  );
-
-  const prevActiveRef = useRef(isRunning);
-  useEffect(() => {
-    const was = prevActiveRef.current;
-    prevActiveRef.current = isRunning;
-    if (was && !isRunning) {
-      void qc.invalidateQueries({ queryKey: qk.chatMessages(resolvedThreadId) }).then(() => {
-        clearChatStream(resolvedThreadId);
-      });
-    }
-  }, [isRunning, qc, resolvedThreadId, clearChatStream]);
 
   const visibleMessages: ConciergeMessageItem[] = useMemo(() => {
     const raw = messagesQuery.data?.messages ?? [];
@@ -256,6 +230,41 @@ export function ChatWorkspace({
       return true;
     });
   }, [messagesQuery.data?.messages]);
+
+  const liveStream = chatStreams[resolvedThreadId];
+  const liveVm = useMemo(
+    () =>
+      liveStream && liveStream.trace.steps.length > 0
+        ? reduceTraceSteps(liveStream.trace.steps, { isLive: liveStream.active })
+        : null,
+    [liveStream],
+  );
+
+  const liveInspection = useMemo(
+    () => inspectLiveChatStream(liveStream, visibleMessages, liveVm?.text ?? ""),
+    [liveStream, visibleMessages, liveVm?.text],
+  );
+  const isRunning = liveInspection.isTurnRunning;
+
+  const prevTurnRef = useRef<{ threadId: string; active: boolean; turnId?: string } | null>(null);
+  useEffect(() => {
+    const prev = prevTurnRef.current;
+    const rawActive = Boolean(liveStream?.active);
+    prevTurnRef.current = { threadId: resolvedThreadId, active: rawActive, turnId: liveStream?.turnId };
+    // 仅在同一线程内发生 active: true -> false 时刷新历史并清理，避免切线程误清目标线程
+    if (prev && prev.threadId === resolvedThreadId && prev.active && !rawActive) {
+      void qc.invalidateQueries({ queryKey: qk.chatMessages(resolvedThreadId) }).then(() => {
+        clearChatStream(resolvedThreadId);
+      });
+    }
+  }, [liveStream?.active, liveStream?.turnId, qc, resolvedThreadId, clearChatStream]);
+
+  // 当已落盘消息包含同 turnId 的 finished 终态（或已完成）时，立即收敛清除残留实时块
+  useEffect(() => {
+    if (liveInspection.shouldClear) {
+      clearChatStream(resolvedThreadId);
+    }
+  }, [liveInspection.shouldClear, clearChatStream, resolvedThreadId]);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
     const el = scrollViewportRef.current;
@@ -821,7 +830,14 @@ export function ChatWorkspace({
                 }
 
                 const catMeta = msg.category ? CONCIERGE_CATEGORY_META[msg.category] : null;
-                const hasTrace = Boolean(msg.traceSteps && msg.traceSteps.length > 0);
+                const hidePersistedTraceForLive =
+                  Boolean(
+                    liveInspection.dedupePersistedTraceForTurnId &&
+                      msg.turnId === liveInspection.dedupePersistedTraceForTurnId,
+                  );
+                const hasTrace =
+                  !hidePersistedTraceForLive &&
+                  Boolean(msg.traceSteps && msg.traceSteps.length > 0);
 
                 return (
                   <article key={msg.id} className="flex min-w-0 flex-col gap-2 pl-0">
@@ -888,8 +904,8 @@ export function ChatWorkspace({
               })
             )}
 
-            {/* 实时流式输出（Flush-Left） */}
-            {isRunning && liveStream ? (
+            {/* 实时流式输出（Flush-Left，经 turnId 去重守卫防僵尸块与 post_message 重复正文） */}
+            {liveInspection.showLiveBlock && liveStream ? (
               <article className="flex min-w-0 flex-col gap-2 pl-0">
                 <AgentTraceTimeline
                   steps={liveStream.trace.steps}
@@ -903,7 +919,7 @@ export function ChatWorkspace({
                     </Badge>
                   }
                 />
-                {liveVm?.text ? (
+                {liveVm?.text && !liveInspection.suppressLiveText ? (
                   <MarkdownRenderer content={liveVm.text} onOpenDoc={handleOpenDoc} />
                 ) : null}
               </article>
