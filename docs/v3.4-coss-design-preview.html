@@ -474,7 +474,7 @@
     }
 
     .sidebar {
-      width: 240px;
+      width: 216px;
       flex-shrink: 0;
       display: flex;
       flex-direction: column;
@@ -484,8 +484,8 @@
     }
 
     .sidebar-brand {
-      height: 48px;
-      padding: 0 12px;
+      height: 44px;
+      padding: 0 10px;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -496,28 +496,28 @@
     .brand-left {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 7px;
       min-width: 0;
     }
 
     .brand-mark {
-      width: 24px;
-      height: 24px;
-      border-radius: 6px;
+      width: 22px;
+      height: 22px;
+      border-radius: 5px;
       background: var(--primary);
       color: var(--primary-foreground);
       display: flex;
       align-items: center;
       justify-content: center;
       font-weight: 600;
-      font-size: 13px;
+      font-size: 12px;
       letter-spacing: -0.02em;
       flex-shrink: 0;
       box-shadow: var(--coss-primary-shadow);
     }
 
     .brand-name {
-      font-size: 14px;
+      font-size: 13.5px;
       font-weight: 600;
       letter-spacing: -0.02em;
       color: var(--foreground);
@@ -525,7 +525,7 @@
 
     .brand-ver {
       font-family: var(--font-mono);
-      font-size: 10.5px;
+      font-size: 10px;
       color: var(--muted-foreground);
       padding: 1px 4px;
       border-radius: 4px;
@@ -535,10 +535,10 @@
     .sidebar-nav {
       flex: 1;
       overflow-y: auto;
-      padding: 10px 8px;
+      padding: 6px 8px;
       display: flex;
       flex-direction: column;
-      gap: 18px;
+      gap: 0;
     }
 
     .nav-group {
@@ -546,13 +546,16 @@
       flex-direction: column;
       gap: 2px;
     }
+    .nav-group + .nav-group {
+      margin-top: 12px;
+    }
 
     .nav-section-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 2px 8px 4px;
-      font-size: 11.5px;
+      padding: 0 8px 4px;
+      font-size: 11px;
       font-weight: 500;
       color: var(--muted-foreground);
     }
@@ -561,7 +564,7 @@
       display: flex;
       align-items: center;
       gap: 8px;
-      height: 32px;
+      height: 28px;
       padding: 0 8px;
       border-radius: var(--radius-md);
       color: var(--sidebar-foreground);
@@ -580,18 +583,18 @@
       color: var(--sidebar-accent-foreground);
       font-weight: 500;
     }
-    .nav-item svg { width: 15px; height: 15px; opacity: 0.78; flex-shrink: 0; }
+    .nav-item svg { width: 14px; height: 14px; opacity: 0.78; flex-shrink: 0; }
     .nav-item.active svg { opacity: 1; }
     .nav-item-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .nav-item.compact { height: 29px; font-size: 12.5px; }
-    .nav-item.compact svg { width: 13.5px; height: 13.5px; }
+    .nav-item.compact { height: 28px; font-size: 12.5px; }
+    .nav-item.compact svg { width: 14px; height: 14px; }
 
     .sidebar-footer {
       border-top: 1px solid var(--sidebar-border);
-      padding: 10px 12px;
+      padding: 8px 10px;
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 5px;
       flex-shrink: 0;
     }
 
@@ -604,17 +607,17 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      font-size: 12px;
+      font-size: 11.5px;
       color: var(--muted-foreground);
     }
     .shortcut-row {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
       font-size: 11px;
       color: var(--muted-foreground);
     }
-    .shortcut-row span { display: inline-flex; align-items: center; gap: 4px; }
+    .shortcut-row span { display: inline-flex; align-items: center; gap: 3px; }
 
     /* Main Workspace */
     .main-area {
@@ -637,9 +640,9 @@
     .view-screen.active { display: flex; }
 
     .topbar {
-      height: 48px;
+      height: 44px;
       flex-shrink: 0;
-      padding: 0 18px;
+      padding: 0 16px;
       border-bottom: 1px solid var(--border);
       display: flex;
       align-items: center;
@@ -670,7 +673,7 @@
     }
 
     .thread-pane {
-      width: 244px;
+      width: 236px;
       flex-shrink: 0;
       background: var(--sidebar);
       border-right: 1px solid var(--sidebar-border);
@@ -679,8 +682,8 @@
     }
 
     .pane-header {
-      height: 48px;
-      padding: 0 12px;
+      height: 44px;
+      padding: 0 10px;
       border-bottom: 1px solid var(--sidebar-border);
       display: flex;
       align-items: center;
@@ -693,18 +696,26 @@
       color: var(--foreground);
     }
 
-    .thread-search { padding: 8px 10px 6px; }
+    .thread-search { padding: 6px 8px 4px; }
+    .thread-search .input-group { height: 26px; padding: 0 8px; font-size: 12px; }
+    .thread-search .input-group input { font-size: 12px; }
     .thread-list {
       flex: 1;
       overflow-y: auto;
-      padding: 4px 8px 12px;
+      padding: 4px 8px 10px;
       display: flex;
       flex-direction: column;
-      gap: 14px;
+      gap: 10px;
+    }
+
+    .thread-group-items {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
     }
 
     .thread-group-label {
-      padding: 2px 6px 4px;
+      padding: 0 6px 3px;
       font-size: 11px;
       font-weight: 500;
       color: var(--muted-foreground);
@@ -714,12 +725,12 @@
     }
 
     .thread-item {
-      padding: 7px 8px;
+      padding: 5px 8px;
       border-radius: var(--radius-md);
       cursor: pointer;
       display: flex;
       flex-direction: column;
-      gap: 3px;
+      gap: 1.5px;
       border: 1px solid transparent;
     }
     .thread-item:hover { background: var(--sidebar-accent); }
@@ -733,6 +744,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 6px;
+      line-height: 1.3;
     }
     .thread-item-title {
       font-size: 12.5px;
@@ -743,7 +755,7 @@
       text-overflow: ellipsis;
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
       min-width: 0;
     }
     .thread-item-time {
@@ -753,7 +765,8 @@
       flex-shrink: 0;
     }
     .thread-item-sub {
-      font-size: 11.5px;
+      font-size: 11px;
+      line-height: 1.32;
       color: var(--muted-foreground);
       white-space: nowrap;
       overflow: hidden;
@@ -763,7 +776,8 @@
       display: inline-flex;
       align-items: center;
       gap: 4px;
-      font-size: 10.5px;
+      font-size: 11px;
+      line-height: 1.3;
       color: var(--muted-foreground);
     }
 
@@ -1448,7 +1462,7 @@
       min-width: 0;
     }
     .docs-tree-pane {
-      width: 232px;
+      width: 216px;
       flex-shrink: 0;
       background: var(--sidebar);
       border-right: 1px solid var(--sidebar-border);
@@ -1458,16 +1472,21 @@
     .tree-scroll {
       flex: 1;
       overflow-y: auto;
-      padding: 6px 8px 12px;
+      padding: 4px 8px 10px;
       display: flex;
       flex-direction: column;
-      gap: 14px;
+      gap: 9px;
+    }
+    .tree-group-items {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
     }
     .tree-group-head {
       display: flex;
       align-items: center;
       gap: 5px;
-      padding: 2px 6px 4px;
+      padding: 0 6px 3px;
       font-size: 11px;
       font-weight: 500;
       color: var(--muted-foreground);
@@ -1475,9 +1494,9 @@
     .tree-row {
       display: flex;
       align-items: center;
-      gap: 7px;
-      height: 28px;
-      padding: 0 8px;
+      gap: 6px;
+      height: 26px;
+      padding: 0 7px;
       border-radius: var(--radius-md);
       font-size: 12.5px;
       color: var(--sidebar-foreground);
@@ -1491,7 +1510,8 @@
       border: 1px solid var(--border);
       box-shadow: var(--coss-card-shadow);
     }
-    .tree-row svg { width: 13.5px; height: 13.5px; opacity: 0.72; flex-shrink: 0; }
+    .tree-row svg { width: 13px; height: 13px; opacity: 0.72; flex-shrink: 0; }
+    .tree-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
     .docs-editor-pane {
       flex: 1;
@@ -1743,7 +1763,15 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
             <span class="nav-item-label">通用项目</span>
           </a>
-          <div style="padding:3px 8px;font-size:11.5px;color:var(--muted-foreground);">全部项目（<span class="mono">6</span>）</div>
+          <a class="nav-item compact">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+            <span class="nav-item-label">ACP Runner 节点</span>
+          </a>
+          <a class="nav-item compact">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+            <span class="nav-item-label">文档知识沉淀</span>
+          </a>
+          <div style="padding:2px 8px;font-size:11px;color:var(--muted-foreground);">全部项目（<span class="mono">6</span>）</div>
         </div>
 
         <div class="nav-group">
@@ -1803,49 +1831,74 @@
               <div>
                 <div class="thread-group-label">
                   <span>全局总管家</span>
-                  <span class="mono">2</span>
+                  <span class="mono">3</span>
                 </div>
-                <div class="thread-item active">
-                  <div class="thread-item-top">
-                    <span class="thread-item-title">总管家 · 主会话</span>
-                    <span class="thread-item-time">11:22</span>
+                <div class="thread-group-items">
+                  <div class="thread-item active">
+                    <div class="thread-item-top">
+                      <span class="thread-item-title">总管家 · 主会话</span>
+                      <span class="thread-item-time">11:22</span>
+                    </div>
+                    <div class="thread-item-sub">已将 Trace 外溢分页优化派给架构主管</div>
                   </div>
-                  <div class="thread-item-sub">已将 Trace 外溢分页优化派给架构主管</div>
-                </div>
-                <div class="thread-item">
-                  <div class="thread-item-top">
-                    <span class="thread-item-title">本周跨项目优先级排期</span>
-                    <span class="thread-item-time">昨天</span>
+                  <div class="thread-item">
+                    <div class="thread-item-top">
+                      <span class="thread-item-title">本周跨项目优先级排期</span>
+                      <span class="thread-item-time">昨天</span>
+                    </div>
+                    <div class="thread-item-sub">确认先完成 Coss UI 设计系统切…</div>
                   </div>
-                  <div class="thread-item-sub">确认先完成 Coss UI 设计系统切…</div>
+                  <div class="thread-item">
+                    <div class="thread-item-top">
+                      <span class="thread-item-title">外部 URL 轮询监控巡检</span>
+                      <span class="thread-item-time">周二</span>
+                    </div>
+                    <div class="thread-item-sub">3 条活跃监听均正常，无超时告警</div>
+                  </div>
                 </div>
               </div>
 
               <div>
                 <div class="thread-group-label">
                   <span>项目独立对话</span>
-                  <span class="mono">3</span>
+                  <span class="mono">5</span>
                 </div>
-                <div class="thread-item">
-                  <div class="thread-item-top">
-                    <span class="thread-item-title"><span class="dot dot-info"></span>Trace 流式归约与外溢协议</span>
-                    <span class="thread-item-time">刚刚</span>
+                <div class="thread-group-items">
+                  <div class="thread-item">
+                    <div class="thread-item-top">
+                      <span class="thread-item-title"><span class="dot dot-info"></span>Trace 流式归约与外溢协议</span>
+                      <span class="thread-item-time">刚刚</span>
+                    </div>
+                    <div class="thread-proj-tag">PiPa v3.4 核心架构 · 架构主管</div>
                   </div>
-                  <div class="thread-proj-tag">PiPa v3.4 核心架构 · 架构主管</div>
-                </div>
-                <div class="thread-item">
-                  <div class="thread-item-top">
-                    <span class="thread-item-title">SQLite WAL 热备定时巡检</span>
-                    <span class="thread-item-time">2h 前</span>
+                  <div class="thread-item">
+                    <div class="thread-item-top">
+                      <span class="thread-item-title">Coss UI 暗黑主题边线核对</span>
+                      <span class="thread-item-time">35m</span>
+                    </div>
+                    <div class="thread-proj-tag">PiPa v3.4 核心架构 · 架构主管</div>
                   </div>
-                  <div class="thread-proj-tag">VPS 自托管运维 · 总管家</div>
-                </div>
-                <div class="thread-item">
-                  <div class="thread-item-top">
-                    <span class="thread-item-title">通用知识库模板与规则整理</span>
-                    <span class="thread-item-time">3d 前</span>
+                  <div class="thread-item">
+                    <div class="thread-item-top">
+                      <span class="thread-item-title">SQLite WAL 热备定时巡检</span>
+                      <span class="thread-item-time">2h</span>
+                    </div>
+                    <div class="thread-proj-tag">VPS 自托管运维 · 总管家</div>
                   </div>
-                  <div class="thread-proj-tag">通用项目 · 总管家</div>
+                  <div class="thread-item">
+                    <div class="thread-item-top">
+                      <span class="thread-item-title">远端 Runner 断连补跑复盘</span>
+                      <span class="thread-item-time">昨天</span>
+                    </div>
+                    <div class="thread-proj-tag">ACP Runner 节点 · 运维专家</div>
+                  </div>
+                  <div class="thread-item">
+                    <div class="thread-item-top">
+                      <span class="thread-item-title">通用知识库模板与规则整理</span>
+                      <span class="thread-item-time">3d</span>
+                    </div>
+                    <div class="thread-proj-tag">通用项目 · 总管家</div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -2473,43 +2526,61 @@
             <div class="tree-scroll">
               <div>
                 <div class="tree-group-head"><span>全局文档</span></div>
-                <div class="tree-row">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
-                  <span>workspace-guide.md</span>
-                </div>
-                <div class="tree-row">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
-                  <span>glossary.md</span>
+                <div class="tree-group-items">
+                  <div class="tree-row">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+                    <span>workspace-guide.md</span>
+                  </div>
+                  <div class="tree-row">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+                    <span>glossary.md</span>
+                  </div>
+                  <div class="tree-row">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+                    <span>review-rules.md</span>
+                  </div>
                 </div>
               </div>
               <div>
                 <div class="tree-group-head"><span>PiPa v3.4 核心架构</span></div>
-                <div class="tree-row">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
-                  <span>charter.md</span>
-                </div>
-                <div class="tree-row active">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
-                  <span>coss-design-system.md</span>
-                </div>
-                <div class="tree-row">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
-                  <span>v3.4-protocol.md</span>
-                </div>
-                <div class="tree-row">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
-                  <span>trace-spill-spec.md</span>
+                <div class="tree-group-items">
+                  <div class="tree-row">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+                    <span>charter.md</span>
+                  </div>
+                  <div class="tree-row active">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+                    <span>coss-design-system.md</span>
+                  </div>
+                  <div class="tree-row">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+                    <span>v3.4-protocol.md</span>
+                  </div>
+                  <div class="tree-row">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+                    <span>trace-spill-spec.md</span>
+                  </div>
+                  <div class="tree-row">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+                    <span>perf-baseline-2026.md</span>
+                  </div>
                 </div>
               </div>
               <div>
                 <div class="tree-group-head"><span>VPS 自托管运维</span></div>
-                <div class="tree-row">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
-                  <span>caddy-reverse-proxy.md</span>
-                </div>
-                <div class="tree-row">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
-                  <span>sqlite-wal-backup.md</span>
+                <div class="tree-group-items">
+                  <div class="tree-row">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+                    <span>caddy-reverse-proxy.md</span>
+                  </div>
+                  <div class="tree-row">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+                    <span>sqlite-wal-backup.md</span>
+                  </div>
+                  <div class="tree-row">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+                    <span>systemd-graceful-drain.md</span>
+                  </div>
                 </div>
               </div>
             </div>
