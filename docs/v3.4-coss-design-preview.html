@@ -792,7 +792,7 @@
     .chat-scroll {
       flex: 1;
       overflow-y: auto;
-      padding: 12px 24px 8px;
+      padding: 10px 24px 8px;
     }
 
     .chat-inner {
@@ -800,7 +800,7 @@
       margin: 0 auto;
       display: flex;
       flex-direction: column;
-      gap: 11px;
+      gap: 9px;
     }
 
     .user-turn {
@@ -863,44 +863,124 @@
     }
 
     /* =========================================================================
-     * ADE-Grade Trace Timeline (T3 Code / Orca Style — 1px Rail, Zero Card Soup)
+     * Multica-Style Flush-Left ADE Trace (Zero Big Indent, Outer Process Fold,
+     * 16px Rail Column, Read-Group File Chips, In-Place Step Details)
      * ========================================================================= */
-    .trace-rail {
-      display: flex;
-      flex-direction: column;
-      gap: 3px;
-      border-left: 1px solid var(--input);
-      margin-left: 9px;
-      padding-left: 12px;
-      min-width: 0;
-    }
-
-    .trace-row {
+    .trace-block {
       display: flex;
       flex-direction: column;
       min-width: 0;
+      padding-left: 0;
     }
 
-    .trace-trigger {
+    .trace-outer-head {
       display: flex;
       align-items: center;
-      gap: 7px;
+      justify-content: space-between;
+      gap: 8px;
       height: 24px;
-      padding: 0 7px;
-      border-radius: var(--radius-md);
-      font-size: 12px;
-      color: var(--muted-foreground);
-      cursor: pointer;
-      background: transparent;
+    }
+
+    .trace-outer-trigger {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      height: 24px;
+      padding: 0 4px 0 0;
       border: none;
+      background: transparent;
+      color: var(--muted-foreground);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      cursor: pointer;
+      border-radius: var(--radius-sm);
+      transition: color 120ms ease;
+    }
+    .trace-outer-trigger:hover { color: var(--foreground); }
+
+    .trace-track-col {
+      width: 16px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      z-index: 2;
+    }
+    .trace-track-col svg {
+      width: 13.5px;
+      height: 13.5px;
+      background: var(--background);
+    }
+
+    .trace-outer-chev {
+      width: 13px;
+      height: 13px;
+      opacity: 0.65;
+      transition: transform 140ms ease;
+    }
+    .trace-block.collapsed .trace-outer-chev { transform: rotate(-90deg); }
+    .trace-block.collapsed .trace-body { display: none; }
+
+    .trace-body {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      padding-top: 1px;
+    }
+    /* Single 1px vertical hairline running straight through the 16px track center (x = 7.5px) */
+    .trace-body::before {
+      content: "";
+      position: absolute;
+      left: 7.5px;
+      top: -4px;
+      bottom: 12px;
+      width: 1px;
+      background: var(--border);
+      z-index: 1;
+      pointer-events: none;
+    }
+
+    .trace-step {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .trace-step-trigger {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-height: 22px;
+      padding: 0 4px 0 0;
+      border: none;
+      background: transparent;
+      color: var(--muted-foreground);
+      font-family: var(--font-sans);
+      font-size: 12px;
       width: 100%;
       text-align: left;
-      transition: background-color 120ms ease;
+      cursor: pointer;
+      border-radius: var(--radius-sm);
+      transition: background-color 120ms ease, color 120ms ease;
     }
-    .trace-trigger:hover { background: var(--accent); color: var(--foreground); }
-    .trace-trigger svg.t-icon { width: 13px; height: 13px; opacity: 0.75; flex-shrink: 0; }
-    .trace-trigger svg.t-chev { width: 13px; height: 13px; opacity: 0.55; flex-shrink: 0; margin-left: 2px; transition: transform 140ms ease; }
-    .trace-row.open > .trace-trigger svg.t-chev { transform: rotate(90deg); }
+    .trace-step-trigger:hover { background: var(--accent); color: var(--foreground); }
+
+    .trace-node-dot {
+      width: 4.5px;
+      height: 4.5px;
+      border-radius: 999px;
+      background: var(--muted-foreground);
+      box-shadow: 0 0 0 3px var(--background);
+    }
+    .trace-step.open .trace-node-dot { background: var(--foreground); }
+
+    .trace-verb {
+      color: var(--muted-foreground);
+      flex-shrink: 0;
+      font-size: 12px;
+    }
 
     .trace-tool-name {
       font-family: var(--font-mono);
@@ -909,6 +989,7 @@
       flex-shrink: 0;
       font-size: 12px;
     }
+
     .trace-arg-summary {
       font-family: var(--font-mono);
       font-size: 11.5px;
@@ -919,24 +1000,67 @@
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+
     .trace-duration {
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
       font-size: 11px;
       color: var(--muted-foreground);
+      opacity: 0.8;
       flex-shrink: 0;
       margin-left: auto;
     }
 
-    .trace-panel {
-      display: none;
-      margin: 3px 0 4px 8px;
-      padding-left: 11px;
-      border-left: 1px solid var(--border);
-      flex-direction: column;
-      gap: 6px;
+    .trace-step-chev {
+      width: 12.5px;
+      height: 12.5px;
+      opacity: 0.55;
+      flex-shrink: 0;
+      transition: transform 140ms ease;
     }
-    .trace-row.open > .trace-panel { display: flex; }
+    .trace-step.open > .trace-step-trigger .trace-step-chev { transform: rotate(90deg); }
+
+    /* Grouped read-only file pills aligned flush to text start (pl-6 = 24px) */
+    .trace-file-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      padding: 1px 0 3px 24px;
+    }
+    .file-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 22px;
+      padding: 0 7px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--foreground);
+      cursor: pointer;
+    }
+    .file-pill:hover { background: var(--accent); border-color: var(--input); }
+    .file-pill svg { width: 11.5px; height: 11.5px; color: var(--muted-foreground); flex-shrink: 0; }
+
+    /* Single-step in-place detail aligned flush to text start (pl-6 = 24px, ZERO double indent) */
+    .trace-step-panel {
+      display: none;
+      flex-direction: column;
+      gap: 4px;
+      padding: 2px 0 4px 24px;
+    }
+    .trace-step.open > .trace-step-panel { display: flex; }
+
+    .trace-closing {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      height: 22px;
+      font-size: 12px;
+      color: var(--muted-foreground);
+    }
 
     .trace-subhead {
       display: flex;
@@ -945,7 +1069,6 @@
       font-size: 11px;
       font-weight: 500;
       color: var(--muted-foreground);
-      margin-bottom: 3px;
     }
 
     .code-box {
@@ -955,7 +1078,7 @@
       overflow: hidden;
     }
     .code-box-head {
-      height: 26px;
+      height: 25px;
       padding: 0 10px;
       border-bottom: 1px solid var(--border);
       display: flex;
@@ -967,10 +1090,10 @@
     }
     .code-pre {
       margin: 0;
-      padding: 6px 10px;
+      padding: 5px 10px;
       font-family: var(--font-mono);
       font-size: 11.5px;
-      line-height: 1.48;
+      line-height: 1.44;
       color: var(--code-foreground);
       overflow-x: auto;
     }
@@ -1055,7 +1178,7 @@
       font-size: 12.5px;
     }
     .gfm-table th, .gfm-table td {
-      padding: 5px 10px;
+      padding: 4px 10px;
       border-bottom: 1px solid var(--border);
       border-right: 1px solid var(--border);
       text-align: left;
@@ -1076,7 +1199,7 @@
       max-width: 760px;
       width: 100%;
       margin: 0 auto;
-      padding: 4px 24px 12px;
+      padding: 4px 24px 10px;
       flex-shrink: 0;
     }
     .composer-box {
@@ -1092,20 +1215,20 @@
       display: flex;
       align-items: center;
       gap: 6px;
-      padding: 7px 11px 0;
+      padding: 6px 11px 0;
     }
     .composer-input {
-      padding: 6px 12px 4px;
+      padding: 4px 12px 3px;
       font-size: 13px;
       color: var(--muted-foreground);
-      min-height: 30px;
-      line-height: 1.45;
+      min-height: 24px;
+      line-height: 1.4;
     }
     .composer-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 4px 10px 7px;
+      padding: 3px 10px 6px;
       gap: 8px;
     }
     .composer-left { display: flex; align-items: center; gap: 8px; }
@@ -1929,7 +2052,43 @@
 
             <div class="chat-scroll">
               <div class="chat-inner">
-                <!-- User Message -->
+                <!-- Turn 1 (Previous turn demonstrating collapsed Outer Process Fold) -->
+                <div class="assistant-turn" style="gap:5px;padding-bottom:6px;border-bottom:1px solid var(--border);">
+                  <div class="trace-block collapsed">
+                    <div class="trace-outer-head">
+                      <button class="trace-outer-trigger" onclick="this.closest('.trace-block').classList.toggle('collapsed')">
+                        <span class="trace-track-col">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>
+                        </span>
+                        <span class="mono" style="font-size:11.5px;">已工作 1.2s · 2 步</span>
+                        <svg class="trace-outer-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="m6 9 6 6 6-6"/></svg>
+                      </button>
+                      <span class="msg-meta-time">总管家 · 11:20</span>
+                    </div>
+                    <div class="trace-body">
+                      <div class="trace-step">
+                        <button class="trace-step-trigger">
+                          <span class="trace-track-col"><span class="trace-node-dot"></span></span>
+                          <span class="trace-verb">运行</span>
+                          <span class="trace-tool-name">projects_detail</span>
+                          <span class="trace-arg-summary">id="pipa-v34"</span>
+                          <span class="trace-duration">11ms</span>
+                        </button>
+                      </div>
+                      <div class="trace-closing">
+                        <span class="trace-track-col">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg>
+                        </span>
+                        <span>思考完成</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="md-body">
+                    <p style="color:var(--muted-foreground);font-size:12.5px;">已定位到 PiPa v3.4 核心架构的 Trace 持久化配置，随时可以为你核查近 24 小时接口延迟与外溢指标。</p>
+                  </div>
+                </div>
+
+                <!-- Turn 2: User Message -->
                 <div class="user-turn">
                   <div class="user-msg-box">
                     帮我核查一下 PiPa v3.4 核心架构里最近 24 小时的 Trace 延迟与外溢指标，整理一张简明对照表，并把需要优化的项交给项目主管跟进。
@@ -1937,105 +2096,134 @@
                   <span class="msg-meta-time">11:22:08</span>
                 </div>
 
-                <!-- Assistant Message + ADE Trace -->
+                <!-- Turn 2: Assistant Message (Flush-Left Multica-Style Trace + Markdown) -->
                 <div class="assistant-turn">
-                  <div class="assistant-head">
-                    <div class="assistant-actor">
-                      <div class="actor-avatar">P</div>
-                      <span class="actor-name">总管家</span>
-                      <span class="msg-meta-time">11:22:11 · 75ms 工具耗时</span>
-                      <span class="badge badge-success badge-sm">已完成交付</span>
-                    </div>
-                    <button class="btn btn-ghost btn-icon-xs" title="复制回复">
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
-                    </button>
-                  </div>
-
-                  <!-- T3 Code / Orca Style 1px Vertical Rail ADE Trace -->
-                  <div class="trace-rail">
-                    <!-- 1. Collapsed Thinking -->
-                    <div class="trace-row" onclick="this.classList.toggle('open')">
-                      <button class="trace-trigger">
-                        <svg class="t-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/></svg>
-                        <span class="mono" style="color:var(--foreground);font-weight:500;">思考了 2.4s</span>
-                        <span class="trace-arg-summary">· 先读取项目 charter 与 24h Trace 指标，定位 P95 外溢瓶颈后以 auto_lead 派给项目主管…</span>
-                        <svg class="t-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="m9 18 6-6-6-6"/></svg>
+                  <!-- Outer Process Fold (Flush-Left, 16px Icon/Dot Rail, Zero Big Indent) -->
+                  <div class="trace-block">
+                    <div class="trace-outer-head">
+                      <button class="trace-outer-trigger" onclick="this.closest('.trace-block').classList.toggle('collapsed')">
+                        <span class="trace-track-col">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>
+                        </span>
+                        <span style="color:var(--foreground);font-weight:500;">已工作 <span class="mono">2.5s</span></span>
+                        <span style="opacity:.45;">·</span>
+                        <span class="mono">4 步</span>
+                        <svg class="trace-outer-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="m6 9 6 6 6-6"/></svg>
                       </button>
-                      <div class="trace-panel">
-                        <div class="code-box"><pre class="code-pre">1. 读取 bb://projects/pipa-v34/charter.md 核对性能基线与人工锁定边界。
-2. 聚合最近 24h chat.stream / traces.byRun / traces.spill P50/P95 延迟。
-3. 发现 traces.spill 在大输出场景 P95 达 210ms，创建优化任务并按 auto_lead 唤醒架构主管。</pre></div>
+                      <div style="display:flex;align-items:center;gap:6px;">
+                        <span class="msg-meta-time">总管家 · 11:22</span>
+                        <span class="badge badge-success badge-sm">已完成交付</span>
+                        <button class="btn btn-ghost btn-icon-xs" title="复制回复">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+                        </button>
                       </div>
                     </div>
 
-                    <!-- 2. Collapsed Tool Call -->
-                    <div class="trace-row" onclick="this.classList.toggle('open')">
-                      <button class="trace-trigger">
-                        <span class="dot dot-success"></span>
-                        <svg class="t-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
-                        <span class="trace-tool-name">bb_read</span>
-                        <span class="trace-arg-summary">bb://projects/pipa-v34/charter.md</span>
-                        <span class="trace-duration">14ms</span>
-                        <svg class="t-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="m9 18 6-6-6-6"/></svg>
-                      </button>
-                    </div>
+                    <div class="trace-body">
+                      <!-- Step 1: Consecutive Read-Only Grouped Row + Inline File Pills -->
+                      <div class="trace-step">
+                        <button class="trace-step-trigger" style="cursor:default;">
+                          <span class="trace-track-col">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M4.268 21a2 2 0 0 0 1.727 1H18a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v3"/><path d="m9 18-1.5-1.5"/><circle cx="5" cy="14" r="3"/></svg>
+                          </span>
+                          <span style="color:var(--foreground);">查阅 <span class="mono">3</span> 个文件</span>
+                          <span class="trace-duration">28ms</span>
+                        </button>
+                        <div class="trace-file-pills">
+                          <span class="file-pill">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+                            charter.md
+                          </span>
+                          <span class="file-pill">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+                            v3.4-protocol.md
+                          </span>
+                          <span class="file-pill">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+                            trace-spill-spec.md
+                          </span>
+                        </div>
+                      </div>
 
-                    <!-- 3. Expanded Tool Call (Showcase JSON Input + Output + Spill URI) -->
-                    <div class="trace-row open">
-                      <button class="trace-trigger" onclick="this.parentElement.classList.toggle('open')">
-                        <span class="dot dot-success"></span>
-                        <svg class="t-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
-                        <span class="trace-tool-name">manage_task</span>
-                        <span class="trace-arg-summary">create "优化 Trace 外溢全文分页加载" · dispatchMode=auto_lead</span>
-                        <span class="trace-duration">42ms</span>
-                        <svg class="t-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="m9 18 6-6-6-6"/></svg>
-                      </button>
-                      <div class="trace-panel">
-                        <div>
+                      <!-- Step 2: Collapsed Single Tool Call -->
+                      <div class="trace-step" onclick="this.classList.toggle('open')">
+                        <button class="trace-step-trigger">
+                          <span class="trace-track-col"><span class="trace-node-dot"></span></span>
+                          <span class="trace-verb">运行</span>
+                          <span class="trace-tool-name">traces_stats</span>
+                          <span class="trace-arg-summary">window=24h · groupBy=endpoint</span>
+                          <span class="trace-duration">19ms</span>
+                          <svg class="trace-step-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="m9 18 6-6-6-6"/></svg>
+                        </button>
+                      </div>
+
+                      <!-- Step 3: Expanded Single Tool Call (In-place pl-6 aligned, zero double indent) -->
+                      <div class="trace-step open">
+                        <button class="trace-step-trigger" onclick="this.parentElement.classList.toggle('open')">
+                          <span class="trace-track-col"><span class="trace-node-dot"></span></span>
+                          <span class="trace-verb">运行</span>
+                          <span class="trace-tool-name">manage_task</span>
+                          <span class="trace-arg-summary">create "优化 Trace 外溢分页加载" · auto_lead</span>
+                          <span class="trace-duration">42ms</span>
+                          <svg class="trace-step-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="m9 18 6-6-6-6"/></svg>
+                        </button>
+                        <div class="trace-step-panel">
                           <div class="trace-subhead">
                             <span>入参（已脱敏）</span>
                             <div style="display:flex;align-items:center;gap:6px;">
                               <div class="segmented">
-                                <span class="seg-item active" style="height:20px;font-size:11px;padding:0 6px;">原始 JSON</span>
-                                <span class="seg-item" style="height:20px;font-size:11px;padding:0 6px;">树形检索</span>
+                                <span class="seg-item active" style="height:19px;font-size:11px;padding:0 6px;">原始 JSON</span>
+                                <span class="seg-item" style="height:19px;font-size:11px;padding:0 6px;">树形检索</span>
                               </div>
-                              <button class="btn btn-ghost btn-icon-xs" title="复制 JSON">
+                              <button class="btn btn-ghost btn-icon-xs" style="width:22px;height:22px;" title="复制 JSON">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
                               </button>
                             </div>
                           </div>
                           <div class="code-box">
-                            <pre class="code-pre">{ <span class="syn-key">"projectId"</span>: <span class="syn-str">"pipa-v34"</span>, <span class="syn-key">"title"</span>: <span class="syn-str">"优化 Trace 外溢全文分页加载"</span>,
+                            <pre class="code-pre">{ <span class="syn-key">"projectId"</span>: <span class="syn-str">"pipa-v34"</span>, <span class="syn-key">"title"</span>: <span class="syn-str">"优化 Trace 外溢分页加载"</span>,
   <span class="syn-key">"dispatchMode"</span>: <span class="syn-str">"auto_lead"</span>, <span class="syn-key">"targetLatencyMs"</span>: <span class="syn-num">80</span> }</pre>
                           </div>
-                        </div>
-
-                        <div class="spill-bar">
-                          <span class="mono" style="color:var(--muted-foreground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                            输出 <span style="color:var(--foreground);">{"id":"task_01a2ca","status":"todo"}</span> · 外溢 <span style="color:var(--foreground);">trace://spill/c92f8a14</span>
-                          </span>
-                          <div style="display:flex;gap:4px;flex-shrink:0;">
-                            <button class="btn btn-ghost btn-xs">复制</button>
-                            <button class="btn btn-outline btn-xs">查看全文</button>
+                          <div class="spill-bar">
+                            <span class="mono" style="color:var(--muted-foreground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                              输出 <span style="color:var(--foreground);">{"id":"task_01a2ca","status":"todo"}</span> · 外溢 <span style="color:var(--foreground);">trace://spill/c92f8a14</span>
+                            </span>
+                            <div style="display:flex;gap:4px;flex-shrink:0;">
+                              <button class="btn btn-ghost btn-xs">复制</button>
+                              <button class="btn btn-outline btn-xs">查看全文</button>
+                            </div>
                           </div>
                         </div>
                       </div>
-                    </div>
 
-                    <!-- 4. Collapsed Tool Call -->
-                    <div class="trace-row" onclick="this.classList.toggle('open')">
-                      <button class="trace-trigger">
-                        <span class="dot dot-success"></span>
-                        <svg class="t-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
-                        <span class="trace-tool-name">traces_stats</span>
-                        <span class="trace-arg-summary">window=24h · groupBy=endpoint</span>
-                        <span class="trace-duration">19ms</span>
-                        <svg class="t-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="m9 18 6-6-6-6"/></svg>
-                      </button>
+                      <!-- Step 4: Collapsed Thinking Step -->
+                      <div class="trace-step" onclick="this.classList.toggle('open')">
+                        <button class="trace-step-trigger">
+                          <span class="trace-track-col">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/></svg>
+                          </span>
+                          <span class="trace-verb">思考</span>
+                          <span class="trace-arg-summary">汇总 24h 指标表并将 P95 超标的 traces.spill 按 auto_lead 派给架构主管…</span>
+                          <span class="trace-duration">1.6s</span>
+                          <svg class="trace-step-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="m9 18 6-6-6-6"/></svg>
+                        </button>
+                        <div class="trace-step-panel">
+                          <div class="code-box"><pre class="code-pre">1. 已核对 charter.md 与 protocol 协议基线。
+2. traces.spill 在大输出下 P95=210ms 超出 80ms 目标，按 auto_lead 建任务派给架构主管。</pre></div>
+                        </div>
+                      </div>
+
+                      <!-- Closing Cap -->
+                      <div class="trace-closing">
+                        <span class="trace-track-col">
+                          <svg style="color:var(--success-fg);" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg>
+                        </span>
+                        <span>思考完成</span>
+                      </div>
                     </div>
                   </div>
 
-                  <!-- Assistant Markdown Body (GFM Table + CodeBlock) -->
+                  <!-- Assistant Markdown Body (Flush-Left aligned directly under Trace) -->
                   <div class="md-body">
                     <p>
                       已核对项目简报
@@ -2043,7 +2231,7 @@
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
                         bb://projects/pipa-v34/charter.md
                       </span>
-                      并汇总最近 24 小时 Trace 链路指标；超出基线的 <span class="inline-code">traces.spill</span> 已按 <span class="inline-code">auto_lead</span> 派给项目主管跟进：
+                      并汇总近 24 小时 Trace 链路指标；超出基线的 <span class="inline-code">traces.spill</span> 已按 <span class="inline-code">auto_lead</span> 派给项目主管跟进：
                     </p>
 
                     <div class="gfm-table-wrap">
