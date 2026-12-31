@@ -5,7 +5,7 @@ import {
   constantTimeEqual,
   formatVersionToken,
   hashPayload,
-  type ExecutionTraceService,
+  type ExecutionTraceService, type InboxService,
   normalizeBbUri,
   type ActionGateService,
   type OriginMessageService,
@@ -28,6 +28,7 @@ interface BridgeDeps extends RoleCompilerDeps {
   traces?: ExecutionTraceService;
   originMessages?: OriginMessageService;
   urlWatches?: UrlWatchService;
+  inbox?: InboxService;
 }
 
 type Args = Record<string, unknown>;
@@ -41,6 +42,7 @@ function string(value: unknown) {
 }
 
 const schemas: Record<string, Record<string, string>> = {
+  inbox_add_item: { title: "string", dedupeKey: "string", bodyMd: "string?", sourceRef: "string?", externalUrl: "string?" },
   bb_read: { uri: "string", offset: "integer?", limit: "integer?" },
   bb_list: { prefix: "string?", doc_kind: "string?", include_preview: "boolean?", limit: "integer?" },
   bb_search: { query: "string" },
@@ -183,6 +185,11 @@ export class McpBridge {
       if (Object.keys(a).some((k) => !Object.hasOwn(fields, k))) throw new Error("工具参数越权");
       stop.throwIfAborted();
       switch (name) {
+        case "inbox_add_item": {
+          if (!spec.collectorId || !this.deps.inbox) throw new Error("仅采集轮次可写入收件箱");
+          const entry = this.deps.inbox.addFromAgent({ ...a, title: string(a.title) }, spec.collectorId);
+          return { id: entry.id, status: entry.status };
+        }
         case "bb_read": {
           for (const n of [a.offset, a.limit])
             if (n !== undefined && (!Number.isSafeInteger(n) || Number(n) < 0)) throw new Error("无效行号");

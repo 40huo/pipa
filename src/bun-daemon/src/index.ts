@@ -4,7 +4,7 @@
 import type {
   ImChannelUpsertInput,
   ProjectFields,
-  TaskCreateParams,
+  TaskCreateParams, TaskUpdateParams, InboxItemInput, InboxStatus, PlanPromotion, PlanStatus, WakeupInput,
   LlmApiProtocol,
   LlmProviderUpsertInput,
   ReportCadenceUpsertInput,
@@ -41,6 +41,7 @@ import { BunSandboxHost } from "@pipa/platform/bun";
 import { parseAcpConfig, probeLlmProvider } from "@pipa/runtime";
 import type { Server, WebSocketHandler } from "bun";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 import { buildExportBundle, buildExportTarGz } from "./export.ts";
@@ -131,7 +132,7 @@ export function createBunDaemonApp(
   });
 
   app.get("/health", (c) =>
-    c.json({ ok: !orch.isDraining(), runtime: "bun-daemon", version: "3.4" }),
+    c.json({ ok: !orch.isDraining(), runtime: "bun-daemon", version: "3.5" }),
   );
 
   // 生产级健康探针：汇总 DB / Scheduler / Outbox / 在线节点状态，停机排水态返回 503
@@ -170,6 +171,33 @@ export function createBunDaemonApp(
     });
   });
 
+  app.post("/api/inbox/ingest/:collectorId", bodyLimit({
+    maxSize: 128 * 1024,
+    onError: c => c.json({ ok: false, error: { code: "PAYLOAD_TOO_LARGE", message: "入站载荷超过 128 KiB" } }, 413),
+  }), async c => {
+    const url = new URL(c.req.url);
+    const origin = c.req.header("origin");
+    if ((c.req.header("host") ?? url.host) !== url.host || (origin && origin !== url.origin))
+      return c.json({ ok: false, error: { code: "FORBIDDEN", message: "请求来源不符" } }, 403);
+    if (orch.isDraining()) return c.json({ ok: false, error: { code: "SERVICE_DRAINING", message: "服务正在停机" } }, 503);
+    const auth = c.req.header("authorization");
+    const token = c.req.header("x-inbox-token") ?? (auth?.startsWith("Bearer ") ? auth.slice(7).trim() : "");
+    const master = Boolean(opts.masterSecret && verifyBearerAuth(auth, opts.masterSecret));
+    try {
+      const input = await c.req.json();
+      const result = orch.inbox.ingest(c.req.param("collectorId"), {
+        title: input.title, bodyMd: input.bodyMd ?? input.body_md, dedupeKey: input.dedupeKey ?? input.dedupe_key,
+        sourceRef: input.sourceRef ?? input.source_ref, externalUrl: input.externalUrl ?? input.external_url,
+        suggestedPriority: input.suggestedPriority ?? input.suggested_priority, rawPayload: input.rawPayload ?? input.raw_payload,
+      }, token ? await sha256Hex(token) : undefined, master);
+      return c.json({ ok: true, result });
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("UNAUTHORIZED"))
+        return c.json({ ok: false, error: { code: "UNAUTHORIZED", message: err.message } }, 401);
+      return c.json({ ok: false, error: { code: "INVALID_INGEST", message: "投递失败，请检查标题、去重键、链接与采集配置" } }, 400);
+    }
+  });
+
   app.post("/rpc", async (c) => {
     if (!verifyBearerAuth(c.req.header("authorization"), opts.masterSecret)) {
       return c.json(
@@ -189,7 +217,8 @@ export function createBunDaemonApp(
         throw new Error("SERVICE_DRAINING：服务正在优雅停机，已停止接收新操作");
       }
       const key = req.clientMutationId?.trim() || (req.method === "tasks.create" || req.method.startsWith("chat.")
-        || req.method === "cadences.presets.install" ? req.id : undefined);
+        || req.method.startsWith("inbox.") || req.method.startsWith("wakeups.") || req.method.startsWith("tasks.dependencies.")
+        || req.method === "tasks.update" || req.method === "tasks.complete" || req.method === "cadences.presets.install" ? req.id : undefined);
       const { result } = await orch.idempotency.run(key, req.method, p, fn);
       return result;
     };
@@ -354,10 +383,45 @@ export function createBunDaemonApp(
         case "agents.import":
           return ok(await mutate(() => orch.packages.importPackage(p as unknown as AgentPackage)));
 
+        case "inbox.collectors.list": return ok(orch.inbox.listCollectors());
+        case "inbox.collectors.upsert": return ok(await mutate(r => orch.inbox.upsert(p, r)));
+        case "inbox.collectors.delete": return ok(await mutate(async r => orch.inbox.delete(String(p.id), r)));
+        case "inbox.collectors.runNow": return ok(await mutate(async r => orch.inbox.runNow(String(p.id), r)));
+        case "inbox.items.list": return ok(orch.inbox.list(p));
+        case "inbox.items.create": return ok(await mutate(async r => orch.inbox.create(p as unknown as InboxItemInput, r)));
+        case "inbox.items.snooze":
+        case "inbox.items.dismiss":
+        case "inbox.items.updateStatus":
+          return ok(await mutate(async r => orch.inbox.change(String(p.id),
+            req.method === "inbox.items.snooze" ? "snoozed" : req.method === "inbox.items.dismiss" ? "dismissed" :
+              p.status as InboxStatus, p.snoozeUntil as number | undefined, r)));
+        case "inbox.plans.schedule.get": return ok(orch.inbox.getSchedule());
+        case "inbox.plans.schedule.set": return ok(await mutate(async r => orch.inbox.setSchedule(
+          p.scheduleExpr as string | null, p.timezone as string | undefined, r)));
+        case "inbox.plans.list": return ok(orch.inbox.listPlans(p.status as PlanStatus | undefined));
+        case "inbox.plans.get": return ok(orch.inbox.getPlan(String(p.id)));
+        case "inbox.plans.generate": return ok(await mutate(async r => orch.inbox.generate(r)));
+        case "inbox.plans.promote":
+          if (p.actor === "agent") return fail("FORBIDDEN", "仅人可以确认并转化规划", 403);
+          return ok(await mutate(async r => orch.inbox.promote(p as unknown as PlanPromotion, r)));
+        case "wakeups.list": return ok(orch.wakeups.list(p));
+        case "wakeups.get": return ok(orch.wakeups.get(String(p.id)));
+        case "wakeups.create": return ok(await mutate(async r => orch.wakeups.create(p as WakeupInput, r)));
+        case "wakeups.cancel":
+        case "wakeups.triggerNow": return ok(await mutate(async r => orch.wakeups.change(String(p.id),
+          req.method === "wakeups.cancel" ? "cancel" : "triggerNow", r)));
+        case "wakeups.events": return ok(orch.wakeups.events(p.wakeupId as string | undefined));
+        case "tasks.children": return ok(orch.workspace.graph.children(String(p.parentTaskId)));
+        case "tasks.dependencies.add":
+        case "tasks.dependencies.remove":
+          return ok(await mutate(async r => orch.workspace.graph.dependency(
+            String(p.taskId), String(p.blockedByTaskId), req.method === "tasks.dependencies.add", r)));
+
         // === Tasks & TaskRuns（L1 强制不可变留档 + 轻量任务流） ===
         case "tasks.list":
           return ok(
             await orch.workspace.listTasks({
+              parentTaskId: p.parentTaskId as string | null | undefined,
               projectId: p.projectId ? String(p.projectId) : undefined,
               roleId: p.roleId ? String(p.roleId) : undefined,
               status: p.status as TaskStatusInput | TaskStatusInput[] | undefined,
@@ -402,10 +466,13 @@ export function createBunDaemonApp(
           )));
         case "tasks.update":
           return ok(
-            await mutate(async () => {
+            await mutate(async receipt => {
+              const graph = p as unknown as TaskUpdateParams;
               const task = await orch.workspace.updateTask(
                 String(p.id ?? ""),
                 {
+                  parentTaskId: graph.parentTaskId, stage: graph.stage, requiresHumanReview: graph.requiresHumanReview,
+                  blockedBy: graph.blockedBy, dispatchMode: graph.dispatchMode, priority: graph.priority,
                   title: p.title ? String(p.title) : undefined,
                   status: p.status as TaskStatusInput | undefined,
                   roleId: typeof p.roleId === "string" || p.roleId === null ? p.roleId : undefined,
@@ -413,7 +480,7 @@ export function createBunDaemonApp(
                   requestText: typeof p.requestText === "string" ? p.requestText : undefined,
                   outcomeAt: typeof p.outcomeAt === "number" ? p.outcomeAt : undefined,
                 },
-                p.actor === "agent" ? "agent" : "human",
+                p.actor === "agent" ? "agent" : "human", receipt,
               );
               if (task?.status === "cancelled") {
                 for (const run of await orch.taskRuns.listRuns({ taskId: task.id, status: "running" }))
@@ -439,7 +506,7 @@ export function createBunDaemonApp(
           );
         case "tasks.complete":
           return ok(
-            await mutate(async () => {
+            await mutate(async receipt => {
               if (p.actor !== "agent") await orch.recordUserActivity();
               return orch.workspace.updateTask(
                 String(p.id ?? p.taskId ?? ""),
@@ -448,7 +515,7 @@ export function createBunDaemonApp(
                   note: typeof p.note === "string" ? p.note : undefined,
                   outcomeAt: typeof p.outcomeAt === "number" ? p.outcomeAt : undefined,
                 },
-                p.actor === "agent" ? "agent" : "human",
+                p.actor === "agent" ? "agent" : "human", receipt,
               );
             }),
           );
@@ -934,6 +1001,9 @@ export function createBunDaemonApp(
       if (msg.startsWith("FORBIDDEN_")) {
         return fail("FORBIDDEN", msg, 403);
       }
+      const code = msg.split("：", 1)[0]!;
+      if (code === "DEPENDENCY_CYCLE" || code === "TASK_BLOCKED") return fail(code, msg);
+      if (code === "INBOX_CONFLICT" || code === "WAKEUP_INACTIVE") return fail(code, msg, 409);
       return fail("RPC_ERROR", msg);
     }
   });
@@ -1056,6 +1126,7 @@ export function createBunDaemonServer(
   const hub = new BunDaemonWsHub(orch);
 
   orch.subscribeRealtime({
+    onWorkflow: frame => hub.broadcastClient(frame),
     onBbWritten: (summary) => {
       hub.broadcastBbDelta(summary);
     },
@@ -1170,17 +1241,17 @@ if (import.meta.main) {
   const shutdown = (sig: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`PiPa v3.4 received ${sig}, starting graceful shutdown...`);
+    console.log(`PiPa v3.5 received ${sig}, starting graceful shutdown...`);
     orch.beginDrain();
     clearInterval(timer);
     void (async () => {
       try {
         server.stop(false);
         await orch.gracefulShutdown({ timeoutMs: Number(process.env.PIPA_SHUTDOWN_TIMEOUT_MS ?? 15_000) });
-        console.log("PiPa v3.4 graceful shutdown completed.");
+        console.log("PiPa v3.5 graceful shutdown completed.");
         process.exit(0);
       } catch (err) {
-        console.error("PiPa v3.4 shutdown error:", err instanceof Error ? err.message : String(err));
+        console.error("PiPa v3.5 shutdown error:", err instanceof Error ? err.message : String(err));
         process.exit(1);
       }
     })();
@@ -1189,6 +1260,6 @@ if (import.meta.main) {
   process.once("SIGINT", () => shutdown("SIGINT"));
 
   console.log(
-    `PiPa v3.4 daemon listening on http://${host}:${port} (healthz: /healthz, ws: /ws, runner: /ws/runner, export: /api/export, model: ${status.defaultModel})`,
+    `PiPa v3.5 daemon listening on http://${host}:${port} (healthz: /healthz, ws: /ws, runner: /ws/runner, export: /api/export, model: ${status.defaultModel})`,
   );
 }

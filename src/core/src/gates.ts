@@ -1,3 +1,5 @@
+import { WorkflowStore } from "./workflow-store.ts";
+import type { BunSqliteDB } from "@pipa/platform/bun";
 // 不可绕过的安全门控引擎（PiPa v3）：
 // - 锁定 goal_revision + payload_hash + snapshot_hash
 // - 并发审批使用单事务条件写事件（INSERT ... SELECT ... WHERE EXISTS + UPDATE），确保仅产生 1 条 gate.resolved 且仅执行 1 次
@@ -62,10 +64,12 @@ export class ActionGateService {
   private readonly opts: ActionGateServiceOptions;
   private readonly now: () => number;
 
-  constructor(db: UnifiedDB, opts: ActionGateServiceOptions = {}) {
+  private readonly workflow: WorkflowStore;
+  constructor(db: BunSqliteDB, opts: ActionGateServiceOptions = {}, workflow?: WorkflowStore) {
     this.db = db;
     this.opts = opts;
     this.now = opts.now ?? (() => Date.now());
+    this.workflow = workflow ?? new WorkflowStore(db, this.now);
   }
 
   async create(input: {
@@ -95,7 +99,7 @@ export class ActionGateService {
       goalRevision = proj?.goal_revision ?? 1;
     }
 
-    await this.db.batch([
+    this.workflow.batch([
       {
         sql: `INSERT INTO action_gates (
           id, project_id, focus_id, task_id, kind, title, preview,
@@ -240,7 +244,7 @@ export class ActionGateService {
       snapshotHash: existing.snapshotHash,
     };
 
-    const res = await this.db.batch([
+    const res = this.workflow.batch([
       {
         sql: `INSERT OR IGNORE INTO events (id, type, target, idempotency_key, payload, created_at)
               SELECT ?, 'gate.resolved', ?, ?, ?, ?

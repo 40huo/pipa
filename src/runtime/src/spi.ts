@@ -24,6 +24,7 @@ export interface CompiledRoleProfile extends Omit<AgentRole, "skillIds" | "mcpSe
 }
 
 export interface CompiledRunSpec {
+  collectorId?: string;
   runId: string;
   taskId?: string;
   projectId: string;

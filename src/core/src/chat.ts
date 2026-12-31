@@ -55,7 +55,7 @@ export class ChatService {
   async taskStats(projectId: string): Promise<ProjectDetail["taskStats"]> {
     const stats = { total: 0, todo: 0, doing: 0, waiting: 0, in_review: 0, done: 0, cancelled: 0 };
     const rows = await this.db.query<{ status: TaskStatus; n: number }>(
-      "SELECT status, COUNT(*) AS n FROM tasks WHERE project_id=? GROUP BY status", [projectId],
+      "SELECT status, COUNT(*) AS n FROM tasks WHERE project_id=? AND collector_id IS NULL GROUP BY status", [projectId],
     );
     for (const row of rows) {
       stats[row.status] = row.n;

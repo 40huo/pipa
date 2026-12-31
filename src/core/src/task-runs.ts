@@ -1,3 +1,5 @@
+import { WorkflowStore } from "./workflow-store.ts";
+import type { BunSqliteDB } from "@pipa/platform/bun";
 // L1 强制不可变执行留档账本（task_runs）：记录全部执行，成果汇总按 task_id 去重且按实际发生日 outcome_at 归期
 import type {
   ActorKind,
@@ -12,6 +14,7 @@ import { ulid } from "ulid";
 
 // 启动事件只存幂等及权限指纹和资源上限，供控制面冷启动时核对，绝不复制 Prompt 或凭证。
 export interface RunIntent {
+  collectorId?: string;
   requestHash: string;
   policyHash: string;
   maxDurationMs: number;
@@ -132,9 +135,11 @@ export class TaskRunService {
   private readonly db: UnifiedDB;
   private readonly now: () => number;
 
-  constructor(db: UnifiedDB, now: () => number = () => Date.now()) {
+  private readonly workflow: WorkflowStore;
+  constructor(db: BunSqliteDB, now: () => number = () => Date.now(), workflow?: WorkflowStore) {
     this.db = db;
     this.now = now;
+    this.workflow = workflow ?? new WorkflowStore(db, this.now);
   }
 
   /** 开始一次任务执行：强制落盘 running 记录并同步任务状态 */
@@ -159,7 +164,7 @@ export class TaskRunService {
 
     const task = await this.db.first<{ project_id: string }>("SELECT project_id FROM tasks WHERE id=?", [input.taskId]);
     if (task?.project_id !== input.projectId) throw new Error("任务不存在或不属于当前项目");
-    const result = await this.db.batch([
+    const result = this.workflow.batch([
       {
         sql: `INSERT INTO task_runs (
           id, task_id, project_id, focus_id, role_id, runtime_id, node_id, session_id, status, request_text,
@@ -257,7 +262,7 @@ export class TaskRunService {
     const eventId = ulid();
     const retry = input.status === "retried" ? input.retry : undefined;
 
-    await this.db.batch([
+    this.workflow.batch([
       {
         sql: `UPDATE task_runs
               SET status = ?, summary = ?, artifact_uris_json = ?, evidence_refs_json = ?,

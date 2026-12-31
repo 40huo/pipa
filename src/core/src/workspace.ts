@@ -1,9 +1,8 @@
-// 项目（含 goal_revision 与人手改优先活简报）、任务（done 永远归人拍板）与 Now 首页聚合快照
+// 项目（含 goal_revision 与人手改优先活简报）、任务与子任务验收与 Now 首页聚合快照
 import type {
   ActionGate,
   ActorKind,
   ExecutionReceipt,
-  DispatchMode,
   NowSnapshot,
   Project,
   ProjectFields,
@@ -14,17 +13,14 @@ import type {
   ScheduleRecord,
   Task,
   TaskListFilter,
-  TaskStatus,
-  TaskStatusInput,
-  TaskWaitReason,
   BbWriteInput,
 } from "@pipa/protocol";
 import type { UnifiedDB } from "@pipa/platform";
 import { ulid } from "ulid";
 import type { MutationReceipt } from "./idempotency.ts";
-import { originInsert } from "./origin-messages.ts";
-import { buildOutboxInsertStatement } from "./outbox.ts";
-import { retireRetries } from "./task-runs.ts";
+import type { BunSqliteDB } from "@pipa/platform/bun";
+import { WorkflowStore } from "./workflow-store.ts";
+import { TaskGraph, type NewTask, type TaskPatch } from "./task-graph.ts";
 import { normalizeBbUri, type UnifiedBlackboard } from "./blackboard.ts";
 import {
   applyTextPatch,
@@ -47,26 +43,6 @@ interface ProjectRow {
   updated_at: number;
 }
 
-interface TaskRow {
-  id: string;
-  project_id: string;
-  title: string;
-  status: TaskStatusInput;
-  role_id: string | null;
-  note: string;
-  doc_uri: string;
-  request_text: string;
-  origin_message_id?: string | null;
-  wait_reason?: TaskWaitReason | null;
-  wait_summary?: string | null;
-  last_failure_summary?: string | null;
-  active_watch_count?: number | null;
-  next_watch_at?: number | null;
-  outcome_at: number | null;
-  created_at: number;
-  updated_at: number;
-}
-
 function rowToProject(r: ProjectRow): Project {
   return {
     id: r.id,
@@ -79,41 +55,6 @@ function rowToProject(r: ProjectRow): Project {
     charterUri: r.charter_uri,
     pulseText: r.pulse_text,
     goalRevision: r.goal_revision ?? 1,
-    updatedAt: r.updated_at,
-  };
-}
-
-function taskStatus(status: TaskStatusInput): TaskStatus {
-  if (status === "open") return "todo";
-  if (status === "running") return "doing";
-  if (!["todo", "doing", "waiting", "in_review", "done", "cancelled"].includes(status)) {
-    throw new Error("无效任务状态");
-  }
-  return status;
-}
-
-function rowToTask(r: TaskRow): Task {
-  return {
-    id: r.id,
-    projectId: r.project_id,
-    title: r.title,
-    status: taskStatus(r.status),
-    roleId: r.role_id,
-    note: r.note,
-    docUri: r.doc_uri,
-    requestText: r.request_text ?? "",
-    originMessageId: r.origin_message_id ?? null,
-    waitReason: r.wait_reason ?? null,
-    waitSummary: r.wait_summary ?? null,
-    lastFailureSummary: r.last_failure_summary ?? null,
-    ...(r.active_watch_count !== undefined
-      ? { activeWatchCount: Number(r.active_watch_count ?? 0) }
-      : {}),
-    ...(r.next_watch_at !== undefined
-      ? { nextWatchAt: r.next_watch_at != null ? Number(r.next_watch_at) : null }
-      : {}),
-    outcomeAt: r.outcome_at ?? null,
-    createdAt: r.created_at ?? r.updated_at,
     updatedAt: r.updated_at,
   };
 }
@@ -233,7 +174,10 @@ export class WorkspaceService {
   private readonly bb: UnifiedBlackboard;
   private readonly now: () => number;
 
-  constructor(db: UnifiedDB, bb: UnifiedBlackboard, now: () => number = () => Date.now()) {
+  readonly graph: TaskGraph;
+  constructor(db: BunSqliteDB, bb: UnifiedBlackboard, now: () => number = () => Date.now(),
+    store = new WorkflowStore(db, now)) {
+    this.graph = new TaskGraph(store);
     this.db = db;
     this.bb = bb;
     this.now = now;
@@ -612,177 +556,19 @@ export class WorkspaceService {
     return rows.map(rowToProject);
   }
 
-  async createTask(input: {
-    id?: string;
-    projectId: string;
-    title: string;
-    status?: TaskStatusInput;
-    roleId?: string | null;
-    note?: string;
-    docUri?: string;
-    briefMd?: string;
-    requestText?: string;
-    originMessageId?: string | null;
-    dispatch?: { mode: DispatchMode; mutationId: string; threadId: string; receipt?: MutationReceipt };
-    waitReason?: TaskWaitReason | null;
-    waitSummary?: string | null;
-    lastFailureSummary?: string | null;
-    outcomeAt?: number | null;
-    updatedBy?: string;
-    actor?: ActorKind;
-  }): Promise<Task> {
-    if (input.status === "done" && input.actor && input.actor !== "human") {
-      throw new Error("FORBIDDEN_AGENT_DONE：done 终态仅允许人类确认，Agent 不可直接创建已完成任务");
-    }
-    const id = input.id ?? ulid();
-    const proj = await this.getProject(input.projectId);
-    if (!proj) throw new Error("任务所属项目不存在");
-    const detailUri = `bb://projects/${proj.slug}/tasks/${id}.md`;
-    const docUri = normalizeBbUri(input.docUri ?? detailUri);
-    // 创建任务时附带的正文不能借用其他文档 URI 绕过写入守卫。
-    if (input.actor === "agent" && input.briefMd && docUri !== detailUri) {
-      throw new Error("FORBIDDEN_AGENT_WRITE：任务正文只能写入新任务的默认文档");
-    }
-    const ts = this.now();
-    // 只对入口下单创建唤醒。模型工具内部建单绝不能递归派活。
-    const dispatch = input.dispatch;
-    const originId = dispatch ? `msg_${ulid()}` : input.originMessageId ?? null;
-    const statements = dispatch && originId ? [originInsert({
-      channel: "web", actorKind: "human", senderRef: "human:web", projectId: input.projectId,
-      body: input.requestText || input.briefMd || input.title,
-      idempotencyKey: `task-origin:${dispatch.mutationId}`,
-    }, originId, ts)] : [];
-    const row: TaskRow = {
-      id, project_id: input.projectId, title: input.title, status: taskStatus(input.status ?? "todo"),
-      role_id: input.roleId ?? null, note: input.note ?? "", doc_uri: docUri,
-      request_text: input.requestText ?? "", origin_message_id: originId,
-      wait_reason: input.waitReason ?? null, wait_summary: input.waitSummary ?? null,
-      last_failure_summary: input.lastFailureSummary ?? null, outcome_at: input.outcomeAt ?? null,
-      created_at: ts, updated_at: ts,
-    };
-    // 列名只来自上面的固定对象，输入值一律绑定。
-    const columns = Object.keys(row);
-    await this.db.batch([
-      ...statements,
-      {
-        sql: `INSERT INTO tasks (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`,
-        params: Object.values(row),
-      },
-      ...(dispatch && dispatch.mode !== "backlog_only" ? [buildOutboxInsertStatement({
-        idempotencyKey: `task.dispatch:${id}`, eventType: "task.dispatch",
-        target: dispatch.mode === "direct_worker" ? `worker:${input.roleId}` : dispatch.threadId,
-        payload: { taskId: id, mode: dispatch.mode, threadId: dispatch.threadId, roleId: input.roleId },
-        createdAt: ts,
-      })] : []),
-      ...(dispatch?.receipt ? [dispatch.receipt(rowToTask(row))] : []),
-    ]);
+  async createTask(input: NewTask): Promise<Task> {
+    const task = this.graph.db.write(() => this.graph.insert(input), input.receipt);
     if (input.briefMd) {
-      await this.bb.write(
-        {
-          uri: docUri,
-          title: input.title,
-          body: input.briefMd,
-          tags: ["task", `project:${input.projectId}`],
-          projectId: input.projectId,
-          docKind: "task_detail",
-          updatedBy: input.updatedBy ?? "system",
-        },
-        `project:${input.projectId}`,
-      );
+      await this.bb.write({
+        uri: task.docUri, title: task.title, body: input.briefMd, tags: ["task", `project:${task.projectId}`],
+        projectId: task.projectId, docKind: "task_detail", updatedBy: input.updatedBy ?? "system",
+      }, `project:${task.projectId}`);
     }
-    return (await this.getTask(id))!;
+    return task;
   }
 
-  async updateTask(
-    id: string,
-    patch: {
-      title?: string;
-      status?: TaskStatusInput;
-      roleId?: string | null;
-      note?: string;
-      docUri?: string;
-      requestText?: string;
-      originMessageId?: string | null;
-      waitReason?: TaskWaitReason | null;
-      waitSummary?: string | null;
-      lastFailureSummary?: string | null;
-      outcomeAt?: number | null;
-    },
-    actor: ActorKind = "human",
-  ): Promise<Task | null> {
-    const cur = await this.getTask(id);
-    if (!cur) return null;
-    const nextStatus = taskStatus(patch.status ?? cur.status);
-    if (nextStatus === "done" && actor !== "human") {
-      throw new Error(
-        "FORBIDDEN_AGENT_DONE：物理安全边界规定 `done` 永远归人拍板，Agent 最多将任务推进至 `in_review`",
-      );
-    }
-    // 原始意图引用一经绑定不可被 Agent 篡改或清空
-    if (
-      patch.originMessageId !== undefined &&
-      cur.originMessageId &&
-      patch.originMessageId !== cur.originMessageId &&
-      actor !== "human"
-    ) {
-      throw new Error(
-        `FORBIDDEN_ORIGIN_MUTATION：任务已绑定原始意图 ${cur.originMessageId}，禁止 Agent 篡改`,
-      );
-    }
-    const ts = this.now();
-    const nextOutcomeAt =
-      patch.outcomeAt !== undefined
-        ? patch.outcomeAt
-        : nextStatus === "done" && actor === "human" && cur.outcomeAt === null
-          ? ts
-          : cur.outcomeAt;
-    const closed = nextStatus === "done" || nextStatus === "cancelled";
-    const roleId = patch.roleId !== undefined ? patch.roleId : cur.roleId;
-    const nextOriginMessageId =
-      patch.originMessageId !== undefined ? patch.originMessageId : cur.originMessageId ?? null;
-    const nextWaitReason =
-      patch.waitReason !== undefined ? patch.waitReason : closed ? null : cur.waitReason ?? null;
-    const nextWaitSummary =
-      patch.waitSummary !== undefined ? patch.waitSummary : closed ? null : cur.waitSummary ?? null;
-    const nextLastFailureSummary =
-      patch.lastFailureSummary !== undefined
-        ? patch.lastFailureSummary
-        : cur.lastFailureSummary ?? null;
-    await this.db.batch([
-      {
-        sql: `UPDATE tasks
-              SET title = ?, status = ?, role_id = ?, note = ?, doc_uri = ?, request_text = ?,
-                  origin_message_id = ?, wait_reason = ?, wait_summary = ?, last_failure_summary = ?,
-                  outcome_at = ?, updated_at = ?
-              WHERE id = ?`,
-        params: [
-          patch.title ?? cur.title,
-          nextStatus,
-          roleId,
-          patch.note ?? cur.note,
-          patch.docUri ?? cur.docUri,
-          patch.requestText ?? cur.requestText,
-          nextOriginMessageId,
-          nextWaitReason,
-          nextWaitSummary,
-          nextLastFailureSummary,
-          nextOutcomeAt,
-          ts,
-          id,
-        ],
-      },
-      ...(closed || roleId !== cur.roleId ? retireRetries(id, ts) : []),
-      ...(closed ? [{
-        sql: `UPDATE schedules SET status = 'completed', next_fire_at = NULL, updated_at = ?
-              WHERE task_id = ? AND status = 'active'`,
-        params: [ts, id],
-      }, {
-        sql: `UPDATE url_watches SET status = 'cancelled', next_check_at = NULL, last_check_outcome = 'task_closed', updated_at = ?
-              WHERE task_id = ? AND status = 'active'`,
-        params: [ts, id],
-      }] : []),
-    ]);
-    return this.getTask(id);
+  async updateTask(id: string, patch: TaskPatch, actor: ActorKind = "human", receipt?: MutationReceipt) {
+    return this.graph.update(id, patch, actor, receipt);
   }
 
   /** API 层物理禁止 Agent 删除任务记录 */
@@ -795,51 +581,10 @@ export class WorkspaceService {
     );
   }
 
-  async getTask(id: string): Promise<Task | null> {
-    const row = await this.db.first<TaskRow>(`SELECT * FROM tasks WHERE id = ?`, [id]);
-    return row ? rowToTask(row) : null;
-  }
+  async getTask(id: string) { return this.graph.get(id); }
 
-  async listTasks(filter?: string | TaskListFilter): Promise<Task[]> {
-    const f: TaskListFilter = typeof filter === "string" ? { projectId: filter } : (filter ?? {});
-    const clauses: string[] = [];
-    const params: unknown[] = [];
-
-    if (f.projectId) {
-      clauses.push("t.project_id = ?");
-      params.push(f.projectId);
-    }
-    if (f.roleId) {
-      clauses.push("t.role_id = ?");
-      params.push(f.roleId);
-    }
-    if (f.status !== undefined) {
-      const list = (Array.isArray(f.status) ? f.status : [f.status]).map(taskStatus);
-      if (list.length === 0) return [];
-      clauses.push(`t.status IN (${list.map(() => "?").join(",")})`);
-      params.push(...list);
-    }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const limitSql =
-      typeof f.limit === "number" && Number.isFinite(f.limit)
-        ? `LIMIT ${Math.max(1, Math.min(1000, Math.trunc(f.limit)))}`
-        : "";
-    const rows = await this.db.query<TaskRow>(
-      `SELECT t.*,
-              COALESCE(w.active_watch_count, 0) AS active_watch_count,
-              w.next_watch_at AS next_watch_at
-       FROM tasks t
-       LEFT JOIN (
-         SELECT task_id, COUNT(*) AS active_watch_count, MIN(next_check_at) AS next_watch_at
-         FROM url_watches
-         WHERE status = 'active'
-         GROUP BY task_id
-       ) w ON w.task_id = t.id
-       ${where}
-       ORDER BY t.updated_at DESC ${limitSql}`,
-      params,
-    );
-    return rows.map(rowToTask);
+  async listTasks(filter?: string | TaskListFilter) {
+    return this.graph.list(typeof filter === "string" ? { projectId: filter } : filter ?? {});
   }
 
   /** Now 首页单次快照查询：收窄仅需人工行动条目 + ActionGate 去重 + 后台脉冲摘要 */
@@ -892,7 +637,7 @@ export class WorkspaceService {
            SUM(CASE WHEN status IN ('todo', 'doing') THEN 1 ELSE 0 END) AS running_tasks,
            SUM(CASE WHEN status = 'waiting' AND wait_reason = 'watch_url' THEN 1 ELSE 0 END) AS watching_tasks,
            SUM(CASE WHEN status = 'waiting' AND wait_reason = 'runner_offline' THEN 1 ELSE 0 END) AS runner_waiting_tasks
-         FROM tasks`,
+         FROM tasks WHERE collector_id IS NULL`,
       ),
       this.db.first<{ cnt: number }>(
         `SELECT COUNT(*) AS cnt FROM concierge_held_updates WHERE flushed_at IS NULL`,
@@ -986,6 +731,10 @@ export class WorkspaceService {
     }));
 
     return {
+      ...this.graph.db.get<Pick<NowSnapshot, "inboxNewCount" | "pendingPlansCount" | "activeWakeupsCount">>(`
+        SELECT (SELECT count(*) FROM inbox_items WHERE status='new') inboxNewCount,
+          (SELECT count(*) FROM inbox_plans WHERE status IN ('draft','partially_promoted')) pendingPlansCount,
+          (SELECT count(*) FROM wakeups WHERE status='active') activeWakeupsCount`)!,
       headEventSeq: evHead?.seq ?? 0,
       headBbSeq: bbHead?.value ?? 0,
       projects,

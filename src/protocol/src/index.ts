@@ -149,6 +149,8 @@ export interface DocDiffLine {
 export type ProjectStatus = "active" | "paused" | "archived";
 
 export type * from "./chat.ts";
+export type * from "./workflows.ts";
+import type { TaskBlocker, TaskPriority, WorkflowFrame } from "./workflows.ts";
 import type { TraceStep, ExecutionChunk } from "./chat.ts";
 
 export interface Project {
@@ -253,6 +255,13 @@ export interface ConciergeMessageItem {
 }
 
 export interface Task {
+  parentTaskId?: string | null;
+  stage?: number | null;
+  requiresHumanReview?: boolean;
+  priority?: TaskPriority;
+  dispatchMode?: import("./chat.ts").DispatchMode;
+  blockedBy?: TaskBlocker[];
+  blockedCount?: number;
   roleId: string | null;
   note: string;
   id: string;
@@ -475,6 +484,7 @@ export interface TaskDetail {
 }
 
 export interface TaskListFilter {
+  parentTaskId?: string | null;
   projectId?: string;
   roleId?: string;
   status?: TaskStatusInput | TaskStatusInput[];
@@ -640,6 +650,7 @@ export interface ExecutionReceipt {
 // ============================================================
 
 export type DomainEventType =
+  | WorkflowFrame["type"]
   | "human.msg"
   | "bb.written"
   | "external.in"
@@ -735,6 +746,7 @@ export type ClientFrame =
   | { type: "ping"; ts: number };
 
 export type ServerFrame =
+  | WorkflowFrame
   | { type: "chat.stream"; threadId: string; turnId: string; seq: number; chunk: ExecutionChunk }
   | { type: "task.stream"; taskId: string; runId: string; seq: number; chunk: ExecutionChunk }
   | { type: "welcome"; headEventSeq: number; headBbSeq: number }
@@ -773,6 +785,9 @@ export interface NowBackgroundSummary {
 }
 
 export interface NowSnapshot {
+  inboxNewCount?: number;
+  pendingPlansCount?: number;
+  activeWakeupsCount?: number;
   headEventSeq: number;
   headBbSeq: number;
   projects: Project[];

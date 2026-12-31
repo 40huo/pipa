@@ -1,6 +1,6 @@
 // PiPa v3 正交工具原语（全部通过 pi-durable defineTool 定义）
 // 硬边界：
-// - Agent 物理禁止将 task 标为 done、禁止删除任何文档或任务记录
+// - 仅主管可验收交付待审且无人工卡点的子任务、禁止删除任何文档或任务记录
 // - 写项目活简报时自动保留人类锁定段落
 // - spawn_focus 派生子 Worker 时强制落盘 task + task_runs 不可变留档
 // - external_action 走 Action Gate + ExecutionReceipt 三段式外部回执（未知结果自动重发 0 次）
@@ -14,7 +14,7 @@ import type {
   ScheduleSpec,
   SilentReason,
   TaskRun,
-  TaskStatusInput,
+  TaskStatusInput, InboxItemInput, PlanInput, WakeupInput,
 } from "@pipa/protocol";
 import type { BlobStore, MessagingHost, SandboxHost, SecretProxy } from "@pipa/platform";
 import {
@@ -34,7 +34,7 @@ import {
   type ConciergeStateService,
   type ExecutionReceiptService,
   type ExecutionTraceService,
-  type OriginMessageService,
+  type OriginMessageService, type InboxService, type WakeupService, workflowTools,
   type TaskRunService,
   type UnifiedBlackboard,
   type UrlWatchService,
@@ -50,7 +50,7 @@ import {
   type ToolExecutionApi,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
-import { arr, lit, num, obj, opt, str, union, unknown } from "@earendil-works/pi-schema";
+import { arr, bool, lit, nullable, num, obj, opt, str, union, unknown } from "@earendil-works/pi-schema";
 import { FocusMetaDoc, GateDecisionSignal } from "./signals.ts";
 import type { CompiledRunSpec } from "../spi.ts";
 import { mcpPayload, type McpClientManager } from "../mcp-client.ts";
@@ -66,6 +66,8 @@ export interface RoleRunContext {
 
 export interface PipaToolsDeps {
   run?: RoleRunContext;
+  inbox?: InboxService;
+  wakeups?: WakeupService;
   projectScope?: boolean;
   traces?: ExecutionTraceService;
   dispatch?: (request: RunRequest) => Promise<TaskRun>;
@@ -686,13 +688,17 @@ export function createPipaTools(deps: PipaToolsDeps): {
     },
   });
 
-  // 7. manage_task（物理强制：Agent 不可标 done，最高仅可推进至 in_review）
+  const scope = deps.projectScope ? deps.projectId : undefined;
+  const mode = union([lit("auto_lead"), lit("direct_worker"), lit("backlog_only")]);
+  // 7. manage_task 的验收入口只接受子任务 ID，不能在同一调用内先改权限再验收。
   const manageTask = defineTool({
     name: "manage_task",
     description:
-      "在项目下创建或更新任务视图（done 终态仅归人类拍板，Agent 完工请置为 in_review）。总管家可通过 project_id 归类目标项目。",
+      "创建或更新任务。Worker 最多推进至 in_review。主管可用 approve_subtask 验收已交付且无需人工终审的子任务。",
     parameters: obj({
-      action: union([lit("create"), lit("update")]),
+      action: union([lit("create"), lit("update"), lit("approve_subtask"), lit("complete_subtask")]),
+      parentTaskId: opt(str()), stage: opt(nullable(num())), blockedBy: opt(arr(str())),
+      requiresHumanReview: opt(bool()), dispatchMode: opt(mode),
       id: opt(str()),
       project_id: opt(str({ description: "可选目标项目 ID（仅总管家可跨项目归类）" })),
       title: opt(str()),
@@ -705,18 +711,29 @@ export function createPipaTools(deps: PipaToolsDeps): {
     }),
     async execute(args, api, ctx) {
       const meta = await readFocusMeta(api, ctx);
-      if (meta?.kind === "worker" && (args.action !== "update" || !run?.spec.taskId || args.id !== run.spec.taskId)) {
+      if ((meta?.kind === "worker" || run?.spec.role.kind === "worker") &&
+          (args.action !== "update" || args.status === "cancelled" || !run?.spec.taskId || args.id !== run.spec.taskId ||
+           args.parentTaskId !== undefined || args.stage !== undefined || args.blockedBy !== undefined ||
+           args.requiresHumanReview !== undefined || args.dispatchMode !== undefined || args.role_id !== undefined)) {
         return textResult("Worker 只能更新本次派发的任务", true);
       }
       const targetProjectId =
         meta?.kind === "concierge" && args.project_id ? args.project_id : deps.projectId;
       if (deps.projectScope && (targetProjectId !== deps.projectId ||
-          (args.action === "update" && await outsideTask(args.id)) ||
+          (args.action !== "create" && await outsideTask(args.id)) ||
           (args.doc_uri && !await inProject(args.doc_uri)))) return textResult(outside, true);
       try {
+        if (args.action === "approve_subtask" || args.action === "complete_subtask") {
+          if (!args.id || (meta?.kind !== "concierge" && meta?.kind !== "project_lead"))
+            return textResult("仅主管可验收指定子任务", true);
+          return textResult(JSON.stringify(deps.workspace.graph.approveSubtask(args.id, meta.kind === "project_lead" ? deps.projectId : scope)));
+        }
+        const graph = { parentTaskId: args.parentTaskId, stage: args.stage,
+          blockedBy: args.blockedBy ? [...args.blockedBy] : undefined, requiresHumanReview: args.requiresHumanReview };
         if (args.action === "create") {
           if (!args.title) return textResult("创建任务必须提供 title。", true);
           const task = await deps.workspace.createTask({
+            ...graph, dispatchMode: args.parentTaskId ? args.dispatchMode ?? "auto_lead" : undefined,
             projectId: targetProjectId,
             originMessageId: meta?.activeOriginMessageId || null,
             title: args.title,
@@ -735,12 +752,9 @@ export function createPipaTools(deps: PipaToolsDeps): {
         const updated = await deps.workspace.updateTask(
           args.id,
           {
-            title: args.title,
-            status: args.status as TaskStatusInput | undefined,
-            roleId: args.role_id,
-            note: args.note,
-            requestText: args.request_text,
-            docUri: args.doc_uri,
+            ...graph, dispatchMode: args.dispatchMode,
+            title: args.title, status: args.status, roleId: args.role_id,
+            note: args.note, requestText: args.request_text, docUri: args.doc_uri,
           },
           "agent",
         );
@@ -1474,7 +1488,75 @@ export function createPipaTools(deps: PipaToolsDeps): {
     },
   });
 
+  function workflowResult(fn: () => unknown) {
+    try { return textResult(JSON.stringify(fn())); }
+    catch (err) { return textResult(err instanceof Error ? err.message : "工作流操作失败", true); }
+  }
+  const lead = !run || run.spec.role.kind === "concierge";
+  const planFields = {
+    title: str(), requestText: opt(str()), roleId: opt(str()), dispatchMode: opt(mode),
+    priority: opt(union([lit("urgent"), lit("high"), lit("medium"), lit("low"), lit("none")])),
+    requiresHumanReview: opt(bool()),
+  };
+  const addItem = defineTool({
+    name: "inbox_add_item",
+    description: "投入已脱敏的外部线索，dedupeKey 使用同来源稳定 ID。采集源由本次调度绑定。",
+    parameters: obj({ title: str(), dedupeKey: str(), bodyMd: opt(str()), sourceRef: opt(str()),
+      externalUrl: opt(str()), suggestedProjectId: opt(str()), suggestedPriority: opt(str()) }),
+    async execute(args) {
+      return workflowResult(() => {
+        if (!deps.inbox || (!lead && !run?.spec.collectorId)) throw new Error("无采集授权");
+        const item = deps.inbox.addFromAgent(args as InboxItemInput, run?.spec.collectorId, scope);
+        return { id: item.id, status: item.status };
+      });
+    },
+  });
+  const savePlan = defineTool({
+    name: "inbox_save_plan",
+    description: "仅保存待人勾选的规划草案。每条建议关联一个或多个不同的 new 条目，可用 stages 拆为分阶段子任务。",
+    parameters: obj({ title: str(), summaryMd: opt(str()), proposedActions: arr(obj({
+      ...planFields, id: opt(str()), inboxItemIds: arr(str()), projectId: opt(str()), reason: str(),
+      needsHumanDecision: bool(), stages: opt(arr(obj({ stage: num(), tasks: arr(obj(planFields)) }))),
+    })) }),
+    async execute(args, api, ctx) {
+      const meta = await readFocusMeta(api, ctx);
+      return workflowResult(() => {
+        if (!deps.inbox || !threadId || meta?.kind !== "concierge") throw new Error("仅主管对话可保存规划");
+        return deps.inbox.savePlan(args as PlanInput, threadId, scope, meta.activeTurnId);
+      });
+    },
+  });
+  const wakeTarget = union([lit("global_chat"), lit("project_chat"), lit("task_lead"), lit("role")]);
+  const createWake = defineTool({
+    name: "create_wakeup",
+    description: "创建条件、单次或周期唤醒。时间戳用毫秒，默认 48 小时过期。子任务阶段默认等到待验收或终结。",
+    parameters: obj({
+      title: str(), instructionMd: str(), kind: union([lit("condition"), lit("one_shot"), lit("recurring")]),
+      targetKind: wakeTarget, targetId: opt(str()), expiresAt: opt(num()), maxFires: opt(num()),
+      fireAt: opt(num()), afterSec: opt(num()), timezone: opt(str()), cronExpr: opt(str()), intervalSec: opt(num()),
+      conditionType: opt(union([lit("until_task"), lit("until_tasks"), lit("until_children_done"), lit("until_url_watch")])),
+      conditionConfig: opt(obj({ taskId: opt(str()), taskIds: opt(arr(str())), parentTaskId: opt(str()),
+        upToStage: opt(num()), watchId: opt(str()), wakeOnBlocked: opt(bool()),
+        targetState: opt(union([lit("ready"), lit("ended"), lit("done"), lit("blocked")])) })),
+    }),
+    async execute(args) {
+      return workflowResult(() => deps.wakeups!.create(args as WakeupInput, undefined, threadId ?? "concierge", scope));
+    },
+  });
+  const listWake = defineTool({
+    name: "list_wakeups", description: "按目标查询唤醒规则。", replay: "safe",
+    parameters: obj({ targetKind: opt(wakeTarget), targetId: opt(str()) }),
+    async execute(args) { return workflowResult(() => deps.wakeups!.list(args, scope)); },
+  });
+  const cancelWake = defineTool({
+    name: "cancel_wakeup", description: "取消指定的活跃唤醒规则。", parameters: obj({ id: str() }),
+    async execute(args) { return workflowResult(() => deps.wakeups!.change(args.id, "cancel", undefined, scope)); },
+  });
+
   const all: ToolRegistration<any, any, any>[] = [
+    ...(deps.inbox && (lead || run?.spec.collectorId) ? [addItem] : []),
+    ...(deps.inbox && lead && threadId ? [savePlan] : []),
+    ...(deps.wakeups && lead ? [createWake, listWake, cancelWake] : []),
     bbRead,
     bbList,
     bbWrite,
@@ -1635,7 +1717,7 @@ export function defaultToolsForKind(kind: FocusKind): string[] {
   if (kind === "worker") return [...DEFAULT_WORKER_TOOLS, "read_origin_intent", "watch_url", "unwatch_url", "http_request", "sandbox_exec"];
   if (kind === "concierge") {
     return [
-      ...DEFAULT_WORKER_TOOLS,
+      ...DEFAULT_WORKER_TOOLS, ...workflowTools,
       "dispatch_task",
       "manage_project",
       "manage_task",

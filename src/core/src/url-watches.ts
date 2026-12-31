@@ -1,3 +1,5 @@
+import { WorkflowStore } from "./workflow-store.ts";
+import type { BunSqliteDB } from "@pipa/platform/bun";
 // 跨 Turn 外部事件订阅服务（PiPa v3.3 Phase 4A：仅主动只读轮询 GET/HEAD + 0-Token 确定性求值）
 import type { UrlWatchStatus, UrlWatchSummary } from "@pipa/protocol";
 import type { SecretProxy, UnifiedDB } from "@pipa/platform";
@@ -243,10 +245,12 @@ export class UrlWatchService {
   private readonly opts: UrlWatchServiceOptions;
   private readonly now: () => number;
 
-  constructor(db: UnifiedDB, opts: UrlWatchServiceOptions = {}) {
+  private readonly workflow: WorkflowStore;
+  constructor(db: BunSqliteDB, opts: UrlWatchServiceOptions = {}, workflow?: WorkflowStore) {
     this.db = db;
     this.opts = opts;
     this.now = opts.now ?? (() => Date.now());
+    this.workflow = workflow ?? new WorkflowStore(db, this.now);
   }
 
   async create(input: CreateUrlWatchInput): Promise<UrlWatchSummary> {
@@ -337,7 +341,7 @@ export class UrlWatchService {
     const nextCheckAt = ts + intervalSec * 1000;
     const expiresAt = ts + maxDurationSec * 1000;
 
-    await this.db.batch([
+    this.workflow.batch([
       {
         sql: `INSERT INTO url_watches (
                 id, task_id, project_id, role_id, thread_id, url, display_target, method,
@@ -393,7 +397,7 @@ export class UrlWatchService {
       return rowToWatchSummary(existing);
     }
     const ts = this.now();
-    await this.db.batch([
+    this.workflow.batch([
       {
         sql: `UPDATE url_watches
               SET status = 'cancelled', next_check_at = NULL, last_check_outcome = 'cancelled', updated_at = ?
@@ -467,7 +471,7 @@ export class UrlWatchService {
   }
 
   private async markExpired(row: UrlWatchRow, nowMs: number, outcome = "expired") {
-    await this.db.batch([
+    this.workflow.batch([
       {
         sql: `UPDATE url_watches
               SET status = 'expired', next_check_at = NULL, last_checked_at = ?,
@@ -488,7 +492,7 @@ export class UrlWatchService {
   }
 
   private async markPermanentFailure(row: UrlWatchRow, nowMs: number, outcome: string, summary: string) {
-    await this.db.batch([
+    this.workflow.batch([
       {
         sql: `UPDATE url_watches
               SET status = 'failed', next_check_at = NULL, last_checked_at = ?,
@@ -610,7 +614,7 @@ export class UrlWatchService {
         row.last_body_hash,
       );
       if (matched) {
-        await this.db.batch([
+        this.workflow.batch([
           {
             sql: `UPDATE url_watches
                   SET status = 'triggered', next_check_at = NULL, checks_count = checks_count + 1,

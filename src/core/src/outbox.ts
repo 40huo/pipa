@@ -3,7 +3,7 @@ import type { OutboxRecord, OutboxStatus } from "@pipa/protocol";
 import type { SqlStatement, UnifiedDB } from "@pipa/platform";
 import { ulid } from "ulid";
 
-type OutboxFilter = string | { except: string };
+type OutboxFilter = string | { except: string | string[] };
 
 interface OutboxRow {
   id: string;
@@ -127,12 +127,14 @@ export class OutboxService {
 
   async listPending(currentMs = this.now(), limit = 50, eventType?: OutboxFilter): Promise<OutboxRecord[]> {
     const include = typeof eventType === "string" ? eventType : null;
-    const exclude = typeof eventType === "object" ? eventType.except : null;
+    const exclude = typeof eventType === "object" ? [eventType.except].flat() : [];
     const rows = await this.db.query<OutboxRow>(
       `SELECT * FROM outbox
        WHERE status = 'pending' AND next_attempt_at <= ?
        AND (? IS NULL OR event_type=?)
-       AND (? IS NULL OR event_type<>?)
+       AND event_type NOT IN (SELECT value FROM json_each(?))
+       AND (event_type<>'task.dispatch' OR NOT EXISTS (
+         SELECT 1 FROM task_blockers WHERE task_id=json_extract(outbox.payload_json,'$.taskId')))
        -- 离线和待审批都是正常等待，不能耗尽退避次数或占住队首。失效/拒绝由投递方收尾。
        AND (event_type <> 'runtime.retry' OR (
          NOT EXISTS (SELECT 1 FROM action_gates WHERE id=json_extract(outbox.payload_json,'$.gateId')
@@ -151,7 +153,7 @@ export class OutboxService {
        ))
        ORDER BY created_at ASC
        LIMIT ?`,
-      [currentMs, include, include, exclude, exclude, limit],
+      [currentMs, include, include, JSON.stringify(exclude), limit],
     );
     return rows.map(rowToOutbox);
   }
@@ -207,7 +209,7 @@ export class OutboxService {
 
   /** 按 FIFO 顺序补送所有到期未投递的 Outbox 记录，投递成功才标 delivered */
   async drain(
-    deliver: (item: OutboxRecord) => Promise<void>,
+    deliver: (item: OutboxRecord) => Promise<void | "defer">,
     currentMs = this.now(),
     limit = 50,
     eventType?: OutboxFilter,
@@ -215,14 +217,13 @@ export class OutboxService {
     const items = await this.listPending(currentMs, limit, eventType);
     let delivered = 0;
     let failed = 0;
-    for (const item of items) {
+    const send = async (item: OutboxRecord) => {
       // 即时投递、定时补送与人工 drain 可能并发，过期的查询快照也须重验。
-      if (this.inFlight.has(item.id)) continue;
+      if (this.inFlight.has(item.id)) return;
       this.inFlight.add(item.id);
       try {
         const current = await this.db.first("SELECT 1 FROM outbox WHERE id=? AND status='pending' AND next_attempt_at<=?", [item.id, currentMs]);
-        if (!current) continue;
-        await deliver(item);
+        if (!current || await deliver(item) === "defer") return;
         await this.markDelivered(item.id, this.now());
         delivered++;
       } catch (err) {
@@ -232,7 +233,19 @@ export class OutboxService {
       } finally {
         this.inFlight.delete(item.id);
       }
+    };
+    // 同一阶段的独立派工可以并行，即使首个 Worker 在审批处挂起。其他事件保持原来的顺序。
+    const workers = new Set<Promise<void>>();
+    for (const item of items) {
+      if (item.eventType !== "task.dispatch") {
+        await send(item);
+        continue;
+      }
+      if (workers.size >= 8) await Promise.race(workers);
+      const work = send(item).finally(() => workers.delete(work));
+      workers.add(work);
     }
+    await Promise.all(workers);
     return { delivered, failed };
   }
 }

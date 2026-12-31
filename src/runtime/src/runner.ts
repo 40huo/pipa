@@ -7,6 +7,7 @@ import { RoleCompiler, type RoleCompilerDeps } from "./role-compiler.ts";
 import type { AgentRunHandle, CompiledRunSpec, GateDecisionPayload, RuntimeEvent } from "./spi.ts";
 
 export interface RunRequest {
+  collectorId?: string;
   roleId: string;
   workerOnly?: boolean;
   toolLimit?: string[];
@@ -84,6 +85,7 @@ export class RuntimeRunner {
         projectId: prior.projectId,
         inputText: prior.requestText,
         toolLimit: intent.toolLimit,
+        collectorId: intent.collectorId,
         triggerHeader: intent.triggerHeader,
         workspaceDir: intent.workspaceDir,
         maxDurationMs: intent.maxDurationMs,
@@ -137,6 +139,7 @@ export class RuntimeRunner {
           maxDurationMs: remaining,
           maxCostUsd: intent.maxCostUsd,
           toolLimit: intent.toolLimit,
+          collectorId: intent.collectorId,
         },
         run.id,
         intent.requestHash,
@@ -193,6 +196,10 @@ export class RuntimeRunner {
     }
     const role = await this.compiler.compile(roleId, projectId, input.toolLimit);
     if (input.workerOnly && role.kind !== "worker") throw new Error("只能派发 Worker 角色");
+    // 采集授权来自内部调度，不从模型参数、角色包或用户输入推导。
+    if (input.collectorId) {
+      role.builtinTools = [...role.builtinTools.filter(t => t === "http_request" || t === "skill_read"), "inbox_add_item"];
+    }
     const { kind, policy, runtimeId, executionTarget, builtinTools, skills, mcpTools } = role;
     const policyHash = await hashPayload({
       kind,
@@ -232,6 +239,7 @@ export class RuntimeRunner {
       if (task?.projectId !== projectId || ["done", "cancelled"].includes(task.status)) {
         throw new Error("任务不存在、已关闭或不属于指定项目");
       }
+      if (task.blockedCount) throw new Error("TASK_BLOCKED：前置任务尚未结束");
       if (input.originMessageId && task.originMessageId && input.originMessageId !== task.originMessageId) {
         throw new Error("FORBIDDEN_ORIGIN_MUTATION：禁止改写任务已绑定的原始意图消息");
       }
@@ -242,6 +250,7 @@ export class RuntimeRunner {
     } else {
       await workspace.createTask({
         id: taskId,
+        collectorId: input.collectorId,
         projectId,
         title: inputText.slice(0, 80),
         requestText: inputText,
@@ -251,6 +260,7 @@ export class RuntimeRunner {
       });
     }
     const spec: CompiledRunSpec = {
+      collectorId: input.collectorId,
       runId,
       taskId,
       projectId,
@@ -283,6 +293,7 @@ export class RuntimeRunner {
           maxDurationMs,
           maxCostUsd,
           toolLimit: input.toolLimit,
+          collectorId: input.collectorId,
           ...(runtimeId.startsWith("acp:")
             ? {
                 workspaceDir,

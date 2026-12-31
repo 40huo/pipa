@@ -1,0 +1,215 @@
+import type { DispatchMode, Task, TaskListFilter, TaskStatus, TaskStatusInput, V34RpcMethods } from "./index.ts";
+
+export type TaskPriority = "urgent" | "high" | "medium" | "low" | "none";
+export interface TaskGraphInput {
+  parentTaskId?: string | null;
+  stage?: number | null;
+  requiresHumanReview?: boolean;
+  blockedBy?: string[];
+  priority?: TaskPriority;
+}
+export interface TaskUpdateParams extends TaskGraphInput {
+  id: string;
+  title?: string;
+  status?: TaskStatusInput;
+  roleId?: string | null;
+  dispatchMode?: DispatchMode;
+  note?: string;
+  requestText?: string;
+  outcomeAt?: number;
+  actor?: "human" | "agent";
+}
+export interface TaskBlocker {
+  taskId: string;
+  title: string;
+  status: TaskStatus;
+  stage: number | null;
+  via: "manual" | "stage";
+}
+export interface TaskChildren {
+  stages: { stage: number; total: number; done: number; tasks: Task[] }[];
+  unstaged: Task[];
+}
+export type InboxSource = "scheduled_agent" | "webhook" | "im_channel" | "email" | "manual";
+export type InboxStatus = "new" | "planned" | "promoted" | "snoozed" | "dismissed";
+export type PlanStatus = "draft" | "approved" | "partially_promoted" | "archived";
+export interface InboxCollector {
+  id: string;
+  name: string;
+  kind: InboxSource;
+  enabled: boolean;
+  scheduleExpr: string | null;
+  timezone: string;
+  roleId: string | null;
+  collectorPrompt: string;
+  targetProjectId: string | null;
+  autoPromote: boolean;
+  hasWebhookToken: boolean;
+  lastRunAt: number | null;
+  nextRunAt: number | null;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+export type CollectorInput = Partial<Pick<InboxCollector, "id" | "name" | "kind" | "enabled" |
+  "scheduleExpr" | "timezone" | "roleId" | "collectorPrompt" | "targetProjectId" | "autoPromote">> &
+  { webhookToken?: string | null };
+export interface InboxItem {
+  id: string;
+  collectorId: string | null;
+  sourceKind: InboxSource;
+  sourceRef: string | null;
+  dedupeKey: string;
+  title: string;
+  bodyMd: string;
+  externalUrl: string | null;
+  trustLevel: "human" | "external_untrusted";
+  suggestedProjectId: string | null;
+  suggestedPriority: TaskPriority;
+  status: InboxStatus;
+  snoozeUntil: number | null;
+  promotedTaskId: string | null;
+  planId: string | null;
+  rawPayload: unknown;
+  createdAt: number;
+  updatedAt: number;
+}
+export type InboxItemInput = { title: string } & Partial<Pick<InboxItem, "collectorId" | "sourceRef" |
+  "dedupeKey" | "bodyMd" | "externalUrl" | "suggestedProjectId" | "suggestedPriority" | "rawPayload">>;
+export type InboxIngestInput = Omit<InboxItemInput, "collectorId" | "suggestedProjectId"> &
+  ({ dedupeKey: string } | { sourceRef: string });
+export type InboxIngestReceipt = Pick<InboxItem, "id" | "status" | "promotedTaskId">;
+export interface PlanTask {
+  title: string;
+  requestText?: string;
+  roleId?: string | null;
+  dispatchMode?: DispatchMode;
+  priority?: TaskPriority;
+  requiresHumanReview?: boolean;
+}
+export interface PlanStage { stage: number; tasks: PlanTask[] }
+export interface PlanAction extends PlanTask {
+  id: string;
+  inboxItemIds: string[];
+  projectId?: string | null;
+  stages?: PlanStage[];
+  reason: string;
+  needsHumanDecision: boolean;
+  promotedTaskId?: string;
+}
+export interface InboxPlan {
+  id: string;
+  title: string;
+  status: PlanStatus;
+  planDate: string;
+  summaryMd: string;
+  proposedActions: PlanAction[];
+  createdByThreadId: string;
+  createdAt: number;
+  updatedAt: number;
+}
+export interface PlanInput {
+  title: string;
+  summaryMd?: string;
+  proposedActions: Array<Omit<PlanAction, "id" | "promotedTaskId"> & { id?: string }>;
+}
+export interface PlanPromotion {
+  planId: string;
+  actions: Array<{ actionId: string } & Partial<PlanTask> & Pick<PlanAction, "projectId" | "stages">>;
+}
+export interface PlanningSchedule {
+  scheduleExpr: string | null;
+  timezone: string;
+  nextRunAt: number | null;
+  lastRunAt: number | null;
+}
+export interface InboxJob { queued: boolean; jobId: string | null; itemIds?: string[] }
+
+export type WakeupKind = "condition" | "one_shot" | "recurring";
+export type WakeupStatus = "active" | "fired" | "expired" | "cancelled";
+export type WakeupTarget = "global_chat" | "project_chat" | "task_lead" | "role";
+export type WakeupCondition = "until_task" | "until_tasks" | "until_children_done" | "until_url_watch";
+export interface ConditionConfig {
+  taskId?: string;
+  taskIds?: string[];
+  targetState?: "ready" | "done" | "ended" | "blocked";
+  wakeOnBlocked?: boolean;
+  parentTaskId?: string;
+  upToStage?: number;
+  watchId?: string;
+}
+export interface Wakeup {
+  id: string;
+  title: string;
+  kind: WakeupKind;
+  targetKind: WakeupTarget;
+  targetId: string;
+  conditionType: WakeupCondition | null;
+  conditionConfig: ConditionConfig;
+  fireAt: number | null;
+  cronExpr: string | null;
+  intervalSec: number | null;
+  timezone: string;
+  instructionMd: string;
+  status: WakeupStatus;
+  expiresAt: number;
+  firedCount: number;
+  maxFires: number | null;
+  lastEvaluatedAt: number | null;
+  lastFiredAt: number | null;
+  lastError: string | null;
+  createdBy: string;
+  createdAt: number;
+  updatedAt: number;
+}
+export type WakeupInput = Pick<Wakeup, "title" | "kind" | "targetKind" | "instructionMd"> &
+  Partial<Pick<Wakeup, "targetId" | "conditionType" | "conditionConfig" | "fireAt" | "cronExpr" |
+    "intervalSec" | "timezone" | "expiresAt" | "maxFires">> & { afterSec?: number };
+export interface WakeupEvent {
+  id: string;
+  wakeupId: string;
+  kind: "fired" | "cancelled" | "expired";
+  facts: Record<string, unknown>;
+  createdAt: number;
+}
+export type WorkflowFrame = { seq: number } & (
+  | { type: "inbox.updated"; entity: "collector" | "item" | "plan" | "schedule"; id: string }
+  | { type: "task.updated"; taskId: string; projectId: string; parentTaskId: string | null }
+  | { type: "wakeup.fired"; wakeupId: string; eventId: string; firedCount: number }
+);
+export interface WakeupFilter { status?: WakeupStatus; targetKind?: WakeupTarget; targetId?: string }
+export interface InboxFilter { status?: InboxStatus; collectorId?: string; projectId?: string }
+type Id = { id: string };
+type Dependency = { taskId: string; blockedByTaskId: string };
+type Method<P, R> = { params: P; result: R };
+type Empty = Record<string, never>;
+export interface V35RpcMethods extends V34RpcMethods {
+  "tasks.list": Method<TaskListFilter, Task[]>;
+  "tasks.update": Method<TaskUpdateParams, Task | null>;
+  "tasks.complete": Method<Id & { note?: string; outcomeAt?: number }, Task | null>;
+  "tasks.children": Method<{ parentTaskId: string }, TaskChildren>;
+  "tasks.dependencies.add": Method<Dependency, Task>;
+  "tasks.dependencies.remove": Method<Dependency, Task>;
+  "inbox.collectors.list": Method<Empty, InboxCollector[]>;
+  "inbox.collectors.upsert": Method<CollectorInput, InboxCollector>;
+  "inbox.collectors.delete": Method<Id, { deleted: boolean }>;
+  "inbox.collectors.runNow": Method<Id, InboxJob>;
+  "inbox.items.list": Method<InboxFilter, InboxItem[]>;
+  "inbox.items.create": Method<InboxItemInput, InboxItem>;
+  "inbox.items.updateStatus": Method<Id & { status: "new" | "dismissed" | "snoozed"; snoozeUntil?: number }, InboxItem>;
+  "inbox.items.snooze": Method<Id & { snoozeUntil: number }, InboxItem>;
+  "inbox.items.dismiss": Method<Id, InboxItem>;
+  "inbox.plans.list": Method<{ status?: PlanStatus }, InboxPlan[]>;
+  "inbox.plans.get": Method<Id, InboxPlan | null>;
+  "inbox.plans.generate": Method<Empty, InboxJob>;
+  "inbox.plans.promote": Method<PlanPromotion, { plan: InboxPlan; tasks: Task[] }>;
+  "inbox.plans.schedule.get": Method<Empty, PlanningSchedule>;
+  "inbox.plans.schedule.set": Method<{ scheduleExpr: string | null; timezone?: string }, PlanningSchedule>;
+  "wakeups.list": Method<WakeupFilter, Wakeup[]>;
+  "wakeups.get": Method<Id, Wakeup | null>;
+  "wakeups.create": Method<WakeupInput, Wakeup>;
+  "wakeups.cancel": Method<Id, Wakeup>;
+  "wakeups.triggerNow": Method<Id, Wakeup>;
+  "wakeups.events": Method<{ wakeupId?: string }, WakeupEvent[]>;
+  "now.snapshot": Method<Empty, import("./index.ts").NowSnapshot>;
+}

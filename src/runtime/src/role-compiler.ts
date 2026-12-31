@@ -1,5 +1,5 @@
 import {
-  formatActiveRulesForPrompt,
+  formatActiveRulesForPrompt, workflowTools,
   type AgentConfigService,
   type ReviewRuleService,
   type UnifiedBlackboard,
@@ -22,7 +22,7 @@ const worker = new Set([
   "notify",
   "manage_task",
 ]);
-const concierge = new Set(["dispatch_task", "manage_project", "schedule", "watch_bb", "post_message", "no_reply_needed"]);
+const concierge = new Set([...workflowTools, "dispatch_task", "manage_project", "schedule", "watch_bb", "post_message", "no_reply_needed"]);
 
 export function allowedBuiltins(role: AgentRole): string[] {
   return role.builtinTools.filter(
@@ -37,6 +37,7 @@ export function allowedBuiltins(role: AgentRole): string[] {
 // 项目统筹是本轮身份。绝不把主管工具写回 Worker 配置，也不沿用角色的命令和外部操作权限。
 export function projectLeadTools(role: AgentRole): string[] {
   const coordination = [
+    ...workflowTools,
     "bb_read", "bb_list", "bb_search", "bb_write", "bb_append", "bb_patch",
     "dispatch_task", "manage_task", "watch_url", "unwatch_url", "read_origin_intent",
     "post_message", "no_reply_needed",

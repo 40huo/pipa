@@ -92,7 +92,7 @@ export {
   slugify,
   WorkspaceService,
 } from "./workspace.ts";
-export { AgentConfigService, type StoredMcpServer } from "./agent-config.ts";
+export { AgentConfigService, workflowTools, type StoredMcpServer } from "./agent-config.ts";
 export { AgentPackageService, portableRole, portableSkill } from "./agent-package.ts";
 export {
   OriginMessageService,
@@ -148,3 +148,7 @@ export {
   type UrlWatchServiceOptions,
   type WatchCondition,
 } from "./url-watches.ts";
+export { WorkflowStore, type DeliveryType } from "./workflow-store.ts";
+export { WakeupService } from "./wakeups.ts";
+export { TaskGraph, type TaskPatch, type NewTask } from "./task-graph.ts";
+export { InboxService } from "./inbox.ts";

@@ -1,3 +1,4 @@
+import type { TaskGraphInput } from "./workflows.ts";
 import type {
   AgentRole, BbEntrySummary, ConciergeMessageItem, FocusStreamChunk, Project, ProjectStatus,
   ReportCadence, ReportCadenceUpsertInput, Task, TaskDetail, TaskRun, TaskRunUsage, TaskStatus, TaskStatusInput,
@@ -25,7 +26,7 @@ export interface ProjectDetail {
 }
 
 export type DispatchMode = "auto_lead" | "direct_worker" | "backlog_only";
-export interface TaskCreateParams {
+export interface TaskCreateParams extends TaskGraphInput {
   title: string;
   projectId?: string;
   roleId?: string | null;

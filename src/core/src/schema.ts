@@ -1,4 +1,5 @@
 // PiPa v3 单文件 SQLite (WAL) 10 组核心 Schema（支持幂等初始化与从 v2 平滑增量迁移）
+import { graphSchema, taskColumns, workflowTables } from "./workflow-schema.ts";
 import { seedRoles } from "./agent-config.ts";
 import type { UnifiedDB } from "@pipa/platform";
 
@@ -34,6 +35,7 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id),
     title TEXT NOT NULL,
+    ${taskColumns.map(([name, type]) => name + " " + type).join(",\n    ")},
     status TEXT NOT NULL DEFAULT 'todo',
     role_id TEXT,
     note TEXT NOT NULL DEFAULT '',
@@ -491,6 +493,7 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_trace_turn ON execution_traces(thread_id,turn_id,seq)`,
   `CREATE INDEX IF NOT EXISTS idx_trace_run ON execution_traces(run_id,seq)`,
+  ...workflowTables,
   `CREATE TRIGGER IF NOT EXISTS trace_no_update BEFORE UPDATE ON execution_traces
     BEGIN SELECT RAISE(ABORT,'IMMUTABLE_ARCHIVE'); END`,
   ...["execution_traces", "chat_threads", "concierge_messages", "origin_messages", "task_runs", "url_watches"]
@@ -498,7 +501,7 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
       BEGIN SELECT RAISE(ABORT,'IMMUTABLE_ARCHIVE'); END`),
 ];
 
-export const CORE_MIGRATION_SQL = `${CORE_MIGRATION_STATEMENTS.join(";\n\n")};\n`;
+export const CORE_MIGRATION_SQL = `${[...CORE_MIGRATION_STATEMENTS, ...graphSchema].join(";\n\n")};\n`;
 
 /** 兼容已存在的 v2 数据库：按需补齐 v3 新增列 */
 const V3_COLUMN_UPGRADES: ReadonlyArray<{ table: string; column: string; alterSql: string }> = [
@@ -508,6 +511,7 @@ const V3_COLUMN_UPGRADES: ReadonlyArray<{ table: string; column: string; alterSq
     ["projects", "description", "TEXT NOT NULL DEFAULT ''"],
     ["projects", "instructions_md", "TEXT NOT NULL DEFAULT ''"],
     ["concierge_messages", "thread_id", "TEXT NOT NULL DEFAULT 'concierge'"],
+    ...taskColumns.map(column => ["tasks", ...column]),
     ["tasks", "role_id", "TEXT"],
     ["tasks", "note", "TEXT NOT NULL DEFAULT ''"],
     ["schedules", "role_id", "TEXT"],
@@ -618,6 +622,7 @@ export async function applyCoreMigrations(db: UnifiedDB): Promise<void> {
     { sql: `CREATE INDEX IF NOT EXISTS idx_messages_turn ON concierge_messages(thread_id,turn_id)` },
     { sql: `INSERT OR IGNORE INTO chat_threads(id,scope,project_id,title,is_default,created_at)
             SELECT 'project:'||id,'project:'||id,id,'项目对话',1,updated_at FROM projects` },
+    ...graphSchema.map(sql => ({ sql })),
     ...seedRoles(),
   ]);
 }
