@@ -105,3 +105,63 @@ describe("LlmConfigService（产品内置 LLM API 配置 + 加密存储 + 脱敏
     db.close();
   });
 });
+
+describe("拉取模型", () => {
+  const input = { protocol: "openai-completions", baseUrl: "https://gateway.invalid/v1/" } as const;
+
+  test("加密凭证只复用于已存端点，手填密钥优先，兼容数组、去重且不截断", async () => {
+    const db = new BunSqliteDB(":memory:");
+    try {
+      await applyCoreMigrations(db);
+      const requests: { url: string; auth: string | null; redirect?: string }[] = [];
+      const many = Array.from({ length: 85 }, (_, i) => ({ id: "org/model-" + i }));
+      const svc = new LlmConfigService(db, {
+        encryptionSecret: "test-only-master",
+        fetchImpl: (async (url, init) => {
+          requests.push({ url: String(url), auth: new Headers(init?.headers).get("authorization"), redirect: init?.redirect });
+          return Response.json(requests.length === 1
+            ? { data: [...many, { id: " org/model-1 " }, null, { id: 1 }, { id: "fake-stored-key" }] }
+            : [" alpha ", { id: "beta" }, "alpha", ""]);
+        }) as typeof fetch,
+      });
+      await svc.upsert({ ...input, name: "网关", id: "gw", apiKey: "fake-stored-key", models: [], defaultModel: "m" });
+      const result = await svc.fetchModels({ ...input, id: "gw" });
+      expect(result).toEqual({ models: many.map(m => m.id) });
+      expect(requests[0]).toEqual({
+        url: "https://gateway.invalid/v1/models", auth: "Bearer fake-stored-key", redirect: "error",
+      });
+      const edited = { ...input, id: "gw", baseUrl: "https://other.invalid" };
+      await expect(svc.fetchModels(edited)).rejects.toThrow("Base URL 已改变");
+      expect(requests).toHaveLength(1);
+      expect(await svc.fetchModels({ ...edited, apiKey: "fake-new-key" })).toEqual({ models: ["alpha", "beta"] });
+      expect(requests[1]?.auth).toBe("Bearer fake-new-key");
+      expect((await svc.getStored("gw"))?.apiKey).toBe("fake-stored-key");
+    } finally { db.close(); }
+  });
+
+  test("网络与正文超时会中止，鉴权、坏响应和网络失败均给出安全中文错误", async () => {
+    const db = new BunSqliteDB(":memory:");
+    try {
+      const svc = new LlmConfigService(db, { fetchTimeoutMs: 20 });
+      let signal: AbortSignal | null | undefined;
+      const hanging = (async (_url, init) => {
+        signal = init?.signal;
+        return new Promise<Response>(() => {});
+      }) as typeof fetch;
+      await expect(svc.fetchModels(input, hanging)).rejects.toThrow("超时");
+      expect(signal?.aborted).toBe(true);
+      const cancel = new AbortController();
+      const pending = svc.fetchModels(input, hanging, cancel.signal);
+      cancel.abort();
+      await expect(pending).rejects.toThrow("已取消");
+      const stalledBody = (async () => new Response(new ReadableStream())) as unknown as typeof fetch;
+      await expect(svc.fetchModels(input, stalledBody)).rejects.toThrow("超时");
+      for (const [code, message] of [[401, "鉴权失败（HTTP 401）"], [500, "HTTP 500"], [200, "未返回可用"]] as const) {
+        const fake = (async () => new Response("fake-secret", { status: code })) as unknown as typeof fetch;
+        await expect(svc.fetchModels(input, fake)).rejects.toThrow(message);
+      }
+      const offline = (async () => { throw new Error("fake-secret"); }) as unknown as typeof fetch;
+      await expect(svc.fetchModels(input, offline)).rejects.toThrow(/^无法连接模型端点，请检查 Base URL 和网络连接$/);
+    } finally { db.close(); }
+  });
+});

@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import type { FocusStreamChunk } from "@pipa/protocol";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +20,41 @@ import {
 import { openBunPiStorage } from "../src/pi-adapter/bun-sqlite.ts";
 
 describe("@pipa/runtime（基于 pi-durable 的 Focus 运行时）", () => {
+  test("watchFocus 对同轮重复快照按 attempt 和 retry.at 去重，下一轮重新计数", async () => {
+    // 真正的 pi 可能合并相邻快照，此处固定喂入重复的 pi.live，覆盖快照观察器本身。
+    let emit!: (value: unknown) => Promise<void>;
+    const handle = {
+      start(listener: typeof emit) { emit = listener; },
+      async stop() {},
+    };
+    const runtime = {
+      opts: {}, defaultTimezone: "Asia/Shanghai",
+      harness: { root: async () => ({ watch: async () => handle }) },
+    } as unknown as PipaFocusRuntime;
+    const chunks: FocusStreamChunk[] = [];
+    const log = spyOn(console, "warn").mockImplementation(() => {});
+    const stop = await PipaFocusRuntime.prototype.watchFocus.call(runtime, undefined, e => chunks.push(e));
+    const snapshot = (taskId: number, attempt: number, at: number) => emit({
+      kind: "value", value: { entries: [], docs: { "pi.live": {
+        run: { taskId }, generation: { attempt, retry: { from: at - 50, at, error: "504 timeout" } },
+      } } },
+    });
+    try {
+      await snapshot(1, 1, 100);
+      await snapshot(1, 1, 100);
+      await snapshot(1, 2, 100);
+      await snapshot(1, 2, 200);
+      await snapshot(1, 2, 200);
+      await snapshot(2, 1, 100);
+      const retries = chunks.filter(chunk => chunk.kind === "retry");
+      expect(retries.map(e => [e.attempt, e.retryAt])).toEqual([[1, 100], [2, 100], [2, 200], [1, 100]]);
+      expect(log).toHaveBeenCalledTimes(4);
+    } finally {
+      log.mockRestore();
+      await stop();
+    }
+  });
+
   test("并行 spawn_focus 派工 + 8KB Auto-Spill + 只读策略硬拦截", async () => {
     const db = new BunSqliteDB(":memory:");
     await applyCoreMigrations(db);

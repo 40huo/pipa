@@ -4,6 +4,7 @@ import type {
   LlmApiProtocol,
   LlmAuthMode,
   LlmConfigSnapshot,
+  LlmFetchModelsInput,
   LlmProviderProfile,
   LlmProviderUpsertInput,
 } from "@pipa/protocol";
@@ -116,12 +117,83 @@ function normalizeEndpoint(raw: string): string {
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error(`无效的 API 端点地址："${raw}"，请输入完整的 http(s):// URL`);
+    throw new Error("无效的 API 端点地址，请输入完整的 http(s):// URL");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`仅支持 http:// 或 https:// 协议端点，当前为 ${parsed.protocol}`);
   }
   return trimmed;
+}
+
+/** 连通探测与模型选择共用协议适配。HTTP 成功但无模型仍可视为端点可达。 */
+export async function requestProviderModels(
+  input: LlmFetchModelsInput,
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs = 10_000,
+  cancel?: AbortSignal,
+): Promise<string[]> {
+  if (!VALID_PROTOCOLS.has(input.protocol)) throw new Error("不支持的模型协议");
+  const base = normalizeEndpoint(input.baseUrl);
+  const endpoint = new URL(base);
+  if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+    throw new Error("请使用不含凭证、查询参数与片段的 Base URL");
+  }
+  const key = input.apiKey?.trim();
+  const headers: Record<string, string> = { accept: "application/json" };
+  let url = `${base}/models`;
+  if (input.protocol === "anthropic-messages") {
+    if (!base.endsWith("/v1")) url = `${base}/v1/models`;
+    headers["anthropic-version"] = "2023-06-01";
+    if (key) headers["x-api-key"] = key;
+  } else if (input.protocol === "google-generative-ai") {
+    if (key) headers["x-goog-api-key"] = key;
+  } else if (key) {
+    headers.authorization = `Bearer ${key}`;
+  }
+
+  // 整个请求共用一个截止时间，包括已返回响应头但正文卡住的情况。
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = cancel ? AbortSignal.any([cancel, timeout]) : timeout;
+  const interrupted = Promise.withResolvers<never>();
+  const onAbort = () => interrupted.reject(signal.reason);
+  signal.addEventListener("abort", onAbort, { once: true });
+  let body: unknown;
+  let response: Response;
+  try {
+    signal.throwIfAborted();
+    response = await Promise.race([
+      fetchImpl(url, { method: "GET", headers, redirect: "error", signal }), interrupted.promise,
+    ]);
+    if (response.ok) body = await Promise.race([response.json(), interrupted.promise]);
+  } catch (error) {
+    if (cancel?.aborted) throw new Error("已取消拉取模型");
+    if (signal.aborted || (error instanceof Error && error.name === "TimeoutError")) {
+      throw new Error("拉取模型超时，请检查端点连通性后重试");
+    }
+    if (error instanceof SyntaxError) return [];
+    // 上游异常可能携带请求头、凭证或完整端点，不直接回显。
+    throw new Error("无法连接模型端点，请检查 Base URL 和网络连接");
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) {
+      throw new Error(`鉴权失败（HTTP ${response.status}），请检查 API Key 与协议`);
+    }
+    throw new Error(`模型端点返回 HTTP ${response.status}，请确认支持模型列表接口或手动填写`);
+  }
+  const payload = body as { data?: unknown; models?: unknown } | null;
+  const items = Array.isArray(body) ? body : payload?.data ?? payload?.models;
+  if (!Array.isArray(items)) return [];
+  const models = new Set<string>();
+  for (const item of items) {
+    const raw = typeof item === "string" ? item : item?.id ?? item?.name;
+    if (typeof raw !== "string") continue;
+    const id = input.protocol === "google-generative-ai" ? raw.trim().replace(/^models\//, "") : raw.trim();
+    // 网关可能回显鉴权头。只返回可作为单个模型 ID 的字段。
+    if (id && !/[\r\n,，]/.test(id) && !(key && id.includes(key))) models.add(id);
+  }
+  return [...models];
 }
 
 function normalizeModels(models: string[], defaultModel: string): { models: string[]; defaultModel: string } {
@@ -161,17 +233,23 @@ export interface LlmConfigServiceOptions {
   /** 可选加密主密钥（如 MASTER_SECRET）；设置后使用 Web Crypto AES-256-GCM 静态加密存储 API Key */
   encryptionSecret?: string;
   now?: () => number;
+  fetchImpl?: typeof fetch;
+  fetchTimeoutMs?: number;
 }
 
 export class LlmConfigService {
   private readonly db: UnifiedDB;
   private readonly encryptionSecret?: string;
   private readonly now: () => number;
+  private readonly fetchImpl: typeof fetch;
+  private readonly fetchTimeoutMs: number;
 
   constructor(db: UnifiedDB, opts: LlmConfigServiceOptions = {}) {
     this.db = db;
     this.encryptionSecret = opts.encryptionSecret;
     this.now = opts.now ?? (() => Date.now());
+    this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.fetchTimeoutMs = opts.fetchTimeoutMs ?? 10_000;
   }
 
   async getSnapshot(): Promise<LlmConfigSnapshot> {
@@ -211,6 +289,27 @@ export class LlmConfigService {
       ...rowToProfile(row),
       apiKey: await decryptSecret(row.api_key_enc, this.encryptionSecret),
     };
+  }
+
+  /** 仅供服务端探测使用。编辑时不能把旧端点的密钥转发到任意地址。 */
+  async resolveProbeKey(input: LlmFetchModelsInput): Promise<string> {
+    const key = input.apiKey?.trim();
+    if (key || !input.id) return key ?? "";
+    const stored = await this.getStored(input.id);
+    if (!stored) throw new Error("未找到该模型供应商，请刷新后重试");
+    if (stored.apiKey && new URL(normalizeEndpoint(input.baseUrl)).href !== new URL(stored.baseUrl).href) {
+      throw new Error("Base URL 已改变，请为新端点输入 API Key 后再拉取模型");
+    }
+    return stored.apiKey;
+  }
+
+  async fetchModels(
+    input: LlmFetchModelsInput, fetchImpl = this.fetchImpl, signal?: AbortSignal,
+  ): Promise<{ models: string[] }> {
+    const apiKey = await this.resolveProbeKey(input);
+    const models = await requestProviderModels({ ...input, apiKey }, fetchImpl, this.fetchTimeoutMs, signal);
+    if (!models.length) throw new Error("端点未返回可用的模型列表，请检查协议或手动填写模型 ID");
+    return { models };
   }
 
   async upsert(input: LlmProviderUpsertInput): Promise<LlmConfigSnapshot> {

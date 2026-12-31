@@ -37,6 +37,7 @@ export { ImChannelService, type StoredImChannel } from "./im-channels.ts";
 export {
   LLM_PROVIDER_PRESETS,
   LlmConfigService,
+  requestProviderModels,
   maskApiKey,
   type LlmConfigServiceOptions,
   type LlmProviderPreset,

@@ -20,6 +20,7 @@ export type ScriptedModelStep = (
   callIndex: number,
 ) => {
   text?: string;
+  errorMessage?: string;
   /** 可选多段流式文本分片，用于确定性测试 text_delta 增量推送 */
   textChunks?: string[];
   /** 可选思考过程分片，用于确定性测试 thinking_delta */
@@ -107,6 +108,11 @@ export function createScriptedTestModels(handler: ScriptedModelStep): Models {
         timestamp: Date.now(),
       });
 
+      if (plan.errorMessage) {
+        s.push({ type: "error", reason: "error",
+          error: { ...makeMsg([]), stopReason: "error", errorMessage: plan.errorMessage } });
+        return;
+      }
       const hasStreaming = (plan.textChunks?.length ?? 0) > 0 || (plan.thinkingChunks?.length ?? 0) > 0;
       const delayMs = plan.chunkDelayMs ?? 0;
 

@@ -1,6 +1,6 @@
 import type { TaskGraphInput } from "./workflows.ts";
 import type {
-  AgentRole, BbEntrySummary, ConciergeMessageItem, FocusStreamChunk, Project, ProjectStatus,
+  AgentRole, BbEntrySummary, ConciergeMessageItem, FocusStreamChunk, ModelRetry, Project, ProjectStatus,
   ReportCadence, ReportCadenceUpsertInput, Task, TaskDetail, TaskRun, TaskRunUsage, TaskStatus, TaskStatusInput,
 } from "./index.ts";
 
@@ -63,6 +63,7 @@ export type TraceStep = {
 } & TraceData;
 
 export type TraceData =
+  | ModelRetry
   | { kind: "thinking"; text: string }
   | { kind: "text"; text: string }
   | { kind: "status"; state: string }

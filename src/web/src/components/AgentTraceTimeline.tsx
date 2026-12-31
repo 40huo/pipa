@@ -230,7 +230,7 @@ export function AgentTraceTimeline({
     if (isLive || vm.hasError) {
       setOuterOpen(true);
     }
-  }, [isLive, vm.hasError]);
+  }, [isLive, vm.hasError, vm.activeRetryId]);
 
   const toggleRow = (id: string) => {
     setExpandedRowIds((prev) => {
@@ -266,7 +266,16 @@ export function AgentTraceTimeline({
     }
   };
 
-  if (hideWhenEmpty && rows.length === 0) return null;
+  // running、usage 等帧没有展示行。首包等待与隐藏空时间线必须依据同一份行数据。
+  if (hideWhenEmpty && rows.length === 0) {
+    if (!isLive || vm.text.trim()) return null;
+    return (
+      <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
+        <Spinner className="size-3.5 shrink-0 text-info" />
+        <span className="wrap-anywhere">{actorName} 正在思考…</span>
+      </div>
+    );
+  }
 
   const isRunning = isLive && (vm.state === "running" || vm.state === "waiting_gate");
   const isTurnAborted =
@@ -353,6 +362,29 @@ export function AgentTraceTimeline({
                 );
               }
 
+              if (row.kind === "retry") {
+                const current = row.id === vm.activeRetryId;
+                return (
+                  <TimelineRow
+                    key={row.id}
+                    isFirstLine={isFirstLine}
+                    marker={<AlertCircle className="size-3.5 text-warning-foreground" />}
+                  >
+                    <Alert variant="warning" role={current ? "status" : "note"} className="my-1 gap-y-1">
+                      <AlertTitle className="flex flex-wrap items-baseline gap-x-2 text-xs">
+                        <span>上游模型请求异常，{current ? "正在" : ""}第 {row.attempt} 次重试</span>
+                        <span className="font-mono font-normal text-muted-foreground">
+                          {new Date(row.retryAt).toLocaleTimeString("zh-CN", { hour12: false })}
+                        </span>
+                      </AlertTitle>
+                      <AlertDescription className="max-h-40 min-w-0 overflow-y-auto font-mono text-xs whitespace-pre-wrap wrap-anywhere">
+                        {row.error || "上游未返回错误详情"}
+                      </AlertDescription>
+                    </Alert>
+                  </TimelineRow>
+                );
+              }
+
               if (row.kind === "error") {
                 return (
                   <TimelineRow
@@ -363,7 +395,7 @@ export function AgentTraceTimeline({
                     <Alert variant="error" className="my-1">
                       <AlertCircle />
                       <AlertTitle>执行错误</AlertTitle>
-                      <AlertDescription className="font-mono text-xs whitespace-pre-wrap">
+                      <AlertDescription className="min-w-0 font-mono text-xs whitespace-pre-wrap wrap-anywhere">
                         {row.text}
                       </AlertDescription>
                     </Alert>

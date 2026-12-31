@@ -45,6 +45,7 @@ import { bodyLimit } from "hono/body-limit";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 import { buildExportBundle, buildExportTarGz } from "./export.ts";
+import { acquireDataDirLock } from "./data-dir-lock.ts";
 import { PipaLocalOrchestrator } from "./orchestrator.ts";
 import { BunDaemonWsHub, type DaemonWsData } from "./ws-hub.ts";
 
@@ -920,18 +921,25 @@ export function createBunDaemonApp(
               return snap;
             }),
           );
+        case "llm.fetchModels":
         case "llm.test": {
-          let apiKey = typeof p.apiKey === "string" ? p.apiKey : "";
-          if (!apiKey && p.id) {
-            const stored = await orch.llmConfig.getStored(String(p.id));
-            apiKey = stored?.apiKey ?? "";
+          if (req.method === "llm.fetchModels" && typeof p.protocol !== "string") {
+            return fail("RPC_ERROR", "请选择模型协议");
+          }
+          const input = {
+            id: typeof p.id === "string" ? p.id : undefined,
+            protocol: (p.protocol as LlmApiProtocol) ?? "openai-completions",
+            baseUrl: String(p.baseUrl ?? ""),
+            apiKey: typeof p.apiKey === "string" ? p.apiKey : undefined,
+          };
+          if (req.method === "llm.fetchModels") {
+            return ok(await orch.llmConfig.fetchModels(input, opts.fetchImpl, c.req.raw.signal));
           }
           return ok(
             await probeLlmProvider(
               {
-                protocol: (p.protocol as LlmApiProtocol) ?? "openai-completions",
-                baseUrl: String(p.baseUrl ?? ""),
-                apiKey,
+                ...input,
+                apiKey: await orch.llmConfig.resolveProbeKey(input),
                 model: p.model ? String(p.model) : undefined,
               },
               opts.fetchImpl,
@@ -1189,8 +1197,10 @@ export { BunDaemonWsHub, type DaemonWsData } from "./ws-hub.ts";
 export { buildExportBundle, buildExportTarGz } from "./export.ts";
 export { backupSqliteFile, backupSqliteOnline, type BackupResult } from "./backup.ts";
 
-if (import.meta.main) {
+async function startDaemon() {
   const dataDir = process.env.PIPA_DATA_DIR || join(process.cwd(), ".pipa-v3-data");
+  const port = Number(process.env.PIPA_PORT ?? 7421);
+  const lock = acquireDataDirLock(dataDir, port);
   const piDir = join(dataDir, "pi");
   const sandboxDir = join(dataDir, "sandboxes");
   await mkdir(piDir, { recursive: true });
@@ -1226,7 +1236,6 @@ if (import.meta.main) {
   }, 30_000);
   timer.unref?.();
 
-  const port = Number(process.env.PIPA_PORT ?? 7421);
   const host = process.env.PIPA_HOST || "127.0.0.1";
   const status = orch.getModelStatus();
   const server = Bun.serve<DaemonWsData>({
@@ -1235,31 +1244,54 @@ if (import.meta.main) {
     fetch: srv.fetch,
     websocket: srv.websocket,
   });
+  lock.setPort(server.port ?? port);
 
-  // SIGTERM / SIGINT 优雅停机：停接新单 -> 等在途回复与执行 -> 刷盘 WAL 与 Outbox -> 安全退出
-  let shuttingDown = false;
-  const shutdown = (sig: string) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    console.log(`PiPa v3.5 received ${sig}, starting graceful shutdown...`);
+  const drain = async (reload: boolean) => {
     orch.beginDrain();
     clearInterval(timer);
-    void (async () => {
-      try {
-        server.stop(false);
-        await orch.gracefulShutdown({ timeoutMs: Number(process.env.PIPA_SHUTDOWN_TIMEOUT_MS ?? 15_000) });
-        console.log("PiPa v3.5 graceful shutdown completed.");
-        process.exit(0);
-      } catch (err) {
-        console.error("PiPa v3.5 shutdown error:", err instanceof Error ? err.message : String(err));
-        process.exit(1);
-      }
-    })();
+    const stopped = server.stop(reload);
+    await orch.gracefulShutdown({ timeoutMs: Number(process.env.PIPA_SHUTDOWN_TIMEOUT_MS ?? 15_000) });
+    if (reload) await stopped;
+    lock.release();
   };
-  process.once("SIGTERM", () => shutdown("SIGTERM"));
-  process.once("SIGINT", () => shutdown("SIGINT"));
+  const shutdown = async (sig: string) => {
+    if (orch.isDraining()) return;
+    console.log(`PiPa v3.5 received ${sig}, starting graceful shutdown...`);
+    try {
+      await drain(false);
+      console.log("PiPa v3.5 graceful shutdown completed.");
+      process.exit(0);
+    } catch (err) {
+      console.error("PiPa v3.5 shutdown error:", err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  };
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
 
   console.log(
-    `PiPa v3.5 daemon listening on http://${host}:${port} (healthz: /healthz, ws: /ws, runner: /ws/runner, export: /api/export, model: ${status.defaultModel})`,
+    `PiPa v3.5 daemon listening on http://${host}:${server.port ?? port} (healthz: /healthz, ws: /ws, runner: /ws/runner, export: /api/export, model: ${status.defaultModel})`,
   );
+  return async () => {
+    process.off("SIGTERM", shutdown);
+    process.off("SIGINT", shutdown);
+    await drain(true);
+  };
+}
+
+if (import.meta.main) {
+  try {
+    if (process.execArgv.includes("--hot")) {
+      // Bun 热重载保留进程、描述符和监听器。顺序排水旧实例，避免同进程重复调度或锁住自己。
+      const hot = globalThis as { pipaHotCleanup?: ReturnType<typeof startDaemon> };
+      const previous = hot.pipaHotCleanup;
+      hot.pipaHotCleanup = previous ? previous.then(dispose => dispose()).then(startDaemon) : startDaemon();
+      await hot.pipaHotCleanup;
+    } else {
+      await startDaemon();
+    }
+  } catch (err) {
+    console.error("PiPa 启动失败", err instanceof Error ? err.message : "无法初始化守护进程");
+    process.exit(1);
+  }
 }

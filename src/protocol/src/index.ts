@@ -704,7 +704,10 @@ export interface FocusSpec {
   timezone?: string;
 }
 
+export type ModelRetry = { kind: "retry"; attempt: number; retryFrom: number; retryAt: number; error: string };
+
 export type FocusStreamChunk =
+  | ModelRetry
   | { kind: "text_delta"; text: string }
   | { kind: "thinking_delta"; text: string }
   | { kind: "tool_start"; callId: string; tool: string; summary: string; argsJson?: string }
@@ -856,13 +859,16 @@ export interface LlmProviderProfile {
   updatedAt: number;
 }
 
-export interface LlmProviderUpsertInput {
+export interface LlmFetchModelsInput {
   id?: string;
-  name: string;
   protocol: LlmApiProtocol;
   baseUrl: string;
-  authMode?: LlmAuthMode;
   apiKey?: string;
+}
+
+export interface LlmProviderUpsertInput extends LlmFetchModelsInput {
+  name: string;
+  authMode?: LlmAuthMode;
   models: string[];
   defaultModel: string;
   setAsDefault?: boolean;

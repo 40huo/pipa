@@ -91,6 +91,7 @@ export class ExecutionTraceService {
             record({ kind: "error", errorText: event.text || "执行中止" });
           finished = true;
           return save(event, event, ts);
+        case "retry":
         case "artifact":
         case "error":
           return save(event, event, ts);

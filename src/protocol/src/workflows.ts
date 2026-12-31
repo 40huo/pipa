@@ -1,4 +1,7 @@
-import type { DispatchMode, Task, TaskListFilter, TaskStatus, TaskStatusInput, V34RpcMethods } from "./index.ts";
+import type {
+  DispatchMode, LlmConfigSnapshot, LlmFetchModelsInput, LlmProviderUpsertInput,
+  Task, TaskListFilter, TaskStatus, TaskStatusInput, V34RpcMethods,
+} from "./index.ts";
 
 export type TaskPriority = "urgent" | "high" | "medium" | "low" | "none";
 export interface TaskGraphInput {
@@ -184,6 +187,9 @@ type Dependency = { taskId: string; blockedByTaskId: string };
 type Method<P, R> = { params: P; result: R };
 type Empty = Record<string, never>;
 export interface V35RpcMethods extends V34RpcMethods {
+  "llm.fetchModels": Method<LlmFetchModelsInput, { models: string[] }>;
+  "llm.upsert": Method<LlmProviderUpsertInput, LlmConfigSnapshot>;
+  "llm.setDefault": Method<{ providerId: string; model?: string }, LlmConfigSnapshot>;
   "tasks.list": Method<TaskListFilter, Task[]>;
   "tasks.update": Method<TaskUpdateParams, Task | null>;
   "tasks.complete": Method<Id & { note?: string; outcomeAt?: number }, Task | null>;

@@ -65,13 +65,20 @@ export function v34Rpc<K extends keyof V34RpcMethods>(
 export function v35Rpc<K extends keyof V35RpcMethods>(
   method: K,
   params: V35RpcMethods[K]["params"],
-  opts?: { mutate?: boolean; clientMutationId?: string },
+  opts?: { mutate?: boolean; clientMutationId?: string; signal?: AbortSignal },
 ): Promise<V35RpcMethods[K]["result"]> {
   return rpcCall<V35RpcMethods[K]["result"]>(
     method,
     params as unknown as Record<string, unknown>,
     opts,
   );
+}
+
+export function refreshLlmQueries(qc: QueryClient, snapshot?: LlmConfigSnapshot) {
+  if (snapshot) qc.setQueryData(qk.llm(), snapshot);
+  for (const queryKey of [qk.llm(), qk.settings(), qk.conciergeStatus()]) {
+    void qc.invalidateQueries({ queryKey });
+  }
 }
 
 export interface BbGetResponse {

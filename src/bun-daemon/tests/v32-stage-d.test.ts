@@ -298,6 +298,7 @@ describe("PiPa v3.2 Stage D：/healthz、SIGTERM 优雅停机、SQLite WAL 在�
       proc.kill("SIGTERM");
       const exitCode = await proc.exited;
       expect(exitCode).toBe(0);
+      expect(await Bun.file(join(tmp, ".pipa-daemon.lock")).exists()).toBe(false);
 
       const db = new Database(join(tmp, "pipa.sqlite"), { readonly: true });
       try {

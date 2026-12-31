@@ -205,6 +205,7 @@ export class PipaLocalOrchestrator {
     this.idempotency = new MutationIdempotencyService(this.db, this.now);
     this.llmConfig = new LlmConfigService(this.db, {
       encryptionSecret: opts.masterSecret,
+      fetchImpl: opts.fetchImpl,
       now: this.now,
     });
     this.imChannels = new ImChannelService(this.db, {
@@ -997,10 +998,18 @@ export class PipaLocalOrchestrator {
   async reloadLlmProviders(): Promise<void> {
     const records = await this.llmConfig.listStored();
     const activeRef = this.dynamicModels.syncProviders(records);
-    if (this.opts.modelsForProject || !this.concierge) return;
-    const role = await this.agents.getRole(this.concierge.roleId);
-    if (role?.modelRef) return;
-    await this.concierge.runtime.setDefaultModel(activeRef);
+    if (this.opts.modelsForProject) return;
+    // 项目线程可先于总管家独立打开。也要覆盖正在使用旧默认值初始化的会话。
+    const sessions = [...this.sessions.values()];
+    if (this.conciergeOpening) sessions.push(this.conciergeOpening);
+    else if (this.concierge) sessions.push(Promise.resolve(this.concierge));
+    if (!sessions.length) return;
+    const roles = new Map((await this.agents.listRoles()).map(role => [role.id, role]));
+    await Promise.all(sessions.map(async opening => {
+      const unit = await opening;
+      const role = roles.get(unit.roleId);
+      if (role?.enabled && !role.modelRef) await unit.runtime.setDefaultModel(activeRef);
+    }));
   }
 
   getModelStatus(): { defaultModel: string; hasRealModel: boolean } {

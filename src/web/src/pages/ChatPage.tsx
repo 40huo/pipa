@@ -74,6 +74,7 @@ import { useWs } from "../lib/ws-context.tsx";
 import { AgentTraceTimeline } from "../components/AgentTraceTimeline.tsx";
 import { CopyButton } from "../components/CopyButton.tsx";
 import { MarkdownRenderer } from "../components/MarkdownRenderer.tsx";
+import { ChatModelMenu } from "../components/ModelMenu.tsx";
 import { StatusDot } from "../components/StatusDot.tsx";
 
 export interface ChatWorkspaceProps {
@@ -267,7 +268,7 @@ export function ChatWorkspace({
     if (pinnedBottom) {
       scrollToBottom("auto");
     }
-  }, [visibleMessages.length, liveVm?.text, liveVm?.segments.length, pinnedBottom, scrollToBottom]);
+  }, [visibleMessages.length, isRunning, liveVm?.text, liveVm?.segments.length, pinnedBottom, scrollToBottom]);
 
   useEffect(() => {
     setSendError(null);
@@ -890,25 +891,18 @@ export function ChatWorkspace({
             {/* 实时流式输出（Flush-Left） */}
             {isRunning && liveStream ? (
               <article className="flex min-w-0 flex-col gap-2 pl-0">
-                {liveStream.trace.steps.length > 0 ? (
-                  <AgentTraceTimeline
-                    steps={liveStream.trace.steps}
-                    isLive
-                    actorName={actorName}
-                    onOpenDoc={handleOpenDoc}
-                    trailing={
-                      <Badge size="sm" variant="info">
-                        <Spinner className="size-2.5" />
-                        <span>回复中</span>
-                      </Badge>
-                    }
-                  />
-                ) : (
-                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                    <Spinner className="size-3.5 text-info" />
-                    <span>{actorName} 正在思考…</span>
-                  </div>
-                )}
+                <AgentTraceTimeline
+                  steps={liveStream.trace.steps}
+                  isLive
+                  actorName={actorName}
+                  onOpenDoc={handleOpenDoc}
+                  trailing={
+                    <Badge size="sm" variant={liveVm?.activeRetryId ? "warning" : "info"}>
+                      <Spinner className="size-2.5" />
+                      <span>{liveVm?.activeRetryId ? "重试中" : "回复中"}</span>
+                    </Badge>
+                  }
+                />
                 {liveVm?.text ? (
                   <MarkdownRenderer content={liveVm.text} onOpenDoc={handleOpenDoc} />
                 ) : null}
@@ -969,11 +963,11 @@ export function ChatWorkspace({
                     ? `给「${currentProject.title}」主管 ${actorName} 发消息…`
                     : "给总管家发消息，Enter 发送，Shift+Enter 换行…"
                 }
-                className="min-h-[44px] max-h-[200px] w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1.5 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none"
+                className="min-h-16 max-h-[200px] w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1.5 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none sm:min-h-[44px]"
               />
 
               <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 pt-1 pb-2">
-                <div className="flex min-w-0 items-center gap-1.5">
+                <div className="contents sm:flex sm:min-w-0 sm:flex-wrap sm:items-center sm:gap-1.5">
                   <Popover open={docPickerOpen} onOpenChange={setDocPickerOpen}>
                     <PopoverTrigger
                       render={<Button variant="ghost" size="xs" />}
@@ -1048,13 +1042,14 @@ export function ChatWorkspace({
                       </MenuPopup>
                     </Menu>
                   ) : currentProject ? (
-                    <Badge variant="outline" size="sm" className="max-w-[160px] truncate">
-                      隔离：{currentProject.title}
+                    <Badge variant="outline" size="sm" className="max-w-[160px]">
+                      <span className="truncate">隔离：{currentProject.title}</span>
                     </Badge>
                   ) : null}
+                  <ChatModelMenu roleModelRef={activeRole?.modelRef} />
                 </div>
 
-                <div className="flex shrink-0 items-center gap-1.5">
+                <div className="ms-auto flex shrink-0 items-center gap-1.5">
                   {isRunning ? (
                     <>
                       <Button

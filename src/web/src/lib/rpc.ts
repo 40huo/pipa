@@ -59,7 +59,7 @@ export class RpcError extends Error {
 export async function rpcCall<T = unknown>(
   method: string,
   params?: Record<string, unknown>,
-  opts?: { mutate?: boolean; clientMutationId?: string },
+  opts?: { mutate?: boolean; clientMutationId?: string; signal?: AbortSignal },
 ): Promise<T> {
   const token = getStoredToken();
   const headers: Record<string, string> = { "content-type": "application/json" };
@@ -71,6 +71,7 @@ export async function rpcCall<T = unknown>(
 
   const res = await fetch("/rpc", {
     method: "POST",
+    signal: opts?.signal,
     headers,
     body: JSON.stringify({ id, method, params, clientMutationId }),
   });

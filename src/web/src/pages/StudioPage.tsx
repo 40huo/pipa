@@ -1,9 +1,8 @@
 // Studio 配置分区页（/studio/$tab · 侧栏直达 5 个一级入口，顶栏 44px 展示标题/副说明/专属操作）
 import type {
   ImChannelKind,
-  LlmApiProtocol,
   LlmProbeResult,
-  LlmProviderUpsertInput,
+  LlmProviderProfile,
   ScheduleKind,
 } from "@pipa/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -57,10 +56,12 @@ import { toastManager } from "@/components/ui/toast";
 import { InboxCollectorsPanel } from "../components/InboxCollectorsPanel.tsx";
 import { SecretInput } from "../components/SecretInput.tsx";
 import { StatusDot } from "../components/StatusDot.tsx";
+import { ProviderModelMenu } from "../components/ModelMenu.tsx";
+import { LlmProviderDialog } from "../components/studio/LlmProviderDialog.tsx";
 import { AgentsStudioPanel } from "../components/studio/AgentsStudioPanel.tsx";
 import { WakeupList } from "../components/WakeupList.tsx";
 import { formatDateTime } from "../lib/format.ts";
-import { api, qk, v34Rpc } from "../lib/query.ts";
+import { api, qk, refreshLlmQueries, v34Rpc } from "../lib/query.ts";
 import { buildExportUrl, rpcCall } from "../lib/rpc.ts";
 
 export type StudioTab = "agents" | "automations" | "models" | "integrations" | "system";
@@ -94,13 +95,6 @@ const PRESET_DESCRIPTIONS: Record<string, string> = {
   daily: "每日定时汇总当日进展、待审成果与次日关注点。",
   custom: "插入一个停用的单周期模板草稿，方便按自定义规则修改。",
 };
-
-const PROTOCOL_ITEMS = [
-  { value: "openai-completions", label: "OpenAI 兼容" },
-  { value: "anthropic-messages", label: "Anthropic Messages" },
-  { value: "google-generative-ai", label: "Google Gemini" },
-  { value: "openai-responses", label: "OpenAI Responses" },
-];
 
 const SCHEDULE_KIND_ITEMS: Array<{ value: ScheduleKind; label: string }> = [
   { value: "every", label: "固定间隔 (every)" },
@@ -202,40 +196,7 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
   });
 
   // === Models ===
-  const [llmDialogOpen, setLlmDialogOpen] = useState(false);
-  const [llmName, setLlmName] = useState("");
-  const [llmProtocol, setLlmProtocol] = useState<LlmApiProtocol>("openai-completions");
-  const [llmBaseUrl, setLlmBaseUrl] = useState("https://api.openai.com/v1");
-  const [llmModels, setLlmModels] = useState("gpt-4.1-mini");
-  const [llmApiKey, setLlmApiKey] = useState("");
-  const [llmDefault, setLlmDefault] = useState(true);
-
-  const saveLlmMutation = useMutation({
-    mutationFn: () => {
-      const models = llmModels
-        .split(/[\n,，]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const payload: LlmProviderUpsertInput = {
-        name: llmName.trim(),
-        protocol: llmProtocol,
-        baseUrl: llmBaseUrl.trim(),
-        apiKey: llmApiKey.trim() || undefined,
-        models,
-        defaultModel: models[0] ?? "",
-        setAsDefault: llmDefault,
-      };
-      return rpcCall("llm.upsert", payload as unknown as Record<string, unknown>, { mutate: true });
-    },
-    onSuccess: () => {
-      setLlmDialogOpen(false);
-      setLlmName("");
-      setLlmApiKey("");
-      void qc.invalidateQueries({ queryKey: qk.llm() });
-      showNotice("success", "模型供应商已保存");
-    },
-    onError: (err) => showNotice("danger", err instanceof Error ? err.message : String(err)),
-  });
+  const [llmEditor, setLlmEditor] = useState<{ provider?: LlmProviderProfile } | null>(null);
 
   // === Integrations ===
   const [imDialogOpen, setImDialogOpen] = useState(false);
@@ -298,9 +259,9 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
                 onClick={() => void qc.invalidateQueries({ queryKey: qk.runtimes() })}
               >
                 <RefreshCw />
-                <span>刷新节点</span>
+                <span className="max-sm:sr-only">刷新节点</span>
               </Button>
-              <Button size="sm" onClick={() => setLlmDialogOpen(true)}>
+              <Button size="sm" onClick={() => setLlmEditor({})}>
                 <Plus />
                 <span>添加供应商</span>
               </Button>
@@ -691,7 +652,7 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
                     </EmptyDescription>
                   </EmptyHeader>
                   <EmptyContent>
-                    <Button onClick={() => setLlmDialogOpen(true)}>添加供应商</Button>
+                    <Button onClick={() => setLlmEditor({})}>添加供应商</Button>
                   </EmptyContent>
                 </Empty>
               ) : (
@@ -702,11 +663,11 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
                       return (
                         <div
                           key={p.id}
-                          className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                          className="flex flex-wrap items-center justify-between gap-3 px-3 py-3 sm:px-4"
                         >
-                          <div className="flex min-w-0 flex-col gap-0.5">
+                          <div className="flex min-w-0 max-w-full flex-1 basis-56 flex-col gap-1">
                             <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-sm font-medium text-foreground">{p.name}</span>
+                              <span className="max-w-full truncate text-sm font-medium" title={p.name}>{p.name}</span>
                               {isDefault ? (
                                 <Badge size="sm" variant="info">
                                   默认
@@ -716,11 +677,15 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
                                 {p.protocol}
                               </Badge>
                             </div>
-                            <div className="truncate font-mono text-xs text-muted-foreground">
-                              {p.baseUrl} · {p.defaultModel} · Key: {p.apiKeyHint || "未设置"}
+                            <div className="truncate font-mono text-xs" title={p.defaultModel}>
+                              {p.defaultModel}
+                              {p.models.length > 1 ? <span className="text-muted-foreground"> · 共 {p.models.length} 个模型</span> : null}
+                            </div>
+                            <div className="truncate text-xs text-muted-foreground" title={p.baseUrl}>
+                              {p.baseUrl} · {p.apiKeyHint || "未设置密钥"}
                             </div>
                           </div>
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <Button
                               variant="outline"
                               size="xs"
@@ -747,22 +712,10 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
                             >
                               探测
                             </Button>
-                            {!isDefault ? (
-                              <Button
-                                variant="ghost"
-                                size="xs"
-                                onClick={async () => {
-                                  await rpcCall(
-                                    "llm.setDefault",
-                                    { providerId: p.id, model: p.defaultModel },
-                                    { mutate: true },
-                                  );
-                                  await qc.invalidateQueries({ queryKey: qk.llm() });
-                                }}
-                              >
-                                设为默认
-                              </Button>
-                            ) : null}
+                            <Button variant="outline" size="xs" onClick={() => setLlmEditor({ provider: p })}>
+                              编辑
+                            </Button>
+                            <ProviderModelMenu provider={p} />
                             <AlertDialog>
                               <AlertDialogTrigger
                                 render={
@@ -785,7 +738,7 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
                                         variant="destructive"
                                         onClick={async () => {
                                           await rpcCall("llm.delete", { id: p.id }, { mutate: true });
-                                          await qc.invalidateQueries({ queryKey: qk.llm() });
+                                          refreshLlmQueries(qc);
                                         }}
                                       />
                                     }
@@ -1129,92 +1082,13 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
         </DialogPopup>
       </Dialog>
 
-      {/* 新增模型供应商 */}
-      <Dialog open={llmDialogOpen} onOpenChange={setLlmDialogOpen}>
-        <DialogPopup className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>添加模型供应商</DialogTitle>
-          </DialogHeader>
-          <DialogPanel>
-            <form
-              id="create-llm-form"
-              className="flex flex-col gap-4"
-              onSubmit={(e) => {
-                e.preventDefault();
-                saveLlmMutation.mutate();
-              }}
-            >
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <Field>
-                  <FieldLabel>供应商名称 *</FieldLabel>
-                  <Input
-                    value={llmName}
-                    onChange={(e) => setLlmName(e.target.value)}
-                    required
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel>协议类型</FieldLabel>
-                  <Select
-                    items={PROTOCOL_ITEMS}
-                    value={llmProtocol}
-                    onValueChange={(v) => {
-                      if (v) setLlmProtocol(v as LlmApiProtocol);
-                    }}
-                  >
-                    <SelectTrigger aria-label="协议类型">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectPopup>
-                      {PROTOCOL_ITEMS.map((opt) => (
-                        <SelectItem key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </SelectItem>
-                      ))}
-                    </SelectPopup>
-                  </Select>
-                </Field>
-              </div>
-              <Field>
-                <FieldLabel>Base URL *</FieldLabel>
-                <Input
-                  value={llmBaseUrl}
-                  onChange={(e) => setLlmBaseUrl(e.target.value)}
-                  className="font-mono"
-                />
-              </Field>
-              <Field>
-                <FieldLabel>模型列表（逗号分隔）*</FieldLabel>
-                <Input
-                  value={llmModels}
-                  onChange={(e) => setLlmModels(e.target.value)}
-                  className="font-mono"
-                />
-              </Field>
-              <Field>
-                <FieldLabel>API Key</FieldLabel>
-                <SecretInput
-                  aria-label="API Key"
-                  value={llmApiKey}
-                  onChange={(e) => setLlmApiKey(e.target.value)}
-                  showLabel="显示密钥"
-                  hideLabel="隐藏密钥"
-                />
-              </Field>
-              <div className="flex items-center justify-between">
-                <span className="text-sm text-muted-foreground">设为默认供应商</span>
-                <Switch checked={llmDefault} onCheckedChange={setLlmDefault} />
-              </div>
-            </form>
-          </DialogPanel>
-          <DialogFooter>
-            <DialogClose render={<Button variant="outline" />}>取消</DialogClose>
-            <Button type="submit" form="create-llm-form" loading={saveLlmMutation.isPending}>
-              保存
-            </Button>
-          </DialogFooter>
-        </DialogPopup>
-      </Dialog>
+      {llmEditor ? (
+        <LlmProviderDialog
+          provider={llmEditor.provider}
+          first={!llmQuery.data?.providers.length}
+          onClose={() => setLlmEditor(null)}
+        />
+      ) : null}
 
       {/* 新增 IM 通道 */}
       <Dialog open={imDialogOpen} onOpenChange={setImDialogOpen}>

@@ -702,6 +702,7 @@ export class PipaFocusRuntime {
 
     let initialized = false;
     let activeRunTaskId: string | null = null;
+    const seenRetries = new Set<string>();
     let emittedText = "";
     let emittedThinking = "";
     let lastState: "running" | "waiting_gate" | "idle" | "done" | "aborted" | null = null;
@@ -778,11 +779,24 @@ export class PipaFocusRuntime {
       const runTaskId = live?.run ? String(live.run.taskId) : null;
       if (runTaskId !== activeRunTaskId) {
         activeRunTaskId = runTaskId;
+        seenRetries.clear();
         emittedText = "";
         emittedThinking = "";
       }
 
-      const partialMsg = live?.generation?.message as
+      const generation = live?.generation;
+      if (generation?.retry) {
+        const { attempt, retry } = generation;
+        const key = `${attempt}/${retry.at}`;
+        if (!seenRetries.has(key)) {
+          seenRetries.add(key);
+          // 错误原文仅进授权轨迹。上游可能回显请求头，日志只记录重试元数据。
+          console.warn(`[pi-durable] 上游模型请求失败，第 ${attempt} 次重试时间 ${formatLocalWallClock(retry.at, this.defaultTimezone)}`);
+          onChunk({ kind: "retry", attempt, retryFrom: retry.from, retryAt: retry.at, error: retry.error });
+        }
+      }
+
+      const partialMsg = generation?.message as
         | { role: string; content?: unknown }
         | undefined;
       if (partialMsg) {

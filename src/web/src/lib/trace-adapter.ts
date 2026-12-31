@@ -3,7 +3,7 @@
 // 1. 实时 WebSocket 流 ExecutionChunk（tool_start / tool_end 字段为 `tool`）
 // 2. 持久化账本 TraceStep（tool_start / tool_end 字段为 `toolName`）
 // 3. 按 seq 全局递增合并去重，按时间顺序交错产出 thinking / toolGroup / error / text 分段。
-import type { ExecutionChunk, TaskRunUsage, TraceStep } from "@pipa/protocol";
+import type { ExecutionChunk, ModelRetry, TaskRunUsage, TraceStep } from "@pipa/protocol";
 
 export interface NormalizedToolStep {
   callId: string;
@@ -21,7 +21,10 @@ export interface NormalizedToolStep {
   createdAt: number;
 }
 
+type RetryRow = ModelRetry & { id: string };
+
 export type TraceSegment =
+  | RetryRow
   | {
       kind: "thinking";
       id: string;
@@ -45,6 +48,7 @@ export type TraceSegment =
 
 export interface TraceViewModel {
   segments: TraceSegment[];
+  activeRetryId?: string;
   text: string;
   usage: TaskRunUsage | null;
   artifacts: string[];
@@ -79,6 +83,8 @@ export function chunkToTraceStep(
   };
 
   switch (chunk.kind) {
+    case "retry":
+      return { ...base, ...chunk };
     case "thinking_delta":
       return { ...base, kind: "thinking", text: chunk.text };
     case "text_delta":
@@ -177,6 +183,7 @@ export function reduceTraceSteps(
   let toolCount = 0;
   let hasError = false;
   let seenFinished = false;
+  let activeRetryId: string | undefined;
 
   const pushThinking = (chunkText: string, seq: number, createdAt: number) => {
     if (!chunkText) return;
@@ -212,7 +219,13 @@ export function reduceTraceSteps(
   };
 
   for (const step of steps) {
+    // 新内容才表示上游已恢复，不能让重复的 running 或用量帧冲掉重试提示。
+    if (step.kind !== "status" && step.kind !== "usage" && step.kind !== "artifact") activeRetryId = undefined;
     switch (step.kind) {
+      case "retry":
+        activeRetryId = `retry-${step.seq}`;
+        segments.push({ ...step, id: activeRetryId });
+        break;
       case "thinking":
         pushThinking(step.text, step.seq, step.createdAt);
         break;
@@ -347,6 +360,7 @@ export function reduceTraceSteps(
 
   return {
     segments,
+    activeRetryId: stillRunning ? activeRetryId : undefined,
     text,
     usage,
     artifacts: [...artifacts],
@@ -436,6 +450,7 @@ export function formatToolCompactArgs(call: NormalizedToolStep): string {
 }
 
 export type TraceDisplayRow =
+  | RetryRow
   | {
       kind: "thinking";
       id: string;
@@ -472,7 +487,9 @@ export function buildTraceDisplayRows(segments: TraceSegment[]): {
 } {
   const rows: TraceDisplayRow[] = [];
   for (const seg of segments) {
-    if (seg.kind === "thinking") {
+    if (seg.kind === "retry") {
+      rows.push(seg);
+    } else if (seg.kind === "thinking") {
       rows.push({
         kind: "thinking",
         id: seg.id,

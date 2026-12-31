@@ -215,8 +215,11 @@ const docsRoute = createRoute({
 const studioIndexRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/studio",
-  beforeLoad: () => {
-    throw redirect({ to: "/studio/$tab", params: { tab: "agents" } });
+  validateSearch: (search: Record<string, unknown>) => ({
+    ...(search.tab === "models" ? { tab: "models" as const } : {}),
+  }),
+  beforeLoad: ({ search }) => {
+    throw redirect({ to: "/studio/$tab", params: { tab: search.tab ?? "agents" } });
   },
 });
 

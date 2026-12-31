@@ -1,6 +1,6 @@
 // 多协议动态 LLM 供应商工厂：支持用户在产品内配置任意端点、协议、密钥与模型，并热生效（零环境变量依赖）
 import type { LlmApiProtocol, LlmProbeResult } from "@pipa/protocol";
-import type { StoredLlmProvider } from "@pipa/core";
+import { requestProviderModels, type StoredLlmProvider } from "@pipa/core";
 import {
   createAssistantMessageEventStream,
   createModels,
@@ -231,73 +231,10 @@ export async function probeLlmProvider(
   },
   fetchImpl: typeof fetch = fetch,
 ): Promise<LlmProbeResult> {
-  const base = input.baseUrl.trim().replace(/\/+$/, "");
-  const key = (input.apiKey ?? "").trim();
   const started = Date.now();
-
-  let url = "";
-  const headers: Record<string, string> = {};
-
-  switch (input.protocol) {
-    case "openai-completions":
-    case "openai-responses":
-      url = `${base}/models`;
-      if (key) headers.authorization = `Bearer ${key}`;
-      break;
-    case "anthropic-messages":
-      url = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
-      if (key) headers["x-api-key"] = key;
-      headers["anthropic-version"] = "2023-06-01";
-      break;
-    case "google-generative-ai":
-      url = key ? `${base}/models?key=${encodeURIComponent(key)}` : `${base}/models`;
-      break;
-  }
-
   try {
-    const resp = await fetchImpl(url, {
-      method: "GET",
-      headers,
-      signal: AbortSignal.timeout(8_000),
-    });
+    const discoveredModels = (await requestProviderModels(input, fetchImpl, 8_000)).slice(0, 40);
     const latencyMs = Date.now() - started;
-
-    if (resp.status === 401 || resp.status === 403) {
-      return {
-        ok: false,
-        latencyMs,
-        message: `鉴权失败（HTTP ${resp.status}），请检查 API Key 与协议是否匹配`,
-      };
-    }
-    if (!resp.ok) {
-      return {
-        ok: false,
-        latencyMs,
-        message: `端点返回 HTTP ${resp.status}（部分中转站不支持 /models 列表，仍可直接保存后对话验证）`,
-      };
-    }
-
-    let discoveredModels: string[] = [];
-    try {
-      const json = (await resp.json()) as {
-        data?: Array<{ id?: string }>;
-        models?: Array<{ name?: string; id?: string }>;
-      };
-      if (Array.isArray(json.data)) {
-        discoveredModels = json.data
-          .map((m) => m.id)
-          .filter((id): id is string => typeof id === "string" && id.length > 0)
-          .slice(0, 40);
-      } else if (Array.isArray(json.models)) {
-        discoveredModels = json.models
-          .map((m) => (m.id ?? m.name ?? "").replace(/^models\//, ""))
-          .filter((id) => id.length > 0)
-          .slice(0, 40);
-      }
-    } catch {
-      // 响应非 JSON 时仅判定 HTTP 连通性
-    }
-
     return {
       ok: true,
       latencyMs,
@@ -311,7 +248,7 @@ export async function probeLlmProvider(
     return {
       ok: false,
       latencyMs: Date.now() - started,
-      message: `无法连接端点：${err instanceof Error ? err.message : String(err)}`,
+      message: err instanceof Error ? err.message : "探测模型端点失败",
     };
   }
 }
