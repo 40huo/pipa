@@ -13,15 +13,20 @@ import {
 import {
   ArrowUpDown,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   ExternalLink,
+  Link2,
+  Lock,
   MoreHorizontal,
   Plus,
   Radio,
   Search,
+  ShieldCheck,
   Trash2,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardPanel } from "@/components/ui/card";
@@ -45,6 +50,7 @@ import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmente
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetHeader, SheetPanel, SheetPopup, SheetTitle } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Switch } from "@/components/ui/switch";
 import {
   Table,
   TableBody,
@@ -66,6 +72,11 @@ import {
 } from "../lib/format.ts";
 import { api, qk } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
+import {
+  buildTaskTree,
+  computeChildProgress,
+  summarizeTaskBlockers,
+} from "../lib/workflows-view.ts";
 
 export interface TasksPageProps {
   lockedProjectId?: string;
@@ -93,6 +104,8 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
   const [sorting, setSorting] = useState<SortingState>([{ id: "updatedAt", desc: true }]);
   const [createOpen, setCreateOpen] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [expandedParentIds, setExpandedParentIds] = useState<Set<string>>(new Set());
+  const [showSubtasksOnBoard, setShowSubtasksOnBoard] = useState(false);
 
   const tasksQuery = useQuery({
     queryKey: qk.tasks({ projectId: lockedProjectId }),
@@ -159,6 +172,49 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
     statusFilter !== "__all__" ||
     roleFilter !== "__all__";
 
+  const tree = useMemo(
+    () =>
+      buildTaskTree(tasks, {
+        search,
+        projectId: projectFilter,
+        status: statusFilter,
+        roleId: roleFilter,
+      }),
+    [tasks, search, projectFilter, statusFilter, roleFilter],
+  );
+
+  const taskMap = useMemo(() => {
+    const map = new Map<string, Task>();
+    for (const t of tasks) map.set(t.id, t);
+    return map;
+  }, [tasks]);
+
+  const progressByParentId = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof computeChildProgress>>();
+    for (const entry of tree.entries) {
+      if (entry.progress) map.set(entry.task.id, entry.progress);
+    }
+    return map;
+  }, [tree.entries]);
+
+  const childrenByParentId = useMemo(() => {
+    const map = new Map<string, Task[]>();
+    for (const entry of tree.entries) {
+      if (entry.children.length > 0) map.set(entry.task.id, entry.children);
+    }
+    return map;
+  }, [tree.entries]);
+
+  const matchedChildIdsByParent = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const entry of tree.entries) {
+      if (entry.matchedChildIds.size > 0) map.set(entry.task.id, entry.matchedChildIds);
+    }
+    return map;
+  }, [tree.entries]);
+
+  const topLevelFilteredTasks = useMemo(() => tree.entries.map((e) => e.task), [tree.entries]);
+
   const filteredTasks = useMemo(() => {
     const q = search.trim().toLowerCase();
     return tasks.filter((t) => {
@@ -174,6 +230,18 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
       return true;
     });
   }, [tasks, projectFilter, statusFilter, roleFilter, search]);
+
+  const isParentExpanded = (id: string) =>
+    expandedParentIds.has(id) || tree.autoExpandIds.has(id);
+
+  const toggleParentExpand = (id: string) => {
+    setExpandedParentIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const columns = useMemo<ColumnDef<Task>[]>(
     () => [
@@ -200,11 +268,58 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
           const proj = projectMap.get(t.projectId);
           const isFailed = t.waitReason === "failed";
           const hasWatch = (t.activeWatchCount ?? 0) > 0;
+          const kids = childrenByParentId.get(t.id) ?? [];
+          const prog = progressByParentId.get(t.id);
+          const blockerSummary = summarizeTaskBlockers(t);
+          const expanded = kids.length > 0 && isParentExpanded(t.id);
+
           return (
-            <div className="flex min-w-0 items-center gap-2">
+            <div className="flex min-w-0 items-center gap-1.5">
+              {kids.length > 0 ? (
+                <button
+                  type="button"
+                  aria-label={expanded ? "收起子任务" : "展开子任务"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleParentExpand(t.id);
+                  }}
+                  className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                >
+                  {expanded ? (
+                    <ChevronDown className="size-3.5" />
+                  ) : (
+                    <ChevronRight className="size-3.5" />
+                  )}
+                </button>
+              ) : (
+                <span className="w-5 shrink-0" aria-hidden="true" />
+              )}
               <span className="truncate text-[13px] font-medium text-foreground">
                 {t.title}
               </span>
+              {prog ? (
+                <Badge
+                  size="sm"
+                  variant={prog.allFinished ? "success" : "secondary"}
+                  className="shrink-0 font-mono tabular-nums"
+                >
+                  {prog.inReview > 0 ? (
+                    <span className="size-1.5 rounded-full bg-warning" />
+                  ) : null}
+                  <span>{prog.badgeText}</span>
+                </Badge>
+              ) : null}
+              {blockerSummary.stageLabel ? (
+                <Badge size="sm" variant="warning" className="shrink-0">
+                  <Lock className="size-3" />
+                  <span>{blockerSummary.stageLabel}</span>
+                </Badge>
+              ) : blockerSummary.manualLabel ? (
+                <Badge size="sm" variant="warning" className="shrink-0">
+                  <Link2 className="size-3" />
+                  <span>{blockerSummary.manualLabel}</span>
+                </Badge>
+              ) : null}
               {!lockedProjectId && proj ? (
                 <Badge size="sm" variant="outline" className="hidden shrink-0 md:inline-flex">
                   {proj.title}
@@ -325,11 +440,22 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
         },
       },
     ],
-    [projectMap, roleMap, lockedProjectId, completeMutation, cancelMutation, navigate],
+    [
+      projectMap,
+      roleMap,
+      lockedProjectId,
+      completeMutation,
+      cancelMutation,
+      navigate,
+      childrenByParentId,
+      progressByParentId,
+      expandedParentIds,
+      tree.autoExpandIds,
+    ],
   );
 
   const table = useReactTable({
-    data: filteredTasks,
+    data: topLevelFilteredTasks,
     columns,
     state: { sorting },
     onSortingChange: setSorting,
@@ -337,19 +463,27 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
     getSortedRowModel: getSortedRowModel(),
   });
 
-  // 严格 4 列看板：todo / doing / waiting+in_review / done
+  // 严格 4 列看板：todo / doing / waiting+in_review / done（默认隐藏子任务防刷屏）
+  const boardSourceTasks = useMemo(
+    () =>
+      showSubtasksOnBoard
+        ? filteredTasks
+        : filteredTasks.filter((t) => !t.parentTaskId),
+    [filteredTasks, showSubtasksOnBoard],
+  );
+
   const boardColumns = useMemo(
     () => [
-      { key: "todo", title: "待办", items: filteredTasks.filter((t) => t.status === "todo") },
-      { key: "doing", title: "执行中", items: filteredTasks.filter((t) => t.status === "doing") },
+      { key: "todo", title: "待办", items: boardSourceTasks.filter((t) => t.status === "todo") },
+      { key: "doing", title: "执行中", items: boardSourceTasks.filter((t) => t.status === "doing") },
       {
         key: "wait_review",
         title: "等待与待审",
-        items: filteredTasks.filter((t) => t.status === "waiting" || t.status === "in_review"),
+        items: boardSourceTasks.filter((t) => t.status === "waiting" || t.status === "in_review"),
       },
-      { key: "done", title: "已完成", items: filteredTasks.filter((t) => t.status === "done") },
+      { key: "done", title: "已完成", items: boardSourceTasks.filter((t) => t.status === "done") },
     ],
-    [filteredTasks],
+    [boardSourceTasks],
   );
 
   const handleOpenDoc = (uri: string) => {
@@ -475,6 +609,17 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
           </Select>
         </div>
 
+        {viewMode === "board" ? (
+          <label className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+            <Switch
+              checked={showSubtasksOnBoard}
+              aria-label="在看板显示子任务"
+              onCheckedChange={setShowSubtasksOnBoard}
+            />
+            <span>显示子任务</span>
+          </label>
+        ) : null}
+
         {hasFilters ? (
           <Button
             variant="ghost"
@@ -531,7 +676,18 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
               </EmptyDescription>
             </EmptyHeader>
             <EmptyContent>
-              {hasFilters ? (
+              {viewMode === "board" ? (
+          <label className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+            <Switch
+              checked={showSubtasksOnBoard}
+              aria-label="在看板显示子任务"
+              onCheckedChange={setShowSubtasksOnBoard}
+            />
+            <span>显示子任务</span>
+          </label>
+        ) : null}
+
+        {hasFilters ? (
                 <Button
                   variant="outline"
                   onClick={() => {
@@ -586,27 +742,156 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
                   ))}
                 </TableHeader>
                 <TableBody>
-                  {table.getRowModel().rows.map((row) => (
-                    <TableRow
-                      key={row.id}
-                      onClick={() => setSelectedTaskId(row.original.id)}
-                      className="h-10 cursor-pointer"
-                    >
-                      {row.getVisibleCells().map((cell) => (
-                        <TableCell
-                          key={cell.id}
-                          className={cn(
-                            "py-1.5",
-                            cell.column.id === "title" && "max-w-[440px]",
-                            cell.column.id === "updatedAt" && "text-right whitespace-nowrap",
-                            cell.column.id === "actions" && "text-right whitespace-nowrap",
-                          )}
+                  {table.getRowModel().rows.map((row) => {
+                    const kids = childrenByParentId.get(row.original.id) ?? [];
+                    const expanded = kids.length > 0 && isParentExpanded(row.original.id);
+                    const matchedKids = matchedChildIdsByParent.get(row.original.id);
+
+                    return (
+                      <Fragment key={row.id}>
+                        <TableRow
+                          onClick={() => setSelectedTaskId(row.original.id)}
+                          className="h-10 cursor-pointer"
                         >
-                          {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                        </TableCell>
-                      ))}
-                    </TableRow>
-                  ))}
+                          {row.getVisibleCells().map((cell) => (
+                            <TableCell
+                              key={cell.id}
+                              className={cn(
+                                "py-1.5",
+                                cell.column.id === "title" && "max-w-[440px]",
+                                cell.column.id === "updatedAt" && "text-right whitespace-nowrap",
+                                cell.column.id === "actions" && "text-right whitespace-nowrap",
+                              )}
+                            >
+                              {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                            </TableCell>
+                          ))}
+                        </TableRow>
+                        {expanded
+                          ? kids.map((child) => {
+                              const cm = getTaskStatusMeta(child);
+                              const cRole = child.roleId ? roleMap.get(child.roleId) : null;
+                              const cBlock = summarizeTaskBlockers(child);
+                              const isMatched = matchedKids?.has(child.id);
+                              return (
+                                <TableRow
+                                  key={child.id}
+                                  onClick={() => setSelectedTaskId(child.id)}
+                                  className={cn(
+                                    "h-9 cursor-pointer bg-muted/20 hover:bg-accent/40",
+                                    isMatched && "bg-info/6",
+                                  )}
+                                >
+                                  <TableCell className="py-1">
+                                    <Badge size="sm" variant={cm.variant}>
+                                      {cm.label}
+                                    </Badge>
+                                  </TableCell>
+                                  <TableCell className="max-w-[440px] py-1">
+                                    <div className="flex min-w-0 items-center gap-1.5 border-l border-border pl-4 ml-2.5">
+                                      {typeof child.stage === "number" ? (
+                                        <Badge
+                                          size="sm"
+                                          variant="outline"
+                                          className="shrink-0 font-mono"
+                                        >
+                                          S{child.stage}
+                                        </Badge>
+                                      ) : null}
+                                      <span className="truncate text-[13px] text-foreground">
+                                        {child.title}
+                                      </span>
+                                      {cBlock.stageLabel ? (
+                                        <Tooltip>
+                                          <TooltipTrigger
+                                            render={
+                                              <Badge size="sm" variant="warning" className="shrink-0">
+                                                <Lock className="size-3" />
+                                                <span>{cBlock.stageLabel}</span>
+                                              </Badge>
+                                            }
+                                          />
+                                          <TooltipPopup>
+                                            {cBlock.stageBlockers.map((b) => b.title).join(" · ")}
+                                          </TooltipPopup>
+                                        </Tooltip>
+                                      ) : cBlock.manualLabel ? (
+                                        <Badge size="sm" variant="warning" className="shrink-0">
+                                          <Link2 className="size-3" />
+                                          <span>{cBlock.manualLabel}</span>
+                                        </Badge>
+                                      ) : null}
+                                      {child.requiresHumanReview ? (
+                                        <Badge size="sm" variant="outline" className="shrink-0">
+                                          <ShieldCheck className="size-3" />
+                                          <span>人工卡点</span>
+                                        </Badge>
+                                      ) : null}
+                                    </div>
+                                  </TableCell>
+                                  <TableCell className="py-1">
+                                    <span className="truncate text-xs text-muted-foreground">
+                                      {cRole?.name ?? "待派"}
+                                    </span>
+                                  </TableCell>
+                                  <TableCell className="py-1 text-right whitespace-nowrap">
+                                    <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                                      {formatRelativeTime(child.updatedAt)}
+                                    </span>
+                                  </TableCell>
+                                  <TableCell
+                                    className="py-1 text-right whitespace-nowrap"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    <div className="flex items-center justify-end gap-1">
+                                      {child.status === "in_review" ? (
+                                        <Button
+                                          variant={child.requiresHumanReview ? "default" : "outline"}
+                                          size="xs"
+                                          loading={
+                                            completeMutation.isPending &&
+                                            completeMutation.variables === child.id
+                                          }
+                                          onClick={() => completeMutation.mutate(child.id)}
+                                        >
+                                          <CheckCircle2 />
+                                          <span>确认完成</span>
+                                        </Button>
+                                      ) : null}
+                                      <Menu>
+                                        <MenuTrigger
+                                          render={
+                                            <Button variant="ghost" size="icon-xs" aria-label="子任务操作" />
+                                          }
+                                        >
+                                          <MoreHorizontal />
+                                        </MenuTrigger>
+                                        <MenuPopup align="end">
+                                          <MenuItem onClick={() => setSelectedTaskId(child.id)}>
+                                            查看详情与 Trace
+                                          </MenuItem>
+                                          <MenuItem
+                                            onClick={() =>
+                                              void navigate({
+                                                to: "/tasks/$taskId",
+                                                params: { taskId: child.id },
+                                              })
+                                            }
+                                          >
+                                            <ExternalLink />
+                                            <span>独立页打开</span>
+                                          </MenuItem>
+                                        </MenuPopup>
+                                      </Menu>
+                                    </div>
+                                  </TableCell>
+                                </TableRow>
+                              );
+                            })
+                          : null}
+                      </Fragment>
+                    );
+                  })}
                 </TableBody>
               </Table>
             </FramePanel>
@@ -627,6 +912,8 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
                       const sm = getTaskStatusMeta(t);
                       const proj = projectMap.get(t.projectId);
                       const role = t.roleId ? roleMap.get(t.roleId) : null;
+                      const prog = progressByParentId.get(t.id);
+                      const parent = t.parentTaskId ? taskMap.get(t.parentTaskId) : null;
                       return (
                         <Card
                           key={t.id}
@@ -634,6 +921,12 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
                           className="cursor-pointer gap-2 py-2.5 transition-colors hover:border-input"
                         >
                           <CardPanel className="flex flex-col gap-1.5 py-0">
+                            {parent ? (
+                              <div className="truncate text-[11px] text-muted-foreground">
+                                ↳ {parent.title}
+                                {typeof t.stage === "number" ? ` · S${t.stage}` : ""}
+                              </div>
+                            ) : null}
                             <div className="flex items-center justify-between gap-2">
                               <span className="truncate text-[11px] text-muted-foreground">
                                 {proj?.title ?? t.projectId}
@@ -645,6 +938,21 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
                             <div className="line-clamp-2 text-[13px] font-medium text-foreground">
                               {t.title}
                             </div>
+                            {prog ? (
+                              <div className="flex flex-col gap-1 pt-0.5">
+                                <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+                                  <div
+                                    className="h-full rounded-full bg-foreground/70 transition-all"
+                                    style={{
+                                      width: `${prog.total > 0 ? Math.round((prog.done / prog.total) * 100) : 0}%`,
+                                    }}
+                                  />
+                                </div>
+                                <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+                                  {prog.badgeText}
+                                </span>
+                              </div>
+                            ) : null}
                             <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
                               <span className="truncate">{role?.name ?? "待派"}</span>
                               <span className="shrink-0 font-mono tabular-nums">
@@ -680,9 +988,9 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
         )}
       </div>
 
-      {/* 右侧详情 Sheet */}
+      {/* 右侧详情 Sheet（宽抽屉 sm:max-w-3xl 舒展呈现分阶段流水线与唤醒规则） */}
       <Sheet open={Boolean(selectedTaskId)} onOpenChange={(o) => !o && setSelectedTaskId(null)}>
-        <SheetPopup side="right" className="w-full sm:max-w-2xl">
+        <SheetPopup side="right" className="w-full sm:max-w-3xl">
           <SheetHeader className="border-b border-border pb-3">
             <SheetTitle>任务详情与执行轨迹</SheetTitle>
           </SheetHeader>
@@ -695,6 +1003,7 @@ export function TasksPage({ lockedProjectId }: TasksPageProps) {
                 inDrawer
                 onOpenDoc={handleOpenDoc}
                 onCloseDrawer={() => setSelectedTaskId(null)}
+                onSelectTask={(nextId) => setSelectedTaskId(nextId)}
               />
             ) : null}
           </SheetPanel>

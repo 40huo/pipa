@@ -5,16 +5,22 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import {
   AlertCircle,
+  Bot,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   ExternalLink,
   FileText,
+  GitBranch,
+  Link2,
+  Lock,
   Maximize2,
   Play,
+  Plus,
   Radio,
   ShieldCheck,
   UserCheck,
+  X,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -33,11 +39,13 @@ import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Frame, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame";
+import { Popover, PopoverPopup, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { toastManager } from "@/components/ui/toast";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   formatCountdown,
   formatDateTime,
@@ -47,12 +55,15 @@ import {
   RUN_STATUS_META,
   WATCH_STATUS_META,
 } from "../lib/format.ts";
-import { api, qk } from "../lib/query.ts";
+import { api, qk, v35Rpc } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
 import { mergeTraceSteps } from "../lib/trace-adapter.ts";
+import { describeTaskPermission, summarizeTaskBlockers } from "../lib/workflows-view.ts";
 import { useWs } from "../lib/ws-context.tsx";
 import { AgentTraceTimeline } from "./AgentTraceTimeline.tsx";
 import { MarkdownRenderer } from "./MarkdownRenderer.tsx";
+import { TaskStagePipeline } from "./TaskStagePipeline.tsx";
+import { WakeupList } from "./WakeupList.tsx";
 
 export interface TaskDetailViewProps {
   taskId: string;
@@ -62,6 +73,7 @@ export interface TaskDetailViewProps {
   inDrawer?: boolean;
   onOpenDoc: (uri: string) => void;
   onCloseDrawer?: () => void;
+  onSelectTask?: (taskId: string) => void;
 }
 
 function RunTraceCard({
@@ -204,6 +216,7 @@ export function TaskDetailView({
   highlightRunId,
   inDrawer = false,
   onOpenDoc,
+  onSelectTask,
 }: TaskDetailViewProps) {
   const qc = useQueryClient();
   const { taskStreams, subscribeTask } = useWs();
@@ -211,11 +224,16 @@ export function TaskDetailView({
   const [rerunRoleId, setRerunRoleId] = useState("");
   const [rerunInstruction, setRerunInstruction] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
+  const [depPopoverOpen, setDepPopoverOpen] = useState(false);
 
   const { data: detail, isLoading, error } = useQuery({
     queryKey: qk.taskDetail(taskId),
     queryFn: () => api.taskDetail(taskId),
     enabled: Boolean(taskId),
+  });
+  const allTasksQuery = useQuery({
+    queryKey: qk.tasks(),
+    queryFn: () => api.tasks(),
   });
 
   useEffect(() => {
@@ -253,6 +271,35 @@ export function TaskDetailView({
     [roles],
   );
 
+  const addDepMutation = useMutation({
+    mutationFn: (blockedByTaskId: string) =>
+      v35Rpc("tasks.dependencies.add", { taskId, blockedByTaskId }, { mutate: true }),
+    onSuccess: () => {
+      setActionError(null);
+      setDepPopoverOpen(false);
+      void qc.invalidateQueries({ queryKey: qk.taskDetail(taskId) });
+      void qc.invalidateQueries({ queryKey: qk.tasksAll() });
+      toastManager.add({ title: "已添加手动前置依赖", type: "success" });
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const removeDepMutation = useMutation({
+    mutationFn: (blockedByTaskId: string) =>
+      v35Rpc("tasks.dependencies.remove", { taskId, blockedByTaskId }, { mutate: true }),
+    onSuccess: () => {
+      setActionError(null);
+      void qc.invalidateQueries({ queryKey: qk.taskDetail(taskId) });
+      void qc.invalidateQueries({ queryKey: qk.tasksAll() });
+      toastManager.add({ title: "已移除手动依赖", type: "info" });
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : String(err));
+    },
+  });
+
   const completeMutation = useMutation({
     mutationFn: () =>
       rpcCall("tasks.complete", { id: taskId, actor: "human" }, { mutate: true }),
@@ -261,6 +308,9 @@ export function TaskDetailView({
       void qc.invalidateQueries({ queryKey: qk.taskDetail(taskId) });
       void qc.invalidateQueries({ queryKey: qk.tasksAll() });
       void qc.invalidateQueries({ queryKey: qk.now() });
+      if (detail?.task.parentTaskId) {
+        void qc.invalidateQueries({ queryKey: qk.taskChildren(detail.task.parentTaskId) });
+      }
       toastManager.add({ title: "已确认完成任务", type: "success" });
     },
     onError: (err) => setActionError(err instanceof Error ? err.message : String(err)),
@@ -325,9 +375,26 @@ export function TaskDetailView({
   }
 
   const { task, runs, originIntentRef, activeWatches } = detail;
+  const allTasks = allTasksQuery.data ?? [];
   const statusMeta = getTaskStatusMeta(task);
   const project = projectMap.get(task.projectId);
   const assignedRole = task.roleId ? roleMap.get(task.roleId) : null;
+  const permissionMeta = describeTaskPermission(task);
+  const blockerSummary = summarizeTaskBlockers(task);
+  const parentTask = task.parentTaskId
+    ? (allTasks.find((t) => t.id === task.parentTaskId) ?? null)
+    : null;
+  const hasChildren = allTasks.some((t) => t.parentTaskId === task.id);
+  const sameProjectCandidates = allTasks.filter(
+    (t) =>
+      t.projectId === task.projectId &&
+      t.id !== task.id &&
+      !blockerSummary.manualBlockers.some((b) => b.taskId === t.id),
+  );
+  const watchOptions = (activeWatches ?? []).map((w) => ({
+    id: w.id,
+    label: w.displayTarget,
+  }));
   const liveEntry = taskStreams[task.id];
   const hasActiveLive = Boolean(liveEntry?.active && liveEntry.trace.steps.length > 0);
   const sortedRuns = [...runs].sort((a, b) => b.startedAt - a.startedAt);
@@ -337,10 +404,30 @@ export function TaskDetailView({
       {/* 顶栏 */}
       <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-4">
         <div className="flex min-w-0 flex-1 flex-col gap-2">
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <Badge size="sm" variant={statusMeta.variant}>
               {statusMeta.label}
             </Badge>
+            {typeof task.stage === "number" && task.stage > 0 ? (
+              <Badge size="sm" variant="secondary" className="font-mono">
+                Stage {task.stage}
+              </Badge>
+            ) : null}
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Badge size="sm" variant={permissionMeta.variant}>
+                    {permissionMeta.kind === "lead_approvable" ? (
+                      <Bot className="size-3" />
+                    ) : (
+                      <ShieldCheck className="size-3" />
+                    )}
+                    <span>{permissionMeta.label}</span>
+                  </Badge>
+                }
+              />
+              <TooltipPopup>{permissionMeta.description}</TooltipPopup>
+            </Tooltip>
             {project ? (
               <Link
                 to="/projects/$projectId/overview"
@@ -383,12 +470,19 @@ export function TaskDetailView({
           ) : null}
           {task.status === "in_review" ? (
             <Button
+              variant={permissionMeta.kind === "lead_approvable" ? "outline" : "default"}
               size="sm"
               loading={completeMutation.isPending}
               onClick={() => completeMutation.mutate()}
             >
               <CheckCircle2 />
-              <span>确认完成</span>
+              <span>
+                {permissionMeta.kind === "human_gate"
+                  ? "确认完成并放行下一阶段"
+                  : permissionMeta.kind === "lead_approvable"
+                    ? "人工确认完成"
+                    : "确认完成"}
+              </span>
             </Button>
           ) : null}
         </div>
@@ -401,6 +495,143 @@ export function TaskDetailView({
           <AlertDescription>{actionError}</AlertDescription>
         </Alert>
       ) : null}
+
+      {/* 依赖链条带（blockedBy + 添加手动依赖） */}
+      <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border bg-muted/35 px-3 py-2 text-xs">
+        {blockerSummary.stageBlockers.length > 0 ? (
+          <Badge size="sm" variant="warning">
+            <Lock className="size-3" />
+            <span>
+              阶段屏障：{blockerSummary.stageLabel}（{blockerSummary.stageBlockers.length} 项未完）
+            </span>
+          </Badge>
+        ) : null}
+        {blockerSummary.manualBlockers.map((b) => (
+          <span
+            key={`${b.taskId}-manual`}
+            className="inline-flex items-center gap-1 rounded-sm border border-input bg-background px-1.5 py-0.5 text-[11px] text-foreground"
+          >
+            <Link2 className="size-3 shrink-0 text-muted-foreground" />
+            {onSelectTask ? (
+              <button
+                type="button"
+                onClick={() => onSelectTask(b.taskId)}
+                className="max-w-[180px] cursor-pointer truncate hover:underline"
+              >
+                {b.title}
+              </button>
+            ) : (
+              <Link
+                to="/tasks/$taskId"
+                params={{ taskId: b.taskId }}
+                className="max-w-[180px] truncate text-foreground no-underline hover:underline"
+              >
+                {b.title}
+              </Link>
+            )}
+            <span className="font-mono text-[10px] text-muted-foreground">[{b.status}]</span>
+            <button
+              type="button"
+              aria-label={`移除依赖 ${b.title}`}
+              onClick={() => removeDepMutation.mutate(b.taskId)}
+              className="cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              <X className="size-2.5" />
+            </button>
+          </span>
+        ))}
+        {blockerSummary.stageBlockers.length === 0 && blockerSummary.manualBlockers.length === 0 ? (
+          <span className="text-muted-foreground">无前置阻塞依赖</span>
+        ) : null}
+
+        <Popover open={depPopoverOpen} onOpenChange={setDepPopoverOpen}>
+          <PopoverTrigger
+            render={
+              <Button variant="ghost" size="xs" className="ms-auto">
+                <Plus />
+                <span>添加依赖</span>
+              </Button>
+            }
+          />
+          <PopoverPopup align="end" className="w-72 p-1.5">
+            <div className="mb-1 px-2 pt-1 text-[11px] font-medium text-muted-foreground">
+              选择同项目前置任务
+            </div>
+            {sameProjectCandidates.length === 0 ? (
+              <div className="px-2 py-2 text-xs text-muted-foreground">暂无可添加的同项目任务</div>
+            ) : (
+              <div className="pipa-scroll-thin flex max-h-56 flex-col gap-0.5 overflow-y-auto">
+                {sameProjectCandidates.map((cand) => (
+                  <button
+                    key={cand.id}
+                    type="button"
+                    onClick={() => addDepMutation.mutate(cand.id)}
+                    className="flex cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+                  >
+                    <span className="truncate">{cand.title}</span>
+                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                      {cand.status}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </PopoverPopup>
+        </Popover>
+      </div>
+
+      {/* 子任务上下文条（子任务专属） OR 分阶段流水线（父任务专属） */}
+      {task.parentTaskId ? (
+        <Frame>
+          <FramePanel className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
+            <div className="flex min-w-0 items-center gap-2">
+              <GitBranch className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="text-muted-foreground">隶属于父任务：</span>
+              {onSelectTask ? (
+                <button
+                  type="button"
+                  onClick={() => onSelectTask(task.parentTaskId!)}
+                  className="cursor-pointer truncate font-medium text-foreground hover:underline"
+                >
+                  {parentTask?.title ?? task.parentTaskId}
+                </button>
+              ) : (
+                <Link
+                  to="/tasks/$taskId"
+                  params={{ taskId: task.parentTaskId }}
+                  className="truncate font-medium text-foreground no-underline hover:underline"
+                >
+                  {parentTask?.title ?? task.parentTaskId}
+                </Link>
+              )}
+              {typeof task.stage === "number" ? (
+                <Badge size="sm" variant="outline" className="font-mono">
+                  Stage {task.stage}
+                </Badge>
+              ) : null}
+            </div>
+            <span className="text-[11px] text-muted-foreground">层级上限 2 层</span>
+          </FramePanel>
+        </Frame>
+      ) : (
+        <TaskStagePipeline
+          parentTask={task}
+          roles={roles}
+          onSelectTask={onSelectTask}
+        />
+      )}
+
+      {/* 关联条件唤醒 */}
+      <WakeupList
+        scope={{ taskId: task.id }}
+        compact
+        projects={projects}
+        roles={roles}
+        tasks={allTasks}
+        hasChildren={hasChildren}
+        defaultParentTaskId={!task.parentTaskId ? task.id : undefined}
+        availableWatchIds={watchOptions}
+      />
 
       {/* 实时 Worker 执行流 */}
       {hasActiveLive || task.status === "doing" ? (

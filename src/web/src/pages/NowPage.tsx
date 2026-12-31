@@ -1,4 +1,4 @@
-// 今日待决页（/now · Coss UI Frame + Empty + 唯一强提醒数字徽标对应页面）
+// 今日待决拍板面板（内嵌于 /inbox?view=decisions，原 /now 重定向至此）
 import type { ActionGate } from "@pipa/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
@@ -7,6 +7,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   ExternalLink,
+  Inbox,
   MessageSquare,
   RefreshCw,
   ShieldAlert,
@@ -31,8 +32,13 @@ import { StatusDot } from "../components/StatusDot.tsx";
 import { formatDateTime } from "../lib/format.ts";
 import { api, qk } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
+import { computeDecisionCount } from "../lib/workflows-view.ts";
 
-export function NowPage() {
+export interface NowDecisionsPanelProps {
+  onOpenInboxPlan?: () => void;
+}
+
+export function NowDecisionsPanel({ onOpenInboxPlan }: NowDecisionsPanelProps) {
   const navigate = useNavigate();
   const qc = useQueryClient();
 
@@ -119,21 +125,374 @@ export function NowPage() {
     [snap?.pendingTasks],
   );
 
-  const totalPending =
-    (snap?.gates.length ?? 0) +
-    needsHumanTasks.length +
-    failedTasks.length +
-    reviewTasks.length +
-    (snap?.pendingReports.length ?? 0) +
-    (snap?.proposedRules.length ?? 0) +
-    (snap?.unknownReceipts.length ?? 0) +
-    (snap?.auditAlerts.length ?? 0);
-
+  const totalPending = computeDecisionCount(snap);
   const bg = snap?.backgroundSummary;
 
   return (
+    <div className="pipa-scroll-thin min-h-0 flex-1 overflow-y-auto">
+      <div className="mx-auto flex max-w-4xl flex-col gap-4 px-4 py-5 sm:px-5">
+        {snapQuery.error ? (
+          <Alert variant="error">
+            <AlertCircle />
+            <AlertTitle>加载待决快照失败</AlertTitle>
+            <AlertDescription>
+              {snapQuery.error instanceof Error
+                ? snapQuery.error.message
+                : String(snapQuery.error)}
+            </AlertDescription>
+          </Alert>
+        ) : null}
+
+        {snapQuery.isLoading ? (
+          <div className="flex flex-col gap-3">
+            <Skeleton className="h-24 w-full rounded-xl" />
+            <Skeleton className="h-24 w-full rounded-xl" />
+          </div>
+        ) : totalPending === 0 ? (
+          <Empty>
+            <EmptyHeader>
+              <EmptyMedia variant="icon">
+                <Sparkles />
+              </EmptyMedia>
+              <EmptyTitle>全部待决已清空</EmptyTitle>
+              <EmptyDescription>
+                目前没有需要你介入的审批、受阻任务或待验收成果。
+              </EmptyDescription>
+            </EmptyHeader>
+            <EmptyContent>
+              {onOpenInboxPlan ? (
+                <Button variant="outline" onClick={onOpenInboxPlan}>
+                  <Inbox />
+                  <span>查看线索队列</span>
+                </Button>
+              ) : null}
+              <Button variant="outline" onClick={() => void navigate({ to: "/chat" })}>
+                <MessageSquare />
+                <span>打开对话</span>
+              </Button>
+            </EmptyContent>
+          </Empty>
+        ) : (
+          <div className="flex flex-col gap-4">
+            {/* 1. Action Gates */}
+            {snap && snap.gates.length > 0 ? (
+              <Frame>
+                <FrameHeader className="flex-row items-center gap-2">
+                  <FrameTitle>待批准操作</FrameTitle>
+                  <Badge size="sm" variant="destructive" className="font-mono tabular-nums">
+                    {snap.gates.length}
+                  </Badge>
+                </FrameHeader>
+                <FramePanel className="divide-y divide-border p-0">
+                  {snap.gates.map((gate) => (
+                    <div key={gate.id} className="flex flex-col gap-2.5 p-4">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="flex min-w-0 flex-col gap-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <ShieldAlert className="size-4 shrink-0 text-warning-foreground" />
+                            <span className="text-sm font-medium text-foreground">
+                              {gate.title}
+                            </span>
+                            <Badge size="sm" variant="warning">
+                              {gate.kind === "approve" ? "外部动作审批" : "请求人工接管"}
+                            </Badge>
+                          </div>
+                          <div className="text-xs text-muted-foreground">
+                            {projectMap.get(gate.projectId) ?? gate.projectId} ·{" "}
+                            <span className="font-mono tabular-nums">
+                              {formatDateTime(gate.createdAt)}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            loading={resolveGateMutation.isPending}
+                            onClick={() =>
+                              resolveGateMutation.mutate({ gate, decision: "rejected" })
+                            }
+                          >
+                            拒绝
+                          </Button>
+                          <Button
+                            size="sm"
+                            loading={resolveGateMutation.isPending}
+                            onClick={() =>
+                              resolveGateMutation.mutate({ gate, decision: "approved" })
+                            }
+                          >
+                            批准执行
+                          </Button>
+                        </div>
+                      </div>
+                      {gate.preview ? (
+                        <div className="whitespace-pre-wrap rounded-lg border border-border bg-code p-3 font-mono text-xs text-muted-foreground">
+                          {gate.preview}
+                        </div>
+                      ) : null}
+                    </div>
+                  ))}
+                </FramePanel>
+              </Frame>
+            ) : null}
+
+            {/* 2. 需要你介入 */}
+            {needsHumanTasks.length > 0 ? (
+              <Frame>
+                <FrameHeader className="flex-row items-center gap-2">
+                  <FrameTitle>需要你介入</FrameTitle>
+                  <Badge size="sm" variant="warning" className="font-mono tabular-nums">
+                    {needsHumanTasks.length}
+                  </Badge>
+                </FrameHeader>
+                <FramePanel className="divide-y divide-border p-0">
+                  {needsHumanTasks.map((t) => (
+                    <div
+                      key={t.id}
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                    >
+                      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <div className="truncate text-sm font-medium text-foreground">
+                          {t.title}
+                        </div>
+                        <div className="truncate text-xs text-muted-foreground">
+                          {projectMap.get(t.projectId) ?? t.projectId} ·{" "}
+                          {t.waitSummary || t.note || "等待人工补充信息或拍板"}
+                        </div>
+                      </div>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() =>
+                          void navigate({ to: "/tasks/$taskId", params: { taskId: t.id } })
+                        }
+                      >
+                        查看详情
+                      </Button>
+                    </div>
+                  ))}
+                </FramePanel>
+              </Frame>
+            ) : null}
+
+            {/* 3. 执行受阻 */}
+            {failedTasks.length > 0 ? (
+              <Frame>
+                <FrameHeader className="flex-row items-center gap-2">
+                  <FrameTitle>执行受阻</FrameTitle>
+                  <Badge size="sm" variant="error" className="font-mono tabular-nums">
+                    {failedTasks.length}
+                  </Badge>
+                </FrameHeader>
+                <FramePanel className="divide-y divide-border p-0">
+                  {failedTasks.map((t) => (
+                    <div
+                      key={t.id}
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                    >
+                      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <div className="flex items-center gap-1.5">
+                          <AlertTriangle className="size-3.5 shrink-0 text-destructive-foreground" />
+                          <span className="truncate text-sm font-medium text-foreground">
+                            {t.title}
+                          </span>
+                        </div>
+                        <div className="truncate text-xs text-destructive-foreground">
+                          {t.lastFailureSummary || "执行出错，点击查看 Trace 排查"}
+                        </div>
+                      </div>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() =>
+                          void navigate({ to: "/tasks/$taskId", params: { taskId: t.id } })
+                        }
+                      >
+                        查看 Trace
+                      </Button>
+                    </div>
+                  ))}
+                </FramePanel>
+              </Frame>
+            ) : null}
+
+            {/* 4. 待验收成果 */}
+            {reviewTasks.length > 0 ? (
+              <Frame>
+                <FrameHeader className="flex-row items-center gap-2">
+                  <FrameTitle>待验收成果</FrameTitle>
+                  <Badge size="sm" variant="info" className="font-mono tabular-nums">
+                    {reviewTasks.length}
+                  </Badge>
+                </FrameHeader>
+                <FramePanel className="divide-y divide-border p-0">
+                  {reviewTasks.map((t) => (
+                    <div
+                      key={t.id}
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                    >
+                      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate text-sm font-medium text-foreground">
+                            {t.title}
+                          </span>
+                          {t.parentTaskId && t.requiresHumanReview ? (
+                            <Badge size="sm" variant="warning">
+                              人工卡点
+                            </Badge>
+                          ) : null}
+                        </div>
+                        <div className="truncate text-xs text-muted-foreground">
+                          {projectMap.get(t.projectId) ?? t.projectId} ·{" "}
+                          {t.roleId ? (roleMap.get(t.roleId) ?? t.roleId) : "主管"}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() =>
+                            void navigate({ to: "/tasks/$taskId", params: { taskId: t.id } })
+                          }
+                        >
+                          查看
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          loading={completeTaskMutation.isPending}
+                          onClick={() => completeTaskMutation.mutate(t.id)}
+                        >
+                          <CheckCircle2 />
+                          <span>确认完成</span>
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </FramePanel>
+              </Frame>
+            ) : null}
+
+            {/* 5. 待审周期汇报 */}
+            {snap && snap.pendingReports.length > 0 ? (
+              <Frame>
+                <FrameHeader>
+                  <FrameTitle>待审周期汇报</FrameTitle>
+                </FrameHeader>
+                <FramePanel className="divide-y divide-border p-0">
+                  {snap.pendingReports.map((r) => (
+                    <div
+                      key={r.id}
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium text-foreground">{r.periodKey}</div>
+                        <div className="truncate font-mono text-xs text-muted-foreground">
+                          {r.docUri}
+                        </div>
+                      </div>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => void navigate({ to: "/docs", search: { uri: r.docUri } })}
+                      >
+                        <ExternalLink />
+                        <span>打开审阅</span>
+                      </Button>
+                    </div>
+                  ))}
+                </FramePanel>
+              </Frame>
+            ) : null}
+
+            {/* 6. 审阅口径提议 */}
+            {snap && snap.proposedRules.length > 0 ? (
+              <Frame>
+                <FrameHeader>
+                  <FrameTitle>长期口径提议</FrameTitle>
+                </FrameHeader>
+                <FramePanel className="divide-y divide-border p-0">
+                  {snap.proposedRules.map((rule) => (
+                    <div
+                      key={rule.id}
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                    >
+                      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <div className="text-sm font-medium text-foreground">{rule.title}</div>
+                        <div className="text-xs text-muted-foreground">{rule.ruleText}</div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => ruleMutation.mutate({ id: rule.id, approve: false })}
+                        >
+                          忽略
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => ruleMutation.mutate({ id: rule.id, approve: true })}
+                        >
+                          采纳
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </FramePanel>
+              </Frame>
+            ) : null}
+
+            {/* 7. 未知外部回执 */}
+            {snap && snap.unknownReceipts.length > 0 ? (
+              <Alert variant="error">
+                <AlertCircle />
+                <AlertTitle>存在 {snap.unknownReceipts.length} 条未知外部回执</AlertTitle>
+                <AlertDescription>
+                  为防止重复外发，系统已暂停自动重试，请前往任务或审计日志人工确认。
+                </AlertDescription>
+              </Alert>
+            ) : null}
+
+            {/* 8. 审计告警 */}
+            {snap && snap.auditAlerts.length > 0 ? (
+              <Alert variant="warning">
+                <AlertTriangle />
+                <AlertTitle>存在 {snap.auditAlerts.length} 条审计告警</AlertTitle>
+                <AlertDescription>请检查最近异常操作记录。</AlertDescription>
+              </Alert>
+            ) : null}
+          </div>
+        )}
+
+        {/* 页底静默脉冲条 */}
+        {bg && (bg.runningTasks > 0 || bg.watchingTasks > 0 || bg.holdingUpdatesCount > 0) ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/50 px-4 py-2 text-xs">
+            <div className="flex items-center gap-2 text-muted-foreground">
+              <StatusDot status="online" showLabel={false} pulse />
+              <span className="font-mono tabular-nums">
+                后台静默运行中：{bg.runningTasks} 执行中 · {bg.watchingTasks} 外部监听
+                {bg.holdingUpdatesCount > 0 ? ` · ${bg.holdingUpdatesCount} 暂存进展` : ""}
+              </span>
+            </div>
+            <Button variant="ghost" size="xs" onClick={() => void navigate({ to: "/tasks" })}>
+              查看任务
+            </Button>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+export function NowPage() {
+  const qc = useQueryClient();
+  const snapQuery = useQuery({ queryKey: qk.now(), queryFn: api.now });
+  const totalPending = computeDecisionCount(snapQuery.data);
+
+  return (
     <div className="flex h-full min-h-0 flex-col bg-background">
-      {/* 顶栏 44px 齐平 */}
       <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-4 sm:px-5">
         <div className="flex items-center gap-2">
           <h1 className="text-sm font-semibold tracking-tight text-foreground">今日待决</h1>
@@ -152,350 +511,7 @@ export function NowPage() {
           <span>刷新</span>
         </Button>
       </header>
-
-      <div className="pipa-scroll-thin min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto flex max-w-4xl flex-col gap-4 px-4 py-5 sm:px-5">
-          {snapQuery.error ? (
-            <Alert variant="error">
-              <AlertCircle />
-              <AlertTitle>加载待决快照失败</AlertTitle>
-              <AlertDescription>
-                {snapQuery.error instanceof Error
-                  ? snapQuery.error.message
-                  : String(snapQuery.error)}
-              </AlertDescription>
-            </Alert>
-          ) : null}
-
-          {snapQuery.isLoading ? (
-            <div className="flex flex-col gap-3">
-              <Skeleton className="h-24 w-full rounded-xl" />
-              <Skeleton className="h-24 w-full rounded-xl" />
-            </div>
-          ) : totalPending === 0 ? (
-            <Empty>
-              <EmptyHeader>
-                <EmptyMedia variant="icon">
-                  <Sparkles />
-                </EmptyMedia>
-                <EmptyTitle>全部待决已清空</EmptyTitle>
-                <EmptyDescription>
-                  目前没有需要你介入的审批、受阻任务或待验收成果。
-                </EmptyDescription>
-              </EmptyHeader>
-              <EmptyContent>
-                <Button variant="outline" onClick={() => void navigate({ to: "/chat" })}>
-                  <MessageSquare />
-                  <span>打开对话</span>
-                </Button>
-              </EmptyContent>
-            </Empty>
-          ) : (
-            <div className="flex flex-col gap-4">
-              {/* 1. Action Gates */}
-              {snap && snap.gates.length > 0 ? (
-                <Frame>
-                  <FrameHeader className="flex-row items-center gap-2">
-                    <FrameTitle>待批准操作</FrameTitle>
-                    <Badge size="sm" variant="destructive" className="font-mono tabular-nums">
-                      {snap.gates.length}
-                    </Badge>
-                  </FrameHeader>
-                  <FramePanel className="divide-y divide-border p-0">
-                    {snap.gates.map((gate) => (
-                      <div key={gate.id} className="flex flex-col gap-2.5 p-4">
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <div className="flex min-w-0 flex-col gap-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <ShieldAlert className="size-4 shrink-0 text-warning-foreground" />
-                              <span className="text-sm font-medium text-foreground">
-                                {gate.title}
-                              </span>
-                              <Badge size="sm" variant="warning">
-                                {gate.kind === "approve" ? "外部动作审批" : "请求人工接管"}
-                              </Badge>
-                            </div>
-                            <div className="text-xs text-muted-foreground">
-                              {projectMap.get(gate.projectId) ?? gate.projectId} ·{" "}
-                              <span className="font-mono tabular-nums">
-                                {formatDateTime(gate.createdAt)}
-                              </span>
-                            </div>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-2">
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              loading={resolveGateMutation.isPending}
-                              onClick={() =>
-                                resolveGateMutation.mutate({ gate, decision: "rejected" })
-                              }
-                            >
-                              拒绝
-                            </Button>
-                            <Button
-                              size="sm"
-                              loading={resolveGateMutation.isPending}
-                              onClick={() =>
-                                resolveGateMutation.mutate({ gate, decision: "approved" })
-                              }
-                            >
-                              批准执行
-                            </Button>
-                          </div>
-                        </div>
-                        {gate.preview ? (
-                          <div className="whitespace-pre-wrap rounded-lg border border-border bg-code p-3 font-mono text-xs text-muted-foreground">
-                            {gate.preview}
-                          </div>
-                        ) : null}
-                      </div>
-                    ))}
-                  </FramePanel>
-                </Frame>
-              ) : null}
-
-              {/* 2. 需要你介入 */}
-              {needsHumanTasks.length > 0 ? (
-                <Frame>
-                  <FrameHeader className="flex-row items-center gap-2">
-                    <FrameTitle>需要你介入</FrameTitle>
-                    <Badge size="sm" variant="warning" className="font-mono tabular-nums">
-                      {needsHumanTasks.length}
-                    </Badge>
-                  </FrameHeader>
-                  <FramePanel className="divide-y divide-border p-0">
-                    {needsHumanTasks.map((t) => (
-                      <div
-                        key={t.id}
-                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-                      >
-                        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                          <div className="truncate text-sm font-medium text-foreground">
-                            {t.title}
-                          </div>
-                          <div className="truncate text-xs text-muted-foreground">
-                            {projectMap.get(t.projectId) ?? t.projectId} ·{" "}
-                            {t.waitSummary || t.note || "等待人工补充信息或拍板"}
-                          </div>
-                        </div>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() =>
-                            void navigate({ to: "/tasks/$taskId", params: { taskId: t.id } })
-                          }
-                        >
-                          查看详情
-                        </Button>
-                      </div>
-                    ))}
-                  </FramePanel>
-                </Frame>
-              ) : null}
-
-              {/* 3. 执行受阻 */}
-              {failedTasks.length > 0 ? (
-                <Frame>
-                  <FrameHeader className="flex-row items-center gap-2">
-                    <FrameTitle>执行受阻</FrameTitle>
-                    <Badge size="sm" variant="error" className="font-mono tabular-nums">
-                      {failedTasks.length}
-                    </Badge>
-                  </FrameHeader>
-                  <FramePanel className="divide-y divide-border p-0">
-                    {failedTasks.map((t) => (
-                      <div
-                        key={t.id}
-                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-                      >
-                        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                          <div className="flex items-center gap-1.5">
-                            <AlertTriangle className="size-3.5 shrink-0 text-destructive-foreground" />
-                            <span className="truncate text-sm font-medium text-foreground">
-                              {t.title}
-                            </span>
-                          </div>
-                          <div className="truncate text-xs text-destructive-foreground">
-                            {t.lastFailureSummary || "执行出错，点击查看 Trace 排查"}
-                          </div>
-                        </div>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() =>
-                            void navigate({ to: "/tasks/$taskId", params: { taskId: t.id } })
-                          }
-                        >
-                          查看 Trace
-                        </Button>
-                      </div>
-                    ))}
-                  </FramePanel>
-                </Frame>
-              ) : null}
-
-              {/* 4. 待验收成果 */}
-              {reviewTasks.length > 0 ? (
-                <Frame>
-                  <FrameHeader className="flex-row items-center gap-2">
-                    <FrameTitle>待验收成果</FrameTitle>
-                    <Badge size="sm" variant="info" className="font-mono tabular-nums">
-                      {reviewTasks.length}
-                    </Badge>
-                  </FrameHeader>
-                  <FramePanel className="divide-y divide-border p-0">
-                    {reviewTasks.map((t) => (
-                      <div
-                        key={t.id}
-                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-                      >
-                        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                          <div className="truncate text-sm font-medium text-foreground">
-                            {t.title}
-                          </div>
-                          <div className="truncate text-xs text-muted-foreground">
-                            {projectMap.get(t.projectId) ?? t.projectId} ·{" "}
-                            {t.roleId ? (roleMap.get(t.roleId) ?? t.roleId) : "主管"}
-                          </div>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-2">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() =>
-                              void navigate({ to: "/tasks/$taskId", params: { taskId: t.id } })
-                            }
-                          >
-                            查看
-                          </Button>
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            loading={completeTaskMutation.isPending}
-                            onClick={() => completeTaskMutation.mutate(t.id)}
-                          >
-                            <CheckCircle2 />
-                            <span>确认完成</span>
-                          </Button>
-                        </div>
-                      </div>
-                    ))}
-                  </FramePanel>
-                </Frame>
-              ) : null}
-
-              {/* 5. 待审周期汇报 */}
-              {snap && snap.pendingReports.length > 0 ? (
-                <Frame>
-                  <FrameHeader>
-                    <FrameTitle>待审周期汇报</FrameTitle>
-                  </FrameHeader>
-                  <FramePanel className="divide-y divide-border p-0">
-                    {snap.pendingReports.map((r) => (
-                      <div
-                        key={r.id}
-                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-sm font-medium text-foreground">{r.periodKey}</div>
-                          <div className="truncate font-mono text-xs text-muted-foreground">
-                            {r.docUri}
-                          </div>
-                        </div>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => void navigate({ to: "/docs", search: { uri: r.docUri } })}
-                        >
-                          <ExternalLink />
-                          <span>打开审阅</span>
-                        </Button>
-                      </div>
-                    ))}
-                  </FramePanel>
-                </Frame>
-              ) : null}
-
-              {/* 6. 审阅口径提议 */}
-              {snap && snap.proposedRules.length > 0 ? (
-                <Frame>
-                  <FrameHeader>
-                    <FrameTitle>长期口径提议</FrameTitle>
-                  </FrameHeader>
-                  <FramePanel className="divide-y divide-border p-0">
-                    {snap.proposedRules.map((rule) => (
-                      <div
-                        key={rule.id}
-                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-                      >
-                        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                          <div className="text-sm font-medium text-foreground">{rule.title}</div>
-                          <div className="text-xs text-muted-foreground">{rule.ruleText}</div>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-2">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => ruleMutation.mutate({ id: rule.id, approve: false })}
-                          >
-                            忽略
-                          </Button>
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            onClick={() => ruleMutation.mutate({ id: rule.id, approve: true })}
-                          >
-                            采纳
-                          </Button>
-                        </div>
-                      </div>
-                    ))}
-                  </FramePanel>
-                </Frame>
-              ) : null}
-
-              {/* 7. 未知外部回执 */}
-              {snap && snap.unknownReceipts.length > 0 ? (
-                <Alert variant="error">
-                  <AlertCircle />
-                  <AlertTitle>
-                    存在 {snap.unknownReceipts.length} 条未知外部回执
-                  </AlertTitle>
-                  <AlertDescription>
-                    为防止重复外发，系统已暂停自动重试，请前往任务或审计日志人工确认。
-                  </AlertDescription>
-                </Alert>
-              ) : null}
-
-              {/* 8. 审计告警 */}
-              {snap && snap.auditAlerts.length > 0 ? (
-                <Alert variant="warning">
-                  <AlertTriangle />
-                  <AlertTitle>存在 {snap.auditAlerts.length} 条审计告警</AlertTitle>
-                  <AlertDescription>请检查最近异常操作记录。</AlertDescription>
-                </Alert>
-              ) : null}
-            </div>
-          )}
-
-          {/* 页底静默脉冲条 */}
-          {bg && (bg.runningTasks > 0 || bg.watchingTasks > 0 || bg.holdingUpdatesCount > 0) ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/50 px-4 py-2 text-xs">
-              <div className="flex items-center gap-2 text-muted-foreground">
-                <StatusDot status="online" showLabel={false} pulse />
-                <span className="font-mono tabular-nums">
-                  后台静默运行中：{bg.runningTasks} 执行中 · {bg.watchingTasks} 外部监听
-                  {bg.holdingUpdatesCount > 0 ? ` · ${bg.holdingUpdatesCount} 暂存进展` : ""}
-                </span>
-              </div>
-              <Button variant="ghost" size="xs" onClick={() => void navigate({ to: "/tasks" })}>
-                查看任务
-              </Button>
-            </div>
-          ) : null}
-        </div>
-      </div>
+      <NowDecisionsPanel />
     </div>
   );
 }

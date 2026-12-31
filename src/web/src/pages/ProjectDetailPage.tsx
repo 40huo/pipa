@@ -32,6 +32,7 @@ import { cn } from "@/lib/utils";
 import { CreateTaskDialog } from "../components/CreateTaskDialog.tsx";
 import { InlineTitleEdit } from "../components/InlineTitleEdit.tsx";
 import { MarkdownRenderer } from "../components/MarkdownRenderer.tsx";
+import { WakeupList } from "../components/WakeupList.tsx";
 import { formatRelativeTime } from "../lib/format.ts";
 import { api, qk, v34Rpc } from "../lib/query.ts";
 
@@ -296,6 +297,12 @@ export function ProjectOverviewView({ projectId }: { projectId: string }) {
     queryKey: qk.projectDetail(projectId),
     queryFn: () => api.projectDetail(projectId),
   });
+  const projectsQuery = useQuery({ queryKey: qk.projects(), queryFn: api.projects });
+  const rolesQuery = useQuery({ queryKey: qk.roles(), queryFn: api.roles });
+  const tasksQuery = useQuery({
+    queryKey: qk.tasks({ projectId }),
+    queryFn: () => api.tasks({ projectId }),
+  });
   const charterQuery = useQuery({
     queryKey: qk.docDetail(detailQuery.data?.project.charterUri ?? ""),
     queryFn: () => api.docGet(detailQuery.data!.project.charterUri),
@@ -530,6 +537,18 @@ export function ProjectOverviewView({ projectId }: { projectId: string }) {
                   </button>
                 ))
               )}
+            </FramePanel>
+          </Frame>
+
+          <Frame>
+            <FramePanel className="p-3.5">
+              <WakeupList
+                scope={{ projectId }}
+                compact
+                projects={projectsQuery.data ?? [project]}
+                roles={rolesQuery.data ?? []}
+                tasks={tasksQuery.data ?? []}
+              />
             </FramePanel>
           </Frame>
         </aside>

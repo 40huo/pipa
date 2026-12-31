@@ -14,7 +14,7 @@ import { queryClient } from "./lib/query.ts";
 import { WsProvider } from "./lib/ws-context.tsx";
 import { ChatPage } from "./pages/ChatPage.tsx";
 import { DocsPage } from "./pages/DocsPage.tsx";
-import { NowPage } from "./pages/NowPage.tsx";
+import { InboxPage } from "./pages/InboxPage.tsx";
 import { ProjectDetailLayout, ProjectOverviewView } from "./pages/ProjectDetailPage.tsx";
 import { ProjectsPage } from "./pages/ProjectsPage.tsx";
 import { StudioPage, type StudioTab } from "./pages/StudioPage.tsx";
@@ -66,10 +66,36 @@ const chatThreadRoute = createRoute({
   },
 });
 
+const inboxRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/inbox",
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): { view?: "plan" | "decisions"; item?: string; plan?: string; collectors?: string } => ({
+    ...(search.view === "decisions" || search.view === "plan" ? { view: search.view } : {}),
+    ...(typeof search.item === "string" ? { item: search.item } : {}),
+    ...(typeof search.plan === "string" ? { plan: search.plan } : {}),
+    ...(typeof search.collectors === "string" ? { collectors: search.collectors } : {}),
+  }),
+  component: function InboxRoute() {
+    const search = inboxRoute.useSearch();
+    return (
+      <InboxPage
+        view={search.view ?? "plan"}
+        initialItemId={search.item}
+        initialPlanId={search.plan}
+        initialCollectorsOpen={search.collectors === "1"}
+      />
+    );
+  },
+});
+
 const nowRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/now",
-  component: () => <NowPage />,
+  beforeLoad: () => {
+    throw redirect({ to: "/inbox", search: { view: "decisions" } });
+  },
 });
 
 const projectsIndexRoute = createRoute({
@@ -222,6 +248,7 @@ const routeTree = rootRoute.addChildren([
   indexRoute,
   chatIndexRoute,
   chatThreadRoute,
+  inboxRoute,
   nowRoute,
   projectsIndexRoute,
   projectDetailRoute.addChildren([

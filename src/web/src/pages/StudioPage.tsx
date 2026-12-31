@@ -7,6 +7,7 @@ import type {
   ScheduleKind,
 } from "@pipa/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { Check, Download, Play, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import {
@@ -53,9 +54,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { toastManager } from "@/components/ui/toast";
+import { InboxCollectorsPanel } from "../components/InboxCollectorsPanel.tsx";
 import { SecretInput } from "../components/SecretInput.tsx";
 import { StatusDot } from "../components/StatusDot.tsx";
 import { AgentsStudioPanel } from "../components/studio/AgentsStudioPanel.tsx";
+import { WakeupList } from "../components/WakeupList.tsx";
 import { formatDateTime } from "../lib/format.ts";
 import { api, qk, v34Rpc } from "../lib/query.ts";
 import { buildExportUrl, rpcCall } from "../lib/rpc.ts";
@@ -69,7 +72,7 @@ const STUDIO_SECTIONS: Record<StudioTab, { title: string; description: string }>
   },
   automations: {
     title: "自动化",
-    description: "管理汇报模板、已启用周期与定时日程",
+    description: "条件唤醒 · 定时采集 · 汇报模板",
   },
   models: {
     title: "模型与节点",
@@ -119,6 +122,8 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
 
   const rolesQuery = useQuery({ queryKey: qk.roles(), queryFn: api.roles });
   const projectsQuery = useQuery({ queryKey: qk.projects(), queryFn: api.projects });
+  const tasksQuery = useQuery({ queryKey: qk.tasks(), queryFn: () => api.tasks() });
+  const wakeupsQuery = useQuery({ queryKey: qk.wakeups(), queryFn: () => api.wakeups() });
   const cadencesQuery = useQuery({ queryKey: qk.cadences(), queryFn: api.cadences });
   const presetsQuery = useQuery({ queryKey: qk.cadencePresets(), queryFn: api.cadencePresets });
   const schedulesQuery = useQuery({ queryKey: qk.schedules(), queryFn: api.schedules });
@@ -135,7 +140,19 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
   };
 
   // === Automations ===
+  const [wakeupCreateOpen, setWakeupCreateOpen] = useState(false);
+  const [collectorCreateOpen, setCollectorCreateOpen] = useState(false);
   const [schedDialogOpen, setSchedDialogOpen] = useState(false);
+
+  const wakeupStats = useMemo(() => {
+    const list = wakeupsQuery.data ?? [];
+    return {
+      active: list.filter((w) => w.status === "active").length,
+      condition: list.filter((w) => w.status === "active" && w.kind === "condition").length,
+      timed: list.filter((w) => w.status === "active" && w.kind !== "condition").length,
+      fired: list.filter((w) => w.firedCount > 0 || w.status === "fired").length,
+    };
+  }, [wakeupsQuery.data]);
   const [schedTitle, setSchedTitle] = useState("");
   const [schedKind, setSchedKind] = useState<ScheduleKind>("every");
   const [schedExpr, setSchedExpr] = useState("1h");
@@ -268,9 +285,9 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {activeTab === "automations" ? (
-            <Button size="sm" onClick={() => setSchedDialogOpen(true)}>
+            <Button size="sm" onClick={() => setWakeupCreateOpen(true)}>
               <Plus />
-              <span>新建日程</span>
+              <span>新建唤醒规则</span>
             </Button>
           ) : null}
           {activeTab === "models" ? (
@@ -321,9 +338,74 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
             />
           ) : null}
 
-          {/* 2. 自动化与汇报模板库 */}
+          {/* 2. 自动化（Wakeups + Inbox 采集器 + 汇报模板库） */}
           {activeTab === "automations" ? (
             <div className="flex flex-col gap-6">
+              {/* 区块一：条件与时间唤醒规则 */}
+              <section className="flex flex-col gap-3">
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {[
+                    { label: "监听中", value: wakeupStats.active },
+                    { label: "条件等待", value: wakeupStats.condition },
+                    { label: "定时/周期", value: wakeupStats.timed },
+                    { label: "已触发规则", value: wakeupStats.fired },
+                  ].map((stat) => (
+                    <div
+                      key={stat.label}
+                      className="flex items-center justify-between rounded-lg border border-border bg-card px-3 py-2"
+                    >
+                      <span className="text-xs text-muted-foreground">{stat.label}</span>
+                      <span className="font-mono text-sm font-semibold tabular-nums text-foreground">
+                        {stat.value}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                <WakeupList
+                  projects={projectsQuery.data ?? []}
+                  roles={rolesQuery.data ?? []}
+                  tasks={tasksQuery.data ?? []}
+                  hideCreateButton
+                  externalCreateOpen={wakeupCreateOpen}
+                  onExternalCreateOpenChange={setWakeupCreateOpen}
+                />
+              </section>
+
+              {/* 区块二：Inbox 定时采集器与入站源 */}
+              <section className="flex flex-col gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-col gap-0.5">
+                    <h2 className="text-sm font-semibold text-foreground">
+                      定时采集器与入站源（Inbox）
+                    </h2>
+                    <p className="text-xs text-muted-foreground">
+                      定时 Agent 拉取或 Webhook/IM/邮件入站线索，默认沉淀进收件箱待规划确认。
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => setCollectorCreateOpen(true)}
+                    >
+                      <Plus />
+                      <span>新建采集源</span>
+                    </Button>
+                    <Button variant="ghost" size="xs" render={<Link to="/inbox" />}>
+                      前往收件箱 →
+                    </Button>
+                  </div>
+                </div>
+                <InboxCollectorsPanel
+                  projects={projectsQuery.data ?? []}
+                  roles={rolesQuery.data ?? []}
+                  hideCreateButton
+                  externalCreateOpen={collectorCreateOpen}
+                  onExternalCreateOpenChange={setCollectorCreateOpen}
+                />
+              </section>
+
+            {/* 区块三：汇报与自动化模板库 */}
             <section className="flex flex-col gap-3">
               <div className="flex flex-col gap-0.5">
                 <h2 className="text-sm font-semibold text-foreground">
@@ -509,7 +591,13 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
 
             {/* 定时日程 */}
             <section className="flex flex-col gap-2.5">
-              <h2 className="text-sm font-semibold text-foreground">定时日程</h2>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-foreground">定时日程</h2>
+                <Button variant="outline" size="xs" onClick={() => setSchedDialogOpen(true)}>
+                  <Plus />
+                  <span>新建日程</span>
+                </Button>
+              </div>
               {(schedulesQuery.data ?? []).length === 0 ? (
                 <Empty>
                   <EmptyHeader>

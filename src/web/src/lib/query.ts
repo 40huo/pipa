@@ -25,6 +25,17 @@ import type {
   TaskDetail,
   TraceStep,
   V34RpcMethods,
+  V35RpcMethods,
+  Wakeup,
+  WakeupEvent,
+  WakeupFilter,
+  InboxCollector,
+  InboxFilter,
+  InboxItem,
+  InboxPlan,
+  PlanningSchedule,
+  PlanStatus,
+  TaskChildren,
 } from "@pipa/protocol";
 import { QueryClient } from "@tanstack/react-query";
 import { type RuntimeHealthItem, rpcCall } from "./rpc.ts";
@@ -45,6 +56,18 @@ export function v34Rpc<K extends keyof V34RpcMethods>(
   opts?: { mutate?: boolean; clientMutationId?: string },
 ): Promise<V34RpcMethods[K]["result"]> {
   return rpcCall<V34RpcMethods[K]["result"]>(
+    method,
+    params as unknown as Record<string, unknown>,
+    opts,
+  );
+}
+
+export function v35Rpc<K extends keyof V35RpcMethods>(
+  method: K,
+  params: V35RpcMethods[K]["params"],
+  opts?: { mutate?: boolean; clientMutationId?: string },
+): Promise<V35RpcMethods[K]["result"]> {
+  return rpcCall<V35RpcMethods[K]["result"]>(
     method,
     params as unknown as Record<string, unknown>,
     opts,
@@ -107,6 +130,20 @@ export const qk = {
     ["tasks", filters?.projectId ?? "", filters?.roleId ?? "", filters?.status ?? ""] as const,
   tasksAll: () => ["tasks"] as const,
   taskDetail: (taskId: string) => ["task", taskId] as const,
+  taskChildren: (parentTaskId: string) => ["task", parentTaskId, "children"] as const,
+  inboxCollectors: () => ["inbox", "collectors"] as const,
+  inboxSchedule: () => ["inbox", "schedule"] as const,
+  inboxItemsAll: () => ["inbox", "items"] as const,
+  inboxItems: (filter?: InboxFilter) =>
+    ["inbox", "items", filter?.status ?? "all", filter?.collectorId ?? "", filter?.projectId ?? ""] as const,
+  inboxPlansAll: () => ["inbox", "plans"] as const,
+  inboxPlans: (status?: PlanStatus) => ["inbox", "plans", status ?? "all"] as const,
+  inboxPlan: (id: string) => ["inbox", "plan", id] as const,
+  wakeupsAll: () => ["wakeups"] as const,
+  wakeups: (filter?: WakeupFilter) =>
+    ["wakeups", filter?.status ?? "all", filter?.targetKind ?? "all", filter?.targetId ?? ""] as const,
+  wakeupEventsAll: () => ["wakeup-events"] as const,
+  wakeupEvents: (wakeupId?: string) => ["wakeup-events", wakeupId ?? "all"] as const,
   traceByRun: (runId: string) => ["traces", "run", runId] as const,
   docsList: () => ["docs", "list"] as const,
   docDetail: (uri: string) => ["docs", "detail", uri] as const,
@@ -178,6 +215,44 @@ export function invalidateQueriesForFrame(qc: QueryClient, frame: ServerFrame): 
       void qc.invalidateQueries({ queryKey: qk.now() });
       return;
     }
+    case "inbox.updated": {
+      void qc.invalidateQueries({ queryKey: qk.now() });
+      if (frame.entity === "collector") {
+        void qc.invalidateQueries({ queryKey: qk.inboxCollectors() });
+      } else if (frame.entity === "schedule") {
+        void qc.invalidateQueries({ queryKey: qk.inboxSchedule() });
+      } else if (frame.entity === "plan") {
+        void qc.invalidateQueries({ queryKey: qk.inboxPlansAll() });
+        void qc.invalidateQueries({ queryKey: qk.inboxPlan(frame.id) });
+        void qc.invalidateQueries({ queryKey: qk.inboxItemsAll() });
+      } else {
+        void qc.invalidateQueries({ queryKey: qk.inboxItemsAll() });
+        void qc.invalidateQueries({ queryKey: qk.inboxPlansAll() });
+      }
+      return;
+    }
+    case "task.updated": {
+      void qc.invalidateQueries({ queryKey: qk.tasksAll() });
+      void qc.invalidateQueries({ queryKey: qk.taskDetail(frame.taskId) });
+      void qc.invalidateQueries({ queryKey: qk.taskChildren(frame.taskId) });
+      void qc.invalidateQueries({ queryKey: qk.now() });
+      void qc.invalidateQueries({ queryKey: qk.wakeupsAll() });
+      if (frame.parentTaskId) {
+        void qc.invalidateQueries({ queryKey: qk.taskDetail(frame.parentTaskId) });
+        void qc.invalidateQueries({ queryKey: qk.taskChildren(frame.parentTaskId) });
+      }
+      if (frame.projectId) {
+        void qc.invalidateQueries({ queryKey: qk.projectDetail(frame.projectId) });
+      }
+      return;
+    }
+    case "wakeup.fired": {
+      void qc.invalidateQueries({ queryKey: qk.wakeupsAll() });
+      void qc.invalidateQueries({ queryKey: qk.wakeupEventsAll() });
+      void qc.invalidateQueries({ queryKey: qk.now() });
+      void qc.invalidateQueries({ queryKey: qk.tasksAll() });
+      return;
+    }
     default:
       return;
   }
@@ -211,6 +286,16 @@ export const api = {
       limit: 500,
     }),
   taskDetail: (id: string) => v34Rpc("tasks.get", { id }),
+  taskChildren: (parentTaskId: string) => v35Rpc("tasks.children", { parentTaskId }),
+  inboxCollectors: () => v35Rpc("inbox.collectors.list", {}),
+  inboxSchedule: () => v35Rpc("inbox.plans.schedule.get", {}),
+  inboxItems: (filter?: InboxFilter) => v35Rpc("inbox.items.list", filter ?? {}),
+  inboxPlans: (status?: PlanStatus) =>
+    v35Rpc("inbox.plans.list", status ? { status } : {}),
+  inboxPlan: (id: string) => v35Rpc("inbox.plans.get", { id }),
+  wakeups: (filter?: WakeupFilter) => v35Rpc("wakeups.list", filter ?? {}),
+  wakeupEvents: (wakeupId?: string) =>
+    v35Rpc("wakeups.events", wakeupId ? { wakeupId } : {}),
   traceByRun: (runId: string) => v34Rpc("traces.byRun", { runId }),
   docsList: () => rpcCall<BbEntrySummary[]>("bb.list", { includePreview: false, limit: 500 }),
   docGet: async (uri: string): Promise<BbEntry | null> => {
@@ -256,4 +341,18 @@ export const api = {
   },
 };
 
-export type { ChatThread, ProjectDetail, TaskDetail, TraceStep, CadencePreset, DocDiffLine };
+export type {
+  ChatThread,
+  ProjectDetail,
+  TaskDetail,
+  TaskChildren,
+  TraceStep,
+  CadencePreset,
+  DocDiffLine,
+  InboxCollector,
+  InboxItem,
+  InboxPlan,
+  PlanningSchedule,
+  Wakeup,
+  WakeupEvent,
+};

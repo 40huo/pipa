@@ -17,6 +17,7 @@ import {
 } from "react";
 import { invalidateQueriesForFrame } from "./query.ts";
 import { connectDaemonWs } from "./rpc.ts";
+import { toastManager } from "@/components/ui/toast";
 import {
   appendStreamChunk,
   createEmptyStreamTrace,
@@ -140,6 +141,14 @@ export function WsProvider({ children }: { children: ReactNode }) {
               active,
             },
           };
+        });
+      }
+
+      if (frame.type === "wakeup.fired") {
+        toastManager.add({
+          title: "唤醒规则已触发",
+          description: `已提交第 ${frame.firedCount} 次唤醒通知`,
+          type: "info",
         });
       }
 

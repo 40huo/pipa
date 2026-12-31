@@ -15,6 +15,7 @@ import {
   CheckSquare,
   Cpu,
   FolderKanban,
+  Inbox,
   KeyRound,
   Menu,
   MessageSquare,
@@ -62,6 +63,7 @@ import { Sheet, SheetPopup } from "@/components/ui/sheet";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, qk } from "../lib/query.ts";
 import { getStoredToken, RpcError, setStoredToken } from "../lib/rpc.ts";
+import { computeInboxBadgeState } from "../lib/workflows-view.ts";
 import { useWs } from "../lib/ws-context.tsx";
 import { CreateProjectDialog } from "./CreateProjectDialog.tsx";
 import { CreateTaskDialog } from "./CreateTaskDialog.tsx";
@@ -229,7 +231,7 @@ export function AppShell({ children }: AppShellProps) {
     const view: "chat" | "projects" | "now" | "docs" | "tasks" | "studio" =
       pathname.startsWith("/projects")
         ? "projects"
-        : pathname.startsWith("/now")
+        : pathname.startsWith("/inbox") || pathname.startsWith("/now")
           ? "now"
           : pathname.startsWith("/docs")
             ? "docs"
@@ -284,25 +286,8 @@ export function AppShell({ children }: AppShellProps) {
     [projects],
   );
 
-  // 全站唯一强提醒数字徽标：仅限 Now 待决事项
-  const nowBadgeCount = useMemo(() => {
-    const snap = nowQuery.data;
-    if (!snap) return 0;
-    const needsHumanTasks = snap.pendingTasks.filter(
-      (t) =>
-        t.status === "in_review" ||
-        (t.status === "waiting" &&
-          (t.waitReason === "needs_human" || t.waitReason === "failed")),
-    ).length;
-    return (
-      snap.gates.length +
-      needsHumanTasks +
-      snap.pendingReports.length +
-      snap.proposedRules.length +
-      snap.unknownReceipts.length +
-      snap.auditAlerts.length
-    );
-  }, [nowQuery.data]);
+  // 全站唯一强提醒数字徽标：仅在存在人工待决项时显示红底徽标；仅新线索/草案时显示柔和灰底数字
+  const inboxBadge = useMemo(() => computeInboxBadgeState(nowQuery.data), [nowQuery.data]);
 
   const anyChatRunning = useMemo(
     () => Object.values(chatStreams).some((s) => s.active),
@@ -318,11 +303,11 @@ export function AppShell({ children }: AppShellProps) {
       active: pathname === "/" || pathname.startsWith("/chat"),
     },
     {
-      key: "now",
-      label: "待决",
-      to: "/now" as const,
-      icon: BellDot,
-      active: pathname.startsWith("/now"),
+      key: "inbox",
+      label: "收件箱",
+      to: "/inbox" as const,
+      icon: Inbox,
+      active: pathname.startsWith("/inbox") || pathname.startsWith("/now"),
     },
     {
       key: "tasks",
@@ -395,7 +380,8 @@ export function AppShell({ children }: AppShellProps) {
     const q = commandQuery.trim().toLowerCase();
     const all: CommandEntry[] = [
       { id: "nav-chat", label: "对话（总管家）", group: "导航", keywords: "chat concierge 对话 总管家", icon: <MessageSquare className="size-4" /> },
-      { id: "nav-now", label: "今日待决", group: "导航", keywords: "now gates approve 待决", icon: <BellDot className="size-4" /> },
+      { id: "nav-inbox", label: "收件箱（线索与规划）", group: "导航", keywords: "inbox plan collectors 收件箱 线索 规划 采集", icon: <Inbox className="size-4" /> },
+      { id: "nav-decisions", label: "待决拍板", group: "导航", keywords: "now gates approve 待决 审批 验收", icon: <BellDot className="size-4" /> },
       { id: "nav-projects", label: "全部项目空间", group: "导航", keywords: "projects 项目", icon: <FolderKanban className="size-4" /> },
       { id: "nav-tasks", label: "全部任务台账", group: "导航", keywords: "tasks board 任务", icon: <CheckSquare className="size-4" /> },
       { id: "nav-docs", label: "通用知识库", group: "导航", keywords: "docs markdown 文档", icon: <BookOpen className="size-4" /> },
@@ -451,7 +437,8 @@ export function AppShell({ children }: AppShellProps) {
     setCommandOpen(false);
     setCommandQuery("");
     if (id === "nav-chat") void navigate({ to: "/chat" });
-    else if (id === "nav-now") void navigate({ to: "/now" });
+    else if (id === "nav-inbox") void navigate({ to: "/inbox" });
+    else if (id === "nav-decisions") void navigate({ to: "/inbox", search: { view: "decisions" } });
     else if (id === "nav-projects") void navigate({ to: "/projects" });
     else if (id === "nav-tasks") void navigate({ to: "/tasks" });
     else if (id === "nav-docs") void navigate({ to: "/docs" });
@@ -588,19 +575,22 @@ export function AppShell({ children }: AppShellProps) {
                       aria-label="运行中"
                     />
                   ) : null}
-                  {item.key === "now" && nowBadgeCount > 0 ? (
+                  {item.key === "inbox" && inboxBadge.kind !== "none" ? (
                     isRail ? (
                       <span
-                        className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-destructive"
-                        aria-label={`${nowBadgeCount} 项待决`}
+                        className={cn(
+                          "absolute top-1.5 right-1.5 size-1.5 rounded-full",
+                          inboxBadge.kind === "decision" ? "bg-destructive" : "bg-muted-foreground",
+                        )}
+                        aria-label={inboxBadge.tooltip}
                       />
                     ) : (
                       <Badge
-                        variant="destructive"
+                        variant={inboxBadge.kind === "decision" ? "destructive" : "secondary"}
                         size="sm"
                         className="ms-auto font-mono tabular-nums"
                       >
-                        {nowBadgeCount}
+                        {inboxBadge.count}
                       </Badge>
                     )
                   ) : null}
@@ -611,7 +601,9 @@ export function AppShell({ children }: AppShellProps) {
                 return (
                   <Tooltip key={item.key}>
                     <TooltipTrigger render={linkEl} />
-                    <TooltipPopup side="right">{item.label}</TooltipPopup>
+                    <TooltipPopup side="right">
+                      {item.key === "inbox" ? inboxBadge.tooltip : item.label}
+                    </TooltipPopup>
                   </Tooltip>
                 );
               }
@@ -938,11 +930,11 @@ export function AppShell({ children }: AppShellProps) {
               active: pathname === "/" || pathname.startsWith("/chat"),
             },
             {
-              label: "待决",
-              to: "/now" as const,
-              icon: BellDot,
-              active: pathname.startsWith("/now"),
-              badge: nowBadgeCount,
+              label: "收件箱",
+              to: "/inbox" as const,
+              icon: Inbox,
+              active: pathname.startsWith("/inbox") || pathname.startsWith("/now"),
+              badgeKind: inboxBadge.kind,
             },
             {
               label: "项目",
@@ -975,8 +967,13 @@ export function AppShell({ children }: AppShellProps) {
               >
                 <IconComp className="size-4" strokeWidth={1.75} />
                 <span>{tab.label}</span>
-                {tab.badge && tab.badge > 0 ? (
-                  <span className="absolute top-1.5 right-[24%] size-1.5 rounded-full bg-destructive" />
+                {tab.badgeKind && tab.badgeKind !== "none" ? (
+                  <span
+                    className={cn(
+                      "absolute top-1.5 right-[24%] size-1.5 rounded-full",
+                      tab.badgeKind === "decision" ? "bg-destructive" : "bg-muted-foreground",
+                    )}
+                  />
                 ) : null}
               </Link>
             );

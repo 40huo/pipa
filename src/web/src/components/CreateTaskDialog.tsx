@@ -1,6 +1,6 @@
 // 新建任务弹窗（Coss UI DialogPanel 内部滚动 + DialogFooter 固定不裁切）
 // 默认选中 auto_lead 主管/总管家自动派活，直派模式包含总管家与全部已启用 Worker
-import type { AgentRole, DispatchMode, Project, Task } from "@pipa/protocol";
+import type { AgentRole, DispatchMode, Project, Task, TaskPriority } from "@pipa/protocol";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, GitBranch, Inbox, UserCheck } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
@@ -23,9 +23,10 @@ import { Fieldset, FieldsetLegend } from "@/components/ui/fieldset";
 import { Input } from "@/components/ui/input";
 import { Radio, RadioGroup } from "@/components/ui/radio-group";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { toastManager } from "@/components/ui/toast";
-import { qk, v34Rpc } from "../lib/query.ts";
+import { qk, v35Rpc } from "../lib/query.ts";
 
 export interface CreateTaskDialogProps {
   open: boolean;
@@ -33,8 +34,23 @@ export interface CreateTaskDialogProps {
   projects: Project[];
   roles: AgentRole[];
   defaultProjectId?: string;
+  initialTitle?: string;
+  initialRequestText?: string;
+  initialPriority?: TaskPriority;
+  parentTaskId?: string | null;
+  parentTaskTitle?: string | null;
+  initialStage?: number | null;
+  initialRequiresHumanReview?: boolean;
   onCreated?: (task: Task) => void;
 }
+
+const PRIORITY_ITEMS: Array<{ value: TaskPriority; label: string }> = [
+  { value: "none", label: "无优先级" },
+  { value: "low", label: "低" },
+  { value: "medium", label: "中" },
+  { value: "high", label: "高" },
+  { value: "urgent", label: "紧急" },
+];
 
 export function CreateTaskDialog({
   open,
@@ -42,6 +58,13 @@ export function CreateTaskDialog({
   projects,
   roles,
   defaultProjectId,
+  initialTitle,
+  initialRequestText,
+  initialPriority,
+  parentTaskId,
+  parentTaskTitle,
+  initialStage,
+  initialRequiresHumanReview,
   onCreated,
 }: CreateTaskDialogProps) {
   const qc = useQueryClient();
@@ -50,6 +73,9 @@ export function CreateTaskDialog({
   const [dispatchMode, setDispatchMode] = useState<DispatchMode>("auto_lead");
   const [roleId, setRoleId] = useState("");
   const [requestText, setRequestText] = useState("");
+  const [priority, setPriority] = useState<TaskPriority>("none");
+  const [stageInput, setStageInput] = useState("");
+  const [requiresHumanReview, setRequiresHumanReview] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -61,10 +87,22 @@ export function CreateTaskDialog({
     setProjectId(initialProject);
     setDispatchMode("auto_lead");
     setRoleId("");
-    setTitle("");
-    setRequestText("");
+    setTitle(initialTitle ?? "");
+    setRequestText(initialRequestText ?? "");
+    setPriority(initialPriority ?? "none");
+    setStageInput(typeof initialStage === "number" && initialStage > 0 ? String(initialStage) : "");
+    setRequiresHumanReview(Boolean(initialRequiresHumanReview));
     setError(null);
-  }, [open, defaultProjectId, projects]);
+  }, [
+    open,
+    defaultProjectId,
+    projects,
+    initialTitle,
+    initialRequestText,
+    initialPriority,
+    initialStage,
+    initialRequiresHumanReview,
+  ]);
 
   const selectedProject = useMemo(
     () => projects.find((p) => p.id === projectId) ?? null,
@@ -103,7 +141,11 @@ export function CreateTaskDialog({
       if (dispatchMode === "direct_worker" && !roleId) {
         throw new Error("直派执行时请选择目标角色");
       }
-      return v34Rpc(
+      const parsedStage = stageInput.trim() ? Number.parseInt(stageInput.trim(), 10) : null;
+      if (parentTaskId && stageInput.trim() && (!Number.isFinite(parsedStage) || (parsedStage ?? 0) < 1)) {
+        throw new Error("阶段编号须为正整数");
+      }
+      return v35Rpc(
         "tasks.create",
         {
           title: title.trim(),
@@ -111,13 +153,19 @@ export function CreateTaskDialog({
           dispatchMode,
           roleId: dispatchMode === "direct_worker" ? roleId : undefined,
           requestText: requestText.trim() || undefined,
-        },
+          priority,
+          ...(parentTaskId ? { parentTaskId, stage: parsedStage, requiresHumanReview } : {}),
+        } as Parameters<typeof v35Rpc<"tasks.create">>[1],
         { mutate: true },
       );
     },
     onSuccess: (task) => {
       void qc.invalidateQueries({ queryKey: qk.tasksAll() });
       void qc.invalidateQueries({ queryKey: qk.now() });
+      if (parentTaskId) {
+        void qc.invalidateQueries({ queryKey: qk.taskDetail(parentTaskId) });
+        void qc.invalidateQueries({ queryKey: qk.taskChildren(parentTaskId) });
+      }
       if (task.projectId) {
         void qc.invalidateQueries({ queryKey: qk.projectDetail(task.projectId) });
       }
@@ -162,9 +210,11 @@ export function CreateTaskDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup className="sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>新建任务</DialogTitle>
+          <DialogTitle>{parentTaskId ? "新增子任务" : "新建任务"}</DialogTitle>
           <DialogDescription>
-            默认交由所属项目主管或总管家评估派活，也可直接指派具体角色执行。
+            {parentTaskId
+              ? `隶属于父任务「${parentTaskTitle ?? parentTaskId}」，可指定阶段编号与人工终审卡点。`
+              : "默认交由所属项目主管或总管家评估派活，也可直接指派具体角色执行。"}
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
@@ -185,27 +235,78 @@ export function CreateTaskDialog({
               </Alert>
             ) : null}
 
-            <Field>
-              <FieldLabel>归属项目 *</FieldLabel>
-              <Select
-                items={projectOptions}
-                value={projectId}
-                onValueChange={(v) => {
-                  if (v) setProjectId(v);
-                }}
-              >
-                <SelectTrigger aria-label="归属项目">
-                  <SelectValue placeholder="选择归属项目…" />
-                </SelectTrigger>
-                <SelectPopup>
-                  {projectOptions.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </SelectItem>
-                  ))}
-                </SelectPopup>
-              </Select>
-            </Field>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <Field>
+                <FieldLabel>归属项目 *</FieldLabel>
+                <Select
+                  items={projectOptions}
+                  value={projectId}
+                  disabled={Boolean(parentTaskId)}
+                  onValueChange={(v) => {
+                    if (v) setProjectId(v);
+                  }}
+                >
+                  <SelectTrigger aria-label="归属项目">
+                    <SelectValue placeholder="选择归属项目…" />
+                  </SelectTrigger>
+                  <SelectPopup>
+                    {projectOptions.map((opt) => (
+                      <SelectItem key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+              </Field>
+              <Field>
+                <FieldLabel>优先级</FieldLabel>
+                <Select
+                  items={PRIORITY_ITEMS}
+                  value={priority}
+                  onValueChange={(v) => {
+                    if (v) setPriority(v as TaskPriority);
+                  }}
+                >
+                  <SelectTrigger aria-label="优先级">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectPopup>
+                    {PRIORITY_ITEMS.map((opt) => (
+                      <SelectItem key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+              </Field>
+            </div>
+
+            {parentTaskId ? (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field>
+                  <FieldLabel>阶段编号（留空则自由并行）</FieldLabel>
+                  <Input
+                    type="number"
+                    min={1}
+                    value={stageInput}
+                    onChange={(e) => setStageInput(e.target.value)}
+                    placeholder="如 1、2、3"
+                    className="font-mono text-xs"
+                  />
+                </Field>
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/35 px-3 py-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-foreground">需人工终审卡点</div>
+                    <div className="text-[11px] text-muted-foreground">禁止主 Agent 自动标 done</div>
+                  </div>
+                  <Switch
+                    checked={requiresHumanReview}
+                    aria-label="需人工终审卡点"
+                    onCheckedChange={setRequiresHumanReview}
+                  />
+                </div>
+              </div>
+            ) : null}
 
             <Field>
               <FieldLabel>任务标题 *</FieldLabel>
