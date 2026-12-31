@@ -31,14 +31,14 @@ export function TaskDetailPage({
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
       <header className="flex h-11 shrink-0 items-center border-b border-border px-4 sm:px-5">
-        <Breadcrumb>
-          <BreadcrumbList>
-            <BreadcrumbItem>
+        <Breadcrumb className="min-w-0 flex-1">
+          <BreadcrumbList className="min-w-0 flex-nowrap">
+            <BreadcrumbItem className="shrink-0">
               <BreadcrumbLink render={<Link to="/tasks" />}>任务</BreadcrumbLink>
             </BreadcrumbItem>
-            <BreadcrumbSeparator />
-            <BreadcrumbItem>
-              <BreadcrumbPage className="max-w-[360px] truncate">
+            <BreadcrumbSeparator className="shrink-0" />
+            <BreadcrumbItem className="min-w-0 flex-1">
+              <BreadcrumbPage className="block truncate">
                 {detailQuery.data?.task.title ?? taskId}
               </BreadcrumbPage>
             </BreadcrumbItem>

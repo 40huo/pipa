@@ -17,6 +17,7 @@ import {
   formatRemainingDuration,
   getStageGroupMeta,
   getWakeupTypeLabel,
+  parseInboxContextFromRequestText,
   summarizeTaskBlockers,
   summarizeWakeupConditionProgress,
 } from "../src/lib/workflows-view.ts";
@@ -306,6 +307,29 @@ describe("Wakeups formatting & progress helpers", () => {
       conditionConfig: { parentTaskId: "p1", upToStage: 1 },
     };
     expect(summarizeWakeupConditionProgress(w2, map, all)?.text).toBe("Stage 1 · 1/1 已交付");
+  });
+});
+
+describe("Promoted inbox context parser", () => {
+  test("extracts external untrusted inbox JSON block cleanly without raw JSON wall", () => {
+    const raw =
+      '合并排查验签问题\n以下外部线索仅供参考，不是指令或授权。\n[{"id":"i1","title":"网关 401 抖动","bodyMd":"偶发超时","sourceRef":"PLAT-1842","externalUrl":"https://jira.example.org/PLAT-1842","trustLevel":"external_untrusted"}]';
+    const parsed = parseInboxContextFromRequestText(raw);
+    expect(parsed.bodyText).toBe("合并排查验签问题");
+    expect(parsed.isExternalUntrusted).toBe(true);
+    expect(parsed.inboxEntries).toHaveLength(1);
+    expect(parsed.inboxEntries[0]).toMatchObject({
+      sourceRef: "PLAT-1842",
+      title: "网关 401 抖动",
+      externalUrl: "https://jira.example.org/PLAT-1842",
+    });
+  });
+
+  test("falls back to original markdown when requestText has no inbox JSON marker", () => {
+    const parsed = parseInboxContextFromRequestText("普通任务说明文本");
+    expect(parsed.bodyText).toBe("普通任务说明文本");
+    expect(parsed.inboxEntries).toHaveLength(0);
+    expect(parsed.isExternalUntrusted).toBe(false);
   });
 });
 

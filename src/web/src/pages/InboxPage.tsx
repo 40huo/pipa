@@ -1262,25 +1262,29 @@ export function InboxPage({
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
       {/* 顶栏 44px 齐平 */}
-      <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-4 sm:px-5">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <h1 className="shrink-0 text-sm font-semibold tracking-tight text-foreground">
+      <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3 sm:px-5">
+        <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
+          <h1 className="hidden shrink-0 text-sm font-semibold tracking-tight text-foreground sm:block">
             收件箱
           </h1>
-          <SegmentedControl size="sm">
+          <SegmentedControl size="sm" className="min-w-0">
             <SegmentedControlItem
+              className="whitespace-nowrap"
               aria-pressed={view === "plan"}
               data-pressed={view === "plan" ? "" : undefined}
               onClick={() => setView("plan")}
             >
-              线索与规划
+              <span className="hidden sm:inline">线索与规划</span>
+              <span className="sm:hidden">规划</span>
             </SegmentedControlItem>
             <SegmentedControlItem
+              className="whitespace-nowrap"
               aria-pressed={view === "decisions"}
               data-pressed={view === "decisions" ? "" : undefined}
               onClick={() => setView("decisions")}
             >
-              <span>待决拍板</span>
+              <span className="hidden sm:inline">待决拍板</span>
+              <span className="sm:hidden">待决</span>
               {decisionCount > 0 ? (
                 <Badge variant="destructive" size="sm" className="ms-1 font-mono tabular-nums">
                   {decisionCount}

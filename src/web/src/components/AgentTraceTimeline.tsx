@@ -66,7 +66,7 @@ function formatArgsJson(raw?: string): string {
 }
 
 function formatTotalSeconds(ms: number): string {
-  if (ms <= 0) return "0.1";
+  if (ms < 100) return "0.1";
   const sec = ms / 1000;
   return sec >= 10 ? sec.toFixed(0) : sec.toFixed(1);
 }

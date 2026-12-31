@@ -58,7 +58,11 @@ import {
 import { api, qk, v35Rpc } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
 import { mergeTraceSteps } from "../lib/trace-adapter.ts";
-import { describeTaskPermission, summarizeTaskBlockers } from "../lib/workflows-view.ts";
+import {
+  describeTaskPermission,
+  parseInboxContextFromRequestText,
+  summarizeTaskBlockers,
+} from "../lib/workflows-view.ts";
 import { useWs } from "../lib/ws-context.tsx";
 import { AgentTraceTimeline } from "./AgentTraceTimeline.tsx";
 import { MarkdownRenderer } from "./MarkdownRenderer.tsx";
@@ -225,6 +229,7 @@ export function TaskDetailView({
   const [rerunInstruction, setRerunInstruction] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
   const [depPopoverOpen, setDepPopoverOpen] = useState(false);
+  const [inboxContextOpen, setInboxContextOpen] = useState(false);
 
   const { data: detail, isLoading, error } = useQuery({
     queryKey: qk.taskDetail(taskId),
@@ -398,6 +403,7 @@ export function TaskDetailView({
   const liveEntry = taskStreams[task.id];
   const hasActiveLive = Boolean(liveEntry?.active && liveEntry.trace.steps.length > 0);
   const sortedRuns = [...runs].sort((a, b) => b.startedAt - a.startedAt);
+  const parsedRequest = parseInboxContextFromRequestText(task.requestText ?? "");
 
   return (
     <div className="flex min-w-0 flex-col gap-5">
@@ -444,10 +450,78 @@ export function TaskDetailView({
           <h2 className="text-base font-semibold leading-snug text-foreground">
             {task.title}
           </h2>
-          {task.requestText ? (
+          {parsedRequest.bodyText ? (
             <div className="text-sm text-muted-foreground">
-              <MarkdownRenderer content={task.requestText} onOpenDoc={onOpenDoc} />
+              <MarkdownRenderer content={parsedRequest.bodyText} onOpenDoc={onOpenDoc} />
             </div>
+          ) : null}
+          {parsedRequest.inboxEntries.length > 0 ? (
+            <Collapsible
+              open={inboxContextOpen}
+              onOpenChange={setInboxContextOpen}
+              className="rounded-lg border border-border bg-muted/30"
+            >
+              <CollapsibleTrigger className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors hover:bg-accent/40">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  {inboxContextOpen ? (
+                    <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+                  ) : (
+                    <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                  )}
+                  <span className="font-medium text-foreground">
+                    关联收件箱线索（
+                    <span className="font-mono tabular-nums">
+                      {parsedRequest.inboxEntries.length}
+                    </span>{" "}
+                    条）
+                  </span>
+                  {parsedRequest.isExternalUntrusted ? (
+                    <Badge size="sm" variant="warning">
+                      外部来源 · 仅供参考
+                    </Badge>
+                  ) : (
+                    <Badge size="sm" variant="secondary">
+                      收件箱原意
+                    </Badge>
+                  )}
+                </div>
+                <span className="shrink-0 text-[11px] text-muted-foreground">
+                  {inboxContextOpen ? "收起" : "展开查看"}
+                </span>
+              </CollapsibleTrigger>
+              <CollapsiblePanel>
+                <div className="divide-y divide-border border-t border-border">
+                  {parsedRequest.inboxEntries.map((entry, idx) => (
+                    <div key={entry.id ?? idx} className="flex flex-col gap-1 px-3 py-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {entry.sourceRef ? (
+                          <Badge size="sm" variant="outline" className="font-mono">
+                            {entry.sourceRef}
+                          </Badge>
+                        ) : null}
+                        <span className="font-medium text-foreground">{entry.title}</span>
+                        {entry.externalUrl ? (
+                          <a
+                            href={entry.externalUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="ms-auto inline-flex items-center gap-1 text-[11px] text-info-foreground hover:underline"
+                          >
+                            <ExternalLink className="size-3" />
+                            <span>原文链接</span>
+                          </a>
+                        ) : null}
+                      </div>
+                      {entry.bodyMd ? (
+                        <p className="text-xs leading-relaxed text-muted-foreground">
+                          {entry.bodyMd}
+                        </p>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              </CollapsiblePanel>
+            </Collapsible>
           ) : null}
         </div>
 
