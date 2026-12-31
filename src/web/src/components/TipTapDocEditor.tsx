@@ -444,7 +444,7 @@ export function TipTapDocEditor({
 
       {/* 编辑画布 */}
       {mode === "edit" ? (
-        <div className="min-w-0 rounded-xl border border-border bg-card px-5 py-4 sm:px-7 sm:py-5">
+        <div className="min-w-0 overflow-x-auto rounded-xl border border-border bg-card px-5 py-4 sm:px-7 sm:py-5">
           <EditorContent editor={editor} />
         </div>
       ) : (

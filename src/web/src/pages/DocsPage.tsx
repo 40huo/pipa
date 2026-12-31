@@ -822,45 +822,76 @@ export function DocsPage({
               </Alert>
             ) : null}
 
-            {diffLines && diffTargetRev !== null ? (
-              <div className="flex flex-col gap-2 border-t border-border pt-3">
-                <div className="flex items-center justify-between text-xs font-medium">
-                  <span className="font-mono">
-                    v{diffTargetRev} → v{docQuery.data?.rev}
-                  </span>
-                  <Button variant="ghost" size="xs" onClick={() => setDiffLines(null)}>
-                    关闭
-                  </Button>
-                </div>
-                <div className="pipa-scroll-thin max-h-80 overflow-auto rounded-lg border border-border bg-code font-mono text-[11.5px]">
-                  {diffLines.map((line, i) => (
-                    <div
-                      key={i}
-                      className={cn(
-                        "grid grid-cols-[28px_16px_minmax(0,1fr)] whitespace-pre-wrap px-2 py-0.5 leading-5",
-                        line.kind === "added" && "pipa-diff-added",
-                        line.kind === "removed" && "pipa-diff-removed",
-                        line.kind !== "added" &&
-                          line.kind !== "removed" &&
-                          "text-muted-foreground",
-                      )}
-                    >
-                      <span className="select-none tabular-nums opacity-60">{i + 1}</span>
-                      <span
-                        className={cn(
-                          "select-none font-semibold",
-                          line.kind === "added" && "text-success-foreground",
-                          line.kind === "removed" && "text-destructive-foreground",
-                        )}
-                      >
-                        {line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " "}
+            {diffLines && diffTargetRev !== null ? (() => {
+              const addedCount = diffLines.filter((l) => l.kind === "added").length;
+              const removedCount = diffLines.filter((l) => l.kind === "removed").length;
+              // 只展示变更行及其上下 2 行上下文，避免未变动的头部 Front Matter 淹没实际变更
+              const visibleIndices = new Set<number>();
+              diffLines.forEach((line, idx) => {
+                if (line.kind === "added" || line.kind === "removed") {
+                  for (let k = Math.max(0, idx - 2); k <= Math.min(diffLines.length - 1, idx + 2); k++) {
+                    visibleIndices.add(k);
+                  }
+                }
+              });
+              const rowsToShow =
+                visibleIndices.size > 0
+                  ? diffLines.map((line, i) => ({ line, i })).filter(({ i }) => visibleIndices.has(i))
+                  : diffLines.slice(0, 40).map((line, i) => ({ line, i }));
+              return (
+                <div className="flex flex-col gap-2 border-t border-border pt-3">
+                  <div className="flex items-center justify-between gap-2 text-xs font-medium">
+                    <div className="flex items-center gap-1.5 font-mono tabular-nums">
+                      <span>
+                        v{diffTargetRev} → v{docQuery.data?.rev}
                       </span>
-                      <span className="break-all">{line.text}</span>
+                      <span className="text-success-foreground">+{addedCount}</span>
+                      <span className="text-destructive-foreground">-{removedCount}</span>
                     </div>
-                  ))}
+                    <Button variant="ghost" size="xs" onClick={() => setDiffLines(null)}>
+                      关闭
+                    </Button>
+                  </div>
+                  <div className="pipa-scroll-thin max-h-80 overflow-auto rounded-lg border border-border bg-code font-mono text-[11.5px]">
+                    {rowsToShow.map(({ line, i }, pos) => {
+                      const prevIdx = pos > 0 ? rowsToShow[pos - 1]!.i : i - 1;
+                      const showGap = pos > 0 && i - prevIdx > 1;
+                      return (
+                        <div key={i}>
+                          {showGap ? (
+                            <div className="border-y border-border bg-muted/60 px-2 py-0.5 text-[10.5px] text-muted-foreground">
+                              ⋯ 省略 {i - prevIdx - 1} 行未变更上下文 ⋯
+                            </div>
+                          ) : null}
+                          <div
+                            className={cn(
+                              "grid grid-cols-[28px_16px_minmax(0,1fr)] whitespace-pre-wrap px-2 py-0.5 leading-5",
+                              line.kind === "added" && "pipa-diff-added",
+                              line.kind === "removed" && "pipa-diff-removed",
+                              line.kind !== "added" &&
+                                line.kind !== "removed" &&
+                                "text-muted-foreground",
+                            )}
+                          >
+                            <span className="select-none tabular-nums opacity-60">{i + 1}</span>
+                            <span
+                              className={cn(
+                                "select-none font-semibold",
+                                line.kind === "added" && "text-success-foreground",
+                                line.kind === "removed" && "text-destructive-foreground",
+                              )}
+                            >
+                              {line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " "}
+                            </span>
+                            <span className="break-all">{line.text}</span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            ) : null}
+              );
+            })() : null}
           </TabsPanel>
 
           <TabsPanel value="rules" className="m-0 flex flex-col gap-2">
@@ -951,17 +982,36 @@ export function DocsPage({
 
           <div className="flex shrink-0 items-center gap-1.5">
             <Button
-              variant="ghost"
+              variant={rightOpen && rightTab === "comments" ? "secondary" : "ghost"}
               size="xs"
               onClick={() => {
-                setRightOpen((v) => !v);
-                setRightTab("comments");
+                if (rightOpen && rightTab === "comments") {
+                  setRightOpen(false);
+                } else {
+                  setRightOpen(true);
+                  setRightTab("comments");
+                }
               }}
             >
               <MessageSquare />
               <span className="hidden sm:inline">
                 批注{openComments.length > 0 ? ` (${openComments.length})` : ""}
               </span>
+            </Button>
+            <Button
+              variant={rightOpen && rightTab === "history" ? "secondary" : "ghost"}
+              size="xs"
+              onClick={() => {
+                if (rightOpen && rightTab === "history") {
+                  setRightOpen(false);
+                } else {
+                  setRightOpen(true);
+                  setRightTab("history");
+                }
+              }}
+            >
+              <History />
+              <span className="hidden sm:inline">历史</span>
             </Button>
             <Button
               variant="ghost"

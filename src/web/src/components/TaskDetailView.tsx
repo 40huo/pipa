@@ -133,12 +133,6 @@ function RunTraceCard({
 
       <CollapsiblePanel className="border-t border-border px-3.5 py-3">
         <div className="flex flex-col gap-3">
-          {run.summary ? (
-            <div className="text-xs text-muted-foreground">
-              <MarkdownRenderer content={run.summary} onOpenDoc={onOpenDoc} />
-            </div>
-          ) : null}
-
           {loadingTrace ? (
             <Skeleton className="h-12 w-full" />
           ) : mergedSteps.length > 0 ? (
@@ -154,6 +148,12 @@ function RunTraceCard({
               此条执行记录未包含详细轨迹数据。
             </div>
           )}
+
+          {run.summary ? (
+            <div className="border-t border-border pt-2.5 text-xs text-foreground">
+              <MarkdownRenderer content={run.summary} onOpenDoc={onOpenDoc} />
+            </div>
+          ) : null}
 
           {run.artifactUris.length > 0 ? (
             <div className="flex flex-col gap-1.5 border-t border-border pt-2.5">

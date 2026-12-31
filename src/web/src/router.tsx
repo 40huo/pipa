@@ -201,8 +201,11 @@ const studioTabRoute = createRoute({
     if (params.tab === "projects") {
       throw redirect({ to: "/projects" });
     }
-    if (params.tab === "cadences") {
+    if (params.tab === "cadences" || params.tab === "automation") {
       throw redirect({ to: "/studio/$tab", params: { tab: "automations" } });
+    }
+    if (params.tab === "roles") {
+      throw redirect({ to: "/studio/$tab", params: { tab: "agents" } });
     }
   },
   component: function StudioTabRoute() {

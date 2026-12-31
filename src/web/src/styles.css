@@ -489,17 +489,28 @@
 }
 
 .tiptap table {
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   width: 100%;
   min-width: 360px;
+  margin: 0.8em 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--card);
   font-size: 0.8125rem;
   overflow: hidden;
 }
 
+.tiptap .tableWrapper table {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+}
+
 .tiptap th,
 .tiptap td {
-  min-width: 96px;
-  padding: 0.45rem 0.65rem;
+  min-width: 108px;
+  padding: 0.45rem 0.7rem;
   border-bottom: 1px solid var(--border);
   border-right: 1px solid var(--border);
   text-align: left;
@@ -520,6 +531,7 @@
   background: var(--muted);
   color: var(--foreground);
   font-weight: 500;
+  white-space: nowrap;
 }
 
 .tiptap .selectedCell::after {

@@ -632,17 +632,19 @@ export function ChatWorkspace({
               <div className="flex min-w-0 items-center gap-2">
                 <Badge variant="outline" size="sm" className="shrink-0">
                   <Sparkles className="size-3" />
-                  <span>总管家</span>
+                  <span>全局</span>
                 </Badge>
                 <h1 className="min-w-0 truncate text-[13.5px] font-medium text-foreground">
-                  {activeThread?.title ?? "默认工作流对话"}
+                  {activeThread?.title ?? "总管家"}
                 </h1>
               </div>
             )}
 
-            <Badge variant="secondary" size="sm" className="hidden shrink-0 xl:inline-flex">
-              {actorName}
-            </Badge>
+            {currentProject ? (
+              <Badge variant="secondary" size="sm" className="hidden shrink-0 xl:inline-flex">
+                {actorName}
+              </Badge>
+            ) : null}
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">

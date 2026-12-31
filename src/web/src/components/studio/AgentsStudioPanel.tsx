@@ -720,10 +720,17 @@ export function AgentsStudioPanel({
 
                   <CardFooter className="justify-between border-t border-border pt-3 pb-0 text-xs text-muted-foreground">
                     <span className="font-mono">思考：{r.thinkingLevel}</span>
-                    <label className="inline-flex cursor-pointer items-center gap-2">
+                    <label
+                      className={
+                        r.kind === "concierge"
+                          ? "inline-flex items-center gap-2 opacity-75"
+                          : "inline-flex cursor-pointer items-center gap-2"
+                      }
+                    >
                       <span>{r.enabled ? "已启用" : "已停用"}</span>
                       <Switch
                         checked={r.enabled}
+                        disabled={r.kind === "concierge"}
                         aria-label={`切换 ${r.name}`}
                         onCheckedChange={(checked) => void handleToggleRole(r, checked)}
                       />

@@ -180,28 +180,40 @@ function ToolDetailBody({
 /** 单条时间线行：统一 16px 纵线轨道，pl-0 Flush-Left */
 function TimelineRow({
   marker,
+  isFirstLine = false,
   isLastLine = false,
+  compactMarker = false,
   children,
 }: {
   marker: ReactNode;
+  isFirstLine?: boolean;
   isLastLine?: boolean;
+  compactMarker?: boolean;
   children: ReactNode;
 }) {
   return (
     <div className="relative grid grid-cols-[16px_minmax(0,1fr)] gap-x-2">
       <div className="relative flex justify-center">
-        {!isLastLine ? (
+        {isLastLine ? (
           <span
             aria-hidden="true"
-            className="pointer-events-none absolute top-0 bottom-0 left-[7.5px] w-px bg-border"
+            className="pointer-events-none absolute top-0 left-[7.5px] h-3 w-px bg-input"
           />
         ) : (
           <span
             aria-hidden="true"
-            className="pointer-events-none absolute top-0 left-[7.5px] h-3 w-px bg-border"
+            className={cn(
+              "pointer-events-none absolute bottom-0 left-[7.5px] w-px bg-input",
+              isFirstLine ? "top-2.5" : "top-0",
+            )}
           />
         )}
-        <span className="relative z-10 mt-1 flex size-4 items-center justify-center bg-background">
+        <span
+          className={cn(
+            "relative z-10 flex items-center justify-center bg-background",
+            compactMarker ? "mt-2 size-2.5 rounded-full" : "mt-1 size-4",
+          )}
+        >
           {marker}
         </span>
       </div>
@@ -288,8 +300,9 @@ export function AgentTraceTimeline({
   if (hideWhenEmpty && rows.length === 0) return null;
 
   const isRunning = isLive && (vm.state === "running" || vm.state === "waiting_gate");
-  const isAbortedOrFailed =
-    vm.hasError || vm.state === "failed" || vm.state === "aborted" || vm.state === "cancelled";
+  const isTurnAborted =
+    vm.state === "failed" || vm.state === "aborted" || vm.state === "cancelled";
+  const hasToolErrors = vm.hasError && !isTurnAborted;
 
   const summaryText = isRunning
     ? `正在工作 · ${logicalStepCount} 步`
@@ -323,7 +336,8 @@ export function AgentTraceTimeline({
 
         <CollapsiblePanel>
           <div className="pt-0.5">
-            {rows.map((row) => {
+            {rows.map((row, rowIndex) => {
+              const isFirstLine = rowIndex === 0;
               if (row.kind === "thinking") {
                 const isOpen = expandedRowIds.has(row.id) || (isRunning && row.status === "thinking");
                 const singleLine = row.text.replace(/\s+/g, " ").trim();
@@ -332,6 +346,7 @@ export function AgentTraceTimeline({
                 return (
                   <TimelineRow
                     key={row.id}
+                    isFirstLine={isFirstLine}
                     marker={
                       row.status === "thinking" ? (
                         <Spinner className="size-3 text-info" />
@@ -373,6 +388,7 @@ export function AgentTraceTimeline({
                 return (
                   <TimelineRow
                     key={row.id}
+                    isFirstLine={isFirstLine}
                     marker={<AlertCircle className="size-3.5 text-destructive-foreground" />}
                   >
                     <Alert variant="error" className="my-1">
@@ -391,6 +407,7 @@ export function AgentTraceTimeline({
                 return (
                   <TimelineRow
                     key={row.id}
+                    isFirstLine={isFirstLine}
                     marker={
                       row.isRunning ? (
                         <Spinner className="size-3 text-info" />
@@ -477,13 +494,15 @@ export function AgentTraceTimeline({
               return (
                 <TimelineRow
                   key={row.id}
+                  isFirstLine={isFirstLine}
+                  compactMarker={call.status !== "running"}
                   marker={
                     call.status === "running" ? (
                       <Spinner className="size-3 text-info" />
                     ) : (
                       <span
                         className={cn(
-                          "size-1 rounded-full",
+                          "size-1.5 rounded-full",
                           isErr ? "bg-destructive" : "bg-muted-foreground/75",
                         )}
                       />
@@ -535,7 +554,7 @@ export function AgentTraceTimeline({
               marker={
                 isRunning ? (
                   <Spinner className="size-3 text-info" />
-                ) : isAbortedOrFailed ? (
+                ) : isTurnAborted ? (
                   <AlertCircle className="size-3.5 text-destructive-foreground" />
                 ) : (
                   <CheckCircle2 className="size-3.5 text-muted-foreground" />
@@ -545,10 +564,16 @@ export function AgentTraceTimeline({
               <span
                 className={cn(
                   "inline-block py-0.5 text-xs",
-                  isAbortedOrFailed ? "text-destructive-foreground" : "text-muted-foreground",
+                  isTurnAborted ? "text-destructive-foreground" : "text-muted-foreground",
                 )}
               >
-                {isRunning ? "执行中…" : isAbortedOrFailed ? "执行中断" : "思考完成"}
+                {isRunning
+                  ? "执行中…"
+                  : isTurnAborted
+                    ? "执行中断"
+                    : hasToolErrors
+                      ? "思考完成（含工具报错）"
+                      : "思考完成"}
               </span>
             </TimelineRow>
           </div>

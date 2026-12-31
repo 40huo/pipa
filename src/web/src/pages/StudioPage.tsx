@@ -241,12 +241,12 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
       }
       className="flex h-full min-h-0 flex-col gap-0 bg-background"
     >
-      {/* 顶栏 44px 齐平 + underline 子 Tabs */}
-      <header className="shrink-0 border-b border-border bg-background px-4 pt-2.5 sm:px-5">
-        <div className="mb-2 flex items-center justify-between gap-2">
+      {/* 顶栏 44px 与左侧栏齐平 + underline 子 Tabs */}
+      <header className="shrink-0 bg-background">
+        <div className="flex h-11 items-center justify-between gap-2 border-b border-border px-4 sm:px-5">
           <h1 className="text-sm font-semibold tracking-tight text-foreground">工作台</h1>
         </div>
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto border-b border-border px-4 sm:px-5">
           <TabsList variant="underline">
             <TabsTab value="agents" size="sm">角色与能力</TabsTab>
             <TabsTab value="automations" size="sm">自动化与模板</TabsTab>
@@ -320,7 +320,7 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
                         </CardPanel>
                         <CardFooter className="justify-end border-t border-border pt-3 pb-0">
                           <Button
-                            variant={alreadyInstalled ? "outline" : "default"}
+                            variant="outline"
                             size="xs"
                             onClick={async () => {
                               try {

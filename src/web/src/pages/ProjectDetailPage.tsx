@@ -162,8 +162,9 @@ export function ProjectDetailLayout({ projectId }: { projectId: string }) {
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
-      <header className="shrink-0 border-b border-border bg-background px-4 pt-2.5 sm:px-5">
-        <div className="flex flex-wrap items-center justify-between gap-2.5 pb-2">
+      <header className="shrink-0 bg-background">
+        {/* 顶栏 44px 与左侧栏底线严格齐平 */}
+        <div className="flex min-h-11 flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-1.5 sm:px-5">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <Breadcrumb>
               <BreadcrumbList>
@@ -236,7 +237,10 @@ export function ProjectDetailLayout({ projectId }: { projectId: string }) {
         </div>
 
         {/* 路由级 underline 子 Tab */}
-        <nav aria-label="项目视图切换" className="flex items-center gap-1 overflow-x-auto">
+        <nav
+          aria-label="项目视图切换"
+          className="flex items-center gap-1 overflow-x-auto border-b border-border px-4 sm:px-5"
+        >
           {tabs.map((tab) => {
             const active = activeTab === tab.key;
             return (
