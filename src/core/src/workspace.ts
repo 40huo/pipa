@@ -4,6 +4,7 @@ import type {
   NowSnapshot,
   Project,
   ProjectFields,
+  ProjectRepoConfig,
   ProjectStatus,
   Task,
   TaskListFilter,
@@ -24,6 +25,8 @@ import {
   validateProgressiveMemoryWrite,
 } from "./bb-memory.ts";
 import { buildNowSnapshot } from "./now-snapshot.ts";
+import { parseStoredJson } from "./stored-json.ts";
+import { normalizeProjectRepoConfig } from "./worktree.ts";
 
 interface ProjectRow {
   id: string;
@@ -33,6 +36,7 @@ interface ProjectRow {
   lead_role_id: string | null;
   description: string;
   instructions_md: string;
+  repo_config_json: string | null;
   charter_uri: string;
   pulse_text: string;
   goal_revision: number;
@@ -48,6 +52,9 @@ function rowToProject(r: ProjectRow): Project {
     leadRoleId: r.lead_role_id,
     description: r.description,
     instructionsMd: r.instructions_md,
+    repoConfig: r.repo_config_json
+      ? parseStoredJson<ProjectRepoConfig | null>(r.repo_config_json, null)
+      : null,
     charterUri: r.charter_uri,
     pulseText: r.pulse_text,
     goalRevision: r.goal_revision ?? 1,
@@ -254,14 +261,16 @@ export class WorkspaceService {
     const id = input.id ?? ulid();
     const slug = input.slug ? slugify(input.slug) : slugify(input.title);
     const charterUri = `bb://projects/${slug}/charter.md`;
+    const repoConfig = input.repoConfig === undefined ? null : normalizeProjectRepoConfig(input.repoConfig);
     const ts = this.now();
 
     await this.db.batch([{
       sql: `INSERT INTO projects (id, slug, title, status, charter_uri, pulse_text, goal_revision,
-             updated_at, lead_role_id, description, instructions_md)
-            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
+             updated_at, lead_role_id, description, instructions_md, repo_config_json)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
       params: [id, slug, input.title, input.status ?? "active", charterUri, input.pulseText ?? "",
-        ts, lead, input.description ?? "", input.instructionsMd ?? ""],
+        ts, lead, input.description ?? "", input.instructionsMd ?? "",
+        repoConfig ? JSON.stringify(repoConfig) : null],
     }, {
       sql: `INSERT INTO chat_threads(id,scope,project_id,title,is_default,created_at)
             VALUES (?,?,?,'项目对话',1,?)`,
@@ -295,11 +304,15 @@ export class WorkspaceService {
     const ts = this.now();
     this.checkProject(patch);
     const lead = patch.leadRoleId === undefined ? cur.leadRoleId : await this.leadId(patch.leadRoleId);
+    const repoConfig =
+      patch.repoConfig === undefined
+        ? cur.repoConfig ?? null
+        : normalizeProjectRepoConfig(patch.repoConfig);
     const nextGoalRev = patch.bumpGoalRevision ? cur.goalRevision + 1 : cur.goalRevision;
     await this.db.run(
       `UPDATE projects
        SET title = ?, status = ?, pulse_text = ?, goal_revision = ?, updated_at = ?,
-           lead_role_id = ?, description = ?, instructions_md = ?
+           lead_role_id = ?, description = ?, instructions_md = ?, repo_config_json = ?
        WHERE id = ?`,
       [
         patch.title ?? cur.title,
@@ -310,6 +323,7 @@ export class WorkspaceService {
         lead,
         patch.description ?? cur.description,
         patch.instructionsMd ?? cur.instructionsMd,
+        repoConfig ? JSON.stringify(repoConfig) : null,
         id,
       ],
     );

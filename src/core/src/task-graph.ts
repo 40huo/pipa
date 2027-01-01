@@ -1,11 +1,12 @@
 import type {
-  ActorKind, DispatchMode, Task, TaskBlocker, TaskChildren, TaskGraphInput, TaskListFilter,
-  TaskStatus, TaskStatusInput, TaskWaitReason,
+  ActorKind, DispatchMode, Task, TaskBlocker, TaskChildren, TaskDisconnectSnapshot,
+  TaskGraphInput, TaskListFilter, TaskStatus, TaskStatusInput, TaskWaitReason,
 } from "@pipa/protocol";
 import { ulid } from "ulid";
 import { normalizeBbUri } from "./blackboard.ts";
 import type { MutationReceipt } from "./idempotency.ts";
 import { originInsert, type OriginMessageRecordInput } from "./origin-messages.ts";
+import { parseStoredJson } from "./stored-json.ts";
 import { retireRetries } from "./task-runs.ts";
 import type { WorkflowStore } from "./workflow-store.ts";
 import { flag, positive, priority, required, roleRef } from "./workflow-values.ts";
@@ -49,13 +50,18 @@ const projection = `SELECT t.id,t.project_id projectId,t.title,t.status,t.role_i
   t.wait_summary waitSummary,t.last_failure_summary lastFailureSummary,t.outcome_at outcomeAt,
   t.created_at createdAt,t.updated_at updatedAt,t.parent_task_id parentTaskId,t.stage,
   t.requires_human_review requiresHumanReview,t.priority,t.dispatch_mode dispatchMode,
+  t.node_id nodeId,t.repo_ref repoRef,t.worktree_path worktreePath,t.branch,t.base_sha baseSha,
+  t.owner_run_id ownerRunId,t.disconnect_snapshot_json disconnectSnapshotJson,
   (SELECT json_group_array(json_object('taskId',taskId,'title',title,'status',status,'stage',stage,'via',via))
    FROM task_blockers b WHERE b.task_id=t.id) blockers`;
-type Row = Task & { blockers: string };
-function project({ blockers, ...task }: Row): Task {
+type Row = Task & { blockers: string; disconnectSnapshotJson: string | null };
+function project({ blockers, disconnectSnapshotJson, ...task }: Row): Task {
   const blockedBy: TaskBlocker[] = JSON.parse(blockers);
+  const disconnectSnapshot = disconnectSnapshotJson
+    ? parseStoredJson<TaskDisconnectSnapshot | null>(disconnectSnapshotJson, null)
+    : null;
   return { ...task, status: status(task.status), requiresHumanReview: !!task.requiresHumanReview,
-    blockedBy, blockedCount: new Set(blockedBy.map(b => b.taskId)).size };
+    blockedBy, blockedCount: new Set(blockedBy.map(b => b.taskId)).size, disconnectSnapshot };
 }
 
 function dispatch(db: WorkflowStore, projectId: string, mode: DispatchMode, ref?: string | null) {
@@ -207,6 +213,35 @@ export class TaskGraph {
     return this.db.write(() => {
       const cur = this.get(id);
       return cur ? this.patch(cur, patch, actor) : null;
+    }, receipt);
+  }
+
+  /** 显式对账断连现场：仅人工或控制面明确确认后才允许任务切换到其他节点续写 */
+  reconcileDisconnect(
+    id: string,
+    input: { note?: string; reconciledBy?: string; clearSnapshot?: boolean },
+    receipt?: MutationReceipt,
+  ): Task {
+    return this.db.write(() => {
+      const cur = this.get(id);
+      if (!cur) throw new Error(`未找到任务：${id}`);
+      const snap = cur.disconnectSnapshot;
+      if (!snap) throw new Error("该任务当前没有待对账的断连现场");
+      const ts = this.db.now();
+      const updated: TaskDisconnectSnapshot = {
+        ...snap,
+        reconciled: true,
+        reconciledAt: ts,
+        reconciledBy: input.reconciledBy ?? "human",
+        reconcileNote: input.note?.trim() || null,
+      };
+      this.db.run(
+        `UPDATE tasks SET disconnect_snapshot_json = ?, updated_at = ? WHERE id = ?`,
+        input.clearSnapshot ? null : JSON.stringify(updated),
+        ts,
+        id,
+      );
+      return this.get(id)!;
     }, receipt);
   }
 

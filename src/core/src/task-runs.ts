@@ -5,12 +5,19 @@ import type { BunSqliteDB } from "@pipa/platform/bun";
 import type {
   ActorKind,
   EvidenceRef,
+  TaskDisconnectSnapshot,
   TaskRun,
   TaskRunStatus,
   TaskRunUsage,
 } from "@pipa/protocol";
 import type { UnifiedDB } from "@pipa/platform";
 import { buildOutboxInsertStatement } from "./outbox.ts";
+import {
+  buildLeaseResourceKeys,
+  leaseAcquireStatements,
+  leaseReleaseStatement,
+  WriteLeaseService,
+} from "./write-leases.ts";
 import { ulid } from "ulid";
 
 // 启动事件只存幂等及权限指纹和资源上限，供控制面冷启动时核对，绝不复制 Prompt 或凭证。
@@ -58,6 +65,11 @@ interface TaskRunRow {
   runtime_id: string;
   node_id: string;
   session_id: string | null;
+  repo_ref: string | null;
+  worktree_path: string | null;
+  branch: string | null;
+  base_sha: string | null;
+  owner_run_id: string | null;
   status: TaskRunStatus;
   request_text: string;
   artifact_uris_json: string;
@@ -79,6 +91,11 @@ function rowToTaskRun(r: TaskRunRow): TaskRun {
     runtimeId: r.runtime_id,
     nodeId: r.node_id,
     sessionId: r.session_id,
+    repoRef: r.repo_ref,
+    worktreePath: r.worktree_path,
+    branch: r.branch,
+    baseSha: r.base_sha,
+    ownerRunId: r.owner_run_id ?? r.id,
     status: r.status,
     requestText: r.request_text,
     artifactUris: parseStoredJson<string[]>(r.artifact_uris_json, []),
@@ -127,15 +144,22 @@ export function deduplicateTaskOutcomes(runs: readonly TaskRun[]): {
 export class TaskRunService {
   private readonly db: UnifiedDB;
   private readonly now: () => number;
-
   private readonly workflow: WorkflowStore;
-  constructor(db: BunSqliteDB, now: () => number = () => Date.now(), workflow?: WorkflowStore) {
+  readonly leases: WriteLeaseService;
+
+  constructor(
+    db: BunSqliteDB,
+    now: () => number = () => Date.now(),
+    workflow?: WorkflowStore,
+    leases?: WriteLeaseService,
+  ) {
     this.db = db;
     this.now = now;
     this.workflow = workflow ?? new WorkflowStore(db, this.now);
+    this.leases = leases ?? new WriteLeaseService(db, this.now);
   }
 
-  /** 开始一次任务执行：强制落盘 running 记录并同步任务状态 */
+  /** 开始一次任务执行：强制校验单写者租约、落盘 running 记录并同步任务归属字段 */
   async startRun(input: {
     id?: string;
     intent?: RunIntent;
@@ -147,23 +171,47 @@ export class TaskRunService {
     runtimeId?: string;
     nodeId?: string;
     sessionId?: string;
+    repoRef?: string | null;
+    worktreePath?: string | null;
+    branch?: string | null;
+    baseSha?: string | null;
+    ownerRunId?: string | null;
     requestText: string;
     outcomeAt?: number;
     startedAt?: number;
   }): Promise<TaskRun> {
     const id = input.id ?? ulid();
+    const ownerRunId = input.ownerRunId ?? id;
+    const nodeId = input.nodeId ?? "server";
     const startedAt = input.startedAt ?? this.now();
     const outcomeAt = input.outcomeAt ?? startedAt;
 
     const task = await this.db.first<{ project_id: string }>("SELECT project_id FROM tasks WHERE id=?", [input.taskId]);
     if (task?.project_id !== input.projectId) throw new Error("任务不存在或不属于当前项目");
-    const result = this.workflow.batch([
-      {
+
+    const inserted = this.workflow.write(() => {
+      // 在同一 IMMEDIATE 事务内检查任务与工作树的活跃写租约，物理杜绝并发双写
+      const leaseKeys = buildLeaseResourceKeys(input.taskId, input.worktreePath);
+      for (const key of leaseKeys) {
+        const holder = this.workflow.get<{ owner_run_id: string; node_id: string; resource_key: string }>(
+          `SELECT owner_run_id, node_id, resource_key FROM write_leases
+           WHERE resource_key = ? AND status = 'active' LIMIT 1`,
+          key,
+        );
+        if (holder && holder.owner_run_id !== ownerRunId) {
+          throw new Error(
+            `LEASE_BUSY：资源 ${holder.resource_key} 正被运行 ${holder.owner_run_id}（节点 ${holder.node_id}）占用，禁止并发双写`,
+          );
+        }
+      }
+
+      const runRes = this.workflow.execute({
         sql: `INSERT INTO task_runs (
-          id, task_id, project_id, focus_id, role_id, runtime_id, node_id, session_id, status, request_text,
-          artifact_uris_json, evidence_refs_json, summary,
+          id, task_id, project_id, focus_id, role_id, runtime_id, node_id, session_id,
+          repo_ref, worktree_path, branch, base_sha, owner_run_id,
+          status, request_text, artifact_uris_json, evidence_refs_json, summary,
           outcome_at, started_at, ended_at, usage_json
-        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, '[]', '[]', '', ?, ?, NULL, '{}'
+        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, '[]', '[]', '', ?, ?, NULL, '{}'
           WHERE ? IS NULL OR EXISTS (${retryable} AND r.task_id=? AND r.role_id=?)`,
         params: [
           id,
@@ -172,29 +220,75 @@ export class TaskRunService {
           input.focusId ?? "",
           input.roleId ?? null,
           input.runtimeId ?? "pi-durable",
-          input.nodeId ?? "server",
+          nodeId,
           input.sessionId ?? null,
+          input.repoRef ?? null,
+          input.worktreePath ?? null,
+          input.branch ?? null,
+          input.baseSha ?? null,
+          ownerRunId,
           input.requestText,
           outcomeAt,
           startedAt,
           input.retryOf ?? null, input.retryOf ?? null, input.taskId, input.roleId ?? null,
         ],
-      },
-      {
-        sql: `UPDATE tasks SET status = CASE WHEN status IN ('open','todo','running','waiting','in_review')
-                    THEN 'doing' ELSE status END, role_id=COALESCE(?,role_id), updated_at = ?
-              WHERE id = ? AND changes()=1`,
-        params: [input.roleId ?? null, startedAt, input.taskId],
-      },
-      ...(input.intent ? [{
-        sql: `INSERT INTO events (id,type,target,idempotency_key,payload,created_at)
-              SELECT ?, 'task_run.started', ?, ?, ?, ? WHERE changes()=1`,
-        params: [ulid(), `project:${input.projectId}`, `run:${id}`, JSON.stringify(input.intent), startedAt],
-      }] : []),
-      ...(input.retryOf ? [] : retireRetries(input.taskId, startedAt)),
-    ]);
+      });
+      if (!runRes.changes) return 0;
 
-    if (!result[0]?.changes) throw new Error("任务已取消、改派或重新执行");
+      for (const stmt of leaseAcquireStatements(
+        {
+          taskId: input.taskId,
+          ownerRunId,
+          nodeId,
+          worktreePath: input.worktreePath,
+          branch: input.branch,
+        },
+        startedAt,
+      )) {
+        this.workflow.execute(stmt);
+      }
+
+      this.workflow.execute({
+        sql: `UPDATE tasks SET
+                status = CASE WHEN status IN ('open','todo','running','waiting','in_review') THEN 'doing' ELSE status END,
+                role_id = COALESCE(?, role_id),
+                node_id = ?,
+                repo_ref = COALESCE(?, repo_ref),
+                worktree_path = COALESCE(?, worktree_path),
+                branch = COALESCE(?, branch),
+                base_sha = COALESCE(?, base_sha),
+                owner_run_id = ?,
+                updated_at = ?
+              WHERE id = ?`,
+        params: [
+          input.roleId ?? null,
+          nodeId,
+          input.repoRef ?? null,
+          input.worktreePath ?? null,
+          input.branch ?? null,
+          input.baseSha ?? null,
+          ownerRunId,
+          startedAt,
+          input.taskId,
+        ],
+      });
+
+      if (input.intent) {
+        this.workflow.execute({
+          sql: `INSERT INTO events (id,type,target,idempotency_key,payload,created_at)
+                VALUES (?, 'task_run.started', ?, ?, ?, ?)`,
+          params: [ulid(), `project:${input.projectId}`, `run:${id}`, JSON.stringify(input.intent), startedAt],
+        });
+      }
+      if (!input.retryOf) {
+        for (const stmt of retireRetries(input.taskId, startedAt)) {
+          this.workflow.execute(stmt);
+        }
+      }
+      return runRes.changes;
+    });
+
+    if (!inserted) throw new Error("任务已取消、改派或重新执行");
     return (await this.getRun(id))!;
   }
 
@@ -238,6 +332,7 @@ export class TaskRunService {
       endedAt?: number;
       usage?: TaskRunUsage;
       retry?: { target: string; gateId?: string; workdir?: string };
+      disconnectSnapshot?: TaskDisconnectSnapshot | null;
     },
   ): Promise<TaskRun> {
     const existing = await this.getRun(runId);
@@ -361,8 +456,16 @@ export class TaskRunService {
               AND NOT (id=? AND EXISTS (SELECT 1 FROM outbox WHERE idempotency_key=? AND status='pending'))`,
         params: [endedAt, `run:${runId}`, retry?.gateId ?? "", `runtime.retry:${runId}`],
       },
+      ...(input.disconnectSnapshot
+        ? [{
+            sql: `UPDATE tasks SET disconnect_snapshot_json = ?, updated_at = ? WHERE id = ?`,
+            params: [JSON.stringify(input.disconnectSnapshot), endedAt, existing.taskId],
+          }]
+        : []),
+      leaseReleaseStatement(existing.ownerRunId ?? runId, endedAt),
     ]);
 
+    this.leases.notifyTaskReleased([existing.taskId]);
     return (await this.getRun(runId))!;
   }
 

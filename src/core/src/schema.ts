@@ -22,6 +22,7 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     lead_role_id TEXT,
     description TEXT NOT NULL DEFAULT '',
     instructions_md TEXT NOT NULL DEFAULT '',
+    repo_config_json TEXT,
     charter_uri TEXT NOT NULL,
     pulse_text TEXT NOT NULL DEFAULT '',
     goal_revision INTEGER NOT NULL DEFAULT 1,
@@ -60,6 +61,11 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     runtime_id TEXT NOT NULL DEFAULT 'pi-durable',
     node_id TEXT NOT NULL DEFAULT 'server',
     session_id TEXT,
+    repo_ref TEXT,
+    worktree_path TEXT,
+    branch TEXT,
+    base_sha TEXT,
+    owner_run_id TEXT,
     status TEXT NOT NULL,
     request_text TEXT NOT NULL DEFAULT '',
     artifact_uris_json TEXT NOT NULL DEFAULT '[]',
@@ -494,9 +500,28 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS idx_trace_turn ON execution_traces(thread_id,turn_id,seq)`,
   `CREATE INDEX IF NOT EXISTS idx_trace_run ON execution_traces(run_id,seq)`,
   ...workflowTables,
+  // ============================================================
+  // 12. v3.6 隔离写入：持久化单写者租约（状态流转释放，保留审计历史）
+  // ============================================================
+  `CREATE TABLE IF NOT EXISTS write_leases (
+    id TEXT PRIMARY KEY,
+    resource_key TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    owner_run_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    worktree_path TEXT,
+    branch TEXT,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','released')),
+    acquired_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    released_at INTEGER
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_write_leases_active ON write_leases(resource_key) WHERE status = 'active'`,
+  `CREATE INDEX IF NOT EXISTS idx_write_leases_task ON write_leases(task_id, status)`,
+  `CREATE INDEX IF NOT EXISTS idx_write_leases_owner ON write_leases(owner_run_id, status)`,
   `CREATE TRIGGER IF NOT EXISTS trace_no_update BEFORE UPDATE ON execution_traces
     BEGIN SELECT RAISE(ABORT,'IMMUTABLE_ARCHIVE'); END`,
-  ...["execution_traces", "chat_threads", "concierge_messages", "origin_messages", "task_runs", "url_watches"]
+  ...["execution_traces", "chat_threads", "concierge_messages", "origin_messages", "task_runs", "url_watches", "write_leases"]
     .map(table => `CREATE TRIGGER IF NOT EXISTS ${table}_no_delete BEFORE DELETE ON ${table}
       BEGIN SELECT RAISE(ABORT,'IMMUTABLE_ARCHIVE'); END`),
 ];
@@ -510,6 +535,7 @@ const V3_COLUMN_UPGRADES: ReadonlyArray<{ table: string; column: string; alterSq
     ["projects", "lead_role_id", "TEXT"],
     ["projects", "description", "TEXT NOT NULL DEFAULT ''"],
     ["projects", "instructions_md", "TEXT NOT NULL DEFAULT ''"],
+    ["projects", "repo_config_json", "TEXT"],
     ["concierge_messages", "thread_id", "TEXT NOT NULL DEFAULT 'concierge'"],
     ...taskColumns.map(column => ["tasks", ...column]),
     ["tasks", "role_id", "TEXT"],
@@ -519,6 +545,11 @@ const V3_COLUMN_UPGRADES: ReadonlyArray<{ table: string; column: string; alterSq
     ["task_runs", "runtime_id", "TEXT NOT NULL DEFAULT 'pi-durable'"],
     ["task_runs", "node_id", "TEXT NOT NULL DEFAULT 'server'"],
     ["task_runs", "session_id", "TEXT"],
+    ["task_runs", "repo_ref", "TEXT"],
+    ["task_runs", "worktree_path", "TEXT"],
+    ["task_runs", "branch", "TEXT"],
+    ["task_runs", "base_sha", "TEXT"],
+    ["task_runs", "owner_run_id", "TEXT"],
   ].map(([table, column, type]) => ({
     table, column, alterSql: `ALTER TABLE ${table} ADD COLUMN ${column} ${type}`,
   })),

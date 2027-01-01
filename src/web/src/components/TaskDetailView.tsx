@@ -249,6 +249,69 @@ export function TaskDetailView(props: TaskDetailViewProps) {
         </Alert>
       ) : null}
 
+      {task.disconnectSnapshot && !task.disconnectSnapshot.reconciled ? (
+        <Alert variant="warning">
+          <AlertCircle />
+          <AlertTitle>执行器断连 · 现场待对账（已禁止自动换机续写）</AlertTitle>
+          <AlertDescription className="flex flex-col gap-2 text-xs">
+            <div className="font-mono">
+              节点：{task.disconnectSnapshot.nodeId}
+              {task.disconnectSnapshot.branch ? ` · 分支：${task.disconnectSnapshot.branch}` : ""}
+              {task.disconnectSnapshot.worktreePath ? ` · 目录：${task.disconnectSnapshot.worktreePath}` : ""}
+            </div>
+            {task.disconnectSnapshot.dirtyFiles.length > 0 ? (
+              <div className="font-mono">
+                未提交改动：{task.disconnectSnapshot.dirtyFiles.join("、")}
+              </div>
+            ) : (
+              <div>断连原因：{task.disconnectSnapshot.reason}</div>
+            )}
+            <div>
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => {
+                  void rpcCall(
+                    "tasks.reconcile",
+                    { id: task.id, note: "已在任务详情确认现场" },
+                    { mutate: true },
+                  )
+                    .then(() => {
+                      void qc.invalidateQueries({ queryKey: qk.taskDetail(taskId) });
+                      toastManager.add({ title: "已标记断连现场完成对账", type: "success" });
+                    })
+                    .catch((err) => {
+                      toastManager.add({
+                        title: "对账失败",
+                        description: err instanceof Error ? err.message : String(err),
+                        type: "error",
+                      });
+                    });
+                }}
+              >
+                确认已对账
+              </Button>
+            </div>
+          </AlertDescription>
+        </Alert>
+      ) : null}
+
+      {task.repoRef || task.worktreePath || task.branch || task.baseSha ? (
+        <Frame>
+          <FrameHeader>
+            <FrameTitle>隔离工作树与版本</FrameTitle>
+          </FrameHeader>
+          <FramePanel className="grid gap-1.5 font-mono text-[11px] text-muted-foreground">
+            {task.repoRef ? <div>仓库：{task.repoRef}</div> : null}
+            {task.nodeId ? <div>节点：{task.nodeId}</div> : null}
+            {task.branch ? <div>分支：{task.branch}</div> : null}
+            {task.baseSha ? <div>基线 SHA：{task.baseSha}</div> : null}
+            {task.worktreePath ? <div className="break-all">目录：{task.worktreePath}</div> : null}
+            {task.ownerRunId ? <div>写者 Run：{task.ownerRunId}</div> : null}
+          </FramePanel>
+        </Frame>
+      ) : null}
+
       <TaskDependencies {...dependencies} detail={detail} />
       <TaskRunHistory {...history} detail={detail} />
 

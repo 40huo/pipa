@@ -2,6 +2,14 @@
 
 > 架构演进版本独立于 npm 包版本，历史记录中的路径和章节编号以当时为准。
 
+## v3.6 隔离写入（ALNI-52）
+
+- 项目配置与协议新增可选 `repoConfig`（`repoRef`、`localPath`、`defaultBranch`、`defaultBaseSha`、`trustedRunners`、`worktreeRoot`），兼容无仓库非研发项目，存量库幂等迁移。
+- 新增 `GitWorktreeManager`：绑定仓库的可写任务从固定 `baseSha` 创建或复用独立 `git worktree` 与 `pipa/task-<id>` 分支，并将 `nodeId`、`repoRef`、`worktreePath`、`branch`、`baseSha`、`ownerRunId` 持久化至 `tasks` 与 `task_runs`。
+- 新增 SQLite 持久化单写者租约 `write_leases`（`status` 唯一活跃索引 + 禁删触发器）：`tasks.rerun`、`roles.run`、`task.dispatch` Outbox 与断连补跑统一受同一租约与 FIFO 队列互斥约束。
+- 远端节点断连时落盘 `disconnectSnapshot` 并锁定原节点；未显式调用 `tasks.reconcile` 对账前禁止 `any_online_node` 自动或手动换机续写。
+- 修复 `sandbox_exec` / `dispatch_task` 工作目录透传与受控工具 `PATH` 发现，增加控制面数据目录 `realpath` 越界隔离，统一 Studio 角色表单为「目录别名」口径。
+
 ## v3.5 模型管理与对话稳定性
 
 - 对话输入栏可按供应商切换全局默认模型，已打开的总管家和项目主管线程同步生效。角色指定的模型保持优先。

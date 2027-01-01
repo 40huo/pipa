@@ -235,23 +235,41 @@ export function actionTools(context: ToolContext) {
 
   const sandboxExec = defineTool({
     name: "sandbox_exec",
-    description: "在项目隔离沙箱中执行 shell 命令，输出自动防爆窗。",
+    description: "在项目隔离沙箱或任务独立工作树中执行 shell 命令，输出自动防爆窗。",
     parameters: obj({
       cmd: str({ description: "要执行的 shell 命令" }),
-      cwd: opt(str({ description: "可选工作目录" })),
+      cwd: opt(str({ description: "可选工作目录（省略时默认使用本轮隔离工作树或已授权目录）" })),
       timeout_ms: opt(num({ description: "可选超时毫秒（默认 30000）" })),
     }),
     async execute(args, api, ctx) {
-      if (run && (!run.spec.role.policy.allowShell ||
-          (args.cwd && !run.spec.role.policy.allowedWorkdirs.includes(args.cwd)))) {
-        return textResult("角色未获此工作目录的命令执行权限", true);
+      const worktreePath = run?.spec.worktreePath;
+      const runWorkspaceDir = run?.spec.workspaceDir;
+      const effectiveCwd = args.cwd ?? (worktreePath ? undefined : runWorkspaceDir);
+      if (run) {
+        if (!run.spec.role.policy.allowShell) {
+          return textResult("角色未获命令执行权限", true);
+        }
+        if (args.cwd) {
+          const allowedAlias =
+            run.spec.role.policy.allowedWorkdirs.includes(args.cwd) ||
+            args.cwd === runWorkspaceDir;
+          const safeRelativeInWorktree =
+            Boolean(worktreePath) &&
+            !args.cwd.startsWith("/") &&
+            !args.cwd.split(/[\\/]+/).includes("..");
+          const sameWorktree = Boolean(worktreePath) && args.cwd === worktreePath;
+          if (!allowedAlias && !safeRelativeInWorktree && !sameWorktree) {
+            return textResult("角色未获此工作目录的命令执行权限", true);
+          }
+        }
       }
       const check = checkCommandSafety(args.cmd);
       if (!check.ok) {
         return textResult(`命令被安全基线拦截：${check.reason}`, true);
       }
       const res = await deps.sandbox.execContainer(deps.projectId, args.cmd, {
-        cwd: args.cwd,
+        cwd: effectiveCwd,
+        authorizedRoot: worktreePath,
         timeoutMs: args.timeout_ms ?? 30_000,
       });
       const combined = [

@@ -10,7 +10,7 @@ import {
   DialogPopup,
   DialogTitle,
 } from "@/components/ui/dialog.tsx";
-import { Field, FieldLabel } from "@/components/ui/field.tsx";
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field.tsx";
 import { Input } from "@/components/ui/input.tsx";
 import {
   Select,
@@ -341,15 +341,18 @@ export function RoleEditor({
                 </div>
                 {editingRole.allowShell ? (
                   <Field>
-                    <FieldLabel>允许工作目录（逗号或换行分隔）</FieldLabel>
+                    <FieldLabel>允许工作目录别名（逗号或换行分隔）</FieldLabel>
                     <Input
                       value={editingRole.allowedWorkdirsText}
                       onChange={(e) =>
                         setEditingRole({ ...editingRole, allowedWorkdirsText: e.target.value })
                       }
-                      placeholder="/workspace/project-a"
+                      placeholder="repo, web"
                       className="font-mono text-xs"
                     />
+                    <FieldDescription>
+                      填写 ACP 或远端 Runner 配置中 workdirs 登记的目录别名，而非宿主绝对路径。
+                    </FieldDescription>
                   </Field>
                 ) : null}
               </div>

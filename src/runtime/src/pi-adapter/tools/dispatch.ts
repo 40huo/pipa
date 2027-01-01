@@ -197,6 +197,7 @@ export function dispatchTools(context: ToolContext, registryToolsMap: ReadonlyMa
           objective: str({ description: "明确任务目标、验收要求与交付说明" }),
           project_id: opt(str({ description: "归属项目 ID（省略默认当前上下文或 personal-ops）" })),
           task_id: opt(str({ description: "可选复用已有 task_id" })),
+          workspace_dir: opt(str({ description: "可选已授权工作目录别名（与角色 allowedWorkdirs 对齐）" })),
           origin_message_id: opt(
             str({ description: "可选绑定触发本任务的原始消息 ID；省略时自动绑定当前轮次原话" }),
           ),
@@ -249,6 +250,7 @@ export function dispatchTools(context: ToolContext, registryToolsMap: ReadonlyMa
             workerOnly: true,
             taskId,
             originMessageId,
+            workspaceDir: args.workspace_dir?.trim() || undefined,
             inputText: args.objective,
             idempotencyKey: `${idemPrefix}:${api.taskId}:${api.callId}`,
             signal: ctx.abortSignal,

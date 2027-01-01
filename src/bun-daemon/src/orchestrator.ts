@@ -37,6 +37,8 @@ import {
   type ConciergeStateOptions,
   DocCommentService,
   ExecutionReceiptService,
+  GitWorktreeManager,
+  hashPayload,
   ImChannelService,
   LlmConfigService,
   MutationIdempotencyService,
@@ -51,6 +53,7 @@ import {
   type UrlWatchServiceOptions,
   WorkspaceService,
   WorkflowStore,
+  WriteLeaseService,
   InboxService,
   WakeupService,
   type DeliveryType,
@@ -73,6 +76,8 @@ import {
 } from "@pipa/runtime";
 import { RunnerHub } from "./runner-hub.ts";
 import { mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
 import { backupSqliteOnline, type BackupResult } from "./backup.ts";
 import { createChatSessions, type ChatSessions } from "./chat-sessions.ts";
 import { createOutboxDelivery } from "./outbox-delivery.ts";
@@ -83,6 +88,10 @@ export interface LocalOrchestratorOptions {
   dbPath?: string;
   /** 可选持久化目录（每个项目的 pi-durable SQLite 独立落盘，便于崩溃续跑测试） */
   piDir?: string;
+  /** 可选沙箱根目录（默认位于 dbPath 同级的 sandboxes/） */
+  sandboxRoot?: string;
+  /** 可选控制面数据目录（禁止工作树与 SQLite/主密钥目录重叠） */
+  controlDataDir?: string;
   blobs?: BlobStore;
   sandbox?: SandboxHost;
   secrets?: SecretProxy;
@@ -173,6 +182,8 @@ export class PipaLocalOrchestrator {
   readonly agents: AgentConfigService;
   readonly packages: AgentPackageService;
   readonly taskRuns: TaskRunService;
+  readonly leases: WriteLeaseService;
+  readonly worktrees: GitWorktreeManager;
   readonly comments: DocCommentService;
   readonly rules: ReviewRuleService;
   readonly reports: ReportCadenceService;
@@ -265,7 +276,24 @@ export class PipaLocalOrchestrator {
     }, store);
     this.agents = new AgentConfigService(db, opts.masterSecret);
     this.packages = new AgentPackageService(this.agents);
-    this.taskRuns = new TaskRunService(this.db, this.now, store);
+    this.leases = new WriteLeaseService(this.db, this.now, {
+      onReleased: () => {
+        this.wakeDeliveries("task.dispatch");
+        this.wakeRetries();
+      },
+    });
+    const controlDataDir =
+      opts.controlDataDir ??
+      (opts.dbPath && opts.dbPath !== ":memory:" ? dirname(opts.dbPath) : undefined);
+    const sandboxRoot =
+      opts.sandboxRoot ??
+      (controlDataDir ? join(controlDataDir, "sandboxes") : join(tmpdir(), "pipa-worktrees"));
+    this.worktrees = new GitWorktreeManager({
+      sandboxRoot,
+      controlDataDir,
+      workdirAliases: opts.acp?.workdirs,
+    });
+    this.taskRuns = new TaskRunService(this.db, this.now, store, this.leases);
     this.comments = new DocCommentService(this.db, this.now);
     this.rules = new ReviewRuleService(this.db, this.now);
     this.receipts = new ExecutionReceiptService(this.db, this.now);
@@ -348,7 +376,19 @@ export class PipaLocalOrchestrator {
     }
     this.bridge = new McpBridge(this, opts.gateWaitMs);
     this.nodes = new RunnerHub(this.db, this.registry, this.now, () => this.wakeRetries());
-    this.runner = new RuntimeRunner(this);
+    this.runner = new RuntimeRunner({
+      agents: this.agents,
+      workspace: this.workspace,
+      rules: this.rules,
+      bb: this.bb,
+      taskRuns: this.taskRuns,
+      registry: this.registry,
+      bridge: this.bridge,
+      traces: this.traces,
+      worktrees: this.worktrees,
+      now: this.now,
+      onDeferred: (run, target, gateId) => this.onDeferred(run, target, gateId),
+    });
   }
 
   // 只唤醒续跑记录，避免递归投递尚在执行的日程。终态后再检查一次，覆盖“刚断线就重连”。
@@ -652,70 +692,90 @@ export class PipaLocalOrchestrator {
     roleId?: string | null;
     note?: string;
     instruction?: string;
+    workspaceDir?: string;
     idempotencyKey: string;
     signal?: AbortSignal;
   }): Promise<TaskDetail> {
-    const cur = await this.workspace.getTask(input.taskId);
-    if (!cur) throw new Error(`未找到任务：${input.taskId}`);
-    if (cur.status === "done" || cur.status === "cancelled") {
-      throw new Error(`任务已处于终态（${cur.status}），不可直接重跑`);
+    const initial = await this.workspace.getTask(input.taskId);
+    if (!initial) throw new Error(`未找到任务：${input.taskId}`);
+    if (initial.status === "done" || initial.status === "cancelled") {
+      throw new Error(`任务已处于终态（${initial.status}），不可直接重跑`);
     }
-    const targetRoleRef = input.roleId ?? cur.roleId ?? "researcher";
-    const role = await this.resolveRole(targetRoleRef);
-    if (!role?.enabled || role.kind !== "worker") {
-      throw new Error(`重跑角色不存在、已停用或不是 Worker 角色：${targetRoleRef}`);
-    }
+    const queueOwnerRunId = await hashPayload(["run", input.idempotencyKey]);
 
-    const updatedNote = input.note !== undefined ? input.note : cur.note;
-    await this.workspace.updateTask(
-      cur.id,
-      { roleId: role.id, note: updatedNote, status: "doing" },
-      "human",
+    // 先经持久化写租约 FIFO 队列串行化，再读取最新状态/上轮摘要与更新任务，彻底杜绝双 rerun 并发双写
+    return this.leases.withTaskQueue(
+      initial.id,
+      queueOwnerRunId,
+      async () => {
+        const cur = await this.workspace.getTask(input.taskId);
+        if (!cur) throw new Error(`未找到任务：${input.taskId}`);
+        if (cur.status === "done" || cur.status === "cancelled") {
+          throw new Error(`任务已处于终态（${cur.status}），不可直接重跑`);
+        }
+        const targetRoleRef = input.roleId ?? cur.roleId ?? "researcher";
+        const role = await this.resolveRole(targetRoleRef);
+        if (!role?.enabled || role.kind !== "worker") {
+          throw new Error(`重跑角色不存在、已停用或不是 Worker 角色：${targetRoleRef}`);
+        }
+
+        const updatedNote = input.note !== undefined ? input.note : cur.note;
+        await this.workspace.updateTask(
+          cur.id,
+          { roleId: role.id, note: updatedNote, status: "doing" },
+          "human",
+        );
+
+        const priorRuns = await this.taskRuns.listRuns({ taskId: cur.id });
+        const lastRun = priorRuns.at(-1);
+        const handoffLines = [
+          `## 任务需求`,
+          cur.requestText || cur.title,
+          `关联交付文档：${cur.docUri}`,
+        ];
+        if (updatedNote) {
+          handoffLines.push("", "## 人工备注 / 退回意见", updatedNote);
+        }
+        if (input.instruction?.trim()) {
+          handoffLines.push("", "## 本轮补充指令", input.instruction.trim());
+        }
+        if (lastRun) {
+          handoffLines.push(
+            "",
+            `## 上一轮执行参考（run=${lastRun.id}, role=${lastRun.roleId ?? "unknown"}, status=${lastRun.status}）`,
+            lastRun.summary || "（无摘要）",
+          );
+          if (lastRun.artifactUris.length > 0) {
+            handoffLines.push(`产物：${lastRun.artifactUris.join(", ")}`);
+          }
+          if (lastRun.worktreePath) {
+            handoffLines.push(`隔离工作树：${lastRun.worktreePath}${lastRun.branch ? ` (branch=${lastRun.branch})` : ""}`);
+          }
+        }
+
+        await this.runner.run({
+          roleId: role.id,
+          workerOnly: true,
+          projectId: cur.projectId,
+          taskId: cur.id,
+          workspaceDir: input.workspaceDir,
+          originMessageId: cur.originMessageId ?? undefined,
+          inputText: handoffLines.join("\n"),
+          triggerHeader: "task.rerun",
+          idempotencyKey: input.idempotencyKey,
+          signal: input.signal,
+        });
+
+        const task = (await this.workspace.getTask(cur.id))!;
+        const runs = await this.taskRuns.listRuns({ taskId: cur.id });
+        const originIntentRef = task.originMessageId
+          ? await this.originMessages.getIntentRef(task.originMessageId)
+          : null;
+        const activeWatches = await this.urlWatches.listForTaskDetail(cur.id);
+        return { task, runs, originIntentRef, activeWatches };
+      },
+      { signal: input.signal },
     );
-
-    const priorRuns = await this.taskRuns.listRuns({ taskId: cur.id });
-    const lastRun = priorRuns.at(-1);
-    const handoffLines = [
-      `## 任务需求`,
-      cur.requestText || cur.title,
-      `关联交付文档：${cur.docUri}`,
-    ];
-    if (updatedNote) {
-      handoffLines.push("", "## 人工备注 / 退回意见", updatedNote);
-    }
-    if (input.instruction?.trim()) {
-      handoffLines.push("", "## 本轮补充指令", input.instruction.trim());
-    }
-    if (lastRun) {
-      handoffLines.push(
-        "",
-        `## 上一轮执行参考（run=${lastRun.id}, role=${lastRun.roleId ?? "unknown"}, status=${lastRun.status}）`,
-        lastRun.summary || "（无摘要）",
-      );
-      if (lastRun.artifactUris.length > 0) {
-        handoffLines.push(`产物：${lastRun.artifactUris.join(", ")}`);
-      }
-    }
-
-    await this.runner.run({
-      roleId: role.id,
-      workerOnly: true,
-      projectId: cur.projectId,
-      taskId: cur.id,
-      originMessageId: cur.originMessageId ?? undefined,
-      inputText: handoffLines.join("\n"),
-      triggerHeader: "task.rerun",
-      idempotencyKey: input.idempotencyKey,
-      signal: input.signal,
-    });
-
-    const task = (await this.workspace.getTask(cur.id))!;
-    const runs = await this.taskRuns.listRuns({ taskId: cur.id });
-    const originIntentRef = task.originMessageId
-      ? await this.originMessages.getIntentRef(task.originMessageId)
-      : null;
-    const activeWatches = await this.urlWatches.listForTaskDetail(cur.id);
-    return { task, runs, originIntentRef, activeWatches };
   }
 
   private projectAlarms(projectId: string) {

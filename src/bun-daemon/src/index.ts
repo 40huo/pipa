@@ -370,12 +370,21 @@ async function startDaemon() {
 
   const acpFile = process.env.PIPA_ACP_CONFIG;
   if (acpFile && !process.env.PIPA_MASTER_SECRET) throw new Error("启用 ACP 前请配置主密钥");
+  const acp = acpFile
+    ? await parseAcpConfig(Bun.YAML.parse(await Bun.file(acpFile).text()), process.env)
+    : undefined;
   const runnerOfflineAlertMin = Number(process.env.PIPA_RUNNER_OFFLINE_ALERT_MIN);
   const orch = await PipaLocalOrchestrator.open({
-    acp: acpFile ? await parseAcpConfig(Bun.YAML.parse(await Bun.file(acpFile).text()), process.env) : undefined,
+    acp,
     dbPath: join(dataDir, "pipa.sqlite"),
     piDir,
-    sandbox: new BunSandboxHost({ workspaceRoot: sandboxDir }),
+    sandboxRoot: sandboxDir,
+    controlDataDir: dataDir,
+    sandbox: new BunSandboxHost({
+      workspaceRoot: sandboxDir,
+      controlDataDir: dataDir,
+      workdirAliases: acp?.workdirs,
+    }),
     masterSecret: process.env.PIPA_MASTER_SECRET,
     watchOptions: {
       allowedHosts: parseAllowedHosts(process.env.PIPA_WATCH_ALLOWED_HOSTS),

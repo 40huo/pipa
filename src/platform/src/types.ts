@@ -70,7 +70,7 @@ export interface SandboxHost {
   execContainer(
     projectId: string,
     cmd: string,
-    opts?: { cwd?: string; timeoutMs?: number },
+    opts?: { cwd?: string; timeoutMs?: number; authorizedRoot?: string },
   ): Promise<{ exitCode: number; stdout: string; stderr: string }>;
 }
 

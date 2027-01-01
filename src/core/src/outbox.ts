@@ -133,12 +133,19 @@ export class OutboxService {
        WHERE status = 'pending' AND next_attempt_at <= ?
        AND (? IS NULL OR event_type=?)
        AND event_type NOT IN (SELECT value FROM json_each(?))
-       AND (event_type<>'task.dispatch' OR NOT EXISTS (
-         SELECT 1 FROM task_blockers WHERE task_id=json_extract(outbox.payload_json,'$.taskId')))
-       -- 离线和待审批都是正常等待，不能耗尽退避次数或占住队首。失效/拒绝由投递方收尾。
+       AND (event_type<>'task.dispatch' OR (
+         NOT EXISTS (SELECT 1 FROM task_blockers WHERE task_id=json_extract(outbox.payload_json,'$.taskId'))
+         AND NOT EXISTS (SELECT 1 FROM write_leases WHERE resource_key='task:'||json_extract(outbox.payload_json,'$.taskId') AND status='active')
+       ))
+       -- 离线、待审批与未对账断连都是正常等待，不能耗尽退避次数、占住队首或自动换机续写。
        AND (event_type <> 'runtime.retry' OR (
          NOT EXISTS (SELECT 1 FROM action_gates WHERE id=json_extract(outbox.payload_json,'$.gateId')
                      AND status='pending')
+         AND NOT EXISTS (
+           SELECT 1 FROM task_runs r
+           JOIN write_leases w ON w.resource_key='task:'||r.task_id AND w.status='active'
+           WHERE r.id=json_extract(outbox.payload_json,'$.runId')
+         )
          AND (target='server' OR EXISTS (
            SELECT 1 FROM runner_nodes n, json_each(n.capabilities_json,'$.runtimes') c
            WHERE n.status='online' AND (target='any_online_node' OR target='node:'||n.id)
@@ -147,6 +154,14 @@ export class OutboxService {
                SELECT 1 FROM json_each(n.capabilities_json,'$.workdirs') w
                WHERE w.value=json_extract(outbox.payload_json,'$.workdir')
              ))
+             AND NOT EXISTS (
+               SELECT 1 FROM task_runs r
+               JOIN tasks t ON t.id=r.task_id
+               WHERE r.id=json_extract(outbox.payload_json,'$.runId')
+                 AND t.disconnect_snapshot_json IS NOT NULL
+                 AND coalesce(json_extract(t.disconnect_snapshot_json,'$.reconciled'),0)=0
+                 AND json_extract(t.disconnect_snapshot_json,'$.nodeId')<>n.id
+             )
          ) OR EXISTS (SELECT 1 FROM action_gates WHERE id=json_extract(outbox.payload_json,'$.gateId')
                      AND status IN ('expired','rejected'))
          )

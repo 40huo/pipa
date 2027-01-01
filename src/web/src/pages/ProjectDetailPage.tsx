@@ -1,5 +1,5 @@
 // 项目详情外壳与 4 子页（Coss UI · Breadcrumb + InlineTitleEdit + leadRoleId 切换 + Underline Tabs）
-import type { AgentRole, ProjectStatus } from "@pipa/protocol";
+import type { AgentRole, ProjectRepoConfig, ProjectStatus } from "@pipa/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
 import {
@@ -24,6 +24,7 @@ import {
 } from "@/components/ui/breadcrumb.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { Frame, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame.tsx";
+import { Input } from "@/components/ui/input.tsx";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select.tsx";
 import { Skeleton } from "@/components/ui/skeleton.tsx";
 import { Textarea } from "@/components/ui/textarea.tsx";
@@ -293,6 +294,14 @@ export function ProjectOverviewView({ projectId }: { projectId: string }) {
   const [editingInstructions, setEditingInstructions] = useState(false);
   const [instructionsDraft, setInstructionsDraft] = useState("");
   const [descDraft, setDescDraft] = useState("");
+  const [editingRepo, setEditingRepo] = useState(false);
+  const [repoDraft, setRepoDraft] = useState({
+    repoRef: "",
+    localPath: "",
+    defaultBranch: "",
+    defaultBaseSha: "",
+    trustedRunnersText: "",
+  });
 
   const detailQuery = useQuery({
     queryKey: qk.projectDetail(projectId),
@@ -311,13 +320,28 @@ export function ProjectOverviewView({ projectId }: { projectId: string }) {
   });
 
   const saveMutation = useMutation({
-    mutationFn: (fields: { description?: string; instructionsMd?: string }) =>
-      rpcCall("projects.update", { id: projectId, ...fields }, { mutate: true }),
-    onSuccess: () => {
-      setEditingInstructions(false);
+    mutationFn: (fields: {
+      description?: string;
+      instructionsMd?: string;
+      repoConfig?: ProjectRepoConfig | null;
+    }) => rpcCall("projects.update", { id: projectId, ...fields }, { mutate: true }),
+    onSuccess: (_data, vars) => {
+      if (vars.repoConfig !== undefined) {
+        setEditingRepo(false);
+        toastManager.add({ title: "项目仓库配置已保存", type: "success" });
+      } else {
+        setEditingInstructions(false);
+        toastManager.add({ title: "项目指令已保存", type: "success" });
+      }
       void qc.invalidateQueries({ queryKey: qk.projectDetail(projectId) });
       void qc.invalidateQueries({ queryKey: qk.projects() });
-      toastManager.add({ title: "项目指令已保存", type: "success" });
+    },
+    onError: (err) => {
+      toastManager.add({
+        title: "保存失败",
+        description: err instanceof Error ? err.message : String(err),
+        type: "error",
+      });
     },
   });
 
@@ -466,6 +490,139 @@ export function ProjectOverviewView({ projectId }: { projectId: string }) {
                     </div>
                   ) : null}
                 </div>
+              )}
+            </FramePanel>
+          </Frame>
+
+          <Frame>
+            <FrameHeader className="flex-row items-center justify-between gap-2">
+              <FrameTitle>代码仓库与隔离</FrameTitle>
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => {
+                  if (!editingRepo) {
+                    const rc = project.repoConfig;
+                    setRepoDraft({
+                      repoRef: rc?.repoRef ?? "",
+                      localPath: rc?.localPath ?? "",
+                      defaultBranch: rc?.defaultBranch ?? "",
+                      defaultBaseSha: rc?.defaultBaseSha ?? "",
+                      trustedRunnersText: rc?.trustedRunners?.join(", ") ?? "",
+                    });
+                    setEditingRepo(true);
+                  } else {
+                    setEditingRepo(false);
+                  }
+                }}
+              >
+                {editingRepo ? "取消" : project.repoConfig ? "编辑" : "配置"}
+              </Button>
+            </FrameHeader>
+            <FramePanel className="flex flex-col gap-2.5 text-xs">
+              {editingRepo ? (
+                <div className="flex flex-col gap-2">
+                  <Input
+                    size="sm"
+                    value={repoDraft.repoRef}
+                    onChange={(e) => setRepoDraft({ ...repoDraft, repoRef: e.target.value })}
+                    placeholder="仓库标识，如 github.com/org/repo"
+                    className="font-mono text-xs"
+                  />
+                  <Input
+                    size="sm"
+                    value={repoDraft.localPath}
+                    onChange={(e) => setRepoDraft({ ...repoDraft, localPath: e.target.value })}
+                    placeholder="本地路径或 workdirs 目录别名"
+                    className="font-mono text-xs"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <Input
+                      size="sm"
+                      value={repoDraft.defaultBranch}
+                      onChange={(e) => setRepoDraft({ ...repoDraft, defaultBranch: e.target.value })}
+                      placeholder="基线分支，如 feature/v3"
+                      className="font-mono text-xs"
+                    />
+                    <Input
+                      size="sm"
+                      value={repoDraft.defaultBaseSha}
+                      onChange={(e) => setRepoDraft({ ...repoDraft, defaultBaseSha: e.target.value })}
+                      placeholder="可选固定 SHA"
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                  <Input
+                    size="sm"
+                    value={repoDraft.trustedRunnersText}
+                    onChange={(e) =>
+                      setRepoDraft({ ...repoDraft, trustedRunnersText: e.target.value })
+                    }
+                    placeholder="受信 Runner（逗号分隔，如 server, laptop）"
+                    className="font-mono text-xs"
+                  />
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    {project.repoConfig ? (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={saveMutation.isPending}
+                        onClick={() => saveMutation.mutate({ repoConfig: null })}
+                      >
+                        清除绑定
+                      </Button>
+                    ) : <span />}
+                    <Button
+                      size="sm"
+                      loading={saveMutation.isPending}
+                      onClick={() => {
+                        const ref = repoDraft.repoRef.trim();
+                        if (!ref) {
+                          saveMutation.mutate({ repoConfig: null });
+                          return;
+                        }
+                        const runners = repoDraft.trustedRunnersText
+                          .split(/[,\s]+/)
+                          .map((s) => s.trim())
+                          .filter(Boolean);
+                        saveMutation.mutate({
+                          repoConfig: {
+                            repoRef: ref,
+                            localPath: repoDraft.localPath.trim() || null,
+                            defaultBranch: repoDraft.defaultBranch.trim() || null,
+                            defaultBaseSha: repoDraft.defaultBaseSha.trim() || null,
+                            ...(runners.length > 0 ? { trustedRunners: runners } : { trustedRunners: [] }),
+                          },
+                        });
+                      }}
+                    >
+                      保存仓库配置
+                    </Button>
+                  </div>
+                </div>
+              ) : project.repoConfig ? (
+                <div className="flex flex-col gap-1.5 font-mono text-[11px] text-muted-foreground">
+                  <div className="truncate text-foreground" title={project.repoConfig.repoRef}>
+                    {project.repoConfig.repoRef}
+                  </div>
+                  {project.repoConfig.localPath ? (
+                    <div className="truncate" title={project.repoConfig.localPath}>
+                      路径/别名：{project.repoConfig.localPath}
+                    </div>
+                  ) : null}
+                  <div>
+                    基线：{project.repoConfig.defaultBaseSha
+                      ? project.repoConfig.defaultBaseSha.slice(0, 12)
+                      : project.repoConfig.defaultBranch || "HEAD"}
+                  </div>
+                  {project.repoConfig.trustedRunners && project.repoConfig.trustedRunners.length > 0 ? (
+                    <div>受信节点：{project.repoConfig.trustedRunners.join(", ")}</div>
+                  ) : null}
+                </div>
+              ) : (
+                <p className="text-muted-foreground">
+                  非研发项目无需绑定；配置后可为每个可写任务自动创建固定 SHA 独立 worktree 与分支。
+                </p>
               )}
             </FramePanel>
           </Frame>

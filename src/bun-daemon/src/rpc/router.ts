@@ -32,6 +32,7 @@ function handlerFor(method: string) {
     case "inbox":
     case "wakeups":
     case "tasks":
+    case "leases":
     case "watches":
     case "task_runs":
     case "schedules":
@@ -61,8 +62,9 @@ function handlerFor(method: string) {
 
 function acceptsRequestId(method: string): boolean {
   return method === "tasks.create" || method === "tasks.update" || method === "tasks.complete" ||
-    method === "cadences.presets.install" || method.startsWith("tasks.dependencies.") ||
-    method.startsWith("chat.") || method.startsWith("inbox.") || method.startsWith("wakeups.");
+    method === "tasks.reconcile" || method === "cadences.presets.install" ||
+    method.startsWith("tasks.dependencies.") || method.startsWith("chat.") ||
+    method.startsWith("inbox.") || method.startsWith("wakeups.");
 }
 
 export function createRpcHandler(orch: PipaLocalOrchestrator, opts: BunDaemonAppOptions) {
@@ -109,7 +111,9 @@ export function createRpcHandler(orch: PipaLocalOrchestrator, opts: BunDaemonApp
       }
       const code = msg.split("：", 1)[0]!;
       if (code === "DEPENDENCY_CYCLE" || code === "TASK_BLOCKED") return fail(code, msg);
-      if (code === "INBOX_CONFLICT" || code === "WAKEUP_INACTIVE") return fail(code, msg, 409);
+      if (code === "UNTRUSTED_RUNNER") return fail(code, msg, 403);
+      if (code === "INBOX_CONFLICT" || code === "WAKEUP_INACTIVE" || code === "LEASE_BUSY" || code === "UNRECONCILED_DISCONNECT")
+        return fail(code, msg, 409);
       return fail("RPC_ERROR", msg);
     }
   };

@@ -9,6 +9,9 @@ function projectFields(p: Record<string, unknown>): ProjectFields {
     pulseText: p.pulseText as string | undefined,
     description: p.description as string | undefined,
     instructionsMd: p.instructionsMd as string | undefined,
+    ...(Object.hasOwn(p, "repoConfig")
+      ? { repoConfig: p.repoConfig as ProjectFields["repoConfig"] }
+      : {}),
   };
 }
 

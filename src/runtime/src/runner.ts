@@ -1,7 +1,15 @@
-import { hashPayload, type ExecutionTraceService, type RunIntent, type TaskRunService } from "@pipa/core";
+import {
+  assertTrustedRunner,
+  hashPayload,
+  inspectWorktreeState,
+  type ExecutionTraceService,
+  type GitWorktreeManager,
+  type RunIntent,
+  type TaskRunService,
+} from "@pipa/core";
 import { NodeOffline } from "./adapters/remote-node/index.ts";
 import type { McpBridge } from "./mcp-bridge.ts";
-import type { ActionGate, TaskRun, TaskRunUsage } from "@pipa/protocol";
+import type { ActionGate, TaskDisconnectSnapshot, TaskRun, TaskRunUsage } from "@pipa/protocol";
 import type { RuntimeRegistry } from "./registry.ts";
 import { RoleCompiler, type RoleCompilerDeps } from "./role-compiler.ts";
 import type { AgentRunHandle, CompiledRunSpec, GateDecisionPayload, RuntimeEvent } from "./spi.ts";
@@ -30,6 +38,8 @@ interface RunnerDeps extends RoleCompilerDeps {
   registry: RuntimeRegistry;
   bridge?: McpBridge;
   traces?: ExecutionTraceService;
+  worktrees?: GitWorktreeManager;
+  now?: () => number;
   onDeferred?: (run: TaskRun, target: string, gateId?: string) => void;
 }
 
@@ -147,6 +157,7 @@ export class RuntimeRunner {
       );
       await Promise.race([entry.ready, entry.result]);
     }
+    taskRuns.leases.reclaimStale(now);
   }
 
   // 无法恢复的执行不会再次打开适配器，仍需给历史与实时流补齐失败终态。
@@ -221,207 +232,306 @@ export class RuntimeRunner {
     const maxDurationMs = cap(input.maxDurationMs, role.policy.maxRunMinutes * 60_000);
     const maxCostUsd = cap(input.maxCostUsd, role.policy.maxCostUsd);
     const nodeId = adapter.kind === "remote-node" ? adapter.id.slice(7) : "server";
-    if (resumeSessionId && !recovery) {
-      const prior = (await taskRuns.listRuns({ taskId })).find(
-        (r) =>
-          r.projectId === projectId &&
-          r.roleId === role.id &&
-          r.runtimeId === role.runtimeId &&
-          r.nodeId === nodeId &&
-          r.sessionId === resumeSessionId &&
-          r.status !== "running",
-      );
-      if (!prior) throw new Error("禁止跨任务、角色或节点复用会话");
-    }
-    let resolvedOriginMessageId = input.originMessageId;
-    if (input.taskId) {
-      const task = await workspace.getTask(taskId);
-      if (task?.projectId !== projectId || ["done", "cancelled"].includes(task.status)) {
-        throw new Error("任务不存在、已关闭或不属于指定项目");
-      }
-      if (task.blockedCount) throw new Error("TASK_BLOCKED：前置任务尚未结束");
-      if (input.originMessageId && task.originMessageId && input.originMessageId !== task.originMessageId) {
-        throw new Error("FORBIDDEN_ORIGIN_MUTATION：禁止改写任务已绑定的原始意图消息");
-      }
-      resolvedOriginMessageId = task.originMessageId ?? input.originMessageId ?? undefined;
-      if (!task.originMessageId && input.originMessageId) {
-        await workspace.updateTask(taskId, { originMessageId: input.originMessageId }, "agent");
-      }
-    } else {
-      await workspace.createTask({
-        id: taskId,
-        collectorId: input.collectorId,
-        projectId,
-        title: inputText.slice(0, 80),
-        requestText: inputText,
-        originMessageId: input.originMessageId ?? null,
-        roleId,
-        actor: "agent",
-      });
-    }
-    const spec: CompiledRunSpec = {
-      collectorId: input.collectorId,
-      runId,
-      taskId,
-      projectId,
-      originMessageId: resolvedOriginMessageId,
-      role,
-      inputText: retry?.approval
-        ? `${inputText}\n\n已批准的 verifiedPayload（仅限原参数）\n${retry.approval.payloadJson}`
-        : inputText,
-      triggerHeader,
-      resumeSessionId,
-      workspaceDir,
-      idempotencyKey: input.idempotencyKey,
-      maxDurationMs,
-      maxCostUsd,
-      recovering: !!recovery,
-    };
-    if (!recovery) {
-      await taskRuns.startRun({
-        id: runId,
-        retryOf: retry?.priorId,
-        projectId,
-        taskId,
-        requestText: inputText,
-        roleId,
-        runtimeId,
-        nodeId,
-        intent: {
-          requestHash,
-          policyHash,
-          maxDurationMs,
-          maxCostUsd,
-          toolLimit: input.toolLimit,
-          collectorId: input.collectorId,
-          ...(runtimeId.startsWith("acp:")
-            ? {
-                workspaceDir,
-                triggerHeader,
-                gateId: retry?.approval?.id,
-              }
-            : {}),
-        },
-      });
-    }
+    const project = await workspace.getProject(projectId);
+    if (!project) throw new Error("项目不存在");
+    assertTrustedRunner(project.repoConfig, nodeId);
 
-    const active = this.active.get(runId)!;
-    const artifacts = new Set<string>(previous?.artifactUris);
-    let usage: TaskRunUsage = {};
-    let summary = "";
-    let status: Exclude<TaskRun["status"], "running"> = "failed";
-    let deferred: { target: string; gateId?: string; workdir?: string } | undefined;
-    let lease: ReturnType<McpBridge["open"]> | undefined;
-    const trace = this.deps.traces?.recorder({ taskId, runId });
-    trace?.record({ kind: "state", state: "running" });
-    const cancel = () => abort.abort("执行已中止");
-    const timer = setTimeout(() => abort.abort("执行超时"), maxDurationMs);
-    if (input.signal?.aborted) cancel();
-    input.signal?.addEventListener("abort", cancel, { once: true });
-    const { signal } = abort;
-    const stop = async (handle: AgentRunHandle) => {
-      // 故障适配器也不能无限拖住终态留档。
-      let deadline: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          handle.cancel(String(signal.reason)),
-          new Promise<never>((_, reject) => {
-            deadline = setTimeout(() => reject(new Error("取消超时")), 1000);
-          }),
-        ]);
-      } catch {
-        summary += "（运行时未确认取消）";
-      } finally {
-        clearTimeout(deadline);
-      }
-    };
-    const consume = async () => {
-      signal.throwIfAborted();
-      if (adapter.kind !== "pi-durable" && this.deps.bridge) {
-        lease = this.deps.bridge.open(
-          spec,
-          signal,
-          (gateId) => {
-            deferred = { target: executionTarget, gateId };
-            abort.abort("等待审批，批准后自动续跑");
-          },
-          retry?.approval,
-          trace?.record,
+    const runWithLease = async (): Promise<TaskRun> => {
+      if (resumeSessionId && !recovery) {
+        const prior = (await taskRuns.listRuns({ taskId })).find(
+          (r) =>
+            r.projectId === projectId &&
+            r.roleId === role.id &&
+            r.runtimeId === role.runtimeId &&
+            r.nodeId === nodeId &&
+            r.sessionId === resumeSessionId &&
+            r.status !== "running",
         );
+        if (!prior) throw new Error("禁止跨任务、角色或节点复用会话");
       }
-      const handle = await adapter.startRun(spec, lease ? { signal, bridge: lease } : undefined);
-      if (signal.aborted) return stop(handle);
-      active.handle = handle;
-      if (handle.runId !== runId || !handle.sessionId) throw new Error("运行时返回了错误的执行或会话标识");
-      await taskRuns.bindSession(runId, handle.sessionId);
-      active.ready();
-      for await (const event of handle.events()) {
-        signal.throwIfAborted();
-        if (event.kind === "usage") {
-          const u = event.usage;
-          const counts = [u.inputTokens, u.outputTokens, u.costUsd];
-          if (counts.some((v) => v !== undefined && (!Number.isFinite(v) || v < 0)))
-            throw new Error("无效用量");
-          usage = {
-            inputTokens: Math.max(usage.inputTokens ?? 0, u.inputTokens ?? 0),
-            outputTokens: Math.max(usage.outputTokens ?? 0, u.outputTokens ?? 0),
-            costUsd: Math.max(usage.costUsd ?? 0, u.costUsd ?? 0),
-          };
-          if (usage.costUsd! > maxCostUsd) abort.abort("超出执行费用上限");
-          signal.throwIfAborted();
-        } else if (event.kind === "artifact") {
-          artifacts.add(event.uri);
-          await taskRuns.recordArtifact(runId, event.uri);
-        } else if (event.kind === "text_delta") summary += event.text;
-        if (event.kind !== "finished") trace?.record(event);
-        input.onEvent?.(event);
-        if (event.kind === "finished") {
-          if (!["done", "cancelled", "failed"].includes(event.status)) throw new Error("无效运行时终态");
-          status = event.status;
-          summary = event.text || summary;
-          return;
+      let resolvedOriginMessageId = input.originMessageId;
+      let existingTask = input.taskId ? await workspace.getTask(taskId) : null;
+      if (input.taskId) {
+        if (existingTask?.projectId !== projectId || ["done", "cancelled"].includes(existingTask.status)) {
+          throw new Error("任务不存在、已关闭或不属于指定项目");
         }
+        if (existingTask.blockedCount) throw new Error("TASK_BLOCKED：前置任务尚未结束");
+        // 未显式对账前严禁自动或手动切换到其他节点续写断连现场
+        const snap = existingTask.disconnectSnapshot;
+        if (
+          snap &&
+          !snap.reconciled &&
+          nodeId !== "any_online_node" &&
+          snap.nodeId !== nodeId
+        ) {
+          throw new Error(
+            `UNRECONCILED_DISCONNECT：任务在节点 ${snap.nodeId} 断连且尚未对账，禁止切换至节点 ${nodeId} 续写`,
+          );
+        }
+        if (input.originMessageId && existingTask.originMessageId && input.originMessageId !== existingTask.originMessageId) {
+          throw new Error("FORBIDDEN_ORIGIN_MUTATION：禁止改写任务已绑定的原始意图消息");
+        }
+        resolvedOriginMessageId = existingTask.originMessageId ?? input.originMessageId ?? undefined;
+        if (!existingTask.originMessageId && input.originMessageId) {
+          existingTask = await workspace.updateTask(taskId, { originMessageId: input.originMessageId }, "agent");
+        }
+      } else {
+        existingTask = await workspace.createTask({
+          id: taskId,
+          collectorId: input.collectorId,
+          projectId,
+          title: inputText.slice(0, 80),
+          requestText: inputText,
+          originMessageId: input.originMessageId ?? null,
+          roleId,
+          actor: "agent",
+        });
       }
-      throw new Error("运行时结束但未返回终态");
-    };
-    try {
-      const aborted = new Promise<never>((_, reject) => {
-        if (signal.aborted) reject(signal.reason);
-        else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+
+      // 为绑定了代码仓库的可写任务准备固定 baseSha 独立 git worktree 与任务分支
+      let repoRef = existingTask?.repoRef ?? null;
+      let worktreePath = existingTask?.worktreePath ?? null;
+      let branch = existingTask?.branch ?? null;
+      let baseSha = existingTask?.baseSha ?? null;
+      if (
+        !recovery &&
+        project.repoConfig &&
+        role.policy.allowShell &&
+        nodeId === "server" &&
+        this.deps.worktrees
+      ) {
+        const prepared = await this.deps.worktrees.ensureTaskWorktree({
+          projectId,
+          taskId,
+          repoConfig: project.repoConfig,
+          existing: { repoRef, worktreePath, branch, baseSha },
+        });
+        repoRef = prepared.repoRef;
+        worktreePath = prepared.worktreePath;
+        branch = prepared.branch;
+        baseSha = prepared.baseSha;
+      } else if (!recovery && project.repoConfig) {
+        repoRef = repoRef ?? project.repoConfig.repoRef;
+        baseSha = baseSha ?? project.repoConfig.defaultBaseSha ?? null;
+      }
+
+      const effectiveInputText = retry?.approval
+        ? `${inputText}\n\n已批准的 verifiedPayload（仅限原参数）\n${retry.approval.payloadJson}`
+        : inputText;
+      const spec: CompiledRunSpec = {
+        collectorId: input.collectorId,
+        runId,
+        taskId,
+        projectId,
+        originMessageId: resolvedOriginMessageId,
+        role,
+        inputText: effectiveInputText,
+        triggerHeader,
+        resumeSessionId,
+        workspaceDir,
+        repoRef: repoRef ?? undefined,
+        worktreePath: worktreePath ?? undefined,
+        branch: branch ?? undefined,
+        baseSha: baseSha ?? undefined,
+        idempotencyKey: input.idempotencyKey,
+        maxDurationMs,
+        maxCostUsd,
+        recovering: !!recovery,
+      };
+      if (!recovery) {
+        await taskRuns.startRun({
+          id: runId,
+          retryOf: retry?.priorId,
+          projectId,
+          taskId,
+          requestText: inputText,
+          roleId,
+          runtimeId,
+          nodeId,
+          repoRef,
+          worktreePath,
+          branch,
+          baseSha,
+          ownerRunId: runId,
+          intent: {
+            requestHash,
+            policyHash,
+            maxDurationMs,
+            maxCostUsd,
+            toolLimit: input.toolLimit,
+            collectorId: input.collectorId,
+            ...(runtimeId.startsWith("acp:")
+              ? {
+                  workspaceDir,
+                  triggerHeader,
+                  gateId: retry?.approval?.id,
+                }
+              : {}),
+          },
+        });
+      }
+
+      const active = this.active.get(runId)!;
+      const artifacts = new Set<string>(previous?.artifactUris);
+      let usage: TaskRunUsage = {};
+      let summary = "";
+      let status: Exclude<TaskRun["status"], "running"> = "failed";
+      let deferred: { target: string; gateId?: string; workdir?: string } | undefined;
+      let disconnected = false;
+      let lease: ReturnType<McpBridge["open"]> | undefined;
+      const trace = this.deps.traces?.recorder({ taskId, runId });
+      trace?.record({ kind: "state", state: "running" });
+      const cancel = () => abort.abort("执行已中止");
+      const timer = setTimeout(() => abort.abort("执行超时"), maxDurationMs);
+      if (input.signal?.aborted) cancel();
+      input.signal?.addEventListener("abort", cancel, { once: true });
+      const { signal } = abort;
+      const stop = async (handle: AgentRunHandle) => {
+        // 故障适配器也不能无限拖住终态留档。
+        let deadline: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            handle.cancel(String(signal.reason)),
+            new Promise<never>((_, reject) => {
+              deadline = setTimeout(() => reject(new Error("取消超时")), 1000);
+            }),
+          ]);
+        } catch {
+          summary += "（运行时未确认取消）";
+        } finally {
+          clearTimeout(deadline);
+        }
+      };
+      const consume = async () => {
+        signal.throwIfAborted();
+        if (adapter.kind !== "pi-durable" && this.deps.bridge) {
+          lease = this.deps.bridge.open(
+            spec,
+            signal,
+            (gateId) => {
+              deferred = {
+                target: nodeId !== "server" && nodeId !== "any_online_node" ? `node:${nodeId}` : executionTarget,
+                gateId,
+              };
+              abort.abort("等待审批，批准后自动续跑");
+            },
+            retry?.approval,
+            trace?.record,
+          );
+        }
+        const handle = await adapter.startRun(spec, lease ? { signal, bridge: lease } : undefined);
+        if (signal.aborted) return stop(handle);
+        active.handle = handle;
+        if (handle.runId !== runId || !handle.sessionId) throw new Error("运行时返回了错误的执行或会话标识");
+        await taskRuns.bindSession(runId, handle.sessionId);
+        active.ready();
+        for await (const event of handle.events()) {
+          signal.throwIfAborted();
+          if (event.kind === "usage") {
+            const u = event.usage;
+            const counts = [u.inputTokens, u.outputTokens, u.costUsd];
+            if (counts.some((v) => v !== undefined && (!Number.isFinite(v) || v < 0)))
+              throw new Error("无效用量");
+            usage = {
+              inputTokens: Math.max(usage.inputTokens ?? 0, u.inputTokens ?? 0),
+              outputTokens: Math.max(usage.outputTokens ?? 0, u.outputTokens ?? 0),
+              costUsd: Math.max(usage.costUsd ?? 0, u.costUsd ?? 0),
+            };
+            if (usage.costUsd! > maxCostUsd) abort.abort("超出执行费用上限");
+            signal.throwIfAborted();
+          } else if (event.kind === "artifact") {
+            artifacts.add(event.uri);
+            await taskRuns.recordArtifact(runId, event.uri);
+          } else if (event.kind === "text_delta") summary += event.text;
+          if (event.kind !== "finished") trace?.record(event);
+          input.onEvent?.(event);
+          if (event.kind === "finished") {
+            if (!["done", "cancelled", "failed"].includes(event.status)) throw new Error("无效运行时终态");
+            status = event.status;
+            summary = event.text || summary;
+            return;
+          }
+        }
+        throw new Error("运行时结束但未返回终态");
+      };
+      try {
+        const aborted = new Promise<never>((_, reject) => {
+          if (signal.aborted) reject(signal.reason);
+          else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+        await Promise.race([consume(), aborted]);
+      } catch (err) {
+        if (err instanceof NodeOffline && !signal.aborted) {
+          disconnected = true;
+          // 已绑定到具体节点时锁定原节点，禁止 any_online_node 未对账自动换机续写
+          const pinnedTarget =
+            nodeId !== "server" && nodeId !== "any_online_node" ? `node:${nodeId}` : executionTarget;
+          deferred = { target: pinnedTarget, gateId: retry?.approval?.id };
+        }
+        status = deferred ? "retried" : signal.aborted ? "cancelled" : "failed";
+        const reason = signal.aborted
+          ? String(signal.reason)
+          : err instanceof Error
+            ? err.message
+            : "运行时异常";
+        summary = [summary, err instanceof NodeOffline ? `${reason}（${deferred?.target ?? executionTarget}）` : reason]
+          .filter(Boolean)
+          .join("\n");
+        if (!signal.aborted) abort.abort(reason);
+        if (active.handle) await stop(active.handle);
+      } finally {
+        lease?.close();
+        clearTimeout(timer);
+        input.signal?.removeEventListener("abort", cancel);
+      }
+      if (deferred) deferred.workdir = workspaceDir ?? policy.allowedWorkdirs[0];
+
+      // 断连时保存原节点、原目录与未提交改动快照（未对账前禁止自动换机续写）
+      let disconnectSnapshot: TaskDisconnectSnapshot | null = null;
+      if (disconnected && nodeId !== "any_online_node") {
+        const localState = worktreePath ? await inspectWorktreeState(worktreePath) : null;
+        disconnectSnapshot = {
+          nodeId,
+          runId,
+          repoRef,
+          worktreePath: worktreePath ?? workspaceDir ?? policy.allowedWorkdirs[0] ?? null,
+          branch: localState?.branch ?? branch,
+          baseSha,
+          dirtyFiles: localState?.dirtyFiles ?? [],
+          dirty: localState ? localState.dirty : true,
+          headSha: localState?.headSha ?? null,
+          reason: summary || "执行器断连，现场未对账",
+          capturedAt: (this.deps.now ?? Date.now)(),
+          reconciled: false,
+        };
+      }
+
+      const result = await taskRuns.finishRun(runId, {
+        status,
+        summary,
+        usage,
+        artifactUris: [...artifacts],
+        retry: deferred,
+        disconnectSnapshot,
       });
-      await Promise.race([consume(), aborted]);
-    } catch (err) {
-      if (err instanceof NodeOffline && !signal.aborted) {
-        deferred = { target: executionTarget, gateId: retry?.approval?.id };
+      trace?.record({ kind: "finished", status, text: summary });
+      await trace?.flush();
+      if (deferred) this.deps.onDeferred?.(result, deferred.target, deferred.gateId);
+      return result;
+    };
+
+    try {
+      if (recovery) {
+        return await runWithLease();
       }
-      status = deferred ? "retried" : signal.aborted ? "cancelled" : "failed";
-      const reason = signal.aborted
-        ? String(signal.reason)
-        : err instanceof Error
-          ? err.message
-          : "运行时异常";
-      summary = [summary, err instanceof NodeOffline ? `${reason}（${executionTarget}）` : reason]
-        .filter(Boolean)
-        .join("\n");
-      if (!signal.aborted) abort.abort(reason);
-      if (active.handle) await stop(active.handle);
+      return await taskRuns.leases.withTaskQueue(taskId, runId, runWithLease, {
+        signal: input.signal,
+        timeoutMs: maxDurationMs,
+      });
     } finally {
-      lease?.close();
-      clearTimeout(timer);
-      input.signal?.removeEventListener("abort", cancel);
+      // 防御性释放：即使 startRun 之后出现未捕获异常也绝不泄漏写租约
+      taskRuns.leases.release(runId);
     }
-    if (deferred) deferred.workdir = workspaceDir ?? policy.allowedWorkdirs[0];
-    const result = await taskRuns.finishRun(runId, {
-      status,
-      summary,
-      usage,
-      artifactUris: [...artifacts],
-      retry: deferred,
-    });
-    trace?.record({ kind: "finished", status, text: summary });
-    await trace?.flush();
-    if (deferred) this.deps.onDeferred?.(result, deferred.target, deferred.gateId);
-    return result;
   }
 
   cancel(runId: string) {

@@ -76,6 +76,16 @@ export class RoleCompiler {
       formatActiveRulesForPrompt(await rules.listEffectiveActive([projectId])),
       `## 项目活简报 · ${project.title}
 ${charter?.entry.body ?? ""}`,
+      ...(project.instructionsMd.trim()
+        ? [`## 项目指令\n${project.instructionsMd.trim()}`]
+        : []),
+      ...(project.repoConfig
+        ? [
+            `## 项目代码仓库\nrepoRef=${project.repoConfig.repoRef}` +
+              (project.repoConfig.defaultBranch ? ` defaultBranch=${project.repoConfig.defaultBranch}` : "") +
+              (project.repoConfig.defaultBaseSha ? ` defaultBaseSha=${project.repoConfig.defaultBaseSha}` : ""),
+          ]
+        : []),
       `## ${role.name}（${role.kind}）
 ${role.systemPrompt}`,
     ];

@@ -153,10 +153,58 @@ export type * from "./workflows.ts";
 import type { TaskBlocker, TaskPriority, WorkflowFrame } from "./workflows.ts";
 import type { TraceStep, ExecutionChunk } from "./chat.ts";
 
+export interface ProjectRepoConfig {
+  /** 代码仓库标识（如 github.com/org/repo 或本地仓库名） */
+  repoRef: string;
+  /** 仓库本地路径或已登记的目录别名 */
+  localPath?: string | null;
+  /** 默认基线分支（如 main / feature/v3） */
+  defaultBranch?: string | null;
+  /** 可选固定的默认基线提交 SHA */
+  defaultBaseSha?: string | null;
+  /** 受信 Runner 列表（"server" 或 nodeId）；留空表示不限制 */
+  trustedRunners?: string[];
+  /** 独立 git worktree 存放根目录（留空由控制面托管） */
+  worktreeRoot?: string | null;
+}
+
+export interface TaskDisconnectSnapshot {
+  nodeId: string;
+  runId: string;
+  repoRef: string | null;
+  worktreePath: string | null;
+  branch: string | null;
+  baseSha: string | null;
+  dirtyFiles: string[];
+  dirty: boolean;
+  headSha?: string | null;
+  reason: string;
+  capturedAt: number;
+  reconciled: boolean;
+  reconciledAt?: number | null;
+  reconciledBy?: string | null;
+  reconcileNote?: string | null;
+}
+
+export interface WriteLease {
+  id: string;
+  resourceKey: string;
+  taskId: string;
+  ownerRunId: string;
+  nodeId: string;
+  worktreePath: string | null;
+  branch: string | null;
+  status: "active" | "released";
+  acquiredAt: number;
+  updatedAt: number;
+  releasedAt: number | null;
+}
+
 export interface Project {
   leadRoleId: string | null;
   description: string;
   instructionsMd: string;
+  repoConfig?: ProjectRepoConfig | null;
   id: string;
   slug: string;
   title: string;
@@ -280,6 +328,14 @@ export interface Task {
   nextWatchAt?: number | null;
   lastFailureSummary?: string | null;
   originMessageId?: string | null;
+  /** 隔离执行与仓库归属字段（非研发项目可为空） */
+  nodeId?: string | null;
+  repoRef?: string | null;
+  worktreePath?: string | null;
+  branch?: string | null;
+  baseSha?: string | null;
+  ownerRunId?: string | null;
+  disconnectSnapshot?: TaskDisconnectSnapshot | null;
 }
 
 export type TaskRunStatus = "running" | "done" | "failed" | "cancelled" | "retried";
@@ -302,6 +358,11 @@ export interface TaskRun {
   runtimeId: string;
   nodeId: string;
   sessionId: string | null;
+  repoRef?: string | null;
+  worktreePath?: string | null;
+  branch?: string | null;
+  baseSha?: string | null;
+  ownerRunId?: string | null;
   id: string;
   taskId: string;
   projectId: string;

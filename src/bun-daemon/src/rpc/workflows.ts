@@ -128,9 +128,34 @@ export async function workflowsRpc({ c, orch, opts, req, p, ok, fail, mutate }: 
             roleId: typeof p.roleId === "string" || p.roleId === null ? p.roleId : undefined,
             note: typeof p.note === "string" ? p.note : undefined,
             instruction: typeof p.instruction === "string" ? p.instruction : undefined,
+            workspaceDir: typeof p.workspaceDir === "string" ? p.workspaceDir : undefined,
             idempotencyKey: req.clientMutationId ?? req.id,
             signal: c.req.raw.signal,
           });
+        }),
+      );
+    case "tasks.reconcile":
+      if (p.actor === "agent") return fail("FORBIDDEN", "仅人工或受控控制面可确认断连对账", 403);
+      return ok(
+        await mutate(async (receipt) => {
+          await orch.recordUserActivity();
+          return orch.workspace.graph.reconcileDisconnect(
+            String(p.id ?? p.taskId ?? ""),
+            {
+              note: typeof p.note === "string" ? p.note : undefined,
+              reconciledBy: typeof p.reconciledBy === "string" ? p.reconciledBy : "human",
+              clearSnapshot: Boolean(p.clearSnapshot),
+            },
+            receipt,
+          );
+        }),
+      );
+    case "leases.list":
+      return ok(
+        await orch.leases.list({
+          taskId: typeof p.taskId === "string" ? p.taskId : undefined,
+          status: p.status === "active" || p.status === "released" ? p.status : undefined,
+          limit: typeof p.limit === "number" ? p.limit : undefined,
         }),
       );
     case "tasks.complete":

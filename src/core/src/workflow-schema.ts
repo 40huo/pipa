@@ -8,6 +8,13 @@ export const taskColumns = [
   ["dispatch_thread_id", "TEXT"],
   ["collector_id", "TEXT REFERENCES inbox_collectors(id)"],
   ["priority", "TEXT NOT NULL DEFAULT 'none'"],
+  ["node_id", "TEXT"],
+  ["repo_ref", "TEXT"],
+  ["worktree_path", "TEXT"],
+  ["branch", "TEXT"],
+  ["base_sha", "TEXT"],
+  ["owner_run_id", "TEXT"],
+  ["disconnect_snapshot_json", "TEXT"],
 ];
 
 export const workflowTables = [

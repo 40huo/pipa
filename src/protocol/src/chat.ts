@@ -77,6 +77,7 @@ export interface ProjectFields {
   leadRoleId?: string | null;
   description?: string;
   instructionsMd?: string;
+  repoConfig?: import("./index.ts").ProjectRepoConfig | null;
   status?: ProjectStatus;
   pulseText?: string;
 }

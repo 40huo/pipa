@@ -248,10 +248,11 @@ test("本机 WebSocket ACP 正常流式结束，忽略其他会话并拒绝原�
 test("Run 短令牌不能跨轮使用或出现在工具参数里，重放不重复写入，结束后撤权", async () => {
   const orch = await PipaLocalOrchestrator.open();
   try {
-    const task = await orch.workspace.createTask({ title: "令牌", projectId });
+    const taskA = await orch.workspace.createTask({ title: "令牌 A", projectId });
+    const taskB = await orch.workspace.createTask({ title: "令牌 B", projectId });
     const role = await new RoleCompiler(orch).compile("writer", projectId, ["bb_write"]);
-    const open = async () => {
-      const run = await orch.taskRuns.startRun({ projectId, taskId: task.id, requestText: "令牌" });
+    const open = async (taskId: string) => {
+      const run = await orch.taskRuns.startRun({ projectId, taskId, requestText: "令牌" });
       const lease = orch.bridge.open(
         {
           runId: run.id,
@@ -267,8 +268,8 @@ test("Run 短令牌不能跨轮使用或出现在工具参数里，重放不重�
       );
       return { run, lease };
     };
-    const a = await open(),
-      b = await open();
+    const a = await open(taskA.id),
+      b = await open(taskB.id);
     const rpc = (body: string) => ({
       jsonrpc: "2.0",
       method: "tools/call",

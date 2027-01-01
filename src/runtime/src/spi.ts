@@ -36,6 +36,10 @@ export interface CompiledRunSpec {
   resumeSessionId?: string;
   recovering?: boolean;
   workspaceDir?: string;
+  repoRef?: string;
+  worktreePath?: string;
+  branch?: string;
+  baseSha?: string;
   maxDurationMs: number;
   maxCostUsd: number;
 }
