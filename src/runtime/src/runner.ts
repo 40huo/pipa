@@ -658,12 +658,18 @@ export class RuntimeRunner {
           signal.throwIfAborted();
           if (event.kind === "usage") {
             const u = event.usage;
-            const counts = [u.inputTokens, u.outputTokens, u.costUsd];
+            const counts = [u.inputTokens, u.outputTokens, u.cacheReadTokens, u.cacheWriteTokens, u.costUsd];
             if (counts.some((v) => v !== undefined && (!Number.isFinite(v) || v < 0)))
               throw new Error("无效用量");
             usage = {
               inputTokens: Math.max(usage.inputTokens ?? 0, u.inputTokens ?? 0),
               outputTokens: Math.max(usage.outputTokens ?? 0, u.outputTokens ?? 0),
+              ...(usage.cacheReadTokens !== undefined || u.cacheReadTokens !== undefined
+                ? { cacheReadTokens: Math.max(usage.cacheReadTokens ?? 0, u.cacheReadTokens ?? 0) }
+                : {}),
+              ...(usage.cacheWriteTokens !== undefined || u.cacheWriteTokens !== undefined
+                ? { cacheWriteTokens: Math.max(usage.cacheWriteTokens ?? 0, u.cacheWriteTokens ?? 0) }
+                : {}),
               costUsd: Math.max(usage.costUsd ?? 0, u.costUsd ?? 0),
             };
             if (usage.costUsd! > maxCostUsd) abort.abort("超出执行费用上限");

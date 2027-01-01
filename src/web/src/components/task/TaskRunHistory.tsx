@@ -16,6 +16,7 @@ import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/
 import { Skeleton } from "@/components/ui/skeleton.tsx";
 import { Spinner } from "@/components/ui/spinner.tsx";
 import {
+  formatCacheUsageSummary,
   formatDateTime,
   formatDuration,
   ORIGIN_CHANNEL_LABEL,
@@ -93,15 +94,18 @@ function RunTraceCard({
     return mergeTraceSteps(base, liveSteps);
   }, [run.traceSteps, fetchedTrace, liveSteps]);
 
+  const cacheSummary = useMemo(() => formatCacheUsageSummary(run.usage), [run.usage]);
+
   const tokenSummary = useMemo(() => {
     const input = run.usage?.inputTokens ?? 0;
     const output = run.usage?.outputTokens ?? 0;
     const cost = run.usage?.costUsd;
     const parts: string[] = [];
-    if (input || output) parts.push(`${input}/${output} tok`);
+    if (input || output || cacheSummary) parts.push(`${input}/${output} tok`);
+    if (cacheSummary) parts.push(cacheSummary.label);
     if (typeof cost === "number" && cost > 0) parts.push(`$${cost.toFixed(4)}`);
     return parts.join(" · ");
-  }, [run.usage]);
+  }, [run.usage, cacheSummary]);
 
   return (
     <Collapsible
@@ -133,7 +137,9 @@ function RunTraceCard({
             {job && job.exitCode !== null ? (
               <span>exit={job.exitCode}</span>
             ) : null}
-            {tokenSummary ? <span>{tokenSummary}</span> : null}
+            {tokenSummary ? (
+              <span title={cacheSummary?.title}>{tokenSummary}</span>
+            ) : null}
             <span>{run.status === "queued" ? "排队中" : formatDuration(run.startedAt, run.endedAt)}</span>
             <span>{formatDateTime(run.startedAt)}</span>
           </div>

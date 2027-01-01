@@ -43,13 +43,15 @@ function eventFrom(value: unknown): RuntimeEvent {
       spillUri: typeof spillUri === "string" ? spillUri : undefined,
     };
   if (kind === "usage") {
-    const { inputTokens, outputTokens, costUsd } = record(usage);
+    const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd } = record(usage);
     const number = (v: unknown) => (v === undefined ? undefined : typeof v === "number" ? v : NaN);
     return {
       kind,
       usage: {
         inputTokens: number(inputTokens),
         outputTokens: number(outputTokens),
+        cacheReadTokens: number(cacheReadTokens),
+        cacheWriteTokens: number(cacheWriteTokens),
         costUsd: number(costUsd),
       },
     };

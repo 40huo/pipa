@@ -10,6 +10,7 @@ import {
   str,
 } from "../../host.ts";
 import { FocusMetaDoc } from "../signals.ts";
+import { formatTurnContextHeader, prependTurnContext } from "../turn-context.ts";
 import { type ToolContext, textResult, readFocusMeta, DEFAULT_WORKER_TOOLS } from "./context.ts";
 import { extractAssistantText } from "../focus-stream.ts";
 
@@ -148,10 +149,15 @@ export function dispatchTools(context: ToolContext, registryToolsMap: ReadonlyMa
       }
 
       const signalKey = `child:${String(childConv.id)}`;
+      const childTurnHeader = formatTurnContextHeader({
+        nowMs: Date.now(),
+        timezone: parentMeta?.timezone ?? deps.defaultTimezone,
+        triggerHeader: `spawned_by=${String(api.conversationId)}`,
+      });
       await childConv.submit(
         {
           type: "input",
-          content: args.objective,
+          content: prependTurnContext(args.objective, childTurnHeader),
           requestId: `spawn:${api.callId}`,
           notify: { taskId: api.taskId, key: signalKey },
         },

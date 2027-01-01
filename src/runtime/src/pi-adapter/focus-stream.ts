@@ -30,13 +30,46 @@ export function extractAssistantText(
 }
 
 export function usageTotals(state: UsageState): Required<TaskRunUsage> {
-  const sum = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+  const sum: Required<TaskRunUsage> = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    costUsd: 0,
+  };
   for (const value of [...Object.values(state.models), ...Object.values(state.tools)]) {
-    sum.inputTokens += value.input;
-    sum.outputTokens += value.output;
-    sum.costUsd += value.cost.total;
+    sum.inputTokens += value.input ?? 0;
+    sum.outputTokens += value.output ?? 0;
+    sum.cacheReadTokens += value.cacheRead ?? 0;
+    sum.cacheWriteTokens += value.cacheWrite ?? 0;
+    sum.costUsd += value.cost?.total ?? 0;
   }
   return sum;
+}
+
+/** 兼容缺少 cache 字段的历史 usageBase 持久化快照，避免差值计算产出 NaN。 */
+export function normalizeUsageBase(base: Partial<TaskRunUsage> | undefined): Required<TaskRunUsage> {
+  return {
+    inputTokens: base?.inputTokens ?? 0,
+    outputTokens: base?.outputTokens ?? 0,
+    cacheReadTokens: base?.cacheReadTokens ?? 0,
+    cacheWriteTokens: base?.cacheWriteTokens ?? 0,
+    costUsd: base?.costUsd ?? 0,
+  };
+}
+
+export function diffUsage(
+  current: Required<TaskRunUsage>,
+  base: Partial<TaskRunUsage> | undefined,
+): Required<TaskRunUsage> {
+  const prev = normalizeUsageBase(base);
+  return {
+    inputTokens: Math.max(0, current.inputTokens - prev.inputTokens),
+    outputTokens: Math.max(0, current.outputTokens - prev.outputTokens),
+    cacheReadTokens: Math.max(0, current.cacheReadTokens - prev.cacheReadTokens),
+    cacheWriteTokens: Math.max(0, current.cacheWriteTokens - prev.cacheWriteTokens),
+    costUsd: Math.max(0, current.costUsd - prev.costUsd),
+  };
 }
 
 export async function watchConversation(

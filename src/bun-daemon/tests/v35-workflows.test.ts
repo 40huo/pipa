@@ -46,13 +46,13 @@ test("v3.5 定时采集、独立令牌去重、规划轮次只能保存草案、
     now: () => now,
     modelsForProject: () => createScriptedTestModels(ctx => {
       if (ctx.messages.findLast(msg => msg.role !== "system")?.role !== "user") return { text: "已归档" };
-      if (ctx.systemText.includes("inbox.collect")) {
+      if (ctx.lastUserText.includes("inbox.collect")) {
         collections++;
         return { toolCalls: [{ name: "inbox_add_item", id: "collect", arguments: {
           title: "调研条目", dedupeKey: "upstream-1", bodyMd: "Authorization: Bearer fake-collector",
         } }] };
       }
-      if (ctx.systemText.includes("inbox.plan")) return { toolCalls: [
+      if (ctx.lastUserText.includes("inbox.plan")) return { toolCalls: [
         { name: "manage_task", id: "unauthorized", arguments: { action: "create", title: "偷偷派发" } },
         { name: "inbox_save_plan", id: "draft", arguments: {
           title: "批次", summaryMd: "合并同一线索", proposedActions: [
@@ -177,7 +177,7 @@ test("v3.5 混合 DAG 拒环、无阶段并行、待审唤醒、主管放行与�
     modelsForProject: () => createScriptedTestModels(ctx => {
       if (ctx.messages.findLast(m => m.role !== "system")?.role !== "user") return { text: "处理完毕" };
       deliveries.push(ctx.systemText);
-      if (ctx.systemText.includes("wakeup.fired")) return { toolCalls: [
+      if (ctx.lastUserText.includes("wakeup.fired")) return { toolCalls: [
         { id: "ok", name: "manage_task", arguments: { id: first, action: "approve_subtask" } },
         { id: "reject", name: "manage_task", arguments: { id: risk, action: "complete_subtask" } },
         { id: "reset", name: "manage_task", arguments: { id: risk, action: "update", requiresHumanReview: false } },
@@ -441,7 +441,7 @@ test("v3.5 人工规划与归档、未配置主密钥也必须验证独立令牌
   let ids: string[] = [];
   const o = await PipaLocalOrchestrator.open({
     modelsForProject: () => createScriptedTestModels((ctx, index) => {
-      if (!index && ctx.systemText.includes("inbox.plan")) return { toolCalls: [
+      if (!index && ctx.lastUserText.includes("inbox.plan")) return { toolCalls: [
         { name: "inbox_save_plan", id: "draft", arguments: { title: "今日规划",
           proposedActions: [{ inboxItemIds: ids, title: "汇总", needsHumanDecision: true, reason: "同一来源" }] } },
       ] };

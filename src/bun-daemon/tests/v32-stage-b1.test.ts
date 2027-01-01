@@ -380,7 +380,9 @@ describe("PiPa v3.2 Stage B1：单总管家收敛、轻量任务流、日程绑�
       virtualNow = Date.parse("2026-12-28T09:00:00+08:00");
       await orch2.tickAlarms(virtualNow);
       await orch2.waitAllIdle();
-      expect(workerWakes).toEqual(["执行 09:00 直派采集"]);
+      expect(workerWakes).toHaveLength(1);
+      expect(workerWakes[0]).toContain("[TRIGGER] schedule.fired");
+      expect(workerWakes[0]).toContain("执行 09:00 直派采集");
       expect(conciergeWakes).toHaveLength(0);
       const runs = await orch2.taskRuns.listRuns({ projectId: "personal-ops" });
       expect(runs).toHaveLength(1);
@@ -389,7 +391,9 @@ describe("PiPa v3.2 Stage B1：单总管家收敛、轻量任务流、日程绑�
       virtualNow = Date.parse("2026-12-28T10:00:00+08:00");
       await orch2.tickAlarms(virtualNow);
       await orch2.waitAllIdle();
-      expect(conciergeWakes).toEqual(["执行 10:00 晨报汇总"]);
+      expect(conciergeWakes).toHaveLength(1);
+      expect(conciergeWakes[0]).toContain("[TRIGGER] schedule.fired");
+      expect(conciergeWakes[0]).toContain("执行 10:00 晨报汇总");
 
       await orch2.close();
     } finally {

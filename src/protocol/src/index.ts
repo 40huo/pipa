@@ -368,6 +368,8 @@ export interface EvidenceRef {
 export interface TaskRunUsage {
   inputTokens?: number;
   outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   costUsd?: number;
 }
 

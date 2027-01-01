@@ -26,6 +26,12 @@ export {
   type RuntimeModelEnv,
 } from "./pi-adapter/models.ts";
 export { PipaFocusRuntime, type PipaFocusRuntimeOptions } from "./pi-adapter/harness.ts";
+export { diffUsage, normalizeUsageBase, usageTotals } from "./pi-adapter/focus-stream.ts";
+export {
+  formatTurnContextHeader,
+  prependTurnContext,
+  type TurnContextHeaderInput,
+} from "./pi-adapter/turn-context.ts";
 export { FocusMetaDoc, GateDecisionSignal, type GateDecisionValue } from "./pi-adapter/signals.ts";
 export {
   DEFAULT_SPILL_THRESHOLD_BYTES,

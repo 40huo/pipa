@@ -145,7 +145,7 @@ describe("PiPa v3 隔夜真实韧性验收：离线补发 + 冷启动调度 + �
     const makeModels = () =>
       createScriptedTestModels((ctx) => {
         const last = [...ctx.messages].reverse().find((m) => m.role !== "system");
-        const isScheduledWake = ctx.systemText.includes("schedule.fired");
+        const isScheduledWake = ctx.lastUserText.includes("schedule.fired");
 
         if (last?.role === "user" && !isScheduledWake) {
           return {
