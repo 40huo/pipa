@@ -152,7 +152,7 @@ export type * from "./chat.ts";
 export type * from "./jobs.ts";
 export type * from "./workflows.ts";
 import type { TaskBlocker, TaskPriority, WorkflowFrame } from "./workflows.ts";
-import type { TraceStep, ExecutionChunk } from "./chat.ts";
+import type { TraceStep, ExecutionChunk, ChatAttachmentSummary } from "./chat.ts";
 import type { CheckEvidence, CommitDelivery } from "./jobs.ts";
 
 export interface ProjectRepoConfig {
@@ -314,6 +314,7 @@ export interface ConciergeMessageItem {
   category?: ConciergeMessageCategory;
   silentReason?: SilentReason;
   attachedOutputs?: string[];
+  attachments?: ChatAttachmentSummary[];
   notify?: boolean;
   originMessageId?: string | null;
   isUserInitiated?: boolean;

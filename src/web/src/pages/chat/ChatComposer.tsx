@@ -1,4 +1,15 @@
-import { AtSign, FolderKanban, Search } from "lucide-react";
+import { useRef, useState } from "react";
+import {
+  AlertCircle,
+  AtSign,
+  FileText,
+  FolderKanban,
+  Paperclip,
+  RotateCcw,
+  Search,
+  Upload,
+  X,
+} from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
 import { Badge } from "@/components/ui/badge.tsx";
 import { Button } from "@/components/ui/button.tsx";
@@ -6,15 +17,144 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/in
 import { Kbd } from "@/components/ui/kbd.tsx";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "@/components/ui/menu.tsx";
 import { Popover, PopoverPopup, PopoverTrigger } from "@/components/ui/popover.tsx";
+import { Spinner } from "@/components/ui/spinner.tsx";
+import { cn } from "@/lib/utils.ts";
 import { ChatModelMenu } from "../../components/ModelMenu.tsx";
+import {
+  type DraftAttachment,
+  extractPastedFiles,
+  formatFileSize,
+} from "../../lib/chat-attachments.ts";
+import { buildAttachmentUrl } from "../../lib/rpc.ts";
 import type { useChat } from "./useChat.ts";
 
+export function DraftAttachmentBar({
+  items,
+  onRemove,
+  onRetry,
+}: {
+  items: readonly DraftAttachment[];
+  onRemove: (localId: string) => void;
+  onRetry: (localId: string) => void;
+}) {
+  if (items.length === 0) return null;
+
+  return (
+    <div
+      aria-label="待发送附件"
+      className="flex flex-wrap items-center gap-2 border-b border-border/70 px-3 pt-2.5 pb-2"
+    >
+      {items.map((item) => {
+        const previewSrc =
+          item.localPreviewUrl ??
+          (item.uploaded?.kind === "image"
+            ? buildAttachmentUrl(item.uploaded.id, { inline: true })
+            : null);
+
+        if (item.isImage && previewSrc) {
+          return (
+            <div
+              key={item.localId}
+              className={cn(
+                "group relative size-14 shrink-0 overflow-hidden rounded-lg border bg-muted/40",
+                item.status === "error" ? "border-destructive" : "border-border",
+              )}
+              title={item.error ? `${item.filename}：${item.error}` : `${item.filename} (${formatFileSize(item.sizeBytes)})`}
+            >
+              <img
+                src={previewSrc}
+                alt={item.filename}
+                className="size-full object-cover"
+              />
+              {item.status === "uploading" ? (
+                <div className="absolute inset-0 flex items-center justify-center bg-background/70">
+                  <Spinner className="size-4" />
+                </div>
+              ) : null}
+              {item.status === "error" ? (
+                <button
+                  type="button"
+                  aria-label={`重试上传 ${item.filename}`}
+                  onClick={() => onRetry(item.localId)}
+                  className="absolute inset-0 flex flex-col items-center justify-center gap-0.5 bg-background/85 text-[10px] font-medium text-destructive-foreground"
+                >
+                  <RotateCcw className="size-3.5" />
+                  <span>重试</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                aria-label={`移除附件 ${item.filename}`}
+                onClick={() => onRemove(item.localId)}
+                className="absolute top-0.5 right-0.5 flex size-4 cursor-pointer items-center justify-center rounded-full bg-background/90 text-foreground shadow-xs transition-colors hover:bg-destructive hover:text-destructive-foreground"
+              >
+                <X className="size-2.5" />
+              </button>
+            </div>
+          );
+        }
+
+        return (
+          <div
+            key={item.localId}
+            className={cn(
+              "flex max-w-[230px] items-center gap-2 rounded-lg border bg-muted/40 px-2.5 py-1.5 text-xs",
+              item.status === "error" ? "border-destructive" : "border-border",
+            )}
+            title={item.error ? `${item.filename}：${item.error}` : item.filename}
+          >
+            {item.status === "uploading" ? (
+              <Spinner className="size-3.5 shrink-0" />
+            ) : item.status === "error" ? (
+              <AlertCircle className="size-3.5 shrink-0 text-destructive-foreground" />
+            ) : (
+              <FileText className="size-3.5 shrink-0 text-muted-foreground" />
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="truncate font-medium text-foreground">{item.filename}</div>
+              <div className="truncate font-mono text-[10.5px] text-muted-foreground">
+                {item.status === "uploading"
+                  ? "上传中…"
+                  : item.status === "error"
+                    ? item.error || "上传失败"
+                    : formatFileSize(item.sizeBytes)}
+              </div>
+            </div>
+            {item.status === "error" ? (
+              <button
+                type="button"
+                aria-label={`重试上传 ${item.filename}`}
+                onClick={() => onRetry(item.localId)}
+                className="cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+              >
+                <RotateCcw className="size-3" />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              aria-label={`移除附件 ${item.filename}`}
+              onClick={() => onRemove(item.localId)}
+              className="cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              <X className="size-3" />
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export function ChatComposer({
-  draft, setDraft, contextProjectId, setContextProjectId, sendError, docPickerOpen,
+  draft, setDraft, draftAttachments, sendState, addFiles, retryAttachment, removeAttachment,
+  fileInputRef, contextProjectId, setContextProjectId, sendError, docPickerOpen,
   setDocPickerOpen, docSearch, setDocSearch, textareaRef, projects, resolvedThreadId,
   currentProject, activeRole, actorName, isRunning, sendMutation, abortMutation, filteredDocRefs,
   handleSubmit,
 }: ReturnType<typeof useChat>["composer"]) {
+  const [dragging, setDragging] = useState(false);
+  const dragDepthRef = useRef(0);
+
   return (
     <div className="shrink-0 bg-background px-4 pt-1 pb-3">
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
@@ -23,14 +163,78 @@ export function ChatComposer({
             <AlertTitle>发送失败</AlertTitle>
             <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
               <span>{sendError}</span>
-              <Button variant="outline" size="xs" onClick={() => handleSubmit("queue")}>
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={!sendState.canSend}
+                onClick={() => handleSubmit("queue")}
+              >
                 重试
               </Button>
             </AlertDescription>
           </Alert>
         ) : null}
 
-        <div className="rounded-xl border border-input bg-card shadow-xs/5 transition-shadow focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/20">
+        <div
+          onDragEnter={(e) => {
+            if (!e.dataTransfer?.types?.includes("Files")) return;
+            e.preventDefault();
+            dragDepthRef.current += 1;
+            setDragging(true);
+          }}
+          onDragOver={(e) => {
+            if (!e.dataTransfer?.types?.includes("Files")) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "copy";
+          }}
+          onDragLeave={(e) => {
+            if (!dragging) return;
+            e.preventDefault();
+            dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+            if (dragDepthRef.current === 0) setDragging(false);
+          }}
+          onDrop={(e) => {
+            if (!e.dataTransfer?.files?.length) return;
+            e.preventDefault();
+            dragDepthRef.current = 0;
+            setDragging(false);
+            addFiles(Array.from(e.dataTransfer.files));
+          }}
+          className={cn(
+            "relative rounded-xl border bg-card shadow-xs/5 transition-all focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/20",
+            dragging
+              ? "border-primary ring-[3px] ring-primary/25 bg-accent/20"
+              : "border-input",
+          )}
+        >
+          {dragging ? (
+            <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-background/80 backdrop-blur-[1px]">
+              <div className="flex items-center gap-2 rounded-lg border border-primary/40 bg-card px-3.5 py-2 text-xs font-medium text-foreground shadow-sm">
+                <Upload className="size-3.5 text-primary" />
+                <span>松开以上传图片或文件（最多 5 个，单文件 ≤ 10 MiB）</span>
+              </div>
+            </div>
+          ) : null}
+
+          <DraftAttachmentBar
+            items={draftAttachments}
+            onRemove={removeAttachment}
+            onRetry={retryAttachment}
+          />
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            aria-label="选择上传附件"
+            className="hidden"
+            onChange={(e) => {
+              const files = e.currentTarget.files ? Array.from(e.currentTarget.files) : [];
+              e.currentTarget.value = "";
+              if (files.length > 0) addFiles(files);
+            }}
+          />
+
           <textarea
             ref={textareaRef}
             aria-label="输入消息"
@@ -39,6 +243,14 @@ export function ChatComposer({
               setDraft(e.target.value);
               e.currentTarget.style.height = "auto";
               e.currentTarget.style.height = `${Math.min(200, e.currentTarget.scrollHeight)}px`;
+            }}
+            onPaste={(e) => {
+              const { files, hasPlainText } = extractPastedFiles(e.clipboardData);
+              if (files.length === 0) return;
+              if (!hasPlainText) {
+                e.preventDefault();
+              }
+              addFiles(files);
             }}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing) return;
@@ -49,14 +261,16 @@ export function ChatComposer({
               }
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
-                handleSubmit(isRunning ? "steer" : "queue");
+                if (sendState.canSend) {
+                  handleSubmit(isRunning ? "steer" : "queue");
+                }
               }
             }}
             rows={1}
             placeholder={
               currentProject
-                ? `给「${currentProject.title}」主管 ${actorName} 发消息…`
-                : "给总管家发消息，Enter 发送，Shift+Enter 换行…"
+                ? `给「${currentProject.title}」主管 ${actorName} 发消息，可粘贴截图或拖拽文件…`
+                : "给总管家发消息，Enter 发送，Shift+Enter 换行，支持粘贴截图或拖拽文件…"
             }
             className="min-h-16 max-h-[200px] w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1.5 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none sm:min-h-[44px]"
           />
@@ -112,6 +326,18 @@ export function ChatComposer({
                 </PopoverPopup>
               </Popover>
 
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                aria-label="上传附件"
+                title="上传图片或文件（最多 5 个，单文件 ≤ 10 MiB）"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <Paperclip />
+                <span>附件</span>
+              </Button>
+
               {!currentProject && resolvedThreadId === "concierge" && projects.length > 0 ? (
                 <Menu>
                   <MenuTrigger render={<Button variant="ghost" size="xs" />}>
@@ -145,6 +371,11 @@ export function ChatComposer({
             </div>
 
             <div className="ms-auto flex shrink-0 items-center gap-1.5">
+              {sendState.isUploading ? (
+                <span className="text-xs text-muted-foreground">附件上传中…</span>
+              ) : sendState.hasFailed ? (
+                <span className="text-xs text-destructive-foreground">请重试或移除失败附件</span>
+              ) : null}
               {isRunning ? (
                 <>
                   <Button
@@ -158,7 +389,7 @@ export function ChatComposer({
                   <Button
                     variant="default"
                     size="sm"
-                    disabled={!draft.trim() || sendMutation.isPending}
+                    disabled={!sendState.canSend}
                     onClick={() => handleSubmit("steer")}
                   >
                     追加纠偏
@@ -170,7 +401,7 @@ export function ChatComposer({
                   <Button
                     variant="default"
                     size="sm"
-                    disabled={!draft.trim()}
+                    disabled={!sendState.canSend}
                     loading={sendMutation.isPending}
                     onClick={() => handleSubmit("queue")}
                   >

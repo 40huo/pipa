@@ -63,7 +63,10 @@ export const FAKE_MODEL_REF: ModelRef = {
   modelId: "fake-v2",
 };
 
-export function createScriptedTestModels(handler: ScriptedModelStep): Models {
+export function createScriptedTestModels(
+  handler: ScriptedModelStep,
+  opts?: { input?: Array<"text" | "image"> },
+): Models {
   let callIndex = 0;
 
   const modelDef: Model<"openai-completions"> = {
@@ -73,7 +76,7 @@ export function createScriptedTestModels(handler: ScriptedModelStep): Models {
     provider: FAKE_MODEL_REF.provider,
     baseUrl: "http://fake.local",
     reasoning: false,
-    input: ["text"],
+    input: opts?.input ?? ["text", "image"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 128_000,
     maxTokens: 4096,

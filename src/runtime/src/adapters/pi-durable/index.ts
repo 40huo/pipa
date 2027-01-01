@@ -17,6 +17,8 @@ export type ConciergeSession = Pick<
   | "listMessages"
   | "signalGate"
   | "setDefaultModel"
+  | "supportsImageInput"
+  | "activeModelLabel"
   | "updateConciergeConfig"
   | "waitForIdle"
   | "close"
@@ -106,7 +108,7 @@ export class PiDurableAdapter implements AgentRuntimeAdapter {
       objective: project ? `统筹项目 ${project.title}` : "全局总管家：统一受理需求、归类项目、派发 Worker 角色与协调汇报。",
       mountUris: project ? [project.charterUri] : [],
       allowedTools,
-      readonlyPrefixes: ["bb://profile/policies.yaml"],
+      readonlyPrefixes: ["bb://profile/policies.yaml", "bb://scratch/uploads/"],
       maxCostUsd: role.policy.maxCostUsd,
       timezone: context.defaultTimezone,
     });

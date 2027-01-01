@@ -131,7 +131,7 @@ ${skill.description}`);
       skills,
       mcpTools,
       systemPrompt: lines.filter(Boolean).join("\n\n"),
-      readonlyPrefixes: ["bb://profile/policies.yaml", ...(role.kind === "worker" ? ["bb://plans/"] : [])],
+      readonlyPrefixes: ["bb://profile/policies.yaml", "bb://scratch/uploads/", ...(role.kind === "worker" ? ["bb://plans/"] : [])],
     };
   }
 }

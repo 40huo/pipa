@@ -35,8 +35,11 @@ export {
 export { createPipaTools, defaultToolsForKind, type PipaToolsDeps } from "./pi-adapter/tools.ts";
 export {
   MemoryStorage,
+  type ImageContent,
   type ModelRef as RuntimeModelRef,
   type Storage as RuntimeStorage,
+  type TextContent,
+  type UserInput,
 } from "./host.ts";
 export type { Models as RuntimeModels } from "./host.ts";
 export type * from "./spi.ts";

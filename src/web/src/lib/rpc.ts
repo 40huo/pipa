@@ -1,5 +1,5 @@
 // 轻量 JSON-RPC + 全局 SSE 客户端（自动附带 clientMutationId 幂等键 + Bearer Token Header）
-import type { RpcResponse, ServerFrame, V35RpcMethods } from "@pipa/protocol";
+import type { ChatAttachmentSummary, RpcResponse, ServerFrame, V35RpcMethods } from "@pipa/protocol";
 import { consumeSseBuffer } from "./stream-reconcile.ts";
 
 export interface RuntimeHealthItem {
@@ -105,6 +105,83 @@ export function buildExportUrl(format: "tar.gz" | "json"): string {
   const qs = new URLSearchParams({ format });
   if (token) qs.set("token", token);
   return `/api/export?${qs.toString()}`;
+}
+
+export function buildAttachmentUrl(id: string, opts?: { inline?: boolean }): string {
+  const qs = new URLSearchParams();
+  if (opts?.inline) qs.set("inline", "1");
+  const token = getStoredToken();
+  if (token) qs.set("token", token);
+  const query = qs.toString();
+  return `/api/attachments/${encodeURIComponent(id)}${query ? `?${query}` : ""}`;
+}
+
+export async function uploadAttachment(input: {
+  file: File;
+  threadId: string;
+  projectId?: string | null;
+  modelImage?: Blob | null;
+  signal?: AbortSignal;
+}): Promise<ChatAttachmentSummary> {
+  const form = new FormData();
+  form.append("file", input.file, input.file.name);
+  form.append("threadId", input.threadId);
+  if (input.projectId) {
+    form.append("projectId", input.projectId);
+  }
+  if (input.modelImage) {
+    form.append("modelImage", input.modelImage, `model-${input.file.name}`);
+  }
+
+  const headers: Record<string, string> = {};
+  const token = getStoredToken();
+  if (token) headers["authorization"] = `Bearer ${token}`;
+
+  const res = await fetch("/api/attachments", {
+    method: "POST",
+    headers,
+    body: form,
+    signal: input.signal,
+  });
+
+  const json = (await res.json().catch(() => null)) as
+    | { ok: true; attachment: ChatAttachmentSummary }
+    | { ok: false; error?: { code?: string; message?: string } }
+    | null;
+
+  if (!res.ok || !json || !json.ok) {
+    const err = json && !json.ok ? json.error : undefined;
+    throw new RpcError(
+      err?.code ?? "UPLOAD_ERROR",
+      err?.message ?? `附件上传失败（HTTP ${res.status}）`,
+      res.status,
+    );
+  }
+  return json.attachment;
+}
+
+export async function deleteAttachment(id: string): Promise<{ deleted: boolean; id: string }> {
+  const headers: Record<string, string> = {};
+  const token = getStoredToken();
+  if (token) headers["authorization"] = `Bearer ${token}`;
+
+  const res = await fetch(`/api/attachments/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers,
+  });
+  const json = (await res.json().catch(() => null)) as
+    | { ok: true; deleted: boolean; id: string }
+    | { ok: false; error?: { code?: string; message?: string } }
+    | null;
+  if (!res.ok || !json || !json.ok) {
+    const err = json && !json.ok ? json.error : undefined;
+    throw new RpcError(
+      err?.code ?? "DELETE_ERROR",
+      err?.message ?? `删除附件失败（HTTP ${res.status}）`,
+      res.status,
+    );
+  }
+  return { deleted: json.deleted, id: json.id };
 }
 
 export function connectDaemonEvents(handlers: {

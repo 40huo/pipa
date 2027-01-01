@@ -32,6 +32,7 @@ import {
   AgentPackageService,
   AlarmMultiplexer,
   applyCoreMigrations,
+  ChatAttachmentService,
   ConciergeStateService,
   ChatService,
   ExecutionTraceService,
@@ -76,6 +77,7 @@ import {
   type RuntimeRegistry,
   type RuntimeModelRef,
   type RuntimeModels,
+  type UserInput,
 } from "@pipa/runtime";
 import { RunnerHub } from "./runner-hub.ts";
 import { mkdir } from "node:fs/promises";
@@ -170,6 +172,8 @@ export class PipaLocalOrchestrator {
   >();
   readonly db: BunSqliteDB;
   readonly blobs: BlobStore;
+  readonly attachments: ChatAttachmentService;
+  private readonly inflightAttachmentIds = new Set<string>();
   readonly outbox: OutboxService;
   readonly idempotency: MutationIdempotencyService;
   readonly bb: UnifiedBlackboard;
@@ -259,6 +263,7 @@ export class PipaLocalOrchestrator {
     });
 
     this.chat = new ChatService(db, this.now);
+    this.attachments = new ChatAttachmentService(db, this.blobs, this.bb, this.now);
     this.traces = new ExecutionTraceService(db, this.now);
     const store = new WorkflowStore(db, this.now, (frames, deliveries) => {
       for (const frame of frames) for (const listener of this.workflowListeners) listener(frame);
@@ -616,24 +621,99 @@ export class PipaLocalOrchestrator {
   }
 
   async sendChat(input: {
-    threadId: string; turnId: string; text: string; wait?: boolean; mode?: "queue" | "steer";
+    threadId: string;
+    turnId: string;
+    text?: string;
+    attachmentIds?: string[];
+    wait?: boolean;
+    mode?: "queue" | "steer";
     contextProjectId?: string;
   }): Promise<ChatReceipt> {
-    if (!input.text.trim()) throw new Error("对话消息不能为空");
+    const rawText = typeof input.text === "string" ? input.text : "";
+    const attachmentIds = Array.isArray(input.attachmentIds)
+      ? [
+          ...new Set(
+            input.attachmentIds
+              .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+              .map((x) => x.trim()),
+          ),
+        ]
+      : [];
+    if (!rawText.trim() && attachmentIds.length === 0) {
+      throw new Error("对话消息与附件不能同时为空");
+    }
     const thread = await this.chat.get(input.threadId);
     const unit = await this.threadSession(thread);
-    await this.recordUserActivity();
     const context = input.contextProjectId;
-    const origin = await this.originMessages.record({
-      channel: "web", actorKind: "human", senderRef: "human:web",
-      projectId: thread.projectId ?? context ?? null, body: input.text, idempotencyKey: `origin:${input.turnId}`,
-    });
-    const receipt = await unit.runtime.enqueue({
-      idempotencyKey: input.turnId, text: context ? `[项目上下文: ${context}] ${input.text}` : input.text,
-      triggerHeader: context ? `human.msg project=${context}` : "human.msg",
-      originMessageId: origin.id, userInitiated: true, mode: input.mode, wait: input.wait,
-    });
-    return { threadId: thread.id, turnId: input.turnId, ...receipt };
+
+    for (const id of attachmentIds) {
+      if (this.inflightAttachmentIds.has(id)) {
+        throw new Error(`ATTACHMENT_BOUND：附件正在发送中，请勿重复引用（${id}）`);
+      }
+    }
+    for (const id of attachmentIds) this.inflightAttachmentIds.add(id);
+
+    try {
+      const prepared = await this.attachments.prepareForSend({
+        attachmentIds,
+        threadId: thread.id,
+        threadProjectId: thread.projectId,
+        contextProjectId: context,
+        modelSupportsImages: unit.runtime.supportsImageInput(),
+        activeModelLabel: unit.runtime.activeModelLabel(),
+      });
+
+      await this.recordUserActivity();
+      const origin = await this.originMessages.record({
+        channel: "web",
+        actorKind: "human",
+        senderRef: "human:web",
+        projectId: thread.projectId ?? context ?? null,
+        body: rawText,
+        attachmentRefs: prepared.originRefs,
+        idempotencyKey: `origin:${input.turnId}`,
+      });
+
+      const baseModelText = context
+        ? rawText
+          ? `[项目上下文: ${context}] ${rawText}`
+          : `[项目上下文: ${context}]`
+        : rawText;
+      const combinedModelText = [baseModelText, prepared.textAppendix]
+        .filter((s) => s.trim().length > 0)
+        .join("\n\n");
+
+      const modelContent: UserInput =
+        prepared.images.length > 0
+          ? [
+              ...(combinedModelText ? [{ type: "text" as const, text: combinedModelText }] : []),
+              ...prepared.images,
+            ]
+          : combinedModelText;
+
+      const displayText =
+        attachmentIds.length > 0
+          ? rawText
+          : context
+            ? `[项目上下文: ${context}] ${rawText}`
+            : rawText;
+
+      const receipt = await unit.runtime.enqueue({
+        idempotencyKey: input.turnId,
+        text: displayText,
+        content: modelContent,
+        attachments: prepared.summaries,
+        attachmentIds: prepared.attachments.map((a) => a.id),
+        triggerHeader: context ? `human.msg project=${context}` : "human.msg",
+        originMessageId: origin.id,
+        userInitiated: true,
+        mode: input.mode,
+        wait: input.wait,
+      });
+      return { threadId: thread.id, turnId: input.turnId, ...receipt };
+    } finally {
+      for (const id of attachmentIds) this.inflightAttachmentIds.delete(id);
+    }
   }
 
   abortChat(threadId: string) {
@@ -1033,6 +1113,8 @@ export class PipaLocalOrchestrator {
 
     // 检查外部 URL 监听到期轮询（0-Token 确定性求值，命中原子写 Outbox）
     await this.urlWatches.tickDue(currentMs);
+    // 清理超过 24 小时且未发送的孤儿草稿附件（已绑定历史附件严禁物理删除）
+    await this.attachments.cleanupExpiredDrafts(currentMs);
     this.inbox.tick(currentMs);
     this.wakeups.tick(currentMs);
 

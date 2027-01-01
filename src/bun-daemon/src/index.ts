@@ -13,13 +13,14 @@ import {
   verifyFeishuToken,
   verifyHmacSha256,
 } from "@pipa/connectors";
-import { BunSandboxHost } from "@pipa/platform/bun";
+import { BunSandboxHost, FsBlobStore } from "@pipa/platform/bun";
 import { parseAcpConfig } from "@pipa/runtime";
 import type { Server, WebSocketHandler } from "bun";
 import { type Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
+import { registerAttachmentRoutes } from "./attachments-http.ts";
 import { buildExportBundle, buildExportTarGz } from "./export.ts";
 import { acquireDataDirLock } from "./data-dir-lock.ts";
 import { PipaLocalOrchestrator } from "./orchestrator.ts";
@@ -195,6 +196,8 @@ export function createBunDaemonApp(
 
   app.post("/rpc", createRpcHandler(orch, opts));
 
+  registerAttachmentRoutes(app, orch, opts, authorized);
+
   app.post("/hooks/feishu", async (c) => {
     const rawBody = await c.req.text();
     let payload: unknown;
@@ -365,8 +368,10 @@ async function startDaemon() {
   const lock = acquireDataDirLock(dataDir, port);
   const piDir = join(dataDir, "pi");
   const sandboxDir = join(dataDir, "sandboxes");
+  const blobsDir = join(dataDir, "blobs");
   await mkdir(piDir, { recursive: true });
   await mkdir(sandboxDir, { recursive: true });
+  await mkdir(blobsDir, { recursive: true });
 
   const acpFile = process.env.PIPA_ACP_CONFIG;
   if (acpFile && !process.env.PIPA_MASTER_SECRET) throw new Error("启用 ACP 前请配置主密钥");
@@ -380,6 +385,7 @@ async function startDaemon() {
     piDir,
     sandboxRoot: sandboxDir,
     controlDataDir: dataDir,
+    blobs: new FsBlobStore(blobsDir),
     sandbox: new BunSandboxHost({
       workspaceRoot: sandboxDir,
       controlDataDir: dataDir,

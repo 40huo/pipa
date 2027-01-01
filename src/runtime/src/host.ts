@@ -19,6 +19,7 @@ export {
   type SignalResult,
   type Storage,
   type TaskId,
+  type UserInput,
   type Wake,
   type UsageState,
   MemoryStorage,
@@ -44,10 +45,12 @@ export {
   createModels,
   createProvider,
   type AssistantMessage,
+  type ImageContent,
   type Model,
   type Models,
   type MutableModels,
   type Provider,
+  type TextContent,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 export { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";

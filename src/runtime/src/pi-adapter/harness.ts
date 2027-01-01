@@ -1,5 +1,11 @@
 // @pipa/runtime 核心封装：围绕 pi-durable 的单点防腐层 PipaFocusRuntime（PiPa v3）
-import type { ConciergeMessageItem, FocusSpec, FocusStreamChunk, TaskRunUsage } from "@pipa/protocol";
+import type {
+  ChatAttachmentSummary,
+  ConciergeMessageItem,
+  FocusSpec,
+  FocusStreamChunk,
+  TaskRunUsage,
+} from "@pipa/protocol";
 import {
   formatActiveRulesForPrompt,
   formatLocalWallClock,
@@ -20,6 +26,7 @@ import {
   type SignalResult,
   type Storage,
   type TaskId,
+  type UserInput,
   type Wake,
   MemoryStorage,
 } from "../host.ts";
@@ -76,6 +83,12 @@ interface TurnInput {
   focusId?: string;
   idempotencyKey: string;
   text: string;
+  /** 可选多模态模型输入（支持 TextContent | ImageContent 数组；省略时回退到 text） */
+  content?: UserInput;
+  /** 随本条用户消息持久化展示的附件摘要 */
+  attachments?: ChatAttachmentSummary[];
+  /** 需与本条用户消息原子绑定的草稿附件 ID */
+  attachmentIds?: string[];
   triggerHeader?: string;
   originMessageId?: string | null;
   userInitiated?: boolean;
@@ -290,6 +303,18 @@ export class PipaFocusRuntime {
     }, BACKGROUND_CONTEXT);
   }
 
+  supportsImageInput(): boolean {
+    const ref = this.modelBox.current;
+    const model = this.opts.models.getModel(ref.provider, ref.modelId);
+    if (!model) return false;
+    return Array.isArray(model.input) && model.input.includes("image");
+  }
+
+  activeModelLabel(): string {
+    const ref = this.modelBox.current;
+    return `${ref.provider}/${ref.modelId}`;
+  }
+
   async updateConciergeConfig(patch: {
     systemPrompt?: string;
     allowedTools?: string[];
@@ -344,7 +369,7 @@ export class PipaFocusRuntime {
         doc.objective = spec.objective;
         doc.mountUris = [...spec.mountUris];
         doc.allowedTools = [...toolNames];
-        doc.readonlyPrefixes = [...(spec.readonlyPrefixes ?? ["bb://profile/policies.yaml"])];
+        doc.readonlyPrefixes = [...(spec.readonlyPrefixes ?? ["bb://profile/policies.yaml", "bb://scratch/uploads/"])];
         doc.maxCostUsd = spec.maxCostUsd;
         doc.timezone = spec.timezone ?? this.defaultTimezone;
       },
@@ -356,7 +381,7 @@ export class PipaFocusRuntime {
         const planning = doc.activeTurnId.startsWith("inbox.plan:");
         await configure(tx, conv.id, { ...agent, tools: selectedTools.filter(t => !planning || t.name === "inbox_save_plan") });
         doc.allowedTools = [...toolNames];
-        doc.readonlyPrefixes = [...(spec.readonlyPrefixes ?? ["bb://profile/policies.yaml"])];
+        doc.readonlyPrefixes = [...(spec.readonlyPrefixes ?? ["bb://profile/policies.yaml", "bb://scratch/uploads/"])];
         doc.maxCostUsd = spec.maxCostUsd;
         if (this.opts.run?.spec.resumeSessionId && !this.opts.run?.spec.recovering) {
           doc.lastTrigger = "";
@@ -372,11 +397,16 @@ export class PipaFocusRuntime {
     if (input.mode === "steer" && this.pendingFinalizers.size) {
       const conv = await this.harness.root(BACKGROUND_CONTEXT);
       const sub = await conv.submit({
-        type: "input", content: input.text, requestId: input.idempotencyKey, whenBusy: "steer",
+        type: "input", content: input.content ?? input.text, requestId: input.idempotencyKey, whenBusy: "steer",
       }, BACKGROUND_CONTEXT);
       await this.opts.conciergeState?.appendMessage({
-        role: "user", body: input.text, originMessageId: input.originMessageId, isUserInitiated: true,
+        role: "user",
+        body: input.text,
+        originMessageId: input.originMessageId,
+        isUserInitiated: true,
         turnId: input.idempotencyKey,
+        attachments: input.attachments,
+        bindAttachmentIds: input.attachmentIds,
       });
       if (input.wait) {
         const settled = await sub.wait(BACKGROUND_CONTEXT);
@@ -447,6 +477,8 @@ export class PipaFocusRuntime {
           originMessageId: input.originMessageId ?? null,
           isUserInitiated: true,
           turnId,
+          attachments: input.attachments,
+          bindAttachmentIds: input.attachmentIds,
         });
       }
     }
@@ -482,7 +514,7 @@ export class PipaFocusRuntime {
     const sub = await conv.submit(
       {
         type: "input",
-        content: input.text,
+        content: input.content ?? input.text,
         requestId: input.idempotencyKey,
         whenBusy: input.mode === "steer" ? "steer" : "followUp",
       },

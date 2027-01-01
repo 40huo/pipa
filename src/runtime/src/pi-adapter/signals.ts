@@ -33,7 +33,7 @@ export const FocusMetaDoc = defineDoc({
     objective: "",
     mountUris: [] as string[],
     allowedTools: [] as string[],
-    readonlyPrefixes: ["bb://profile/policies.yaml"] as string[],
+    readonlyPrefixes: ["bb://profile/policies.yaml", "bb://scratch/uploads/"] as string[],
     maxCostUsd: 5,
     timezone: "Asia/Shanghai",
     lastTrigger: "",

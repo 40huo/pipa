@@ -2,6 +2,13 @@
 
 > 架构演进版本独立于 npm 包版本，历史记录中的路径和章节编号以当时为准。
 
+## v3.6 对话图片粘贴、拖拽与附件上传（ALNI-59）
+
+- 守护进程显式注入 `FsBlobStore(join(dataDir, "blobs"))`，并加固原子写入（临时文件 + rename）与目录穿越/符号链接校验；SQLite 新增 `chat_attachments` 表、不可变触发器与 `concierge_messages.attachments_json` 幂等迁移，发送时同步记录 `origin_messages.attachment_refs_json`。
+- 新增 `POST /api/attachments`、`GET /api/attachments/:id` 与 `DELETE /api/attachments/:id` 受控 HTTP 端点（Bearer + Host/Origin 同源校验、`X-Content-Type-Options: nosniff`、`Cache-Control: private, max-age=3600`）：按文件头魔数与 UTF-8 识别真实 MIME，仅白名单栅格图片（PNG/JPEG/WebP/GIF）支持 `?inline=1` 预览，SVG/HTML 等一律强制 `attachment` 下载防 XSS；已绑定历史消息的附件禁删（`409`），未发送草稿超 24 小时自动清理。
+- `PipaFocusRuntime` 与 `chat.send` / `concierge.send` / `projects.send` 支持 `attachmentIds`、纯附件发送（空正文）与 `steer`，严检线程/项目隔离与防重复绑定；栅格图片作为原生 `ImageContent` 入模（附最长边 ≤ 1920px、≤ 1.5 MiB 与视觉能力校验，不静默丢图）；文本类附件自动归档只读副本至 `bb://scratch/uploads/`（≤ 16 KiB 带边界标记内联，超限仅附 URI）；二进制附件附结构化元信息。
+- 前端对话输入区（覆盖全局总管家与项目独立对话）支持粘贴截图自动命名、点击上传、拖拽悬停上传、56×56 缩略图与文件预览条、失败重试保留已传 `attachmentIds` 与纯附件发送；消息气泡支持图片网格与 Lightbox 原图预览/下载，以及非图片文件卡片下载与 Docs 一键打开。
+
 ## v3.6 项目本地仓库配置（ALNI-57）
 
 - 新建项目和项目概览都可只填 Git 目录或 `workdirs` 别名。检测可回填仓库标识与基线分支，展示 HEAD、可用节点或失败原因。项目列表与卡片显示仓库徽标。
