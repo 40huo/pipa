@@ -25,6 +25,26 @@ export {
 } from "./bb-memory.ts";
 export { ExecutionTraceService, type TraceTarget } from "./traces.ts";
 export { ChatService, chatScope } from "./chat.ts";
+export {
+  ATTACHMENT_MAX_COUNT_PER_MESSAGE,
+  ATTACHMENT_MAX_FILE_BYTES,
+  ATTACHMENT_MAX_TOTAL_BYTES_PER_MESSAGE,
+  ATTACHMENT_MODEL_IMAGE_MAX_BYTES,
+  ATTACHMENT_MODEL_IMAGE_MAX_EDGE,
+  ATTACHMENT_ORPHAN_TTL_MS,
+  ATTACHMENT_TEXT_INLINE_MAX_BYTES,
+  buildContentDisposition,
+  ChatAttachmentService,
+  detectAttachmentContent,
+  formatAttachmentBytes,
+  INLINE_IMAGE_MIME_WHITELIST,
+  isInlineSafeImageMime,
+  sanitizeAttachmentFilename,
+  toAttachmentSummary,
+  type DetectedAttachment,
+  type PreparedAttachmentsForModel,
+  type StoredChatAttachment,
+} from "./attachments.ts";
 export { canonicalJson, hashPayload, sha256Hex } from "./crypto.ts";
 export { DocCommentService } from "./doc-comments.ts";
 export { ActionGateService, type ActionGateServiceOptions } from "./gates.ts";

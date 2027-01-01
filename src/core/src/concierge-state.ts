@@ -1,6 +1,7 @@
 // 总管家显式沉默、结构化消息投影、三态在场感知与三类防打扰唤醒状态机（PiPa v3.3 Phase 3）
 import type {
   ActorKind,
+  ChatAttachmentSummary,
   ConciergeMessageCategory,
   ConciergeMessageItem,
   ConciergeMessageKind,
@@ -102,6 +103,7 @@ interface ConciergeMessageRow {
   silent_reason: SilentReason | null;
   body: string;
   attached_outputs_json: string;
+  attachments_json?: string;
   notify: number;
   is_user_initiated: number;
   turn_id: string | null;
@@ -128,7 +130,25 @@ function safeStringArray(raw: string): string[] {
   }
 }
 
+function safeAttachmentsArray(raw: string | undefined): ChatAttachmentSummary[] {
+  if (!raw || raw === "[]") return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (x): x is ChatAttachmentSummary =>
+        Boolean(x) &&
+        typeof x === "object" &&
+        typeof (x as ChatAttachmentSummary).id === "string" &&
+        typeof (x as ChatAttachmentSummary).filename === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
 function rowToMessage(r: ConciergeMessageRow): ConciergeMessageItem {
+  const attachments = safeAttachmentsArray(r.attachments_json);
   return {
     id: r.id,
     role: r.role,
@@ -142,6 +162,7 @@ function rowToMessage(r: ConciergeMessageRow): ConciergeMessageItem {
     ...(r.attached_outputs_json && r.attached_outputs_json !== "[]"
       ? { attachedOutputs: safeStringArray(r.attached_outputs_json) }
       : {}),
+    ...(attachments.length > 0 ? { attachments } : {}),
     notify: Boolean(r.notify),
     originMessageId: r.origin_message_id ?? null,
     isUserInitiated: Boolean(r.is_user_initiated),
@@ -352,6 +373,8 @@ export class ConciergeStateService {
     silentReason?: SilentReason | null;
     body: string;
     attachedOutputs?: string[];
+    attachments?: ChatAttachmentSummary[];
+    bindAttachmentIds?: string[];
     notify?: boolean;
     isUserInitiated?: boolean;
     turnId?: string | null;
@@ -359,12 +382,17 @@ export class ConciergeStateService {
   }): Promise<ConciergeMessageItem> {
     const id = input.id ?? `cm_${ulid()}`;
     const createdAt = input.createdAt ?? this.now();
-    await this.db.run(
-      `INSERT INTO concierge_messages (
+    const boundAttachments = (input.attachments ?? []).map((att) => ({
+      ...att,
+      messageId: id,
+    }));
+    const bindIds = input.bindAttachmentIds ?? [];
+    const insertStmt = {
+      sql: `INSERT INTO concierge_messages (
          id, origin_message_id, role, kind, category, silent_reason,
-         body, attached_outputs_json, notify, is_user_initiated, turn_id, created_at, thread_id
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
+         body, attached_outputs_json, attachments_json, notify, is_user_initiated, turn_id, created_at, thread_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: [
         id,
         input.originMessageId ?? null,
         input.role,
@@ -373,13 +401,25 @@ export class ConciergeStateService {
         input.silentReason ?? null,
         input.body,
         JSON.stringify(input.attachedOutputs ?? []),
+        JSON.stringify(boundAttachments),
         input.notify ? 1 : 0,
         input.isUserInitiated ? 1 : 0,
         input.turnId ?? null,
         createdAt,
         this.threadId,
       ],
-    );
+    };
+    if (bindIds.length > 0) {
+      await this.db.batch([
+        insertStmt,
+        ...bindIds.map((attId) => ({
+          sql: `UPDATE chat_attachments SET message_id = ? WHERE id = ? AND message_id IS NULL AND thread_id = ?`,
+          params: [id, attId, this.threadId],
+        })),
+      ]);
+    } else {
+      await this.db.run(insertStmt.sql, insertStmt.params);
+    }
     const row = (await this.db.first<ConciergeMessageRow>(
       `SELECT * FROM concierge_messages WHERE id = ?`,
       [id],

@@ -10,9 +10,17 @@ import type {
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { toastManager } from "@/components/ui/toast.tsx";
+import {
+  type DraftAttachment,
+  getChatSendState,
+  isPreviewableImageFile,
+  prepareModelImageForUpload,
+  validateDraftAdditions,
+} from "../../lib/chat-attachments.ts";
 import { PRESENCE_STATE_META } from "../../lib/format.ts";
 import { api, qk } from "../../lib/query.ts";
-import { rpcCall } from "../../lib/rpc.ts";
+import { deleteAttachment, rpcCall, uploadAttachment } from "../../lib/rpc.ts";
 import {
   CHAT_BOTTOM_PIN_THRESHOLD_PX,
   createScrollPinState,
@@ -60,6 +68,7 @@ export function useChat({
   const [mobileThreadsOpen, setMobileThreadsOpen] = useState(false);
   const [threadSearch, setThreadSearch] = useState("");
   const [draft, setDraft] = useState(initialDraft);
+  const [draftAttachments, setDraftAttachments] = useState<DraftAttachment[]>([]);
   const [contextProjectId, setContextProjectId] = useState<string>("");
   const [sendError, setSendError] = useState<string | null>(null);
   const [docPickerOpen, setDocPickerOpen] = useState(false);
@@ -70,6 +79,10 @@ export function useChat({
   const scrollContentRef = useRef<HTMLDivElement | null>(null);
   const pinStateRef = useRef(createScrollPinState(true, 0));
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const activeThreadIdRef = useRef<string>("");
+  const draftAttachmentsRef = useRef<DraftAttachment[]>([]);
+  draftAttachmentsRef.current = draftAttachments;
 
   useEffect(() => {
     if (initialDraft) setDraft(initialDraft);
@@ -128,6 +141,7 @@ export function useChat({
 
   const resolvedThreadId =
     activeThreadId || (lockedProjectId ? `project:${lockedProjectId}` : "concierge");
+  activeThreadIdRef.current = resolvedThreadId;
 
   const activeThread = useMemo(
     () => threads.find((t) => t.id === resolvedThreadId) ?? null,
@@ -273,32 +287,184 @@ export function useChat({
     return () => observer.disconnect();
   }, [scrollToBottom]);
 
+  const revokeDraftPreviews = useCallback((items: readonly DraftAttachment[]) => {
+    if (typeof URL === "undefined" || typeof URL.revokeObjectURL !== "function") return;
+    for (const item of items) {
+      if (item.localPreviewUrl) URL.revokeObjectURL(item.localPreviewUrl);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      revokeDraftPreviews(draftAttachmentsRef.current);
+    };
+  }, [revokeDraftPreviews]);
+
   useEffect(() => {
     setSendError(null);
+    setDraftAttachments((prev) => {
+      revokeDraftPreviews(prev);
+      return [];
+    });
     pinStateRef.current = createScrollPinState(true, 0);
     setPinnedBottom(true);
-  }, [resolvedThreadId]);
+  }, [resolvedThreadId, revokeDraftPreviews]);
+
+  const runAttachmentUpload = useCallback(
+    async (localId: string, file: File, targetThreadId: string, targetProjectId: string | null) => {
+      try {
+        const modelImage = await prepareModelImageForUpload(file);
+        const uploaded = await uploadAttachment({
+          file,
+          threadId: targetThreadId,
+          projectId: targetProjectId,
+          modelImage,
+        });
+        if (activeThreadIdRef.current !== targetThreadId) {
+          void deleteAttachment(uploaded.id).catch(() => {});
+          return;
+        }
+        setDraftAttachments((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? {
+                  ...item,
+                  status: "ready",
+                  error: null,
+                  uploaded,
+                  filename: uploaded.filename,
+                  mimeType: uploaded.mimeType,
+                  isImage: uploaded.kind === "image",
+                }
+              : item,
+          ),
+        );
+      } catch (err) {
+        if (activeThreadIdRef.current !== targetThreadId) return;
+        setDraftAttachments((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? { ...item, status: "error", error: errorMessage(err) }
+              : item,
+          ),
+        );
+      }
+    },
+    [],
+  );
+
+  const addFiles = useCallback(
+    (incomingFiles: File[]) => {
+      if (incomingFiles.length === 0) return;
+      const { accepted, errors } = validateDraftAdditions(
+        draftAttachmentsRef.current,
+        incomingFiles,
+      );
+      if (errors.length > 0) {
+        toastManager.add({
+          title: "部分附件未添加",
+          description: errors.join("；"),
+          type: "warning",
+        });
+      }
+      if (accepted.length === 0) return;
+
+      const targetThreadId = resolvedThreadId;
+      const targetProjectId = currentProjectId;
+      const newItems: DraftAttachment[] = accepted.map((file) => {
+        const isImg = isPreviewableImageFile(file);
+        const localPreviewUrl =
+          isImg && typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+            ? URL.createObjectURL(file)
+            : null;
+        return {
+          localId: `att-local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          file,
+          filename: file.name || "attachment",
+          sizeBytes: file.size,
+          mimeType: file.type || "application/octet-stream",
+          isImage: isImg,
+          localPreviewUrl,
+          status: "uploading",
+          error: null,
+          uploaded: null,
+        };
+      });
+
+      setDraftAttachments((prev) => [...prev, ...newItems]);
+      for (const item of newItems) {
+        void runAttachmentUpload(item.localId, item.file, targetThreadId, targetProjectId);
+      }
+    },
+    [resolvedThreadId, currentProjectId, runAttachmentUpload],
+  );
+
+  const retryAttachment = useCallback(
+    (localId: string) => {
+      const target = draftAttachmentsRef.current.find((item) => item.localId === localId);
+      if (!target) return;
+      setDraftAttachments((prev) =>
+        prev.map((item) =>
+          item.localId === localId ? { ...item, status: "uploading", error: null } : item,
+        ),
+      );
+      void runAttachmentUpload(localId, target.file, resolvedThreadId, currentProjectId);
+    },
+    [resolvedThreadId, currentProjectId, runAttachmentUpload],
+  );
+
+  const removeAttachment = useCallback((localId: string) => {
+    const target = draftAttachmentsRef.current.find((item) => item.localId === localId);
+    if (!target) return;
+    if (target.localPreviewUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      URL.revokeObjectURL(target.localPreviewUrl);
+    }
+    setDraftAttachments((prev) => prev.filter((item) => item.localId !== localId));
+    if (target.uploaded?.id) {
+      void deleteAttachment(target.uploaded.id).catch(() => {});
+    }
+  }, []);
 
   const sendMutation = useMutation({
-    mutationFn: async (opts: { text: string; mode?: "queue" | "steer" }) => {
+    mutationFn: async (opts: {
+      text: string;
+      attachmentIds: string[];
+      mode?: "queue" | "steer";
+    }) => {
       const text = opts.text.trim();
-      if (!text) return;
+      const attachmentIds = opts.attachmentIds;
+      if (!text && attachmentIds.length === 0) return;
+      const attachPayload = attachmentIds.length > 0 ? { attachmentIds } : {};
       if (resolvedThreadId === "concierge" && (opts.mode === "steer" || contextProjectId)) {
         return rpcCall(
           "concierge.send",
           {
             text,
+            ...attachPayload,
             mode: opts.mode ?? "queue",
             ...(contextProjectId ? { projectId: contextProjectId } : {}),
           },
           { mutate: true },
         );
       }
-      return rpcCall("chat.send", { threadId: resolvedThreadId, text }, { mutate: true });
+      return rpcCall(
+        "chat.send",
+        {
+          threadId: resolvedThreadId,
+          text,
+          ...attachPayload,
+          ...(opts.mode === "steer" ? { mode: "steer" } : {}),
+        },
+        { mutate: true },
+      );
     },
     onSuccess: () => {
       setSendError(null);
       setDraft("");
+      setDraftAttachments((prev) => {
+        revokeDraftPreviews(prev);
+        return [];
+      });
       if (textareaRef.current) {
         textareaRef.current.style.height = "auto";
       }
@@ -421,9 +587,18 @@ export function useChat({
     }
   };
 
+  const sendState = useMemo(
+    () => getChatSendState(draft, draftAttachments, sendMutation.isPending),
+    [draft, draftAttachments, sendMutation.isPending],
+  );
+
   const handleSubmit = (mode: "queue" | "steer" = "queue") => {
-    if (!draft.trim() || sendMutation.isPending) return;
-    sendMutation.mutate({ text: draft, mode });
+    if (!sendState.canSend) return;
+    sendMutation.mutate({
+      text: draft,
+      attachmentIds: sendState.readyAttachmentIds,
+      mode,
+    });
   };
 
   const effectivePresence = statusQuery.data?.presenceState ?? presenceState;
@@ -446,7 +621,8 @@ export function useChat({
       scrollToBottom, handleViewportScroll, handleOpenDoc,
     },
     composer: {
-      draft, setDraft, contextProjectId, setContextProjectId, sendError, docPickerOpen,
+      draft, setDraft, draftAttachments, sendState, addFiles, retryAttachment, removeAttachment,
+      fileInputRef, contextProjectId, setContextProjectId, sendError, docPickerOpen,
       setDocPickerOpen, docSearch, setDocSearch, textareaRef, projects, resolvedThreadId,
       currentProject, activeRole, actorName, isRunning, sendMutation, abortMutation,
       filteredDocRefs, handleSubmit,

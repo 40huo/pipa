@@ -1,6 +1,6 @@
 // @pipa/platform/bun — 单机自托管与测试用 Bun SQLite / 本地存储实现
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import { mkdir, unlink } from "node:fs/promises";
+import { lstat, mkdir, realpath, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type {
   AlarmHost,
@@ -98,7 +98,7 @@ export class MemoryBlobStore implements BlobStore {
   }
 }
 
-/** 本地目录 BlobStore（防路径穿越） */
+/** 本地目录 BlobStore（原子写入 + 防目录穿越与符号链接逃逸） */
 export class FsBlobStore implements BlobStore {
   private readonly root: string;
 
@@ -106,34 +106,140 @@ export class FsBlobStore implements BlobStore {
     this.root = resolve(rootDir);
   }
 
-  private safePath(key: string): string {
+  private parseSafeSegments(key: string): string[] {
+    if (!key || key.includes("\0") || key.includes("\\")) {
+      throw new Error(`非法 Blob 路径：${key}`);
+    }
     const clean = key.replace(/^\/+/, "");
-    const target = resolve(join(this.root, clean));
+    if (!clean) {
+      throw new Error(`非法 Blob 路径：${key}`);
+    }
+    const segments = clean.split("/");
+    for (const seg of segments) {
+      if (!seg || seg === "." || seg === "..") {
+        throw new Error(`非法 Blob 路径：${key}`);
+      }
+    }
+    const target = resolve(join(this.root, ...segments));
     if (target !== this.root && !target.startsWith(`${this.root}/`)) {
       throw new Error(`非法 Blob 路径：${key}`);
     }
-    return target;
+    return segments;
+  }
+
+  private async ensureNoSymlinks(
+    realRoot: string,
+    segments: string[],
+    opts: { createDirs: boolean },
+  ): Promise<{ target: string; exists: boolean }> {
+    let current = realRoot;
+    for (const dirSeg of segments.slice(0, -1)) {
+      current = join(current, dirSeg);
+      try {
+        const st = await lstat(current);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new Error(`非法 Blob 路径（禁止符号链接或非目录路径）：${segments.join("/")}`);
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+          if (!opts.createDirs) {
+            return { target: join(realRoot, ...segments), exists: false };
+          }
+          await mkdir(current);
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    const target = join(current, segments[segments.length - 1]!);
+    const parentReal = await realpath(dirname(target));
+    if (parentReal !== realRoot && !parentReal.startsWith(`${realRoot}/`)) {
+      throw new Error(`非法 Blob 路径（目录逃逸）：${segments.join("/")}`);
+    }
+
+    try {
+      const st = await lstat(target);
+      if (st.isSymbolicLink()) {
+        throw new Error(`非法 Blob 路径（禁止符号链接目标）：${segments.join("/")}`);
+      }
+      if (!st.isFile()) {
+        throw new Error(`非法 Blob 路径（目标非普通文件）：${segments.join("/")}`);
+      }
+      const targetReal = await realpath(target);
+      if (!targetReal.startsWith(`${realRoot}/`)) {
+        throw new Error(`非法 Blob 路径（目标逃逸）：${segments.join("/")}`);
+      }
+      return { target: targetReal, exists: true };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return { target, exists: false };
+      }
+      throw err;
+    }
   }
 
   async put(key: string, data: Uint8Array | string): Promise<void> {
-    const path = this.safePath(key);
-    await mkdir(dirname(path), { recursive: true });
-    await Bun.write(path, data);
+    const segments = this.parseSafeSegments(key);
+    await mkdir(this.root, { recursive: true });
+    const rootStat = await lstat(this.root);
+    if (rootStat.isSymbolicLink()) {
+      throw new Error(`非法 Blob 根目录（禁止符号链接）：${this.root}`);
+    }
+    const realRoot = await realpath(this.root);
+    const { target } = await this.ensureNoSymlinks(realRoot, segments, { createDirs: true });
+    const tmpPath = `${target}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      await Bun.write(tmpPath, data);
+      await rename(tmpPath, target);
+    } catch (err) {
+      await unlink(tmpPath).catch(() => {});
+      throw err;
+    }
   }
 
   async get(key: string): Promise<BlobObject | null> {
-    const path = this.safePath(key);
-    const file = Bun.file(path);
-    if (!(await file.exists())) return null;
+    const segments = this.parseSafeSegments(key);
+    let realRoot: string;
+    try {
+      const rootStat = await lstat(this.root);
+      if (rootStat.isSymbolicLink()) {
+        throw new Error(`非法 Blob 根目录（禁止符号链接）：${this.root}`);
+      }
+      realRoot = await realpath(this.root);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+      throw err;
+    }
+    const { target, exists } = await this.ensureNoSymlinks(realRoot, segments, {
+      createDirs: false,
+    });
+    if (!exists) return null;
+    const file = Bun.file(target);
     return { data: new Uint8Array(await file.arrayBuffer()), contentType: file.type };
   }
 
   async delete(key: string): Promise<void> {
-    const path = this.safePath(key);
+    const segments = this.parseSafeSegments(key);
+    let realRoot: string;
     try {
-      await unlink(path);
-    } catch {
-      // 文件本就不存在时幂等忽略
+      const rootStat = await lstat(this.root);
+      if (rootStat.isSymbolicLink()) {
+        throw new Error(`非法 Blob 根目录（禁止符号链接）：${this.root}`);
+      }
+      realRoot = await realpath(this.root);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return;
+      throw err;
+    }
+    const { target, exists } = await this.ensureNoSymlinks(realRoot, segments, {
+      createDirs: false,
+    });
+    if (!exists) return;
+    try {
+      await unlink(target);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
     }
   }
 }

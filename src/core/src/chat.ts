@@ -6,7 +6,11 @@ const summary = `SELECT t.id,t.scope,t.project_id AS projectId,t.title,t.is_defa
   t.created_at AS createdAt,
   COALESCE((SELECT MAX(created_at) FROM concierge_messages WHERE thread_id=t.id), t.created_at) AS updatedAt,
   (SELECT COUNT(*) FROM concierge_messages WHERE thread_id=t.id) AS messageCount,
-  (SELECT substr(body,1,160) FROM concierge_messages WHERE thread_id=t.id
+  (SELECT CASE
+     WHEN length(trim(body)) > 0 THEN substr(body,1,160)
+     WHEN attachments_json IS NOT NULL AND attachments_json != '[]' THEN '[附件]'
+     ELSE ''
+   END FROM concierge_messages WHERE thread_id=t.id
     ORDER BY created_at DESC,rowid DESC LIMIT 1) AS lastMessage
   FROM chat_threads t`;
 

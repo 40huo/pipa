@@ -112,10 +112,28 @@ export function createRpcHandler(orch: PipaLocalOrchestrator, opts: BunDaemonApp
         return fail("FORBIDDEN", msg, 403);
       }
       const code = msg.split("：", 1)[0]!;
-      if (code === "DEPENDENCY_CYCLE" || code === "TASK_BLOCKED") return fail(code, msg);
+      if (
+        code === "DEPENDENCY_CYCLE" ||
+        code === "TASK_BLOCKED" ||
+        code === "ATTACHMENT_LIMIT" ||
+        code === "ATTACHMENT_NOT_FOUND" ||
+        code === "MODEL_IMAGE_UNSUPPORTED" ||
+        code === "IMAGE_TOO_LARGE_FOR_MODEL" ||
+        code === "INVALID_ATTACHMENT"
+      ) {
+        return fail(code, msg);
+      }
       if (code === "UNTRUSTED_RUNNER") return fail(code, msg, 403);
-      if (code === "INBOX_CONFLICT" || code === "WAKEUP_INACTIVE" || code === "LEASE_BUSY" || code === "UNRECONCILED_DISCONNECT" || code === "CHECK_REQUIRED")
+      if (
+        code === "INBOX_CONFLICT" ||
+        code === "WAKEUP_INACTIVE" ||
+        code === "LEASE_BUSY" ||
+        code === "UNRECONCILED_DISCONNECT" ||
+        code === "CHECK_REQUIRED" ||
+        code === "ATTACHMENT_BOUND"
+      ) {
         return fail(code, msg, 409);
+      }
       return fail("RPC_ERROR", msg);
     }
   };

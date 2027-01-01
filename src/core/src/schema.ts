@@ -424,12 +424,36 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     silent_reason TEXT CHECK(silent_reason IN ('nothing_to_add','not_for_me','asked_to_be_quiet','holding_updates')),
     body TEXT NOT NULL DEFAULT '',
     attached_outputs_json TEXT NOT NULL DEFAULT '[]',
+    attachments_json TEXT NOT NULL DEFAULT '[]',
     notify INTEGER NOT NULL DEFAULT 0,
     is_user_initiated INTEGER NOT NULL DEFAULT 0,
     turn_id TEXT,
     created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_concierge_messages_created ON concierge_messages(created_at DESC)`,
+  // ============================================================
+  // 11b. 对话附件账本（草稿可清理，绑定消息后受触发器保护不可物理删除或改绑）
+  // ============================================================
+  `CREATE TABLE IF NOT EXISTS chat_attachments (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES chat_threads(id),
+    project_id TEXT REFERENCES projects(id),
+    message_id TEXT REFERENCES concierge_messages(id),
+    blob_key TEXT NOT NULL,
+    model_blob_key TEXT,
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('image','text','binary')),
+    size_bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    width INTEGER,
+    height INTEGER,
+    bb_uri TEXT,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_chat_attachments_thread ON chat_attachments(thread_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_chat_attachments_message ON chat_attachments(message_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_chat_attachments_orphan ON chat_attachments(created_at ASC) WHERE message_id IS NULL`,
   `CREATE TABLE IF NOT EXISTS concierge_held_updates (
     id TEXT PRIMARY KEY,
     source_kind TEXT NOT NULL,
@@ -563,6 +587,12 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS idx_runner_job_logs_run ON runner_job_logs(run_id, chunk_index ASC)`,
   `CREATE TRIGGER IF NOT EXISTS trace_no_update BEFORE UPDATE ON execution_traces
     BEGIN SELECT RAISE(ABORT,'IMMUTABLE_ARCHIVE'); END`,
+  `CREATE TRIGGER IF NOT EXISTS chat_attachments_no_delete_bound BEFORE DELETE ON chat_attachments
+    WHEN OLD.message_id IS NOT NULL
+    BEGIN SELECT RAISE(ABORT,'IMMUTABLE_ARCHIVE'); END`,
+  `CREATE TRIGGER IF NOT EXISTS chat_attachments_no_rebind BEFORE UPDATE OF message_id ON chat_attachments
+    WHEN OLD.message_id IS NOT NULL AND NEW.message_id IS NOT OLD.message_id
+    BEGIN SELECT RAISE(ABORT,'IMMUTABLE_ARCHIVE'); END`,
   ...["execution_traces", "chat_threads", "concierge_messages", "origin_messages", "task_runs", "url_watches", "write_leases", "runner_jobs", "runner_job_logs"]
     .map(table => `CREATE TRIGGER IF NOT EXISTS ${table}_no_delete BEFORE DELETE ON ${table}
       BEGIN SELECT RAISE(ABORT,'IMMUTABLE_ARCHIVE'); END`),
@@ -579,6 +609,7 @@ const V3_COLUMN_UPGRADES: ReadonlyArray<{ table: string; column: string; alterSq
     ["projects", "instructions_md", "TEXT NOT NULL DEFAULT ''"],
     ["projects", "repo_config_json", "TEXT"],
     ["concierge_messages", "thread_id", "TEXT NOT NULL DEFAULT 'concierge'"],
+    ["concierge_messages", "attachments_json", "TEXT NOT NULL DEFAULT '[]'"],
     ...taskColumns.map(column => ["tasks", ...column]),
     ["tasks", "role_id", "TEXT"],
     ["tasks", "note", "TEXT NOT NULL DEFAULT ''"],

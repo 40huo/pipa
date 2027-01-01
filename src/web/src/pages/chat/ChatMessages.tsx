@@ -1,19 +1,141 @@
-import { ArrowDown, FileText, Sparkles, VolumeX } from "lucide-react";
+import type { ChatAttachmentSummary } from "@pipa/protocol";
+import { useState } from "react";
+import {
+  ArrowDown,
+  BookOpen,
+  Download,
+  FileText,
+  Paperclip,
+  Sparkles,
+  VolumeX,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge.tsx";
 import { Button } from "@/components/ui/button.tsx";
+import {
+  Dialog,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "@/components/ui/dialog.tsx";
 import { Skeleton } from "@/components/ui/skeleton.tsx";
 import { Spinner } from "@/components/ui/spinner.tsx";
+import { formatFileSize } from "../../lib/chat-attachments.ts";
 import { CONCIERGE_CATEGORY_META, formatDateTime, SILENT_REASON_TEXT } from "../../lib/format.ts";
+import { buildAttachmentUrl } from "../../lib/rpc.ts";
 import { AgentTraceTimeline } from "../../components/AgentTraceTimeline.tsx";
 import { CopyButton } from "../../components/CopyButton.tsx";
 import { MarkdownRenderer } from "../../components/MarkdownRenderer.tsx";
 import type { useChat } from "./useChat.ts";
+
+export function UserMessageAttachments({
+  attachments,
+  onPreviewImage,
+  onOpenDoc,
+}: {
+  attachments: readonly ChatAttachmentSummary[];
+  onPreviewImage: (att: ChatAttachmentSummary) => void;
+  onOpenDoc: (uri: string) => void;
+}) {
+  if (attachments.length === 0) return null;
+  const images = attachments.filter((a) => a.kind === "image");
+  const files = attachments.filter((a) => a.kind !== "image");
+
+  return (
+    <div className="flex flex-col gap-2">
+      {images.length > 0 ? (
+        <div
+          className={
+            images.length === 1
+              ? "flex flex-wrap gap-2"
+              : "grid grid-cols-2 gap-2 sm:grid-cols-3"
+          }
+        >
+          {images.map((att) => (
+            <button
+              key={att.id}
+              type="button"
+              onClick={() => onPreviewImage(att)}
+              aria-label={`预览图片 ${att.filename}`}
+              className="group/img relative cursor-pointer overflow-hidden rounded-lg border border-border bg-background/80 text-left transition-colors hover:border-ring"
+            >
+              <img
+                src={buildAttachmentUrl(att.id, { inline: true })}
+                alt={att.filename}
+                loading="lazy"
+                className={
+                  images.length === 1
+                    ? "max-h-56 max-w-[280px] object-cover"
+                    : "h-28 w-full min-w-[100px] object-cover"
+                }
+              />
+              <span className="sr-only">{att.filename}</span>
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      {files.length > 0 ? (
+        <div className="flex flex-wrap gap-1.5">
+          {files.map((att) => (
+            <div
+              key={att.id}
+              className="flex max-w-full items-center gap-2 rounded-lg border border-border bg-background/80 px-2.5 py-1.5 text-xs"
+            >
+              {att.kind === "text" ? (
+                <FileText className="size-3.5 shrink-0 text-muted-foreground" />
+              ) : (
+                <Paperclip className="size-3.5 shrink-0 text-muted-foreground" />
+              )}
+              <div className="min-w-0">
+                <div className="max-w-[180px] truncate font-medium text-foreground" title={att.filename}>
+                  {att.filename}
+                </div>
+                <div className="font-mono text-[10.5px] text-muted-foreground">
+                  {formatFileSize(att.sizeBytes)}
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                {att.bbUri ? (
+                  <button
+                    type="button"
+                    onClick={() => onOpenDoc(att.bbUri!)}
+                    aria-label={`在 Docs 中打开 ${att.filename}`}
+                    title="在 Docs 中打开归档副本"
+                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border bg-card px-1.5 text-[11px] text-foreground transition-colors hover:bg-accent"
+                  >
+                    <BookOpen className="size-3" />
+                    <span>Docs</span>
+                  </button>
+                ) : null}
+                <a
+                  href={buildAttachmentUrl(att.id)}
+                  download={att.filename}
+                  aria-label={`下载 ${att.filename}`}
+                  title={`下载 ${att.filename}`}
+                  className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-card px-1.5 text-[11px] text-foreground no-underline transition-colors hover:bg-accent"
+                >
+                  <Download className="size-3" />
+                  <span>下载</span>
+                </a>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 export function ChatMessages({
   setDraft, pinnedBottom, scrollViewportRef, scrollContentRef, textareaRef, currentProject,
   actorName, messagesQuery, visibleMessages, liveStream, liveVm, liveInspection, isRunning,
   scrollToBottom, handleViewportScroll, handleOpenDoc,
 }: ReturnType<typeof useChat>["messages"]) {
+  const [lightboxImage, setLightboxImage] = useState<ChatAttachmentSummary | null>(null);
+
   const starterSuggestions = currentProject
     ? [
         `请梳理「${currentProject.title}」当前进展与阻塞项`,
@@ -89,16 +211,26 @@ export function ChatMessages({
             }
 
             if (msg.role === "user") {
+              const hasAttachments = Boolean(msg.attachments && msg.attachments.length > 0);
               return (
                 <div key={msg.id} className="group flex flex-col items-end gap-1">
-                  <div className="max-w-[85%] rounded-xl border border-border bg-muted/60 px-3.5 py-2.5 text-sm whitespace-pre-wrap text-foreground">
-                    {msg.text}
+                  <div className="flex max-w-[85%] flex-col gap-2 rounded-xl border border-border bg-muted/60 px-3.5 py-2.5 text-sm text-foreground">
+                    {hasAttachments ? (
+                      <UserMessageAttachments
+                        attachments={msg.attachments!}
+                        onPreviewImage={setLightboxImage}
+                        onOpenDoc={handleOpenDoc}
+                      />
+                    ) : null}
+                    {msg.text ? (
+                      <div className="whitespace-pre-wrap">{msg.text}</div>
+                    ) : null}
                   </div>
                   <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
                     <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
                       {formatDateTime(msg.createdAt)}
                     </span>
-                    <CopyButton value={msg.text} label="复制" />
+                    {msg.text ? <CopyButton value={msg.text} label="复制" /> : null}
                   </div>
                 </div>
               );
@@ -209,6 +341,49 @@ export function ChatMessages({
           </Button>
         </div>
       ) : null}
+
+      <Dialog
+        open={Boolean(lightboxImage)}
+        onOpenChange={(open) => {
+          if (!open) setLightboxImage(null);
+        }}
+      >
+        <DialogPopup className="max-w-4xl">
+          {lightboxImage ? (
+            <>
+              <DialogHeader>
+                <DialogTitle className="truncate pr-8 text-base">
+                  {lightboxImage.filename}
+                </DialogTitle>
+                <DialogDescription className="font-mono text-xs">
+                  {lightboxImage.mimeType}
+                  {lightboxImage.width && lightboxImage.height
+                    ? ` · ${lightboxImage.width}×${lightboxImage.height}`
+                    : ""}
+                  {` · ${formatFileSize(lightboxImage.sizeBytes)}`}
+                </DialogDescription>
+              </DialogHeader>
+              <DialogPanel className="flex items-center justify-center bg-muted/30">
+                <img
+                  src={buildAttachmentUrl(lightboxImage.id, { inline: true })}
+                  alt={lightboxImage.filename}
+                  className="max-h-[70vh] max-w-full rounded-md object-contain"
+                />
+              </DialogPanel>
+              <DialogFooter>
+                <a
+                  href={buildAttachmentUrl(lightboxImage.id)}
+                  download={lightboxImage.filename}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-input bg-background px-3 text-xs font-medium text-foreground no-underline transition-colors hover:bg-accent"
+                >
+                  <Download className="size-3.5" />
+                  <span>下载原图</span>
+                </a>
+              </DialogFooter>
+            </>
+          ) : null}
+        </DialogPopup>
+      </Dialog>
     </div>
   );
 }

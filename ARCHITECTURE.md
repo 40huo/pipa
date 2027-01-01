@@ -44,6 +44,7 @@ CI 在 `main`、`feature/v3` 的 push 和以这两个分支为目标的 PR 上�
 - `projects.lead_role_id` 存已启用角色的 ID，空值和 `concierge` 由总管家承接。`description`、`instructions_md` 与活简报分别保存。修改主管或指令保留历史及人工锁定段落。
 - `chat_threads` 为每个 `global`、`project:<id>` 范围建立一个默认线程，支持继续新建。迁移将旧消息归入 `concierge`，保留 `concierge.sqlite`。其余线程按需打开各自的 `chat-<hash>.sqlite`。消息、原意、投递与轨迹均按线程绑定。项目发起的 URL 监听命中后回到原线程。
 - 总管家与项目主管使用 pi-durable 持久对话。项目主管采用所选角色的提示词、模型、思考级别与成本配置，额外注入项目资料、文档索引、全局及本项目生效的审阅规则。统筹工具限定在当前项目，文档写入沿用 OCC 与人工锁。主管权限仅对该次身份生效，派出的 Worker 仍使用角色原有运行时与权限，禁止递归派发和确认任务完成。
+- 对话附件经受控 HTTP 端点（`POST /api/attachments`、`GET /api/attachments/:id`、`DELETE /api/attachments/:id`）独立传输，不经 `/rpc` 传 Base64。守护进程持久化使用原子写入与防目录穿越/符号链接校验的 `FsBlobStore`，元数据落 `chat_attachments` 并冗余摘要至 `concierge_messages.attachments_json` 与 `origin_messages.attachment_refs_json`。服务端按文件头魔数与 UTF-8 合法性识别真实 MIME：PNG/JPEG/WebP/GIF 作为原生 `ImageContent` 入模（受最长边 ≤ 1920px、≤ 1.5 MiB 与模型视觉能力硬校验，并仅在 `?inline=1` 时返回 `inline`）；UTF-8 文本自动归档只读副本到 `bb://scratch/uploads/<id>-<safeName>`（≤ 16 KiB 带边界标记内联，超限仅附 URI）；其余文件（含 SVG/HTML/PDF 等）强制 `attachment` 下载并加 `nosniff` 与 `sandbox` CSP 防 XSS。发送前严格校验线程与项目隔离、未重复绑定及单消息上限（5 个 / 20 MiB），绑定后触发器禁止物理删除或改绑，仅允许清理超过 24 小时的未发送孤儿草稿。
 
 ### 供应商与默认模型
 

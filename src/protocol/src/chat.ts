@@ -6,6 +6,26 @@ import type {
 } from "./index.ts";
 
 export type ChatScope = "global" | `project:${string}`;
+export type ChatAttachmentKind = "image" | "text" | "binary";
+
+export interface ChatAttachmentSummary {
+  id: string;
+  threadId: string;
+  projectId: string | null;
+  messageId: string | null;
+  filename: string;
+  mimeType: string;
+  kind: ChatAttachmentKind;
+  sizeBytes: number;
+  sha256: string;
+  width: number | null;
+  height: number | null;
+  bbUri: string | null;
+  url: string;
+  previewUrl: string | null;
+  createdAt: number;
+}
+
 export interface ChatThread {
   id: string;
   scope: ChatScope;
@@ -103,7 +123,7 @@ export interface V34RpcMethods {
   "chat.threads.list": Method<ScopeFilter, ChatThread[]>;
   "chat.threads.create": Method<ScopeFilter & { title?: string }, ChatThread>;
   "chat.messages.list": Method<{ threadId: string; limit?: number }, { messages: ConciergeMessageItem[] }>;
-  "chat.send": Method<{ threadId: string; text: string; wait?: boolean }, ChatReceipt>;
+  "chat.send": Method<{ threadId: string; text?: string; attachmentIds?: string[]; mode?: "queue" | "steer"; wait?: boolean }, ChatReceipt>;
   "chat.abort": Method<{ threadId: string }, { aborted: boolean }>;
   "tasks.create": Method<TaskCreateParams, Task>;
   "tasks.get": Method<{ id: string }, TaskDetail | null>;
