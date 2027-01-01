@@ -444,6 +444,9 @@ test("远端节点断连保留原节点与现场快照：未显式对账前禁�
       }
     };
     await waitUntil(async () => (await orch.nodes.list("node-a"))[0]?.status === "online");
+    expect((await rpc("projects.inspectRepo")).body.result).toMatchObject({
+      availableRunners: ["server", "node-a"],
+    });
 
     const disconnected = await orch.runner.run({
       projectId: "personal-ops",
@@ -473,6 +476,9 @@ test("远端节点断连保留原节点与现场快照：未显式对账前禁�
       }
     };
     await waitUntil(async () => (await orch.nodes.list("node-b"))[0]?.status === "online");
+    expect((await rpc("projects.inspectRepo")).body.result).toMatchObject({
+      availableRunners: ["server", "node-b"],
+    });
     await orch.drainOutbox();
     await Bun.sleep(60);
     expect(nodeBStarted).toBe(0);

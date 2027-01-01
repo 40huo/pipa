@@ -1,7 +1,8 @@
 import type { TaskGraphInput } from "./workflows.ts";
 import type {
   AgentRole, BbEntrySummary, ConciergeMessageItem, FocusStreamChunk, ModelRetry, Project, ProjectStatus,
-  ReportCadence, ReportCadenceUpsertInput, Task, TaskDetail, TaskRun, TaskRunUsage, TaskStatus, TaskStatusInput,
+  ProjectRepoConfigInput, ProjectRepoInspection, ReportCadence, ReportCadenceUpsertInput,
+  Task, TaskDetail, TaskRun, TaskRunUsage, TaskStatus, TaskStatusInput,
 } from "./index.ts";
 
 export type ChatScope = "global" | `project:${string}`;
@@ -79,7 +80,7 @@ export interface ProjectFields {
   leadRoleId?: string | null;
   description?: string;
   instructionsMd?: string;
-  repoConfig?: import("./index.ts").ProjectRepoConfig | null;
+  repoConfig?: ProjectRepoConfigInput | null;
   status?: ProjectStatus;
   pulseText?: string;
 }
@@ -97,6 +98,7 @@ type ScopeFilter = { scope?: ChatScope; projectId?: string };
 export interface V34RpcMethods {
   "projects.create": Method<ProjectFields & { title: string; slug?: string; charterMd?: string }, Project>;
   "projects.update": Method<ProjectFields & { id: string; bumpGoalRevision?: boolean }, Project | null>;
+  "projects.inspectRepo": Method<{ localPath?: string; actor?: "human" }, ProjectRepoInspection>;
   "projects.detail": Method<{ id: string }, ProjectDetail | null>;
   "chat.threads.list": Method<ScopeFilter, ChatThread[]>;
   "chat.threads.create": Method<ScopeFilter & { title?: string }, ChatThread>;

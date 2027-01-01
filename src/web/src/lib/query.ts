@@ -89,6 +89,7 @@ export const qk = {
   im: () => ["im"] as const,
   settings: () => ["settings", "info"] as const,
   projects: () => ["projects"] as const,
+  projectRepoOptions: () => ["projectRepoOptions"] as const,
   projectDetail: (projectId: string) => ["project", projectId, "detail"] as const,
   conciergeStatus: () => ["concierge", "status"] as const,
   chatThreads: (scope?: ChatScope | "all") => ["chat", "threads", scope ?? "all"] as const,
@@ -244,6 +245,8 @@ export const api = {
       "settings.info",
     ),
   projects: () => rpcCall<Project[]>("projects.list"),
+  inspectRepo: (localPath?: string, signal?: AbortSignal) =>
+    rpcCall("projects.inspectRepo", { localPath }, { signal }),
   projectDetail: (id: string) => rpcCall("projects.detail", { id }),
   conciergeStatus: () => rpcCall<ConciergeStatus>("concierge.status"),
   chatThreads: (scope?: ChatScope) =>

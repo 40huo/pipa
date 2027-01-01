@@ -5,6 +5,7 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import {
   Archive,
   FolderKanban,
+  GitBranch,
   LayoutGrid,
   List,
   MessageSquare,
@@ -48,6 +49,16 @@ const STATUS_META: Record<ProjectStatus, { label: string; variant: "success" | "
   paused: { label: "已暂停", variant: "warning" },
   archived: { label: "已归档", variant: "secondary" },
 };
+
+function RepoBadge({ config }: { config: Project["repoConfig"] }) {
+  if (!config) return null;
+  return (
+    <Badge size="sm" variant="outline" className="max-w-full font-mono text-muted-foreground"
+      title={config.localPath || config.repoRef}>
+      <GitBranch /><span className="truncate">{config.repoRef}</span>
+    </Badge>
+  );
+}
 
 export function ProjectsPage() {
   const navigate = useNavigate();
@@ -247,6 +258,7 @@ export function ProjectsPage() {
                       <p className="line-clamp-2 min-h-[2.6em] text-xs text-muted-foreground">
                         {proj.description || "暂无项目说明"}
                       </p>
+                      <RepoBadge config={proj.repoConfig} />
                     </CardPanel>
                   </Link>
                   <CardFooter className="flex-wrap justify-between gap-2 border-t border-border pt-3 pb-0">
@@ -351,6 +363,7 @@ export function ProjectsPage() {
                         <div className="truncate text-xs text-muted-foreground">
                           主管：{lead.name} · {proj.description || "暂无项目说明"}
                         </div>
+                        <RepoBadge config={proj.repoConfig} />
                       </div>
                     </Link>
 

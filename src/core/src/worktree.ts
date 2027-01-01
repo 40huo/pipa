@@ -3,8 +3,8 @@
 // - 断连时探测未提交改动并留存定位信息；严格隔离控制面数据目录（SQLite / 主密钥）
 import { realpathSync } from "node:fs";
 import { mkdir, realpath, stat } from "node:fs/promises";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
-import type { ProjectRepoConfig } from "@pipa/protocol";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import type { ProjectRepoConfig, ProjectRepoConfigInput, ProjectRepoInspection } from "@pipa/protocol";
 
 export interface GitCommandResult {
   exitCode: number;
@@ -27,12 +27,18 @@ function gitEnv(): Record<string, string> {
   };
 }
 
-async function runGit(cwd: string, args: string[], timeoutMs = 30_000): Promise<GitCommandResult> {
+async function runGit(
+  cwd: string, args: string[], { readOnly, signal }: { readOnly?: boolean; signal?: AbortSignal } = {},
+): Promise<GitCommandResult> {
+  const timeoutMs = readOnly ? 5000 : 30_000;
+  signal?.throwIfAborted();
   const proc = Bun.spawn(["git", ...args], {
     cwd,
+    signal,
     stdout: "pipe",
     stderr: "pipe",
-    env: gitEnv(),
+    // 即使是部分克隆，探测也不能触发隐式拉取或刷新索引。
+    env: readOnly ? { ...gitEnv(), GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" } : gitEnv(),
   });
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -45,6 +51,7 @@ async function runGit(cwd: string, args: string[], timeoutMs = 30_000): Promise<
       new Response(proc.stderr).text(),
       proc.exited,
     ]);
+    signal?.throwIfAborted();
     if (timedOut) {
       return { exitCode: 124, stdout, stderr: `${stderr}\ngit 命令超时（${timeoutMs}ms）`.trim() };
     }
@@ -60,9 +67,41 @@ function sanitizeSegment(input: string): string {
 }
 
 function isInsideOrEqual(target: string, dir: string): boolean {
-  const normDir = resolve(dir);
-  const normTarget = resolve(target);
-  return normTarget === normDir || normTarget.startsWith(`${normDir}/`);
+  const path = relative(dir, target);
+  return path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);
+}
+
+function localRepoRef(path: string): string {
+  return `local:${basename(path).slice(0, 250)}`;
+}
+
+/** 只从已知格式重建标识。原始 remote 可能含用户名、令牌、签名参数或本机路径。 */
+function originRepoRef(remote: string): string | null {
+  const value = remote.trim();
+  if (!value || /[\s\\]/.test(value)) return null;
+  let ref: string;
+  if (value.includes("://")) {
+    const url = URL.parse(value);
+    if (!url?.hostname || !url.pathname || !["http:", "https:", "ssh:", "git:"].includes(url.protocol)) return null;
+    ref = url.host + url.pathname;
+  } else {
+    // scp 风格的 SSH 地址，如 git@host:org/repo.git。
+    const scp = /^(?:[^@/:]+@)?([\w.-]+):\/?([^@?#:]+)(?:[?#].*)?$/.exec(value);
+    if (!scp) return null;
+    ref = `${scp[1]}/${scp[2]}`;
+  }
+  ref = ref.replace(/\/+$/, "").replace(/\.git$/i, "");
+  return ref.length <= 256 && ref.includes("/") ? ref : null;
+}
+
+function repoPath(value: unknown): string | null {
+  if (value == null || value === "") return null;
+  if (typeof value !== "string" || /[\0\r\n]/.test(value) || value.length > 1024)
+    throw new Error("仓库本地路径或别名格式无效");
+  const path = value.trim();
+  if (path && !isAbsolute(path) && !/^[\w-]{1,64}$/.test(path))
+    throw new Error("请填写 PiPa 所在机器的绝对路径或 workdirs 别名");
+  return path || null;
 }
 
 /** 校验并规范化项目代码仓库配置；传入 null/undefined 表示非研发项目（无仓库） */
@@ -72,10 +111,6 @@ export function normalizeProjectRepoConfig(input: unknown): ProjectRepoConfig | 
     throw new Error("项目仓库配置必须是对象");
   }
   const raw = input as Record<string, unknown>;
-  const repoRef = typeof raw.repoRef === "string" ? raw.repoRef.trim() : "";
-  if (!repoRef || repoRef.includes("\0") || repoRef.length > 256) {
-    throw new Error("项目仓库标识 repoRef 必填且不能超过 256 字符");
-  }
   const optStr = (value: unknown, label: string, maxLen = 512): string | null => {
     if (value === undefined || value === null || value === "") return null;
     if (typeof value !== "string" || value.includes("\0") || value.length > maxLen) {
@@ -83,7 +118,14 @@ export function normalizeProjectRepoConfig(input: unknown): ProjectRepoConfig | 
     }
     return value.trim() || null;
   };
-  const localPath = optStr(raw.localPath, "仓库本地路径/别名", 1024);
+  const localPath = repoPath(raw.localPath);
+  let repoRef = optStr(raw.repoRef, "仓库标识", 256) ?? (localPath && localRepoRef(localPath));
+  if (!repoRef) throw new Error("请填写本地代码目录或仓库标识。解除绑定请使用「清除绑定」。");
+  // 手工粘贴的带认证地址也不能原样写入项目、幂等回执或角色提示词。
+  if (repoRef.includes("://") && /[@?#]/.test(repoRef)) {
+    repoRef = originRepoRef(repoRef);
+    if (!repoRef) throw new Error("请使用不含凭据和查询参数的仓库标识");
+  }
   const defaultBranch = optStr(raw.defaultBranch, "默认基线分支", 200);
   const defaultBaseSha = optStr(raw.defaultBaseSha, "默认基线 SHA", 64);
   if (defaultBaseSha && !/^[0-9a-fA-F]{7,40}$/.test(defaultBaseSha)) {
@@ -239,35 +281,105 @@ export class GitWorktreeManager {
     }
   }
 
-  private assertIsolatedPath(target: string): void {
+  private assertIsolatedPath(target: string, managedWorktree = false): void {
     if (!this.controlDataDir) return;
-    if (isInsideOrEqual(target, this.sandboxRoot)) return;
+    if (managedWorktree && isInsideOrEqual(target, this.sandboxRoot)) return;
     if (isInsideOrEqual(target, this.controlDataDir) || isInsideOrEqual(this.controlDataDir, target)) {
-      throw new Error("FORBIDDEN_WORKTREE_PATH：工作树路径不得与控制面数据目录（SQLite/主密钥）重叠");
+      throw new Error("FORBIDDEN_WORKTREE_PATH：仓库或工作树不得与控制面数据目录重叠，请将 PIPA_DATA_DIR 与代码仓库分开放置");
     }
   }
 
-  /** 将项目 repoConfig 中的 localPath 解析为本机可读的 Git 仓库根目录；远端节点别名返回 null */
-  async resolveLocalRepoRoot(repoConfig: ProjectRepoConfig): Promise<string | null> {
-    const candidate = repoConfig.localPath?.trim();
-    if (!candidate) return null;
-    const rawPath = isAbsolute(candidate)
-      ? candidate
-      : Object.hasOwn(this.workdirAliases, candidate)
-        ? this.workdirAliases[candidate]!
-        : null;
-    if (!rawPath) return null;
-    const real = await realpath(rawPath).catch(() => {
-      throw new Error(`项目仓库路径不存在或不可访问：${rawPath}`);
-    });
+  private localPath(candidate: string): string | null {
+    return isAbsolute(candidate) ? candidate : this.workdirAliases[candidate] ?? null;
+  }
+
+  hasLocalRepoPath(input: unknown): boolean {
+    const candidate = repoPath(input);
+    return !!candidate && !!this.localPath(candidate);
+  }
+
+  /** 探测、保存和派工都重新核对真实目录，防止软链接或仓库根目录跨越控制面边界。 */
+  private async locateRepo(rawPath: string, signal?: AbortSignal) {
+    const real = await realpath(rawPath).catch(() => null);
+    if (!real) return { exists: false, resolvedPath: null, error: "本地代码目录不存在或不可访问" };
     this.assertIsolatedPath(real);
-    const check = await runGit(real, ["rev-parse", "--show-toplevel"]);
-    if (check.exitCode !== 0) {
-      throw new Error(`指定路径不是有效的 Git 仓库：${real}`);
+    if (!(await stat(real).catch(() => null))?.isDirectory())
+      return { exists: true, resolvedPath: null, error: "本地代码目录必须是文件夹" };
+    const check = await runGit(real, [
+      "rev-parse", "--show-toplevel", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir",
+    ], { readOnly: true, signal });
+    if (check.exitCode === 124)
+      return { exists: true, resolvedPath: real, error: "Git 检测超时，请检查目录后重试" };
+    const paths = check.stdout.trimEnd().split(/\r?\n/);
+    if (check.exitCode !== 0 || paths.length !== 3 || !paths.every(isAbsolute))
+      return { exists: true, resolvedPath: real, error: "指定目录不是有效的 Git 仓库，请检查路径与访问权限" };
+    // 已关联的 worktree 可以把 Git 元数据放在检出目录之外。
+    const roots = await Promise.all(paths.map(path => realpath(path)));
+    for (const path of roots) this.assertIsolatedPath(path);
+    return { exists: true, resolvedPath: roots[0]! };
+  }
+
+  async inspectRepo(input?: unknown, signal?: AbortSignal): Promise<Omit<ProjectRepoInspection, "availableRunners">> {
+    const result: Omit<ProjectRepoInspection, "availableRunners"> = {
+      resolvedPath: null, exists: false, isGitRepo: false, suggestedRepoRef: null,
+      currentBranch: null, headSha: null, availableWorkdirs: Object.keys(this.workdirAliases),
+    };
+    const candidate = repoPath(input);
+    if (!candidate) return result;
+    const path = this.localPath(candidate);
+    if (!path) return {
+      ...result, suggestedRepoRef: localRepoRef(candidate),
+      error: "本机未登记此 workdirs 别名，无法检测。远端 Runner 的别名可以直接保存。",
+    };
+    try {
+      const repo = await this.locateRepo(path, signal);
+      if (repo.error || !repo.resolvedPath) return { ...result, ...repo };
+      const root = repo.resolvedPath;
+      // 不调用 git status，避免扫描工作区、执行文件过滤器或读取代码。
+      const options = { readOnly: true, signal };
+      const [origin, branch, head] = await Promise.all([
+        runGit(root, ["remote", "get-url", "origin"], options),
+        runGit(root, ["symbolic-ref", "--quiet", "--short", "HEAD"], options),
+        runGit(root, ["rev-parse", "--verify", "--quiet", "HEAD"], options),
+      ]);
+      if ([origin, branch, head].some(r => r.exitCode === 124))
+        return { ...result, ...repo, error: "Git 检测超时，请检查目录后重试" };
+      const ref = origin.exitCode === 0 ? originRepoRef(origin.stdout) : null;
+      return {
+        ...result, ...repo, isGitRepo: true,
+        suggestedRepoRef: ref ?? localRepoRef(isAbsolute(candidate) ? root : candidate),
+        currentBranch: branch.exitCode === 0 ? branch.stdout.trim() : null,
+        headSha: head.exitCode === 0 ? head.stdout.trim() : null,
+      };
+    } catch (err) {
+      signal?.throwIfAborted();
+      // 不把底层 Git 错误中的远端地址、路径或配置内容带回 RPC。
+      const error = err instanceof Error && err.message.startsWith("FORBIDDEN_WORKTREE_PATH")
+        ? err.message : "无法检测本地仓库，请检查 Git 安装、目录和访问权限";
+      return { ...result, error };
     }
-    const toplevel = await realpath(check.stdout.trim()).catch(() => resolve(check.stdout.trim()));
-    this.assertIsolatedPath(toplevel);
-    return toplevel;
+  }
+
+  async prepareProjectRepoConfig(input: ProjectRepoConfigInput | null | undefined): Promise<ProjectRepoConfig | null> {
+    const config = normalizeProjectRepoConfig(input);
+    if (!config || !this.hasLocalRepoPath(config.localPath)) return config;
+    const repo = await this.inspectRepo(config.localPath);
+    if (repo.error) throw new Error(repo.error);
+    return {
+      ...config,
+      repoRef: input?.repoRef?.trim() ? config.repoRef : repo.suggestedRepoRef ?? config.repoRef,
+      defaultBranch: config.defaultBranch ?? repo.currentBranch,
+    };
+  }
+
+  /** 远端 Runner 的别名在本机没有对应路径。 */
+  async resolveLocalRepoRoot(repoConfig: ProjectRepoConfig): Promise<string | null> {
+    const candidate = repoPath(repoConfig.localPath);
+    const path = candidate && this.localPath(candidate);
+    if (!path) return null;
+    const repo = await this.locateRepo(path);
+    if (repo.error) throw new Error(repo.error);
+    return repo.resolvedPath;
   }
 
   /**
@@ -314,9 +426,9 @@ export class GitWorktreeManager {
     const safeProject = sanitizeSegment(projectId);
     const safeTask = sanitizeSegment(taskId);
     const rootDir = resolve(repoConfig.worktreeRoot || join(this.sandboxRoot, safeProject, "worktrees"));
-    this.assertIsolatedPath(rootDir);
+    this.assertIsolatedPath(rootDir, true);
     const worktreePath = existing?.worktreePath ? resolve(existing.worktreePath) : join(rootDir, safeTask);
-    this.assertIsolatedPath(worktreePath);
+    this.assertIsolatedPath(worktreePath, true);
     if (isInsideOrEqual(worktreePath, repoRoot)) {
       throw new Error("FORBIDDEN_WORKTREE_PATH：独立 worktree 不得创建在主仓库工作目录内部");
     }

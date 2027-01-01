@@ -1,4 +1,4 @@
-import type { PresenceUpdateInput, ProjectFields } from "@pipa/protocol";
+import type { PresenceUpdateInput, ProjectFields, ProjectRepoInspection } from "@pipa/protocol";
 import { chatScope } from "@pipa/core";
 import type { RpcContext } from "./router.ts";
 
@@ -15,7 +15,16 @@ function projectFields(p: Record<string, unknown>): ProjectFields {
   };
 }
 
-export async function workspaceRpc({ orch, opts, req, p, ok, mutate }: RpcContext) {
+export async function workspaceRpc({ c, orch, opts, req, p, ok, fail, mutate }: RpcContext) {
+  // 创建和更新也会按目录探测，和只读接口使用相同的控制面鉴权。
+  const path = req.method === "projects.create" || req.method === "projects.update"
+    ? (p.repoConfig as ProjectFields["repoConfig"])?.localPath : undefined;
+  if (req.method === "projects.inspectRepo" || path) {
+    if (p.actor !== undefined && p.actor !== "human")
+      return fail("FORBIDDEN", "仅人可以检测或绑定代码目录", 403);
+    if (!opts.masterSecret && (req.method === "projects.inspectRepo" || orch.worktrees.hasLocalRepoPath(path)))
+      return fail("FORBIDDEN", "请先启用主密钥鉴权再检测或绑定本地代码目录", 403);
+  }
   switch (req.method) {
     case "now.snapshot":
       return ok(
@@ -28,6 +37,14 @@ export async function workspaceRpc({ orch, opts, req, p, ok, mutate }: RpcContex
       return ok(await orch.projectDetail(String(p.id ?? p.projectId ?? "")));
     case "projects.list":
       return ok(await orch.workspace.listProjects());
+    case "projects.inspectRepo": {
+      const repo = await orch.worktrees.inspectRepo(p.localPath, c.req.raw.signal);
+      const nodes = await orch.nodes.list();
+      return ok({
+        ...repo,
+        availableRunners: ["server", ...nodes.filter(node => node.status === "online").map(node => node.id)],
+      } satisfies ProjectRepoInspection);
+    }
     case "projects.create":
       return ok(
         await mutate(() =>
