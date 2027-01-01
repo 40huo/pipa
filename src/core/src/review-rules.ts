@@ -1,3 +1,4 @@
+import { parseStoredStrings } from "./stored-json.ts";
 // 两级口径与偏好库（review_rules）：global | project:<id>
 // 单次纠偏改当前草稿；重复纠偏自动生成提议卡，经人确认后升格为长期规则并强制注入后续生成
 import type { ActorKind, ReviewRule, ReviewRuleStatus } from "@pipa/protocol";
@@ -19,15 +20,6 @@ interface ReviewRuleRow {
   updated_at: number;
 }
 
-function safeParseArray(raw: string): string[] {
-  try {
-    const p = JSON.parse(raw);
-    return Array.isArray(p) ? p.filter((x): x is string => typeof x === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
 function rowToRule(r: ReviewRuleRow): ReviewRule {
   return {
     id: r.id,
@@ -36,7 +28,7 @@ function rowToRule(r: ReviewRuleRow): ReviewRule {
     ruleText: r.rule_text,
     status: r.status,
     triggerPattern: r.trigger_pattern,
-    evidenceCommentIds: safeParseArray(r.evidence_comment_ids_json),
+    evidenceCommentIds: parseStoredStrings(r.evidence_comment_ids_json),
     occurrences: r.occurrences,
     createdBy: r.created_by,
     approvedBy: r.approved_by,
@@ -95,7 +87,7 @@ export class ReviewRuleService {
         [scope, pattern],
       );
       if (existing) {
-        const ids = safeParseArray(existing.evidence_comment_ids_json);
+        const ids = parseStoredStrings(existing.evidence_comment_ids_json);
         if (input.evidenceCommentId && !ids.includes(input.evidenceCommentId)) {
           ids.push(input.evidenceCommentId);
         }

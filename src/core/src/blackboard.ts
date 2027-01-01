@@ -8,7 +8,6 @@ import type {
   BbEntry,
   BbEntrySummary,
   BbRevision,
-  BbSearchHit,
   BbWriteInput,
   BbWriteResult,
   DocDiffLine,
@@ -20,39 +19,24 @@ import type { SqlStatement, UnifiedDB } from "@pipa/platform";
 import { ulid } from "ulid";
 import { sha256Hex } from "./crypto.ts";
 import { buildOutboxInsertStatement } from "./outbox.ts";
+import { formatVersionToken, parseVersionToken } from "./bb-memory.ts";
 import {
-  buildBbPreview,
-  formatVersionToken,
-  parseBbFrontmatter,
-  parseVersionToken,
-  utf8ByteLength,
-} from "./bb-memory.ts";
+  type BbRow,
+  type RevisionRow,
+  normalizeBbUri,
+  extractWikiLinks,
+  deriveTitle,
+  inferDocKind,
+  rowToEntry,
+  rowToSummary,
+  rowToRevision,
+  diffMarkdownLines,
+} from "./bb-entries.ts";
+import { escapeLikePattern, searchBlackboard, type BbSearchOptions } from "./bb-search.ts";
+
+export { normalizeBbUri, extractWikiLinks, diffMarkdownLines } from "./bb-entries.ts";
 
 const MAX_CAUSAL_DEPTH = 8;
-
-interface BbRow {
-  uri: string;
-  title: string;
-  body: string;
-  tags: string;
-  rev: number;
-  bb_seq: number;
-  content_hash: string;
-  project_id: string | null;
-  doc_kind: DocKind;
-  updated_by: string;
-  updated_at: number;
-}
-
-interface RevisionRow {
-  uri: string;
-  rev: number;
-  body: string;
-  content_hash: string;
-  message: string;
-  updated_by: string;
-  created_at: number;
-}
 
 interface SubRow {
   id: string;
@@ -70,116 +54,6 @@ export interface BlackboardOptions {
   onEvent?: (event: DomainEvent, matchedSubscriptions: Subscription[]) => Promise<void> | void;
 }
 
-export function normalizeBbUri(uri: string): string {
-  const trimmed = uri.trim();
-  if (!trimmed.startsWith("bb://")) {
-    throw new Error(`黑板 URI 必须以 bb:// 开头：${uri}`);
-  }
-  const rest = trimmed.slice("bb://".length).replace(/^\/+/, "");
-  if (!rest || rest.includes("..") || rest.includes("\\") || rest.includes("\0")) {
-    throw new Error(`非法黑板 URI：${uri}`);
-  }
-  return `bb://${rest}`;
-}
-
-/** 提取正文中的 [[WikiLink]] 目标，保持零语义预设 */
-export function extractWikiLinks(markdown: string): string[] {
-  const regex = /\[\[([^\]|#\r\n]+)(?:#[^\]|\r\n]+)?(?:\|[^\]\r\n]+)?\]\]/g;
-  const targets = new Set<string>();
-  for (const match of markdown.matchAll(regex)) {
-    const raw = match[1]?.trim();
-    if (!raw) continue;
-    if (raw.startsWith("bb://")) {
-      targets.add(raw);
-    } else {
-      const withExt = raw.endsWith(".md") ? raw : `${raw}.md`;
-      targets.add(`bb://${withExt.replace(/^\/+/, "")}`);
-    }
-  }
-  return [...targets];
-}
-
-function deriveTitle(uri: string, body: string): string {
-  const heading = body.match(/^#\s+(.+)$/m)?.[1]?.trim();
-  if (heading) return heading;
-  const last = uri.split("/").pop() ?? uri;
-  return last.replace(/\.md$/i, "");
-}
-
-function inferDocKind(uri: string, explicit?: DocKind): DocKind {
-  if (explicit) return explicit;
-  if (uri.startsWith("bb://reports/")) return "report";
-  if (uri.startsWith("bb://templates/")) return "template";
-  if (uri.startsWith("bb://scratch/")) return "scratch";
-  if (uri.startsWith("bb://tasks/")) return "task_detail";
-  if (uri.endsWith("/charter.md") || uri.startsWith("bb://plans/")) return "charter";
-  if (uri.startsWith("bb://projects/")) return "project_doc";
-  return "global";
-}
-
-function rowToEntry(row: BbRow): BbEntry {
-  const frontmatter = parseBbFrontmatter(row.body);
-  return {
-    uri: row.uri,
-    title: row.title,
-    body: row.body,
-    tags: safeParseStringArray(row.tags),
-    rev: row.rev,
-    bbSeq: row.bb_seq,
-    contentHash: row.content_hash,
-    projectId: row.project_id ?? null,
-    docKind: row.doc_kind ?? "global",
-    updatedBy: row.updated_by,
-    updatedAt: row.updated_at,
-    versionToken: formatVersionToken(row.rev, row.content_hash),
-    frontmatter,
-  };
-}
-
-function rowToSummary(r: Partial<BbRow> & Omit<BbRow, "body">, includePreview = false): BbEntrySummary {
-  const hasBody = typeof r.body === "string";
-  const frontmatter = hasBody ? parseBbFrontmatter(r.body!) : null;
-  const summary: BbEntrySummary = {
-    uri: r.uri,
-    title: r.title,
-    tags: safeParseStringArray(r.tags),
-    rev: r.rev,
-    bbSeq: r.bb_seq,
-    contentHash: r.content_hash,
-    projectId: r.project_id ?? null,
-    docKind: r.doc_kind ?? "global",
-    updatedBy: r.updated_by,
-    updatedAt: r.updated_at,
-    versionToken: formatVersionToken(r.rev, r.content_hash),
-    ...(hasBody ? { frontmatter, byteSize: utf8ByteLength(r.body!) } : {}),
-  };
-  if (includePreview && hasBody) {
-    summary.preview = buildBbPreview(r.body!, frontmatter);
-  }
-  return summary;
-}
-
-function rowToRevision(r: RevisionRow): BbRevision {
-  return {
-    uri: r.uri,
-    rev: r.rev,
-    body: r.body,
-    contentHash: r.content_hash,
-    message: r.message,
-    updatedBy: r.updated_by,
-    createdAt: r.created_at,
-  };
-}
-
-function safeParseStringArray(raw: string): string[] {
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
 function matchesSubscription(pattern: string, uri: string, tags: readonly string[]): boolean {
   if (pattern === "*" || pattern === "bb://") return true;
   if (pattern.startsWith("tag:")) {
@@ -188,73 +62,6 @@ function matchesSubscription(pattern: string, uri: string, tags: readonly string
   }
   const normalizedPrefix = pattern.endsWith("*") ? pattern.slice(0, -1) : pattern;
   return uri.startsWith(normalizedPrefix);
-}
-
-function toSafeFtsQuery(query: string): string {
-  const tokens = query
-    .trim()
-    .split(/\s+/)
-    .map((t) => t.replace(/["'*:^()]/g, ""))
-    .filter((t) => t.length > 0);
-  if (tokens.length === 0) return "";
-  return tokens.map((t) => `"${t}"`).join(" OR ");
-}
-
-function escapeLikePattern(raw: string): string {
-  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
-}
-
-function buildSubstringSnippet(body: string, query: string): string {
-  const q = query.trim().toLowerCase();
-  if (!q) return body.slice(0, 180);
-  const idx = body.toLowerCase().indexOf(q);
-  if (idx === -1) return body.slice(0, 180);
-  const start = Math.max(0, idx - 50);
-  const end = Math.min(body.length, idx + q.length + 90);
-  const prefix = start > 0 ? "…" : "";
-  const suffix = end < body.length ? "…" : "";
-  return `${prefix}${body.slice(start, idx)}[${body.slice(idx, idx + q.length)}]${body.slice(idx + q.length, end)}${suffix}`;
-}
-
-/** 轻量 LCS 逐行 Diff，供文档版本历史对照 */
-export function diffMarkdownLines(before: string, after: string): DocDiffLine[] {
-  const a = before.split("\n");
-  const b = after.split("\n");
-  const m = a.length;
-  const n = b.length;
-  // 防极大文档 O(m*n) 内存爆炸：超过阈值降级为头尾对照
-  if (m * n > 250_000) {
-    return [
-      ...a.map((text): DocDiffLine => ({ kind: "removed", text })),
-      ...b.map((text): DocDiffLine => ({ kind: "added", text })),
-    ];
-  }
-  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
-  for (let i = m - 1; i >= 0; i--) {
-    for (let j = n - 1; j >= 0; j--) {
-      dp[i]![j] =
-        a[i] === b[j] ? dp[i + 1]![j + 1]! + 1 : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
-    }
-  }
-  const out: DocDiffLine[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < m && j < n) {
-    if (a[i] === b[j]) {
-      out.push({ kind: "same", text: a[i]! });
-      i++;
-      j++;
-    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
-      out.push({ kind: "removed", text: a[i]! });
-      i++;
-    } else {
-      out.push({ kind: "added", text: b[j]! });
-      j++;
-    }
-  }
-  while (i < m) out.push({ kind: "removed", text: a[i++]! });
-  while (j < n) out.push({ kind: "added", text: b[j++]! });
-  return out;
 }
 
 export class UnifiedBlackboard {
@@ -446,6 +253,26 @@ export class UnifiedBlackboard {
               matchesSubscription(sub.pattern, cleanUri, tags),
           );
 
+    // 新建与更新分别沿用各自的 CAS 条件，事件和每条订阅投递必须一同提交。
+    function fanout(eventId: string, eventPayload: Record<string, unknown>, whereClause: string, whereParams: unknown[]) {
+      return matchedSubs.map((sub) =>
+        buildOutboxInsertStatement({
+          idempotencyKey: `bb:${eventId}:${sub.target}`,
+          eventType: "bb.written.fanout",
+          target: sub.target,
+          payload: {
+            eventId,
+            subscription: sub,
+            eventPayload,
+            causalChain: nextChain,
+          },
+          createdAt: ts,
+          whereClause,
+          whereParams,
+        }),
+      );
+    }
+
     const existing = await this.db.first<BbRow>(`SELECT * FROM bb_entries WHERE uri = ?`, [
       cleanUri,
     ]);
@@ -534,22 +361,7 @@ export class UnifiedBlackboard {
                 SELECT ?, 'bb.written', NULL, ?, ? WHERE ${existsClause}`,
           params: [eventId, JSON.stringify(eventPayload), ts, ...existsParams],
         },
-        ...matchedSubs.map((sub) =>
-          buildOutboxInsertStatement({
-            idempotencyKey: `bb:${eventId}:${sub.target}`,
-            eventType: "bb.written.fanout",
-            target: sub.target,
-            payload: {
-              eventId,
-              subscription: sub,
-              eventPayload,
-              causalChain: nextChain,
-            },
-            createdAt: ts,
-            whereClause: existsClause,
-            whereParams: existsParams,
-          }),
-        ),
+        ...fanout(eventId, eventPayload, existsClause, existsParams),
         {
           sql: `UPDATE bb_entries
                 SET title = ?, body = ?, tags = ?, rev = ?,
@@ -669,22 +481,7 @@ export class UnifiedBlackboard {
               SELECT ?, 'bb.written', NULL, ?, ? WHERE ${rev1Absent}`,
         params: [eventId, JSON.stringify(eventPayload), ts, cleanUri],
       },
-      ...matchedSubs.map((sub) =>
-        buildOutboxInsertStatement({
-          idempotencyKey: `bb:${eventId}:${sub.target}`,
-          eventType: "bb.written.fanout",
-          target: sub.target,
-          payload: {
-            eventId,
-            subscription: sub,
-            eventPayload,
-            causalChain: nextChain,
-          },
-          createdAt: ts,
-          whereClause: rev1Absent,
-          whereParams: [cleanUri],
-        }),
-      ),
+      ...fanout(eventId, eventPayload, rev1Absent, [cleanUri]),
       {
         sql: `INSERT OR IGNORE INTO bb_revisions (uri, rev, body, content_hash, message, updated_by, created_at)
               VALUES (?, 1, ?, ?, ?, ?, ?)`,
@@ -717,127 +514,8 @@ export class UnifiedBlackboard {
     return { ok: true, entry, backlinks };
   }
 
-  /**
-   * 混合检索（FTS5 + LIKE 并行融合去重）：
-   * 即使 FTS5 已有命中，也同时跑 LIKE 子串召回，彻底解决 unicode61 对中文连续词切分导致的子串漏召回。
-   */
-  async search(opts: {
-    query: string;
-    tags?: string[];
-    prefix?: string;
-    projectId?: string;
-    limit?: number;
-  }): Promise<BbSearchHit[]> {
-    const limit = Math.min(50, Math.max(1, opts.limit ?? 10));
-    const trimmed = opts.query.trim();
-    const ftsQuery = toSafeFtsQuery(trimmed);
-
-    const byUri = new Map<
-      string,
-      {
-        row: BbRow;
-        snippet: string;
-        score: number;
-        matchSource: "fts" | "like" | "hybrid";
-      }
-    >();
-
-    if (trimmed) {
-      const [ftsRows, likeRows] = await Promise.all([
-        ftsQuery
-          ? this.db.query<BbRow & { snippet: string; rank: number }>(
-              `SELECT e.*, snippet(bb_fts, 2, '[', ']', '…', 20) AS snippet, bm25(bb_fts) AS rank
-               FROM bb_fts
-               JOIN bb_entries e ON e.uri = bb_fts.uri
-               WHERE bb_fts MATCH ?
-               ORDER BY rank ASC
-               LIMIT ?`,
-              [ftsQuery, limit * 4],
-            )
-          : Promise.resolve([]),
-        (() => {
-          const escaped = escapeLikePattern(trimmed);
-          const pattern = `%${escaped}%`;
-          return this.db.query<BbRow>(
-            `SELECT * FROM bb_entries
-             WHERE title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\'
-             ORDER BY updated_at DESC
-             LIMIT ?`,
-            [pattern, pattern, pattern, limit * 4],
-          );
-        })(),
-      ]);
-
-      for (const r of ftsRows) {
-        const ftsScore = 1 / (1 + Math.abs(r.rank ?? 0));
-        byUri.set(r.uri, {
-          row: r,
-          snippet: r.snippet || buildSubstringSnippet(r.body, trimmed),
-          score: ftsScore,
-          matchSource: "fts",
-        });
-      }
-
-      for (const r of likeRows) {
-        const titleHit = r.title.toLowerCase().includes(trimmed.toLowerCase());
-        const likeScore = titleHit ? 0.92 : 0.72;
-        const existing = byUri.get(r.uri);
-        if (existing) {
-          existing.score = Math.min(1, existing.score + 0.2);
-          existing.matchSource = "hybrid";
-        } else {
-          byUri.set(r.uri, {
-            row: r,
-            snippet: buildSubstringSnippet(r.body, trimmed),
-            score: likeScore,
-            matchSource: "like",
-          });
-        }
-      }
-    } else {
-      const recentRows = await this.db.query<BbRow>(
-        `SELECT * FROM bb_entries ORDER BY updated_at DESC LIMIT ?`,
-        [limit * 4],
-      );
-      for (const r of recentRows) {
-        byUri.set(r.uri, {
-          row: r,
-          snippet: r.body.slice(0, 180),
-          score: 0.5,
-          matchSource: "like",
-        });
-      }
-    }
-
-    const wantedTags = (opts.tags ?? []).map((t) => t.toLowerCase());
-    const merged = [...byUri.values()].sort(
-      (a, b) => b.score - a.score || b.row.updated_at - a.row.updated_at,
-    );
-
-    const hits: BbSearchHit[] = [];
-    for (const item of merged) {
-      const r = item.row;
-      if (opts.prefix && !r.uri.startsWith(opts.prefix)) continue;
-      if (opts.projectId && r.project_id !== opts.projectId) continue;
-      const entryTags = safeParseStringArray(r.tags);
-      if (
-        wantedTags.length > 0 &&
-        !wantedTags.every((wt) => entryTags.some((et) => et.toLowerCase() === wt))
-      ) {
-        continue;
-      }
-      hits.push({
-        uri: r.uri,
-        title: r.title,
-        rev: r.rev,
-        tags: entryTags,
-        snippet: item.snippet,
-        score: item.score,
-        matchSource: item.matchSource,
-      });
-      if (hits.length >= limit) break;
-    }
-    return hits;
+  search(opts: BbSearchOptions) {
+    return searchBlackboard(this.db, opts);
   }
 
   async delta(

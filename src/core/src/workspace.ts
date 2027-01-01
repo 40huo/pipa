@@ -1,19 +1,14 @@
 // 项目（含 goal_revision 与人手改优先活简报）、任务与子任务验收与 Now 首页聚合快照
 import type {
-  ActionGate,
   ActorKind,
-  ExecutionReceipt,
   NowSnapshot,
   Project,
   ProjectFields,
   ProjectStatus,
-  ReportAuditResult,
-  ReportRecord,
-  ReviewRule,
-  ScheduleRecord,
   Task,
   TaskListFilter,
   BbWriteInput,
+  BbEntry,
 } from "@pipa/protocol";
 import type { UnifiedDB } from "@pipa/platform";
 import { ulid } from "ulid";
@@ -28,6 +23,7 @@ import {
   parseVersionToken,
   validateProgressiveMemoryWrite,
 } from "./bb-memory.ts";
+import { buildNowSnapshot } from "./now-snapshot.ts";
 
 interface ProjectRow {
   id: string;
@@ -160,12 +156,46 @@ function defaultProjectCharter(title: string): string {
   ].join("\n");
 }
 
-function safeParseJson<T>(raw: unknown, fallback: T): T {
-  if (typeof raw !== "string" || !raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
+type AgentEdit = Pick<BbWriteInput, "uri" | "ifVersion" | "expectedRev" | "projectId" | "message" | "updatedBy">;
+
+function writableUri(raw: string, readonlyPrefixes: readonly string[]) {
+  const uri = normalizeBbUri(raw);
+  for (const prefix of ["bb://profile/policies.yaml", ...readonlyPrefixes]) {
+    if (uri.startsWith(prefix)) throw new Error(`FORBIDDEN_AGENT_WRITE：物理只读保护，禁止写入 ${prefix}`);
+  }
+  return uri;
+}
+
+// 两种局部编辑都在修改正文前检查版本，最终提交仍由黑板再次做 CAS。
+function editConflict(
+  uri: string,
+  input: AgentEdit,
+  cur: BbEntry,
+  parsed: ReturnType<typeof parseVersionToken> | null,
+) {
+  const currentVersion = cur.versionToken ?? formatVersionToken(cur.rev, cur.contentHash);
+  const mismatch =
+    (parsed !== null &&
+      (parsed.kind === "new" ||
+        cur.rev !== parsed.rev ||
+        !cur.contentHash.toLowerCase().startsWith(parsed.hashPrefix))) ||
+    (input.expectedRev !== undefined && cur.rev !== input.expectedRev);
+  if (mismatch) {
+    return {
+      result: {
+        ok: false as const,
+        conflict: true as const,
+        uri,
+        latestRev: cur.rev,
+        latestBody: cur.body,
+        updatedBy: cur.updatedBy,
+        expectedVersion: input.ifVersion ?? `v${input.expectedRev}`,
+        currentVersion,
+        updatedAt: cur.updatedAt,
+      },
+      preservedSections: [] as string[],
+      warnings: [] as string[],
+    };
   }
 }
 
@@ -288,10 +318,7 @@ export class WorkspaceService {
 
   /** 工具和后续 Bridge 共用同一入口。先规范化再检查前缀，合并与落盘间由版本锁保护。 */
   async writeAgentDoc(input: BbWriteInput, target?: string, readonlyPrefixes: readonly string[] = []) {
-    const uri = normalizeBbUri(input.uri);
-    for (const prefix of ["bb://profile/policies.yaml", ...readonlyPrefixes]) {
-      if (uri.startsWith(prefix)) throw new Error(`FORBIDDEN_AGENT_WRITE：物理只读保护，禁止写入 ${prefix}`);
-    }
+    const uri = writableUri(input.uri, readonlyPrefixes);
     const write = { ...input, uri };
     if (write.ifVersion !== undefined) {
       parseVersionToken(write.ifVersion);
@@ -328,22 +355,11 @@ export class WorkspaceService {
 
   /** Agent 原子追加写入：统一走 writeAgentDoc 守卫（只读前缀 + 活简报保护 + OCC + 渐进记忆校验） */
   async appendAgentDoc(
-    input: {
-      uri: string;
-      content: string;
-      ifVersion?: string;
-      expectedRev?: number;
-      projectId?: string | null;
-      message?: string;
-      updatedBy: string;
-    },
+    input: AgentEdit & { content: string },
     target?: string,
     readonlyPrefixes: readonly string[] = [],
   ) {
-    const uri = normalizeBbUri(input.uri);
-    for (const prefix of ["bb://profile/policies.yaml", ...readonlyPrefixes]) {
-      if (uri.startsWith(prefix)) throw new Error(`FORBIDDEN_AGENT_WRITE：物理只读保护，禁止写入 ${prefix}`);
-    }
+    const uri = writableUri(input.uri, readonlyPrefixes);
     if (input.ifVersion === undefined && input.expectedRev === undefined) {
       throw new Error("VERSION_REQUIRED：写入黑板必须提供 if_version（新建传 \"new\"）或兼容参数 expected_rev");
     }
@@ -383,30 +399,8 @@ export class WorkspaceService {
         readonlyPrefixes,
       );
     }
-    const currentVersion = cur.versionToken ?? formatVersionToken(cur.rev, cur.contentHash);
-    const mismatch =
-      (parsed !== null &&
-        (parsed.kind === "new" ||
-          cur.rev !== parsed.rev ||
-          !cur.contentHash.toLowerCase().startsWith(parsed.hashPrefix))) ||
-      (input.expectedRev !== undefined && cur.rev !== input.expectedRev);
-    if (mismatch) {
-      return {
-        result: {
-          ok: false as const,
-          conflict: true as const,
-          uri,
-          latestRev: cur.rev,
-          latestBody: cur.body,
-          updatedBy: cur.updatedBy,
-          expectedVersion: input.ifVersion ?? `v${input.expectedRev}`,
-          currentVersion,
-          updatedAt: cur.updatedAt,
-        },
-        preservedSections: [] as string[],
-        warnings: [] as string[],
-      };
-    }
+    const conflict = editConflict(uri, input, cur, parsed);
+    if (conflict) return conflict;
     const nextBody =
       cur.body.length === 0
         ? input.content
@@ -430,24 +424,11 @@ export class WorkspaceService {
 
   /** Agent 局部精确替换：先验版本再验唯一命中，统一走 writeAgentDoc 守卫 */
   async patchAgentDoc(
-    input: {
-      uri: string;
-      oldText: string;
-      newText: string;
-      replaceAll?: boolean;
-      ifVersion?: string;
-      expectedRev?: number;
-      projectId?: string | null;
-      message?: string;
-      updatedBy: string;
-    },
+    input: AgentEdit & { oldText: string; newText: string; replaceAll?: boolean },
     target?: string,
     readonlyPrefixes: readonly string[] = [],
   ) {
-    const uri = normalizeBbUri(input.uri);
-    for (const prefix of ["bb://profile/policies.yaml", ...readonlyPrefixes]) {
-      if (uri.startsWith(prefix)) throw new Error(`FORBIDDEN_AGENT_WRITE：物理只读保护，禁止写入 ${prefix}`);
-    }
+    const uri = writableUri(input.uri, readonlyPrefixes);
     if (input.ifVersion === undefined && input.expectedRev === undefined) {
       throw new Error("VERSION_REQUIRED：局部替换必须提供 if_version 或兼容参数 expected_rev");
     }
@@ -456,30 +437,8 @@ export class WorkspaceService {
     if (!cur) {
       throw new Error(`PATCH_TARGET_NOT_FOUND：文档不存在（${uri}）`);
     }
-    const currentVersion = cur.versionToken ?? formatVersionToken(cur.rev, cur.contentHash);
-    const mismatch =
-      (parsed !== null &&
-        (parsed.kind === "new" ||
-          cur.rev !== parsed.rev ||
-          !cur.contentHash.toLowerCase().startsWith(parsed.hashPrefix))) ||
-      (input.expectedRev !== undefined && cur.rev !== input.expectedRev);
-    if (mismatch) {
-      return {
-        result: {
-          ok: false as const,
-          conflict: true as const,
-          uri,
-          latestRev: cur.rev,
-          latestBody: cur.body,
-          updatedBy: cur.updatedBy,
-          expectedVersion: input.ifVersion ?? `v${input.expectedRev}`,
-          currentVersion,
-          updatedAt: cur.updatedAt,
-        },
-        preservedSections: [] as string[],
-        warnings: [] as string[],
-      };
-    }
+    const conflict = editConflict(uri, input, cur, parsed);
+    if (conflict) return conflict;
     const nextBody = applyTextPatch(cur.body, input.oldText, input.newText, input.replaceAll);
     return this.writeAgentDoc(
       {
@@ -591,207 +550,6 @@ export class WorkspaceService {
   async nowSnapshot(opts?: { runnerOfflineAlertMs?: number; nowMs?: number }): Promise<NowSnapshot> {
     const nowMs = opts?.nowMs ?? this.now();
     const runnerOfflineAlertMs = opts?.runnerOfflineAlertMs ?? 30 * 60_000;
-    const [
-      evHead,
-      bbHead,
-      projects,
-      candidateTasks,
-      gateRows,
-      schedRows,
-      reportRows,
-      ruleRows,
-      receiptRows,
-      bgCounts,
-      holdingRow,
-    ] = await Promise.all([
-      this.db.first<{ seq: number | null }>(`SELECT MAX(seq) AS seq FROM events`),
-      this.db.first<{ value: number }>(`SELECT value FROM meta_counters WHERE key = 'bb_seq'`),
-      this.listProjects("active"),
-      this.listTasks({ status: ["waiting", "in_review"], limit: 100 }),
-      this.db.query<Record<string, unknown>>(
-        `SELECT g.*, tr.task_id AS linked_task_id, t.title AS linked_task_title
-         FROM action_gates g
-         LEFT JOIN task_runs tr ON g.focus_id = 'run:' || tr.id
-         LEFT JOIN tasks t ON t.id = tr.task_id
-         WHERE g.status = 'pending'
-         ORDER BY g.created_at DESC`,
-      ),
-      this.db.query<Record<string, unknown>>(
-        `SELECT * FROM schedules WHERE status = 'active' ORDER BY next_fire_at ASC LIMIT 50`,
-      ),
-      this.db.query<Record<string, unknown>>(
-        `SELECT * FROM reports WHERE status IN ('draft', 'in_review') ORDER BY period_end DESC LIMIT 30`,
-      ),
-      this.db.query<Record<string, unknown>>(
-        `SELECT * FROM review_rules WHERE status = 'proposed' ORDER BY occurrences DESC, updated_at DESC LIMIT 30`,
-      ),
-      this.db.query<Record<string, unknown>>(
-        `SELECT * FROM execution_receipts WHERE delivery_status = 'unknown_halt' ORDER BY updated_at DESC LIMIT 30`,
-      ),
-      this.db.first<{
-        running_tasks: number;
-        watching_tasks: number;
-        runner_waiting_tasks: number;
-      }>(
-        `SELECT
-           SUM(CASE WHEN status IN ('todo', 'doing') THEN 1 ELSE 0 END) AS running_tasks,
-           SUM(CASE WHEN status = 'waiting' AND wait_reason = 'watch_url' THEN 1 ELSE 0 END) AS watching_tasks,
-           SUM(CASE WHEN status = 'waiting' AND wait_reason = 'runner_offline' THEN 1 ELSE 0 END) AS runner_waiting_tasks
-         FROM tasks WHERE collector_id IS NULL`,
-      ),
-      this.db.first<{ cnt: number }>(
-        `SELECT COUNT(*) AS cnt FROM concierge_held_updates WHERE flushed_at IS NULL`,
-      ),
-    ]);
-
-    const gatedTaskIds = new Set<string>();
-    for (const r of gateRows) {
-      if (r.linked_task_id) gatedTaskIds.add(String(r.linked_task_id));
-    }
-
-    const pendingTasks = candidateTasks
-      .filter((task) => {
-        // 关联 pending ActionGate 的任务统一收口到审批卡片，不重复刷卡
-        if (gatedTaskIds.has(task.id)) return false;
-        if (task.status === "in_review") return true;
-        if (task.status === "waiting") {
-          if (task.waitReason === "watch_url" || task.waitReason === "action_gate") return false;
-          if (task.waitReason === "runner_offline") {
-            return nowMs - task.updatedAt >= runnerOfflineAlertMs;
-          }
-          if (task.waitReason === "needs_human" || task.waitReason === "failed") return true;
-          // 兼容存量无 wait_reason 的等待任务（无活跃外部监听时保持可见）
-          return (task.activeWatchCount ?? 0) === 0;
-        }
-        return false;
-      })
-      .slice(0, 50);
-
-    const pendingReports: ReportRecord[] = reportRows.map((r) => ({
-      id: String(r.id),
-      cadenceId: String(r.cadence_id),
-      periodKey: String(r.period_key),
-      periodStart: Number(r.period_start),
-      periodEnd: Number(r.period_end),
-      docUri: String(r.doc_uri),
-      status: r.status as ReportRecord["status"],
-      approvedRev: r.approved_rev != null ? Number(r.approved_rev) : null,
-      approvedSha256: r.approved_sha256 ? String(r.approved_sha256) : null,
-      approvedBy: r.approved_by ? String(r.approved_by) : null,
-      approvedAt: r.approved_at != null ? Number(r.approved_at) : null,
-      sourceRunIds: safeParseJson<string[]>(r.source_run_ids_json, []),
-      sourceReportRefs: safeParseJson(r.source_report_refs_json, []),
-      auditResult: safeParseJson<ReportAuditResult | null>(r.audit_gaps_json, null),
-      semanticReview: safeParseJson(r.semantic_review_json, null),
-      createdAt: Number(r.created_at),
-      updatedAt: Number(r.updated_at),
-    }));
-
-    const auditAlerts = pendingReports
-      .filter((r) => r.auditResult && !r.auditResult.clean && r.auditResult.gaps.length > 0)
-      .map((r) => ({
-        reportId: r.id,
-        periodKey: r.periodKey,
-        docUri: r.docUri,
-        gaps: r.auditResult!.gaps,
-      }));
-
-    const proposedRules: ReviewRule[] = ruleRows.map((r) => ({
-      id: String(r.id),
-      scope: String(r.scope),
-      title: String(r.title),
-      ruleText: String(r.rule_text),
-      status: r.status as ReviewRule["status"],
-      triggerPattern: String(r.trigger_pattern ?? ""),
-      evidenceCommentIds: safeParseJson<string[]>(r.evidence_comment_ids_json, []),
-      occurrences: Number(r.occurrences ?? 1),
-      createdBy: String(r.created_by),
-      approvedBy: r.approved_by ? String(r.approved_by) : null,
-      createdAt: Number(r.created_at),
-      updatedAt: Number(r.updated_at),
-    }));
-
-    const unknownReceipts: ExecutionReceipt[] = receiptRows.map((r) => ({
-      id: String(r.id),
-      gateId: String(r.gate_id),
-      idempotencyKey: String(r.idempotency_key),
-      action: String(r.action),
-      payloadHash: String(r.payload_hash),
-      goalRevision: Number(r.goal_revision ?? 1),
-      snapshotHash: r.snapshot_hash ? String(r.snapshot_hash) : null,
-      sessionStatus: r.session_status as ExecutionReceipt["sessionStatus"],
-      modelStatus: r.model_status as ExecutionReceipt["modelStatus"],
-      deliveryStatus: r.delivery_status as ExecutionReceipt["deliveryStatus"],
-      externalRef: r.external_ref ? String(r.external_ref) : null,
-      attempts: Number(r.attempts ?? 1),
-      lastError: r.last_error ? String(r.last_error) : null,
-      claimedAt: Number(r.claimed_at),
-      settledAt: r.settled_at != null ? Number(r.settled_at) : null,
-      updatedAt: Number(r.updated_at),
-    }));
-
-    return {
-      ...this.graph.db.get<Pick<NowSnapshot, "inboxNewCount" | "pendingPlansCount" | "activeWakeupsCount">>(`
-        SELECT (SELECT count(*) FROM inbox_items WHERE status='new') inboxNewCount,
-          (SELECT count(*) FROM inbox_plans WHERE status IN ('draft','partially_promoted')) pendingPlansCount,
-          (SELECT count(*) FROM wakeups WHERE status='active') activeWakeupsCount`)!,
-      headEventSeq: evHead?.seq ?? 0,
-      headBbSeq: bbHead?.value ?? 0,
-      projects,
-      pendingTasks,
-      gates: gateRows.map((r) => ({
-        id: String(r.id),
-        projectId: String(r.project_id),
-        focusId: String(r.focus_id),
-        taskId: r.task_id ? String(r.task_id) : undefined,
-        kind: r.kind as ActionGate["kind"],
-        title: String(r.title),
-        preview: String(r.preview),
-        payloadJson: String(r.payload_json),
-        payloadHash: String(r.payload_hash),
-        goalRevision: Number(r.goal_revision ?? 1),
-        snapshotHash: r.snapshot_hash ? String(r.snapshot_hash) : null,
-        status: r.status as ActionGate["status"],
-        resolution: r.resolution ? String(r.resolution) : null,
-        createdAt: Number(r.created_at),
-        resolvedAt: r.resolved_at != null ? Number(r.resolved_at) : null,
-        ...(r.linked_task_title ? { taskTitle: String(r.linked_task_title) } : {}),
-      })),
-      activeSchedules: schedRows.map((r) => ({
-        id: String(r.id),
-        target: String(r.target),
-        taskId: r.task_id ? String(r.task_id) : null,
-        roleId: r.role_id ? String(r.role_id) : null,
-        title: String(r.title),
-        kind: r.kind as ScheduleRecord["kind"],
-        expr: String(r.expr),
-        timezone: String(r.timezone),
-        startAt: r.start_at != null ? Number(r.start_at) : null,
-        endAt: r.end_at != null ? Number(r.end_at) : null,
-        activeWindow: r.active_window ? String(r.active_window) : null,
-        maxRuns: r.max_runs != null ? Number(r.max_runs) : null,
-        runsCount: Number(r.runs_count),
-        nextFireAt: r.next_fire_at != null ? Number(r.next_fire_at) : null,
-        lastFiredAt: r.last_fired_at != null ? Number(r.last_fired_at) : null,
-        misfirePolicy: r.misfire_policy as ScheduleRecord["misfirePolicy"],
-        graceSec: Number(r.grace_sec),
-        scriptUri: r.script_uri ? String(r.script_uri) : null,
-        wakePrompt: String(r.wake_prompt),
-        status: r.status as ScheduleRecord["status"],
-        createdBy: String(r.created_by),
-        createdAt: Number(r.created_at),
-        updatedAt: Number(r.updated_at),
-      })),
-      pendingReports,
-      proposedRules,
-      unknownReceipts,
-      auditAlerts,
-      backgroundSummary: {
-        runningTasks: Number(bgCounts?.running_tasks ?? 0),
-        watchingTasks: Number(bgCounts?.watching_tasks ?? 0),
-        runnerWaitingTasks: Number(bgCounts?.runner_waiting_tasks ?? 0),
-        holdingUpdatesCount: Number(holdingRow?.cnt ?? 0),
-      },
-    };
+    return buildNowSnapshot(this.db, this, nowMs, runnerOfflineAlertMs);
   }
 }

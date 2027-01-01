@@ -1,3 +1,4 @@
+import { parseStoredJson } from "./stored-json.ts";
 import { WorkflowStore } from "./workflow-store.ts";
 import type { BunSqliteDB } from "@pipa/platform/bun";
 // L1 强制不可变执行留档账本（task_runs）：记录全部执行，成果汇总按 task_id 去重且按实际发生日 outcome_at 归期
@@ -68,14 +69,6 @@ interface TaskRunRow {
   usage_json: string;
 }
 
-function safeParseJson<T>(raw: string, fallback: T): T {
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
 function rowToTaskRun(r: TaskRunRow): TaskRun {
   return {
     id: r.id,
@@ -88,13 +81,13 @@ function rowToTaskRun(r: TaskRunRow): TaskRun {
     sessionId: r.session_id,
     status: r.status,
     requestText: r.request_text,
-    artifactUris: safeParseJson<string[]>(r.artifact_uris_json, []),
-    evidenceRefs: safeParseJson<EvidenceRef[]>(r.evidence_refs_json, []),
+    artifactUris: parseStoredJson<string[]>(r.artifact_uris_json, []),
+    evidenceRefs: parseStoredJson<EvidenceRef[]>(r.evidence_refs_json, []),
     summary: r.summary,
     outcomeAt: r.outcome_at,
     startedAt: r.started_at,
     endedAt: r.ended_at,
-    usage: safeParseJson<TaskRunUsage>(r.usage_json, {}),
+    usage: parseStoredJson<TaskRunUsage>(r.usage_json, {}),
   };
 }
 

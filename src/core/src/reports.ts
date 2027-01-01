@@ -5,11 +5,8 @@
 // - 两步交付验收：0-Token 代码硬核对 + 可选模型语义复核；生效 review_rules 自动注入
 import type {
   ActorKind,
-  CadenceProjectScope,
   CadencePreset,
   CadenceReviewPolicy,
-  CadenceScheduleConfig,
-  CadenceSourcePolicy,
   ReportAuditGap,
   ReportAuditResult,
   ReportCadence,
@@ -22,29 +19,22 @@ import type {
   UpstreamReportRef,
 } from "@pipa/protocol";
 import type { UnifiedDB } from "@pipa/platform";
-import { Cron } from "croner";
 import { ulid } from "ulid";
 import type { UnifiedBlackboard } from "./blackboard.ts";
 import { sha256Hex } from "./crypto.ts";
 import type { DocCommentService } from "./doc-comments.ts";
-import { type ReviewRuleService } from "./review-rules.ts";
+import type { ReviewRuleService } from "./review-rules.ts";
 import { deduplicateTaskOutcomes, type TaskRunService } from "./task-runs.ts";
+import { parseStoredJson } from "./stored-json.ts";
+import {
+  type CadenceRow,
+  rowToCadence,
+  cadencePresets,
+  computeCadencePeriodWindow,
+} from "./report-cadences.ts";
+import { renderTaskDraft, renderUpstreamDraft } from "./report-draft.ts";
 
-interface CadenceRow {
-  id: string;
-  slug: string;
-  name: string;
-  enabled: number;
-  schedule_kind: string;
-  schedule_config_json: string;
-  project_scope_json: string;
-  source_policy_kind: string;
-  upstream_cadence_id: string | null;
-  template_doc_uri: string | null;
-  review_policy_json: string;
-  created_at: number;
-  updated_at: number;
-}
+export { computeCadencePeriodWindow } from "./report-cadences.ts";
 
 interface ReportRow {
   id: string;
@@ -66,47 +56,6 @@ interface ReportRow {
   updated_at: number;
 }
 
-function safeJson<T>(raw: string | null, fallback: T): T {
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-function rowToCadence(r: CadenceRow): ReportCadence {
-  const schedule = safeJson<CadenceScheduleConfig>(r.schedule_config_json, {
-    kind: "interval_days",
-    intervalDays: 14,
-    anchorDate: "2026-01-01",
-    timezone: "Asia/Shanghai",
-  });
-  const projectScope = safeJson<CadenceProjectScope>(r.project_scope_json, { mode: "all" });
-  const sourcePolicy: CadenceSourcePolicy =
-    r.source_policy_kind === "upstream_cadence" && r.upstream_cadence_id
-      ? { kind: "upstream_cadence", upstreamCadenceId: r.upstream_cadence_id }
-      : { kind: "raw_tasks" };
-  const reviewPolicy = safeJson<CadenceReviewPolicy>(r.review_policy_json, {
-    requireHumanApproval: true,
-    imChannels: [],
-    overdueRemindHours: 24,
-  });
-  return {
-    id: r.id,
-    slug: r.slug,
-    name: r.name,
-    enabled: Boolean(r.enabled),
-    schedule,
-    projectScope,
-    sourcePolicy,
-    templateDocUri: r.template_doc_uri,
-    reviewPolicy,
-    createdAt: r.created_at,
-    updatedAt: r.updated_at,
-  };
-}
-
 function rowToReport(r: ReportRow): ReportRecord {
   return {
     id: r.id,
@@ -120,105 +69,12 @@ function rowToReport(r: ReportRow): ReportRecord {
     approvedSha256: r.approved_sha256,
     approvedBy: r.approved_by,
     approvedAt: r.approved_at,
-    sourceRunIds: safeJson<string[]>(r.source_run_ids_json, []),
-    sourceReportRefs: safeJson<UpstreamReportRef[]>(r.source_report_refs_json, []),
-    auditResult: safeJson<ReportAuditResult | null>(r.audit_gaps_json, null),
-    semanticReview: safeJson<ReportSemanticReview | null>(r.semantic_review_json, null),
+    sourceRunIds: parseStoredJson<string[]>(r.source_run_ids_json, []),
+    sourceReportRefs: parseStoredJson<UpstreamReportRef[]>(r.source_report_refs_json, []),
+    auditResult: parseStoredJson<ReportAuditResult | null>(r.audit_gaps_json, null),
+    semanticReview: parseStoredJson<ReportSemanticReview | null>(r.semantic_review_json, null),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
-  };
-}
-
-function formatDateIso(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 10);
-}
-
-/** 纯函数：根据周期配置与参考时刻计算 [periodStart, periodEnd) 与 periodKey */
-export function computeCadencePeriodWindow(
-  cadence: Pick<ReportCadence, "slug" | "schedule">,
-  refMs: number,
-): { periodKey: string; periodStart: number; periodEnd: number } {
-  const sched = cadence.schedule;
-  if (sched.kind === "interval_days") {
-    const days = Math.max(1, Math.trunc(sched.intervalDays));
-    const stepMs = days * 86_400_000;
-    const anchorMs = Date.parse(`${sched.anchorDate}T00:00:00.000Z`);
-    const base = Number.isNaN(anchorMs) ? Date.parse("2026-01-01T00:00:00.000Z") : anchorMs;
-    const idx = Math.floor((refMs - base) / stepMs);
-    const periodStart = base + idx * stepMs;
-    const periodEnd = periodStart + stepMs;
-    const year = new Date(periodStart).getUTCFullYear();
-    const num = String(Math.max(1, idx + 1)).padStart(2, "0");
-    return {
-      periodKey: `${year}-${cadence.slug.toUpperCase()}-${num}`,
-      periodStart,
-      periodEnd,
-    };
-  }
-
-  if (sched.kind === "calendar") {
-    const d = new Date(refMs);
-    const year = d.getUTCFullYear();
-    const month = d.getUTCMonth() + 1; // 1..12
-    const fiscalStart = Math.min(12, Math.max(1, sched.fiscalStartMonth ?? 1));
-
-    if (sched.unit === "month") {
-      const start = Date.UTC(year, month - 1, 1);
-      const end = Date.UTC(year, month, 1);
-      return {
-        periodKey: `${year}-${String(month).padStart(2, "0")}`,
-        periodStart: start,
-        periodEnd: end,
-      };
-    }
-
-    if (sched.unit === "quarter") {
-      const shifted = (month - fiscalStart + 12) % 12;
-      const qIdx = Math.floor(shifted / 3); // 0..3
-      const fiscalYear = month >= fiscalStart ? year : year - 1;
-      const startMonth0 = fiscalStart - 1 + qIdx * 3;
-      const start = Date.UTC(fiscalYear, startMonth0, 1);
-      const end = Date.UTC(fiscalYear, startMonth0 + 3, 1);
-      return {
-        periodKey: `${fiscalYear}-Q${qIdx + 1}`,
-        periodStart: start,
-        periodEnd: end,
-      };
-    }
-
-    if (sched.unit === "half_year") {
-      const shifted = (month - fiscalStart + 12) % 12;
-      const hIdx = shifted < 6 ? 0 : 1;
-      const fiscalYear = month >= fiscalStart ? year : year - 1;
-      const startMonth0 = fiscalStart - 1 + hIdx * 6;
-      const start = Date.UTC(fiscalYear, startMonth0, 1);
-      const end = Date.UTC(fiscalYear, startMonth0 + 6, 1);
-      return {
-        periodKey: `${fiscalYear}-H${hIdx + 1}`,
-        periodStart: start,
-        periodEnd: end,
-      };
-    }
-
-    // year（支持自定义财年起始月）
-    const fiscalYear = month >= fiscalStart ? year : year - 1;
-    const start = Date.UTC(fiscalYear, fiscalStart - 1, 1);
-    const end = Date.UTC(fiscalYear + 1, fiscalStart - 1, 1);
-    return {
-      periodKey: fiscalStart === 1 ? `${fiscalYear}` : `FY${fiscalYear}`,
-      periodStart: start,
-      periodEnd: end,
-    };
-  }
-
-  // cron：以过去 7 天作为默认窗口（也可由调用方显式传 periodStart/periodEnd）
-  new Cron(sched.expr, { timezone: sched.timezone });
-  const end = refMs;
-  const start = refMs - 7 * 86_400_000;
-  return {
-    periodKey: `${formatDateIso(start)}_to_${formatDateIso(end)}`,
-    periodStart: start,
-    periodEnd: end,
   };
 }
 
@@ -264,31 +120,7 @@ export class ReportCadenceService {
   }
 
   listPresets(): CadencePreset[] {
-    const period = (slug: string, name: string, days: number, anchorDate = "2026-01-01"): ReportCadenceUpsertInput => ({
-      id: `cadence-${slug}`, slug, name, enabled: true,
-      schedule: { kind: "interval_days", intervalDays: days, anchorDate, timezone: "Asia/Shanghai", runTime: "09:00" },
-      projectScope: { mode: "all" }, sourcePolicy: { kind: "raw_tasks" },
-    });
-    const rollup = (slug: string, name: string, upstream: string, unit: "quarter" | "year"): ReportCadenceUpsertInput => ({
-      id: `cadence-${slug}`, slug, name, enabled: true,
-      schedule: { kind: "calendar", unit, fiscalStartMonth: 1, timezone: "Asia/Shanghai",
-        runTime: unit === "quarter" ? "09:30" : "10:00" },
-      projectScope: { mode: "all" },
-      sourcePolicy: { kind: "upstream_cadence", upstreamCadenceId: `cadence-${upstream}` },
-      reviewPolicy: { overdueRemindHours: unit === "quarter" ? 48 : 72 },
-    });
-    return [
-      { id: "cascade", name: "双周 → 季 → 年三级汇总链", cadences: [
-        period("biweekly", "双周包（14天）", 14),
-        rollup("quarterly", "季度汇报", "biweekly", "quarter"),
-        rollup("annual", "年度总结", "quarterly", "year"),
-      ] },
-      { id: "weekly", name: "每周工作周报", cadences: [period("weekly", "工作周报", 7, "2026-01-05")] },
-      { id: "daily", name: "每日简报", cadences: [period("daily", "每日简报", 1)] },
-      { id: "custom", name: "自定义单周期汇总", cadences: [
-        { ...period("custom", "自定义汇总", 30), enabled: false },
-      ] },
-    ];
+    return cadencePresets();
   }
 
   async installPreset(presetId: string): Promise<ReportCadence[]> {
@@ -481,6 +313,7 @@ export class ReportCadenceService {
       cadence.projectScope.mode === "projects" ? cadence.projectScope.projectIds : undefined;
     const activeRules = await this.rules.listEffectiveActive(scopedProjectIds);
 
+    const draft = { cadence, periodKey, periodStart, periodEnd, activeRules };
     let sourceRunIds: string[] = [];
     let sourceReportRefs: UpstreamReportRef[] = [];
     let allRunsForAudit: TaskRun[] = [];
@@ -493,64 +326,10 @@ export class ReportCadenceService {
         fromOutcomeAt: periodStart,
         toOutcomeAt: periodEnd,
       });
-      const { uniqueOutcomes, cancelledOrFailedRuns } = deduplicateTaskOutcomes(allRunsForAudit);
       sourceRunIds = allRunsForAudit.map((r) => r.id);
 
       if (!generatedBody) {
-        const lines: string[] = [
-          `# ${cadence.name} · ${periodKey}`,
-          "",
-          `> 归属周期：${formatDateIso(periodStart)} ~ ${formatDateIso(periodEnd - 1)}（按成果实际发生日归期）`,
-          `> 统计口径：总执行 ${allRunsForAudit.length} 次 · 去重业务成果 ${uniqueOutcomes.length} 项 · 取消/失败留档 ${cancelledOrFailedRuns.length} 次`,
-          "",
-        ];
-
-        if (activeRules.length > 0) {
-          lines.push("## 生效汇报口径", "");
-          for (const rule of activeRules) {
-            lines.push(`- **[${rule.scope}] ${rule.title}**：${rule.ruleText}`);
-          }
-          lines.push("");
-        }
-
-        if (cadence.templateDocUri) {
-          const tpl = await this.bb.read(cadence.templateDocUri);
-          if (tpl) {
-            lines.push("## 模板指引", "", tpl.entry.body.trim(), "");
-          }
-        }
-
-        lines.push("## 本期核心成果（按 task_id 去重）", "");
-        if (uniqueOutcomes.length === 0) {
-          lines.push("- 本期暂无已完工任务成果。");
-        } else {
-          for (const run of uniqueOutcomes) {
-            const evText =
-              run.evidenceRefs.length > 0
-                ? run.evidenceRefs
-                    .map((e) => `\`${e.uri}@v${e.rev}#${e.sha256.slice(0, 8)}\``)
-                    .join(", ")
-                : "（待补证）";
-            const artText =
-              run.artifactUris.length > 0 ? ` · 产物：${run.artifactUris.join(", ")}` : "";
-            lines.push(
-              `- **任务 \`${run.taskId}\`**（发生日 ${formatDateIso(run.outcomeAt)} · \`run_id=${run.id}\`）：${run.summary || run.requestText}${artText} · 证据：${evText}`,
-            );
-          }
-        }
-
-        lines.push("", "## 全量执行留档对账（含取消/失败）", "");
-        if (allRunsForAudit.length === 0) {
-          lines.push("- 无执行记录。");
-        } else {
-          for (const run of allRunsForAudit) {
-            lines.push(
-              `- \`${run.id}\` | task=\`${run.taskId}\` | status=\`${run.status}\` | outcome=${formatDateIso(run.outcomeAt)} | ${run.summary || run.requestText}`,
-            );
-          }
-        }
-
-        generatedBody = `${lines.join("\n")}\n`;
+        generatedBody = await renderTaskDraft(draft, allRunsForAudit, this.bb);
       }
     } else {
       // upstream_cadence：物理限定只消费指定下级周期 status='approved' 的已锁版定稿快照！
@@ -597,36 +376,7 @@ export class ReportCadenceService {
       sourceRunIds = [...allRunIdSet];
 
       if (!generatedBody) {
-        const lines: string[] = [
-          `# ${cadence.name} · ${periodKey}`,
-          "",
-          `> 归属周期：${formatDateIso(periodStart)} ~ ${formatDateIso(periodEnd - 1)}`,
-          `> 物理数据来源：仅消费已锁版下级周期快照（共 ${upstreamSnapshots.length} 期，溯源 ${sourceRunIds.length} 条 TaskRun）`,
-          "",
-        ];
-
-        if (activeRules.length > 0) {
-          lines.push("## 生效汇报口径（强约束注入）", "");
-          for (const rule of activeRules) {
-            lines.push(`- **[${rule.scope}] ${rule.title}**：${rule.ruleText}`);
-          }
-          lines.push("");
-        }
-
-        lines.push("## 引用已锁版下级定稿快照", "");
-        if (upstreamSnapshots.length === 0) {
-          lines.push("- 当前周期内暂无已锁版的下级汇报。");
-        } else {
-          for (const item of upstreamSnapshots) {
-            lines.push(
-              `### ${item.ref.periodKey} · 快照 \`${item.ref.docUri}@v${item.ref.approvedRev}#${item.ref.approvedSha256.slice(0, 8)}\``,
-              "",
-              item.body.trim(),
-              "",
-            );
-          }
-        }
-        generatedBody = `${lines.join("\n")}\n`;
+        generatedBody = renderUpstreamDraft(draft, upstreamSnapshots, sourceRunIds);
       }
     }
 
