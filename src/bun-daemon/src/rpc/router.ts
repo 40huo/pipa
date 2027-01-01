@@ -62,7 +62,9 @@ function handlerFor(method: string) {
 
 function acceptsRequestId(method: string): boolean {
   return method === "tasks.create" || method === "tasks.update" || method === "tasks.complete" ||
-    method === "tasks.reconcile" || method === "cadences.presets.install" ||
+    method === "tasks.reconcile" || method === "task_runs.cancel" ||
+    method === "runner.jobs.run" || method === "runner.jobs.cancel" ||
+    method === "cadences.presets.install" ||
     method.startsWith("tasks.dependencies.") || method.startsWith("chat.") ||
     method.startsWith("inbox.") || method.startsWith("wakeups.");
 }

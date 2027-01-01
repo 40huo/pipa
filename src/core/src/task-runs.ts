@@ -159,6 +159,273 @@ export class TaskRunService {
     this.leases = leases ?? new WriteLeaseService(db, this.now);
   }
 
+  /** 预先落库排队态 TaskRun（不占用写租约），用于异步返回 runId 与 UI 排队展示 */
+  async enqueueRun(input: {
+    id?: string;
+    intent?: RunIntent;
+    taskId: string;
+    projectId: string;
+    focusId?: string;
+    roleId?: string;
+    runtimeId?: string;
+    nodeId?: string;
+    repoRef?: string | null;
+    worktreePath?: string | null;
+    branch?: string | null;
+    baseSha?: string | null;
+    ownerRunId?: string | null;
+    requestText: string;
+    outcomeAt?: number;
+    startedAt?: number;
+  }): Promise<TaskRun> {
+    const id = input.id ?? ulid();
+    const ownerRunId = input.ownerRunId ?? id;
+    const nodeId = input.nodeId ?? "server";
+    const startedAt = input.startedAt ?? this.now();
+    const outcomeAt = input.outcomeAt ?? startedAt;
+
+    const task = await this.db.first<{ project_id: string }>("SELECT project_id FROM tasks WHERE id=?", [input.taskId]);
+    if (task?.project_id !== input.projectId) throw new Error("任务不存在或不属于当前项目");
+
+    this.workflow.write(() => {
+      this.workflow.execute({
+        sql: `INSERT INTO task_runs (
+          id, task_id, project_id, focus_id, role_id, runtime_id, node_id, session_id,
+          repo_ref, worktree_path, branch, base_sha, owner_run_id,
+          status, request_text, artifact_uris_json, evidence_refs_json, summary,
+          outcome_at, started_at, ended_at, usage_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'queued', ?, '[]', '[]', '', ?, ?, NULL, '{}')`,
+        params: [
+          id,
+          input.taskId,
+          input.projectId,
+          input.focusId ?? "",
+          input.roleId ?? null,
+          input.runtimeId ?? "pi-durable",
+          nodeId,
+          input.repoRef ?? null,
+          input.worktreePath ?? null,
+          input.branch ?? null,
+          input.baseSha ?? null,
+          ownerRunId,
+          input.requestText,
+          outcomeAt,
+          startedAt,
+        ],
+      });
+      if (input.intent) {
+        this.workflow.execute({
+          sql: `INSERT INTO events (id,type,target,idempotency_key,payload,created_at)
+                VALUES (?, 'task_run.started', ?, ?, ?, ?)`,
+          params: [ulid(), `project:${input.projectId}`, `run:${id}`, JSON.stringify(input.intent), startedAt],
+        });
+      }
+      this.workflow.event(
+        "task.updated",
+        { taskId: input.taskId, projectId: input.projectId, parentTaskId: null },
+        startedAt,
+      );
+    });
+    return (await this.getRun(id))!;
+  }
+
+  /** 将排队态 TaskRun 原子提升为 running，并在同一事务内校验并获取单写者租约 */
+  async promoteQueuedRun(
+    runId: string,
+    patch: {
+      roleId?: string;
+      runtimeId?: string;
+      nodeId?: string;
+      repoRef?: string | null;
+      worktreePath?: string | null;
+      branch?: string | null;
+      baseSha?: string | null;
+      requestText?: string;
+      intent?: RunIntent;
+    } = {},
+  ): Promise<TaskRun> {
+    const existing = await this.getRun(runId);
+    if (!existing) throw new Error(`未找到排队中的执行记录：${runId}`);
+    if (existing.status !== "queued") {
+      throw new Error(`执行记录不在排队态（当前：${existing.status}）`);
+    }
+    const ts = this.now();
+    const ownerRunId = existing.ownerRunId ?? runId;
+    const nodeId = patch.nodeId ?? existing.nodeId ?? "server";
+    const worktreePath = patch.worktreePath !== undefined ? patch.worktreePath : existing.worktreePath;
+    const branch = patch.branch !== undefined ? patch.branch : existing.branch;
+    const repoRef = patch.repoRef !== undefined ? patch.repoRef : existing.repoRef;
+    const baseSha = patch.baseSha !== undefined ? patch.baseSha : existing.baseSha;
+    const roleId = patch.roleId ?? existing.roleId;
+    const runtimeId = patch.runtimeId ?? existing.runtimeId;
+    const requestText = patch.requestText ?? existing.requestText;
+
+    const updated = this.workflow.write(() => {
+      const leaseKeys = buildLeaseResourceKeys(existing.taskId, worktreePath);
+      for (const key of leaseKeys) {
+        const holder = this.workflow.get<{ owner_run_id: string; node_id: string; resource_key: string }>(
+          `SELECT owner_run_id, node_id, resource_key FROM write_leases
+           WHERE resource_key = ? AND status = 'active' LIMIT 1`,
+          key,
+        );
+        if (holder && holder.owner_run_id !== ownerRunId) {
+          throw new Error(
+            `LEASE_BUSY：资源 ${holder.resource_key} 正被运行 ${holder.owner_run_id}（节点 ${holder.node_id}）占用，禁止并发双写`,
+          );
+        }
+      }
+
+      const res = this.workflow.execute({
+        sql: `UPDATE task_runs SET
+                status = 'running',
+                role_id = ?,
+                runtime_id = ?,
+                node_id = ?,
+                repo_ref = ?,
+                worktree_path = ?,
+                branch = ?,
+                base_sha = ?,
+                request_text = ?,
+                started_at = ?,
+                outcome_at = ?
+              WHERE id = ? AND status = 'queued'`,
+        params: [
+          roleId ?? null,
+          runtimeId,
+          nodeId,
+          repoRef ?? null,
+          worktreePath ?? null,
+          branch ?? null,
+          baseSha ?? null,
+          requestText,
+          ts,
+          ts,
+          runId,
+        ],
+      });
+      if (!res.changes) return 0;
+
+      for (const stmt of leaseAcquireStatements(
+        {
+          taskId: existing.taskId,
+          ownerRunId,
+          nodeId,
+          worktreePath,
+          branch,
+        },
+        ts,
+      )) {
+        this.workflow.execute(stmt);
+      }
+
+      this.workflow.execute({
+        sql: `UPDATE tasks SET
+                status = CASE WHEN status IN ('open','todo','running','waiting','in_review') THEN 'doing' ELSE status END,
+                role_id = COALESCE(?, role_id),
+                node_id = ?,
+                repo_ref = COALESCE(?, repo_ref),
+                worktree_path = COALESCE(?, worktree_path),
+                branch = COALESCE(?, branch),
+                base_sha = COALESCE(?, base_sha),
+                owner_run_id = ?,
+                updated_at = ?
+              WHERE id = ?`,
+        params: [
+          roleId ?? null,
+          nodeId,
+          repoRef ?? null,
+          worktreePath ?? null,
+          branch ?? null,
+          baseSha ?? null,
+          ownerRunId,
+          ts,
+          existing.taskId,
+        ],
+      });
+
+      if (patch.intent) {
+        this.workflow.execute({
+          sql: `INSERT OR REPLACE INTO events (id,type,target,idempotency_key,payload,created_at)
+                VALUES (?, 'task_run.started', ?, ?, ?, ?)`,
+          params: [ulid(), `project:${existing.projectId}`, `run:${runId}`, JSON.stringify(patch.intent), ts],
+        });
+      }
+      for (const stmt of retireRetries(existing.taskId, ts)) {
+        this.workflow.execute(stmt);
+      }
+      this.workflow.event(
+        "task.updated",
+        { taskId: existing.taskId, projectId: existing.projectId, parentTaskId: null },
+        ts,
+      );
+      return res.changes;
+    });
+
+    if (!updated) throw new Error("排队任务已取消或状态已变更");
+    return (await this.getRun(runId))!;
+  }
+
+  /** 将受限检查/构建/预览作业的 queued TaskRun 标记为 running（不争用任务写租约，允许多作业并行观测） */
+  async promoteQueuedRunForJob(runId: string): Promise<TaskRun | null> {
+    const existing = await this.getRun(runId);
+    if (!existing) return null;
+    if (existing.status !== "queued") return existing;
+    const ts = this.now();
+    this.workflow.write(() => {
+      const res = this.workflow.execute({
+        sql: `UPDATE task_runs SET status = 'running', started_at = ?, outcome_at = ?
+              WHERE id = ? AND status = 'queued'`,
+        params: [ts, ts, runId],
+      });
+      if (!res.changes) return;
+      this.workflow.event(
+        "task.updated",
+        { taskId: existing.taskId, projectId: existing.projectId, parentTaskId: null },
+        ts,
+      );
+    });
+    return await this.getRun(runId);
+  }
+
+  /** 独立取消一条仍在排队中的 TaskRun，不影响同任务其他活跃运行及其写租约 */
+  async cancelQueuedRun(runId: string, summary = "排队已取消"): Promise<TaskRun | null> {
+    const existing = await this.getRun(runId);
+    if (!existing) return null;
+    if (existing.status !== "queued") return existing;
+    const ts = this.now();
+    this.workflow.write(() => {
+      const res = this.workflow.execute({
+        sql: `UPDATE task_runs
+              SET status = 'cancelled', summary = ?, ended_at = ?
+              WHERE id = ? AND status = 'queued'`,
+        params: [summary, ts, runId],
+      });
+      if (!res.changes) return;
+      this.workflow.execute({
+        sql: `INSERT INTO events (id, type, target, payload, created_at)
+              VALUES (?, 'task_run.recorded', ?, ?, ?)`,
+        params: [
+          ulid(),
+          `project:${existing.projectId}`,
+          JSON.stringify({
+            runId,
+            taskId: existing.taskId,
+            projectId: existing.projectId,
+            status: "cancelled",
+            outcomeAt: existing.outcomeAt,
+          }),
+          ts,
+        ],
+      });
+      this.workflow.event(
+        "task.updated",
+        { taskId: existing.taskId, projectId: existing.projectId, parentTaskId: null },
+        ts,
+      );
+    });
+    return await this.getRun(runId);
+  }
+
   /** 开始一次任务执行：强制校验单写者租约、落盘 running 记录并同步任务归属字段 */
   async startRun(input: {
     id?: string;
@@ -324,7 +591,7 @@ export class TaskRunService {
   async finishRun(
     runId: string,
     input: {
-      status: Exclude<TaskRunStatus, "running">;
+      status: Exclude<TaskRunStatus, "running" | "queued">;
       summary?: string;
       artifactUris?: string[];
       evidenceRefs?: EvidenceRef[];
@@ -333,13 +600,15 @@ export class TaskRunService {
       usage?: TaskRunUsage;
       retry?: { target: string; gateId?: string; workdir?: string };
       disconnectSnapshot?: TaskDisconnectSnapshot | null;
+      /** 当同一任务存在并发独立作业（如受限检查/构建）时，跳过改写任务状态避免串扰 */
+      skipTaskStatusUpdate?: boolean;
     },
   ): Promise<TaskRun> {
     const existing = await this.getRun(runId);
     if (!existing) {
       throw new Error(`未找到任务执行记录：${runId}`);
     }
-    if (existing.status !== "running") return existing;
+    if (existing.status !== "running" && existing.status !== "queued") return existing;
     if (!["done", "failed", "cancelled", "retried"].includes(input.status)) throw new Error("无效执行终态");
     const endedAt = input.endedAt ?? this.now();
     const outcomeAt = input.outcomeAt ?? existing.outcomeAt ?? endedAt;
@@ -355,7 +624,7 @@ export class TaskRunService {
         sql: `UPDATE task_runs
               SET status = ?, summary = ?, artifact_uris_json = ?, evidence_refs_json = ?,
                   outcome_at = ?, ended_at = ?, usage_json = ?
-              WHERE id = ? AND status = 'running'`,
+              WHERE id = ? AND status IN ('running', 'queued')`,
         params: [
           input.status,
           summary,
@@ -383,7 +652,9 @@ export class TaskRunService {
           endedAt,
         ],
       },
-      {
+      ...(input.skipTaskStatusUpdate
+        ? []
+        : [{
         // 仅首次终态转换会插入事件。若本轮刚挂起活跃 watch_url，保持 waiting(watch_url) 静默等待外部事件，不误推 in_review。
         sql: `UPDATE tasks SET status=CASE
                       WHEN ?='done' AND wait_reason='watch_url' AND EXISTS (SELECT 1 FROM url_watches WHERE task_id=tasks.id AND status='active')
@@ -416,6 +687,7 @@ export class TaskRunService {
                     outcome_at=CASE WHEN ?='done' THEN ? ELSE outcome_at END, updated_at=?
               WHERE id=? AND changes()=1 AND status IN ('todo','doing','waiting')
               AND (? IS NULL OR role_id=?)
+              AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id=tasks.id AND status='running')
               AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id=tasks.id
                 AND rowid > (SELECT rowid FROM task_runs WHERE id=?))`,
         params: [
@@ -441,7 +713,7 @@ export class TaskRunService {
           existing.roleId,
           runId,
         ],
-      },
+      }]),
       ...(retry ? [buildOutboxInsertStatement({
         idempotencyKey: `runtime.retry:${runId}`,
         eventType: "runtime.retry",
@@ -499,7 +771,7 @@ export class TaskRunService {
       outcomeAt: input.outcomeAt,
       startedAt: input.startedAt,
     });
-    if (input.status === "running") return run;
+    if (input.status === "running" || input.status === "queued") return run;
     return this.finishRun(run.id, {
       status: input.status,
       summary: input.summary,

@@ -9,7 +9,13 @@ import {
 } from "@pipa/core";
 import { NodeOffline } from "./adapters/remote-node/index.ts";
 import type { McpBridge } from "./mcp-bridge.ts";
-import type { ActionGate, TaskDisconnectSnapshot, TaskRun, TaskRunUsage } from "@pipa/protocol";
+import type {
+  ActionGate,
+  TaskDisconnectSnapshot,
+  TaskRun,
+  TaskRunCancelResult,
+  TaskRunUsage,
+} from "@pipa/protocol";
 import type { RuntimeRegistry } from "./registry.ts";
 import { RoleCompiler, type RoleCompilerDeps } from "./role-compiler.ts";
 import type { AgentRunHandle, CompiledRunSpec, GateDecisionPayload, RuntimeEvent } from "./spi.ts";
@@ -55,11 +61,22 @@ function cap(value: number | undefined, max: number) {
 }
 
 interface ActiveRun {
+  taskId: string;
   abort: AbortController;
   handle?: AgentRunHandle;
   result: Promise<TaskRun>;
   hash: string;
   ready: () => void;
+  queued: boolean;
+}
+
+export interface StartedRun {
+  runId: string;
+  taskId: string;
+  status: TaskRun["status"];
+  queued: boolean;
+  run: TaskRun;
+  done: Promise<TaskRun>;
 }
 
 export class RuntimeRunner {
@@ -75,6 +92,179 @@ export class RuntimeRunner {
 
   run(input: RunRequest) {
     return this.submit(input);
+  }
+
+  /**
+   * 异步持久化启动：先校验并落库 queued 态 TaskRun，再脱离调用方 HTTP 生命周期后台运行，
+   * 立即返回 runId 与当前状态（若同任务已有活跃写租约，queued=true 且保持 FIFO 串行排队）。
+   */
+  async start(input: RunRequest): Promise<StartedRun> {
+    const { signal: _detachedSignal, onEvent, ...params } = input;
+    void _detachedSignal;
+    void onEvent;
+    if (!input.idempotencyKey?.trim() || !input.inputText?.trim()) {
+      throw new Error("执行需要幂等键和任务说明");
+    }
+    if (this.closed) throw new Error("运行器已关闭");
+    const runId = await hashPayload(["run", input.idempotencyKey]);
+    const hash = await hashPayload(params);
+    const { taskRuns, workspace, registry } = this.deps;
+
+    const existingActive = this.active.get(runId);
+    if (existingActive) {
+      if (existingActive.hash !== hash) throw new Error("执行幂等键冲突");
+      const current = await taskRuns.getRun(runId);
+      if (current) {
+        return {
+          runId,
+          taskId: current.taskId,
+          status: current.status,
+          queued: current.status === "queued" || existingActive.queued,
+          run: current,
+          done: existingActive.result,
+        };
+      }
+    }
+
+    const taskId = input.taskId ?? `task-${runId}`;
+    const previous = await taskRuns.getRun(runId);
+    if (previous) {
+      if (
+        (await taskRuns.intent(runId))?.requestHash !== hash ||
+        previous.taskId !== taskId ||
+        previous.projectId !== input.projectId ||
+        previous.requestText !== input.inputText ||
+        previous.roleId !== input.roleId
+      ) {
+        throw new Error("执行幂等键冲突");
+      }
+      return {
+        runId,
+        taskId: previous.taskId,
+        status: previous.status,
+        queued: previous.status === "queued",
+        run: previous,
+        done: Promise.resolve(previous),
+      };
+    }
+
+    const role = await this.compiler.compile(input.roleId, input.projectId, input.toolLimit);
+    if (input.workerOnly && role.kind !== "worker") throw new Error("只能派发 Worker 角色");
+    const adapter = registry.resolve(role, !!this.deps.bridge, input.workspaceDir);
+    if (role.mcpTools.length && !adapter.capabilities.supportsMcpAttach) {
+      throw new Error("运行时不支持挂载 MCP");
+    }
+    if (
+      input.workspaceDir &&
+      (!role.policy.allowShell || !role.policy.allowedWorkdirs.includes(input.workspaceDir))
+    ) {
+      throw new Error("工作目录未获角色授权");
+    }
+    const maxDurationMs = cap(input.maxDurationMs, role.policy.maxRunMinutes * 60_000);
+    const maxCostUsd = cap(input.maxCostUsd, role.policy.maxCostUsd);
+    const nodeId = adapter.kind === "remote-node" ? adapter.id.slice(7) : "server";
+    const project = await workspace.getProject(input.projectId);
+    if (!project) throw new Error("项目不存在");
+    assertTrustedRunner(project.repoConfig, nodeId);
+
+    if (input.taskId) {
+      const existingTask = await workspace.getTask(taskId);
+      if (
+        existingTask?.projectId !== input.projectId ||
+        ["done", "cancelled"].includes(existingTask.status)
+      ) {
+        throw new Error("任务不存在、已关闭或不属于指定项目");
+      }
+      if (existingTask.blockedCount) throw new Error("TASK_BLOCKED：前置任务尚未结束");
+      const snap = existingTask.disconnectSnapshot;
+      if (snap && !snap.reconciled && nodeId !== "any_online_node" && snap.nodeId !== nodeId) {
+        throw new Error(
+          `UNRECONCILED_DISCONNECT：任务在节点 ${snap.nodeId} 断连且尚未对账，禁止切换至节点 ${nodeId} 续写`,
+        );
+      }
+    } else {
+      await workspace.createTask({
+        id: taskId,
+        collectorId: input.collectorId,
+        projectId: input.projectId,
+        title: input.inputText.slice(0, 80),
+        requestText: input.inputText,
+        originMessageId: input.originMessageId ?? null,
+        roleId: input.roleId,
+        actor: "agent",
+      });
+    }
+
+    const { kind, policy, runtimeId, executionTarget, builtinTools, skills, mcpTools } = role;
+    const policyHash = await hashPayload({
+      kind,
+      policy,
+      runtimeId,
+      executionTarget,
+      builtinTools,
+      skills,
+      mcpTools,
+    });
+    const busyBefore =
+      Boolean(taskRuns.leases.getActiveForTask(taskId)) ||
+      [...this.active.values()].some((a) => a.taskId === taskId);
+
+    const queuedRun = await taskRuns.enqueueRun({
+      id: runId,
+      projectId: input.projectId,
+      taskId,
+      requestText: input.inputText,
+      roleId: input.roleId,
+      runtimeId,
+      nodeId,
+      ownerRunId: runId,
+      intent: {
+        requestHash: hash,
+        policyHash,
+        maxDurationMs,
+        maxCostUsd,
+        toolLimit: input.toolLimit,
+        collectorId: input.collectorId,
+        ...(runtimeId.startsWith("acp:")
+          ? { workspaceDir: input.workspaceDir, triggerHeader: input.triggerHeader }
+          : {}),
+      },
+    });
+
+    // 关键：不将外部 HTTP AbortSignal 绑定到后台执行器，确保断连不中断后台 Run；透传已创建的 taskId 防止重复建任务
+    const detachedInput: RunRequest = { ...input, taskId, signal: undefined };
+    const launched = this.launch(detachedInput, runId, hash, undefined, undefined, true);
+    // 给微任务一个机会，若无竞争且可立刻开跑则保持最准确的初始状态返回值
+    await Promise.resolve();
+    const latestRun = (await taskRuns.getRun(runId)) ?? queuedRun;
+    return {
+      runId,
+      taskId,
+      status: latestRun.status,
+      queued: latestRun.status === "queued" || busyBefore,
+      run: latestRun,
+      done: launched.result,
+    };
+  }
+
+  /** 将已在库内预先落库的 queued TaskRun 绑定到本运行器后台队列（供 rerunTask 等上层复用） */
+  launchPreQueued(input: RunRequest, runId: string, hash: string, taskId: string): Promise<TaskRun> {
+    const existing = this.active.get(runId);
+    if (existing) {
+      if (existing.hash !== hash) throw new Error("执行幂等键冲突");
+      return existing.result;
+    }
+    const detachedInput: RunRequest = { ...input, taskId, signal: undefined };
+    return this.launch(detachedInput, runId, hash, undefined, undefined, true).result;
+  }
+
+  /** 检查某个任务当前是否已有活跃或排队中的 Run */
+  isTaskBusy(taskId: string): boolean {
+    if (this.deps.taskRuns.leases.getActiveForTask(taskId)) return true;
+    for (const entry of this.active.values()) {
+      if (entry.taskId === taskId) return true;
+    }
+    return false;
   }
 
   // Outbox 只引用旧账本，绝不接受客户端传入的“已经批准”参数。
@@ -123,6 +313,10 @@ export class RuntimeRunner {
   // 只有本运行器登记过的持久执行才可恢复。先等到适配器已挂载，避免刚开机的审批找不到会话。
   async recover(now: number): Promise<void> {
     const { taskRuns } = this.deps;
+    for (const run of await taskRuns.listRuns({ status: "queued" })) {
+      if (this.active.has(run.id)) continue;
+      await this.finishInterrupted(run.id, "cancelled", "服务重启前尚未开始执行，已取消");
+    }
     for (const run of await taskRuns.listRuns({ status: "running" })) {
       const intent = await taskRuns.intent(run.id);
       if (!intent || this.active.has(run.id)) continue;
@@ -169,16 +363,31 @@ export class RuntimeRunner {
     return run;
   }
 
-  private launch(input: RunRequest, runId: string, hash: string, recovery?: RunIntent, retry?: Continuation) {
+  private launch(
+    input: RunRequest,
+    runId: string,
+    hash: string,
+    recovery?: RunIntent,
+    retry?: Continuation,
+    preQueued = false,
+  ) {
     const abort = new AbortController();
     const ready = Promise.withResolvers<void>();
-    const result = this.execute(input, runId, abort, hash, recovery, retry)
+    const taskId = input.taskId ?? `task-${runId}`;
+    const result = this.execute(input, runId, abort, hash, recovery, retry, preQueued)
       .catch(async err => {
+        if (preQueued && abort.signal.aborted) {
+          const cur = await this.deps.taskRuns.getRun(runId);
+          if (cur?.status === "queued") {
+            return this.finishInterrupted(runId, "cancelled", "排队已取消");
+          }
+          if (cur && cur.status !== "running") return cur;
+        }
         if (!recovery || (await this.deps.taskRuns.getRun(runId))?.status !== "running") throw err;
         return this.finishInterrupted(runId, "failed", "恢复时配置已失效，未重发");
       })
       .finally(() => this.active.delete(runId));
-    this.active.set(runId, { abort, result, hash, ready: ready.resolve });
+    this.active.set(runId, { taskId, abort, result, hash, ready: ready.resolve, queued: preQueued });
     return { result, ready: ready.promise };
   }
 
@@ -189,12 +398,13 @@ export class RuntimeRunner {
     requestHash: string,
     recovery?: RunIntent,
     retry?: Continuation,
+    preQueued = false,
   ): Promise<TaskRun> {
     const { taskRuns, workspace, registry } = this.deps;
     const { projectId, roleId, inputText, triggerHeader, resumeSessionId, workspaceDir } = input;
     const taskId = input.taskId ?? `task-${runId}`;
     const previous = await taskRuns.getRun(runId);
-    if (previous && !recovery) {
+    if (previous && !recovery && !preQueued) {
       if (
         (await taskRuns.intent(runId))?.requestHash !== requestHash ||
         previous.taskId !== taskId ||
@@ -203,6 +413,9 @@ export class RuntimeRunner {
         previous.roleId !== roleId
       )
         throw new Error("执行幂等键冲突");
+      return previous;
+    }
+    if (preQueued && previous && previous.status !== "queued") {
       return previous;
     }
     const role = await this.compiler.compile(roleId, projectId, input.toolLimit);
@@ -339,39 +552,55 @@ export class RuntimeRunner {
         recovering: !!recovery,
       };
       if (!recovery) {
-        await taskRuns.startRun({
-          id: runId,
-          retryOf: retry?.priorId,
-          projectId,
-          taskId,
-          requestText: inputText,
-          roleId,
-          runtimeId,
-          nodeId,
-          repoRef,
-          worktreePath,
-          branch,
-          baseSha,
-          ownerRunId: runId,
-          intent: {
-            requestHash,
-            policyHash,
-            maxDurationMs,
-            maxCostUsd,
-            toolLimit: input.toolLimit,
-            collectorId: input.collectorId,
-            ...(runtimeId.startsWith("acp:")
-              ? {
-                  workspaceDir,
-                  triggerHeader,
-                  gateId: retry?.approval?.id,
-                }
-              : {}),
-          },
-        });
+        const intentPayload: RunIntent = {
+          requestHash,
+          policyHash,
+          maxDurationMs,
+          maxCostUsd,
+          toolLimit: input.toolLimit,
+          collectorId: input.collectorId,
+          ...(runtimeId.startsWith("acp:")
+            ? {
+                workspaceDir,
+                triggerHeader,
+                gateId: retry?.approval?.id,
+              }
+            : {}),
+        };
+        if (preQueued) {
+          await taskRuns.promoteQueuedRun(runId, {
+            roleId,
+            runtimeId,
+            nodeId,
+            repoRef,
+            worktreePath,
+            branch,
+            baseSha,
+            requestText: inputText,
+            intent: intentPayload,
+          });
+        } else {
+          await taskRuns.startRun({
+            id: runId,
+            retryOf: retry?.priorId,
+            projectId,
+            taskId,
+            requestText: inputText,
+            roleId,
+            runtimeId,
+            nodeId,
+            repoRef,
+            worktreePath,
+            branch,
+            baseSha,
+            ownerRunId: runId,
+            intent: intentPayload,
+          });
+        }
       }
 
       const active = this.active.get(runId)!;
+      active.queued = false;
       const artifacts = new Set<string>(previous?.artifactUris);
       let usage: TaskRunUsage = {};
       let summary = "";
@@ -524,14 +753,66 @@ export class RuntimeRunner {
       if (recovery) {
         return await runWithLease();
       }
+      const queueSignal = preQueued ? abort.signal : input.signal;
       return await taskRuns.leases.withTaskQueue(taskId, runId, runWithLease, {
-        signal: input.signal,
+        signal: queueSignal,
         timeoutMs: maxDurationMs,
       });
+    } catch (err) {
+      if (preQueued && abort.signal.aborted) {
+        const cur = await taskRuns.getRun(runId);
+        if (cur?.status === "queued") {
+          return await this.finishInterrupted(runId, "cancelled", "排队已取消");
+        }
+      }
+      throw err;
     } finally {
       // 防御性释放：即使 startRun 之后出现未捕获异常也绝不泄漏写租约
       taskRuns.leases.release(runId);
     }
+  }
+
+  async cancelRun(runId: string, reason = "执行已取消"): Promise<TaskRunCancelResult> {
+    const entry = this.active.get(runId);
+    if (entry) {
+      entry.abort.abort(reason);
+      if (entry.queued) {
+        const cancelled = await this.deps.taskRuns.cancelQueuedRun(runId, reason);
+        if (cancelled && cancelled.status === "cancelled") {
+          const trace = this.deps.traces?.recorder({ taskId: cancelled.taskId, runId });
+          trace?.record({ kind: "finished", status: "cancelled", text: reason });
+          await trace?.flush();
+          return { runId, cancelled: true, status: "cancelled", message: reason };
+        }
+      }
+      const cur = await this.deps.taskRuns.getRun(runId);
+      return {
+        runId,
+        cancelled: true,
+        status: cur?.status ?? "running",
+        message: "已发送取消信号",
+      };
+    }
+
+    const existing = await this.deps.taskRuns.getRun(runId);
+    if (!existing) {
+      return { runId, cancelled: false, status: "not_found", message: "未找到执行记录" };
+    }
+    if (existing.status === "queued") {
+      const updated = await this.deps.taskRuns.cancelQueuedRun(runId, reason);
+      if (updated) {
+        const trace = this.deps.traces?.recorder({ taskId: existing.taskId, runId });
+        trace?.record({ kind: "finished", status: "cancelled", text: reason });
+        await trace?.flush();
+      }
+      return { runId, cancelled: true, status: "cancelled", message: reason };
+    }
+    return {
+      runId,
+      cancelled: false,
+      status: existing.status,
+      message: `当前状态（${existing.status}）不可取消`,
+    };
   }
 
   cancel(runId: string) {

@@ -196,6 +196,13 @@ export interface V35RpcMethods extends V34RpcMethods {
   "tasks.children": Method<{ parentTaskId: string }, TaskChildren>;
   "tasks.dependencies.add": Method<Dependency, Task>;
   "tasks.dependencies.remove": Method<Dependency, Task>;
+  "task_runs.get": Method<{ id?: string; runId?: string }, import("./index.ts").TaskRun | null>;
+  "task_runs.cancel": Method<{ id?: string; runId?: string; reason?: string }, import("./jobs.ts").TaskRunCancelResult>;
+  "runner.jobs.run": Method<import("./jobs.ts").RunnerJobInput, import("./jobs.ts").RunnerJobLaunchResult>;
+  "runner.jobs.list": Method<{ taskId?: string; projectId?: string; kind?: import("./jobs.ts").RunnerJobKind; status?: import("./jobs.ts").RunnerJobStatus; limit?: number }, import("./jobs.ts").RunnerJob[]>;
+  "runner.jobs.get": Method<{ id?: string; runId?: string }, import("./jobs.ts").RunnerJob | null>;
+  "runner.jobs.logs": Method<{ runId: string; afterChunk?: number; limit?: number }, import("./jobs.ts").RunnerJobLogChunk[]>;
+  "runner.jobs.cancel": Method<{ runId?: string; id?: string; reason?: string }, import("./jobs.ts").TaskRunCancelResult>;
   "inbox.collectors.list": Method<Empty, InboxCollector[]>;
   "inbox.collectors.upsert": Method<CollectorInput, InboxCollector>;
   "inbox.collectors.delete": Method<Id, { deleted: boolean }>;

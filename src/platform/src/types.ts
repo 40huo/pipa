@@ -59,6 +59,38 @@ export interface PrecheckResult {
   summary?: string;
 }
 
+export interface SandboxExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut?: boolean;
+  cancelled?: boolean;
+  durationMs?: number;
+  stdoutBytes?: number;
+  stderrBytes?: number;
+}
+
+export interface SandboxExecStreamOptions {
+  cwd?: string;
+  timeoutMs?: number;
+  /** 允许的超时上限（默认：execContainer 为 120s 或宿主配置，execStreaming 为 1h） */
+  maxTimeoutMs?: number;
+  authorizedRoot?: string;
+  signal?: AbortSignal;
+  /** 可选隔离 HOME 目录（仅受控作业如 preview 使用，防止缓存写入代码仓库） */
+  homeDir?: string;
+  /** 仅用于受控作业传递非密钥运行参数（如隔离端口、临时数据目录） */
+  env?: Record<string, string>;
+  /** 仅由受控宿主显式声明允许透传的环境变量名（默认拦截所有密钥类变量） */
+  allowEnvKeys?: string[];
+  onChunk?: (stream: "stdout" | "stderr", text: string) => void | Promise<void>;
+  onHeartbeat?: (elapsedMs: number) => void | Promise<void>;
+  heartbeatMs?: number;
+  /** 内存聚合输出上限（字节），超出部分仅保留尾部，不影响流式 onChunk */
+  maxOutputBytes?: number;
+  onSpawn?: (pid: number) => void;
+}
+
 export interface SandboxHost {
   /** 跑 0-Token 短脚本（隔离执行） */
   runScript(
@@ -72,6 +104,12 @@ export interface SandboxHost {
     cmd: string,
     opts?: { cwd?: string; timeoutMs?: number; authorizedRoot?: string },
   ): Promise<{ exitCode: number; stdout: string; stderr: string }>;
+  /** 长程流式隔离命令（进程组回收 + 分段输出 + 心跳 + 可配置超时） */
+  execStreaming?(
+    projectId: string,
+    cmd: string,
+    opts?: SandboxExecStreamOptions,
+  ): Promise<SandboxExecResult>;
 }
 
 export interface SecretProxy {

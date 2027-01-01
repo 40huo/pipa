@@ -149,6 +149,7 @@ export interface DocDiffLine {
 export type ProjectStatus = "active" | "paused" | "archived";
 
 export type * from "./chat.ts";
+export type * from "./jobs.ts";
 export type * from "./workflows.ts";
 import type { TaskBlocker, TaskPriority, WorkflowFrame } from "./workflows.ts";
 import type { TraceStep, ExecutionChunk } from "./chat.ts";
@@ -338,7 +339,7 @@ export interface Task {
   disconnectSnapshot?: TaskDisconnectSnapshot | null;
 }
 
-export type TaskRunStatus = "running" | "done" | "failed" | "cancelled" | "retried";
+export type TaskRunStatus = "queued" | "running" | "done" | "failed" | "cancelled" | "retried";
 
 export interface EvidenceRef {
   uri: string;

@@ -1,4 +1,5 @@
-// 节点进程只引用 ACP 通道，不装载控制面、模型配置或 SQLite。
+// 节点进程只引用 ACP 通道与受限作业执行器，不装载控制面、模型配置或 SQLite。
+import { BunSandboxHost } from "@pipa/platform/bun";
 import { startAcp } from "../acp/index.ts";
 import { parseAcpConfig, record, resolveJob, type AcpConfig, type AcpJob } from "../acp/config.ts";
 
@@ -71,8 +72,57 @@ export function startRunner(
           runtimes: Object.keys(config.runtimes),
           workdirs: Object.keys(config.workdirs),
           mcp: ["pipa"],
+          jobs: ["check", "test", "build", "preview"],
         },
       });
+    const runShellJob = async (msg: Record<string, unknown>) => {
+      const runId = typeof msg.runId === "string" ? msg.runId : "";
+      const workdirAlias = typeof msg.workdir === "string" ? msg.workdir : "";
+      const command = typeof msg.command === "string" ? msg.command : "";
+      const timeoutMs = typeof msg.timeoutMs === "number" && Number.isFinite(msg.timeoutMs)
+        ? Math.max(1_000, msg.timeoutMs)
+        : 30 * 60_000;
+      if (!runId || jobs.has(runId) || !command.trim() || !Object.hasOwn(config.workdirs, workdirAlias)) {
+        if (runId) send({ type: "job.failed", runId, exitCode: 1, errorText: "节点拒绝了未授权的作业参数或目录" });
+        return;
+      }
+      const abort = new AbortController();
+      jobs.set(runId, abort);
+      const cwd = config.workdirs[workdirAlias]!;
+      const sandbox = new BunSandboxHost({ workspaceRoot: cwd, allowShell: true, maxJobTimeoutMs: 2 * 60 * 60_000 });
+      try {
+        send({ type: "job.started", runId });
+        const result = await sandbox.execStreaming("node-job", command, {
+          authorizedRoot: cwd,
+          timeoutMs,
+          signal: abort.signal,
+          heartbeatMs: 10_000,
+          onChunk: (stream, text) => {
+            send({ type: "job.chunk", runId, stream, text });
+          },
+          onHeartbeat: (elapsedMs) => {
+            send({ type: "job.heartbeat", runId, elapsedMs });
+          },
+        });
+        send({
+          type: "job.finished",
+          runId,
+          exitCode: result.exitCode,
+          timedOut: Boolean(result.timedOut),
+          cancelled: Boolean(result.cancelled),
+        });
+      } catch (err) {
+        send({
+          type: "job.failed",
+          runId,
+          exitCode: 1,
+          errorText: err instanceof Error ? err.message : "节点作业执行失败",
+        });
+      } finally {
+        abort.abort();
+        jobs.delete(runId);
+      }
+    };
     const heartbeatMs = options.heartbeatMs ?? 15_000;
     const interval = setInterval(() => {
       if (performance.now() - lastAck > heartbeatMs * 3) ws.close();
@@ -132,6 +182,8 @@ export function startRunner(
         if (msg.type === "start" && typeof msg.token === "string")
           void run(record(msg.job) as unknown as AcpJob, msg.token);
         if (msg.type === "cancel" && typeof msg.runId === "string") jobs.get(msg.runId)?.abort();
+        if (msg.type === "job.start") void runShellJob(msg);
+        if (msg.type === "job.cancel" && typeof msg.runId === "string") jobs.get(msg.runId)?.abort();
         if (msg.type === "mcp.result" && typeof msg.requestId === "string") {
           const entry = replies.get(msg.requestId);
           if (entry && entry.runId === msg.runId) {

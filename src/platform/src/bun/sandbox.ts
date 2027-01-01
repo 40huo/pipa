@@ -2,7 +2,7 @@
 import { realpathSync } from "node:fs";
 import { mkdir, realpath } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
-import type { SandboxHost } from "../types.ts";
+import type { SandboxExecResult, SandboxExecStreamOptions, SandboxHost } from "../types.ts";
 
 export interface BunSandboxHostOptions {
   /** 所有项目沙箱工作目录根路径 */
@@ -13,6 +13,109 @@ export interface BunSandboxHostOptions {
   workdirAliases?: Record<string, string>;
   /** 可选控制面数据目录（禁止命令直接落入 SQLite/主密钥/会话库目录，sandboxes 子目录除外） */
   controlDataDir?: string;
+  /** 长程流式作业默认最大超时上限（毫秒，默认 60 分钟） */
+  maxJobTimeoutMs?: number;
+}
+
+const DEFAULT_MAX_JOB_TIMEOUT_MS = 60 * 60_000;
+const DEFAULT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
+const BLOCKED_ENV_KEY_PATTERN = /(SECRET|TOKEN|KEY|PASSWORD|CREDENTIAL|AUTH|COOKIE)/i;
+const ALLOWED_PREVIEW_ENV_KEYS = new Set([
+  "PIPA_DATA_DIR",
+  "PIPA_HOST",
+  "PIPA_PORT",
+  "PIPA_PROXY_TARGET",
+  "PIPA_WEB_PORT",
+  "PIPA_WEB_OUT_DIR",
+  "NODE_ENV",
+  "NO_COLOR",
+  "CI",
+]);
+
+/** 按 POSIX 进程组可靠终止整棵子进程树（防止孙进程或后台构建进程残留） */
+export async function killProcessGroup(
+  pid: number,
+  opts?: { graceMs?: number; exited?: Promise<number> },
+): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
+  const graceMs = opts?.graceMs ?? 500;
+  const isPosix = process.platform !== "win32";
+
+  const sendSignal = (sig: NodeJS.Signals) => {
+    try {
+      process.kill(isPosix ? -pid : pid, sig);
+    } catch {
+      // ESRCH 表示进程组已退出
+      if (isPosix) {
+        try {
+          process.kill(pid, sig);
+        } catch {
+          // 忽略已退出的直接子进程
+        }
+      }
+    }
+  };
+
+  const groupAlive = (): boolean => {
+    try {
+      process.kill(isPosix ? -pid : pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  sendSignal("SIGTERM");
+
+  if (opts?.exited) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      opts.exited.then(() => undefined, () => undefined),
+      new Promise<void>((r) => {
+        timer = setTimeout(r, graceMs);
+        timer.unref?.();
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+  } else {
+    const deadline = Date.now() + graceMs;
+    while (Date.now() < deadline && groupAlive()) {
+      await Bun.sleep(25);
+    }
+  }
+
+  // 即使直接子进程已退出，也检查进程组里是否仍有脱离父进程的孙进程
+  if (groupAlive()) {
+    sendSignal("SIGKILL");
+    const hardDeadline = Date.now() + 500;
+    while (Date.now() < hardDeadline && groupAlive()) {
+      await Bun.sleep(20);
+    }
+  }
+}
+
+function appendTail(current: string, chunk: string, maxBytes: number): string {
+  const combined = current + chunk;
+  const bufLen = Buffer.byteLength(combined, "utf8");
+  if (bufLen <= maxBytes) return combined;
+  const buf = Buffer.from(combined, "utf8");
+  return buf.subarray(buf.length - maxBytes).toString("utf8");
+}
+
+function sanitizeExtraEnv(extra?: Record<string, string>, allowKeys?: string[]): Record<string, string> {
+  if (!extra) return {};
+  const explicit = allowKeys?.length ? new Set(allowKeys) : null;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(extra)) {
+    if (!/^[A-Z_][A-Z0-9_]*$/.test(k) || typeof v !== "string" || v.includes("\0")) continue;
+    if (ALLOWED_PREVIEW_ENV_KEYS.has(k) || explicit?.has(k)) {
+      out[k] = v;
+      continue;
+    }
+    if (k.startsWith("PIPA_") || BLOCKED_ENV_KEY_PATTERN.test(k)) continue;
+    out[k] = v;
+  }
+  return out;
 }
 
 /** 构造受控精简 PATH：保留当前宿主运行时（如 bun）所在目录与标准系统路径，绝不转发敏感 env */
@@ -47,6 +150,7 @@ export class BunSandboxHost implements SandboxHost {
   private readonly workdirAliases: Record<string, string>;
   private readonly controlDataDir?: string;
   private readonly controlledPath: string;
+  private readonly maxJobTimeoutMs: number;
 
   constructor(opts: BunSandboxHostOptions) {
     this.root = resolveRealOrAbs(opts.workspaceRoot);
@@ -61,6 +165,7 @@ export class BunSandboxHost implements SandboxHost {
     }
     this.controlDataDir = opts.controlDataDir ? resolveRealOrAbs(opts.controlDataDir) : undefined;
     this.controlledPath = buildControlledPath();
+    this.maxJobTimeoutMs = Math.max(1_000, opts.maxJobTimeoutMs ?? DEFAULT_MAX_JOB_TIMEOUT_MS);
   }
 
   /** 校验目标目录不重叠控制面敏感数据目录（允许 dedicated sandboxes 根目录） */
@@ -169,42 +274,210 @@ export class BunSandboxHost implements SandboxHost {
     cmd: string,
     opts?: { cwd?: string; timeoutMs?: number; authorizedRoot?: string },
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    const res = await this.execStreaming(projectId, cmd, {
+      ...opts,
+      timeoutMs: opts?.timeoutMs ?? 30_000,
+      maxTimeoutMs: this.maxJobTimeoutMs,
+    });
+    return { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
+  }
+
+  async execStreaming(
+    projectId: string,
+    cmd: string,
+    opts?: SandboxExecStreamOptions,
+  ): Promise<SandboxExecResult> {
     if (!this.allowShell) {
-      return { exitCode: 1, stdout: "", stderr: "当前沙箱配置未启用 Shell 执行" };
+      return {
+        exitCode: 1,
+        stdout: "",
+        stderr: "当前沙箱配置未启用 Shell 执行",
+        durationMs: 0,
+        stdoutBytes: 0,
+        stderrBytes: 0,
+      };
     }
     const cwd = await this.ensureProjectDir(projectId, opts?.cwd, opts?.authorizedRoot);
-    const timeoutMs = Math.min(opts?.timeoutMs ?? 30_000, 120_000);
+    const maxCap = Math.max(1_000, opts?.maxTimeoutMs ?? this.maxJobTimeoutMs);
+    const requestedTimeout = opts?.timeoutMs ?? 30_000;
+    if (!Number.isFinite(requestedTimeout) || requestedTimeout <= 0) {
+      throw new Error("命令超时必须为正数");
+    }
+    const timeoutMs = Math.min(requestedTimeout, maxCap);
+    const maxOutputBytes = Math.max(1024, opts?.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES);
+    const startedAt = Date.now();
+
+    if (opts?.signal?.aborted) {
+      return {
+        exitCode: 130,
+        stdout: "",
+        stderr: "命令已取消（启动前中止）",
+        cancelled: true,
+        durationMs: 0,
+        stdoutBytes: 0,
+        stderrBytes: 0,
+      };
+    }
+
+    const effectiveHome = opts?.homeDir && isAbsolute(opts.homeDir)
+      ? resolveRealOrAbs(opts.homeDir)
+      : cwd;
+    if (effectiveHome !== cwd) {
+      this.assertNotControlPlaneDir(effectiveHome);
+      await mkdir(effectiveHome, { recursive: true });
+    }
     const proc = Bun.spawn(["/bin/sh", "-c", cmd], {
       cwd,
       stdout: "pipe",
       stderr: "pipe",
-      // 最小化环境变量，绝不把宿主敏感 API Key 泄漏进沙箱子进程；PATH 仅追加宿主运行时目录
+      // 独立进程组（POSIX setsid），确保超时/取消能可靠回收整棵子进程树
+      detached: process.platform !== "win32",
       env: {
         PATH: this.controlledPath,
-        HOME: cwd,
+        HOME: effectiveHome,
         LANG: "en_US.UTF-8",
         GIT_TERMINAL_PROMPT: "0",
+        ...sanitizeExtraEnv(opts?.env, opts?.allowEnvKeys),
       },
     });
+    opts?.onSpawn?.(proc.pid);
 
     let timedOut = false;
+    let cancelled = false;
+    let killing: Promise<void> | null = null;
+    let stdout = "";
+    let stderr = "";
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const exited = proc.exited;
+    let chain = Promise.resolve();
+
+    const triggerKill = (reason: "timeout" | "cancel") => {
+      if (reason === "timeout") timedOut = true;
+      else cancelled = true;
+      if (!killing) {
+        killing = killProcessGroup(proc.pid, { graceMs: 400, exited });
+      }
+      return killing;
+    };
+
     const timer = setTimeout(() => {
-      timedOut = true;
-      proc.kill();
+      void triggerKill("timeout");
     }, timeoutMs);
+    timer.unref?.();
+
+    const onAbort = () => {
+      void triggerKill("cancel");
+    };
+    opts?.signal?.addEventListener("abort", onAbort, { once: true });
+
+    let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+    if (opts?.onHeartbeat) {
+      const intervalMs = Math.max(50, opts.heartbeatMs ?? 10_000);
+      heartbeatTimer = setInterval(() => {
+        void Promise.resolve(opts.onHeartbeat!(Date.now() - startedAt)).catch(() => {
+          // 心跳回调异常不影响子进程执行
+        });
+      }, intervalMs);
+      heartbeatTimer.unref?.();
+    }
+
+    const pump = async (
+      stream: ReadableStream<Uint8Array>,
+      kind: "stdout" | "stderr",
+    ): Promise<void> => {
+      const reader = stream.getReader();
+      const decoder = new TextDecoder();
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          if (kind === "stdout") stdoutBytes += value.byteLength;
+          else stderrBytes += value.byteLength;
+          const text = decoder.decode(value, { stream: true });
+          if (!text) continue;
+          if (kind === "stdout") stdout = appendTail(stdout, text, maxOutputBytes);
+          else stderr = appendTail(stderr, text, maxOutputBytes);
+          if (opts?.onChunk) {
+            chain = chain
+              .then(() => opts.onChunk!(kind, text))
+              .catch(() => {
+                // 单条日志回调失败不中断主命令
+              });
+          }
+        }
+        const tail = decoder.decode();
+        if (tail) {
+          if (kind === "stdout") stdout = appendTail(stdout, tail, maxOutputBytes);
+          else stderr = appendTail(stderr, tail, maxOutputBytes);
+          if (opts?.onChunk) {
+            chain = chain
+              .then(() => opts.onChunk!(kind, tail))
+              .catch(() => {
+                // 忽略尾片回调异常
+              });
+          }
+        }
+      } catch {
+        // 取消时强杀进程组可能关闭管道，忽略读取中断
+      } finally {
+        reader.releaseLock();
+      }
+    };
 
     try {
-      const [stdout, stderr, exitCode] = await Promise.all([
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
-        proc.exited,
+      const stdoutPump = pump(proc.stdout, "stdout");
+      const stderrPump = pump(proc.stderr, "stderr");
+      const rawExit = await exited;
+      // 子进程退出后若仍有孙进程占用 stdout/stderr 管道，短暂等待后再收口防止挂死
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled([stdoutPump, stderrPump]),
+        new Promise<void>((r) => {
+          drainTimer = setTimeout(r, killing ? 300 : 1_500);
+          drainTimer.unref?.();
+        }),
       ]);
+      if (drainTimer) clearTimeout(drainTimer);
+      if (killing) await killing;
+      await chain;
+
+      const durationMs = Math.max(0, Date.now() - startedAt);
       if (timedOut) {
-        return { exitCode: 124, stdout, stderr: `${stderr}\n命令执行超时（${timeoutMs}ms）`.trim() };
+        return {
+          exitCode: 124,
+          stdout,
+          stderr: `${stderr}\n命令执行超时（${timeoutMs}ms）`.trim(),
+          timedOut: true,
+          durationMs,
+          stdoutBytes,
+          stderrBytes,
+        };
       }
-      return { exitCode, stdout, stderr };
+      if (cancelled) {
+        return {
+          exitCode: 130,
+          stdout,
+          stderr: `${stderr}\n命令已取消`.trim(),
+          cancelled: true,
+          durationMs,
+          stdoutBytes,
+          stderrBytes,
+        };
+      }
+      return {
+        exitCode: rawExit,
+        stdout,
+        stderr,
+        durationMs,
+        stdoutBytes,
+        stderrBytes,
+      };
     } finally {
       clearTimeout(timer);
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      opts?.signal?.removeEventListener("abort", onAbort);
     }
   }
 }

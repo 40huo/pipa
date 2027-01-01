@@ -98,6 +98,8 @@ export const qk = {
   tasksAll: () => ["tasks"] as const,
   taskDetail: (taskId: string) => ["task", taskId] as const,
   taskChildren: (parentTaskId: string) => ["task", parentTaskId, "children"] as const,
+  runnerJobs: (taskId: string) => ["runner-jobs", taskId] as const,
+  runnerJobLogs: (runId: string) => ["runner-job-logs", runId] as const,
   inboxCollectors: () => ["inbox", "collectors"] as const,
   inboxSchedule: () => ["inbox", "schedule"] as const,
   inboxItemsAll: () => ["inbox", "items"] as const,
@@ -172,6 +174,8 @@ export function invalidateQueriesForFrame(qc: QueryClient, frame: ServerFrame): 
       if (frame.chunk.kind === "finished") {
         void qc.invalidateQueries({ queryKey: qk.taskDetail(frame.taskId) });
         void qc.invalidateQueries({ queryKey: qk.traceByRun(frame.runId) });
+        void qc.invalidateQueries({ queryKey: qk.runnerJobs(frame.taskId) });
+        void qc.invalidateQueries({ queryKey: qk.runnerJobLogs(frame.runId) });
         void qc.invalidateQueries({ queryKey: qk.tasksAll() });
         void qc.invalidateQueries({ queryKey: qk.now() });
       }
@@ -202,6 +206,7 @@ export function invalidateQueriesForFrame(qc: QueryClient, frame: ServerFrame): 
       void qc.invalidateQueries({ queryKey: qk.tasksAll() });
       void qc.invalidateQueries({ queryKey: qk.taskDetail(frame.taskId) });
       void qc.invalidateQueries({ queryKey: qk.taskChildren(frame.taskId) });
+      void qc.invalidateQueries({ queryKey: qk.runnerJobs(frame.taskId) });
       void qc.invalidateQueries({ queryKey: qk.now() });
       void qc.invalidateQueries({ queryKey: qk.wakeupsAll() });
       if (frame.parentTaskId) {
@@ -254,6 +259,9 @@ export const api = {
     }),
   taskDetail: (id: string) => rpcCall("tasks.get", { id }),
   taskChildren: (parentTaskId: string) => rpcCall("tasks.children", { parentTaskId }),
+  runnerJobs: (taskId: string) => rpcCall("runner.jobs.list", { taskId, limit: 100 }),
+  runnerJobLogs: (runId: string, afterChunk?: number) =>
+    rpcCall("runner.jobs.logs", { runId, ...(afterChunk !== undefined ? { afterChunk } : {}) }),
   inboxCollectors: () => rpcCall("inbox.collectors.list", {}),
   inboxSchedule: () => rpcCall("inbox.plans.schedule.get", {}),
   inboxItems: (filter?: InboxFilter) => rpcCall("inbox.items.list", filter ?? {}),

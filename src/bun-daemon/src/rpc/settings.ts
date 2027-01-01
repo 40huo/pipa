@@ -3,6 +3,9 @@ import type {
   LlmApiProtocol,
   LlmProviderUpsertInput,
   AgentPackage,
+  RunnerJobInput,
+  RunnerJobKind,
+  RunnerJobStatus,
 } from "@pipa/protocol";
 import { sha256Hex, TeachRecorderService } from "@pipa/core";
 import { sendImPush } from "@pipa/connectors";
@@ -21,18 +24,80 @@ export async function settingsRpc({ c, orch, opts, req, p, ok, fail, mutate }: R
       return ok((await orch.nodes.list(String(p.id ?? "")))[0] ?? null);
     case "runner.nodes.revoke":
       return ok(await mutate(() => orch.nodes.revoke(String(p.id ?? ""))));
+    case "runner.jobs.run":
+      if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再发起受限作业", 403);
+      return ok(
+        await mutate(async () => {
+          const started = await orch.jobExecutor.start(p as unknown as RunnerJobInput, {
+            idempotencyKey: req.clientMutationId ?? req.id,
+          });
+          if (p.wait) {
+            const job = await started.done;
+            const run = (await orch.taskRuns.getRun(job.runId))!;
+            return {
+              runId: job.runId,
+              taskId: job.taskId,
+              status: job.status,
+              job,
+              run,
+            };
+          }
+          return started.launch;
+        }),
+      );
+    case "runner.jobs.list":
+      return ok(
+        await orch.jobs.list({
+          taskId: typeof p.taskId === "string" ? p.taskId : undefined,
+          projectId: typeof p.projectId === "string" ? p.projectId : undefined,
+          kind: typeof p.kind === "string" ? (p.kind as RunnerJobKind) : undefined,
+          status: typeof p.status === "string" ? (p.status as RunnerJobStatus) : undefined,
+          limit: typeof p.limit === "number" ? p.limit : undefined,
+        }),
+      );
+    case "runner.jobs.get":
+      return ok(await orch.jobs.get(String(p.runId ?? p.id ?? "")));
+    case "runner.jobs.logs":
+      return ok(
+        await orch.jobs.logs(String(p.runId ?? p.id ?? ""), {
+          afterChunk: typeof p.afterChunk === "number" ? p.afterChunk : undefined,
+          limit: typeof p.limit === "number" ? p.limit : undefined,
+        }),
+      );
+    case "runner.jobs.cancel":
+      if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再取消作业", 403);
+      return ok(
+        await mutate(() =>
+          orch.cancelRun(
+            String(p.runId ?? p.id ?? ""),
+            typeof p.reason === "string" && p.reason.trim() ? p.reason.trim() : undefined,
+          ),
+        ),
+      );
     case "runtimes.list":
       return ok(await orch.registry.healthCheck());
     case "roles.run":
       if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再运行角色", 403);
-      return ok(await mutate(() => orch.runner.run({
-        roleId: String(p.roleId ?? ""), projectId: String(p.projectId ?? "personal-ops"),
-        taskId: typeof p.taskId === "string" ? p.taskId : undefined,
-        workspaceDir: typeof p.workspaceDir === "string" ? p.workspaceDir : undefined,
-        resumeSessionId: typeof p.resumeSessionId === "string" ? p.resumeSessionId : undefined,
-        inputText: String(p.inputText ?? ""), idempotencyKey: req.clientMutationId ?? req.id,
-        signal: c.req.raw.signal,
-      })));
+      return ok(await mutate(async () => {
+        // 关键：绝不将 HTTP 请求 AbortSignal 传入后台 Run，确保关闭页面或断连不中止执行
+        const launched = await orch.runner.start({
+          roleId: String(p.roleId ?? ""), projectId: String(p.projectId ?? "personal-ops"),
+          taskId: typeof p.taskId === "string" ? p.taskId : undefined,
+          workspaceDir: typeof p.workspaceDir === "string" ? p.workspaceDir : undefined,
+          resumeSessionId: typeof p.resumeSessionId === "string" ? p.resumeSessionId : undefined,
+          inputText: String(p.inputText ?? ""), idempotencyKey: req.clientMutationId ?? req.id,
+        });
+        if (p.wait) {
+          return await launched.done;
+        }
+        return {
+          runId: launched.runId,
+          taskId: launched.taskId,
+          status: launched.status,
+          queued: launched.queued,
+          run: launched.run,
+        };
+      }));
     case "roles.list":
       return ok(await orch.agents.listRoles());
     case "roles.get":

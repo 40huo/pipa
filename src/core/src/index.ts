@@ -163,6 +163,17 @@ export {
   type AcquireLeaseInput,
 } from "./write-leases.ts";
 export {
+  allocateLoopbackPort,
+  DEFAULT_JOB_TIMEOUT_MS,
+  detectGitHeadSha,
+  isValidRunnerJobKind,
+  MAX_JOB_TIMEOUT_MS,
+  prepareIsolatedInstance,
+  resolveRestrictedJobCommand,
+  RunnerJobService,
+  type PreparedIsolatedInstance,
+} from "./runner-jobs.ts";
+export {
   assertTrustedRunner,
   GitWorktreeManager,
   inspectWorktreeState,

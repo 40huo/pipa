@@ -519,9 +519,47 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_write_leases_active ON write_leases(resource_key) WHERE status = 'active'`,
   `CREATE INDEX IF NOT EXISTS idx_write_leases_task ON write_leases(task_id, status)`,
   `CREATE INDEX IF NOT EXISTS idx_write_leases_owner ON write_leases(owner_run_id, status)`,
+  // ============================================================
+  // 13. v3.6 独立长程执行：受限作业账本（runner_jobs）与分段流式日志（runner_job_logs）
+  // ============================================================
+  `CREATE TABLE IF NOT EXISTS runner_jobs (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL UNIQUE REFERENCES task_runs(id),
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    node_id TEXT NOT NULL DEFAULT 'server',
+    kind TEXT NOT NULL CHECK(kind IN ('check','test','build','preview')),
+    command_summary TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    head_sha TEXT,
+    timeout_ms INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('queued','running','done','failed','cancelled')),
+    exit_code INTEGER,
+    stdout_bytes INTEGER NOT NULL DEFAULT 0,
+    stderr_bytes INTEGER NOT NULL DEFAULT 0,
+    log_chunks INTEGER NOT NULL DEFAULT 0,
+    artifacts_json TEXT NOT NULL DEFAULT '[]',
+    preview_json TEXT,
+    error_text TEXT,
+    heartbeat_at INTEGER,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_runner_jobs_task ON runner_jobs(task_id, started_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_runner_jobs_status ON runner_jobs(status, started_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS runner_job_logs (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES task_runs(id),
+    chunk_index INTEGER NOT NULL,
+    stream TEXT NOT NULL CHECK(stream IN ('stdout','stderr','system')),
+    text TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(run_id, chunk_index)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_runner_job_logs_run ON runner_job_logs(run_id, chunk_index ASC)`,
   `CREATE TRIGGER IF NOT EXISTS trace_no_update BEFORE UPDATE ON execution_traces
     BEGIN SELECT RAISE(ABORT,'IMMUTABLE_ARCHIVE'); END`,
-  ...["execution_traces", "chat_threads", "concierge_messages", "origin_messages", "task_runs", "url_watches", "write_leases"]
+  ...["execution_traces", "chat_threads", "concierge_messages", "origin_messages", "task_runs", "url_watches", "write_leases", "runner_jobs", "runner_job_logs"]
     .map(table => `CREATE TRIGGER IF NOT EXISTS ${table}_no_delete BEFORE DELETE ON ${table}
       BEGIN SELECT RAISE(ABORT,'IMMUTABLE_ARCHIVE'); END`),
 ];

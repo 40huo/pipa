@@ -171,11 +171,9 @@ export class BunDaemonSseHub {
     }
 
     if (terminal) {
-      if (this.activeTasks.get(target.taskId)?.runId === target.runId) {
-        this.activeTasks.delete(target.taskId);
-      }
+      this.activeTasks.delete(target.runId);
     } else {
-      this.activeTasks.set(target.taskId, {
+      this.activeTasks.set(target.runId, {
         taskId: target.taskId,
         runId: target.runId,
       });

@@ -54,6 +54,7 @@ export function getTaskStatusMeta(
 }
 
 export const RUN_STATUS_META: Record<TaskRunStatus, StatusMeta> = {
+  queued: { label: "排队中", variant: "warning" },
   running: { label: "运行中", variant: "info" },
   done: { label: "完成", variant: "success" },
   failed: { label: "失败", variant: "error" },

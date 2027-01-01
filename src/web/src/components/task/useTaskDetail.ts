@@ -1,11 +1,11 @@
 import { errorMessage, indexById } from "@/lib/utils.ts";
-import type { AgentRole, Project } from "@pipa/protocol";
+import type { AgentRole, Project, RunnerJob, TaskDetail, TaskRerunLaunchResult } from "@pipa/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { toastManager } from "@/components/ui/toast.tsx";
 import { api, qk } from "../../lib/query.ts";
 import { rpcCall } from "../../lib/rpc.ts";
-import { inspectLiveTaskStream } from "../../lib/stream-reconcile.ts";
+import { inspectLiveTaskRuns } from "../../lib/stream-reconcile.ts";
 import { useRealtime } from "../../lib/realtime-context.tsx";
 
 export interface TaskDetailViewProps {
@@ -33,12 +33,18 @@ export function useTaskDetail({
   const [rerunRoleId, setRerunRoleId] = useState("");
   const [rerunInstruction, setRerunInstruction] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
+  const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
   const [depPopoverOpen, setDepPopoverOpen] = useState(false);
   const [inboxContextOpen, setInboxContextOpen] = useState(false);
 
   const { data: detail, isLoading, error } = useQuery({
     queryKey: qk.taskDetail(taskId),
     queryFn: () => api.taskDetail(taskId),
+    enabled: Boolean(taskId),
+  });
+  const runnerJobsQuery = useQuery({
+    queryKey: qk.runnerJobs(taskId),
+    queryFn: () => api.runnerJobs(taskId),
     enabled: Boolean(taskId),
   });
   const allTasksQuery = useQuery({
@@ -53,17 +59,24 @@ export function useTaskDetail({
     }
   }, [detail?.task?.id, detail?.task?.note, detail?.task?.roleId]);
 
-  const liveEntry = taskStreams[taskId];
-  const liveTaskInspection = useMemo(
-    () => inspectLiveTaskStream(liveEntry, detail?.runs ?? []),
-    [liveEntry, detail?.runs],
+  const liveTaskRuns = useMemo(
+    () => inspectLiveTaskRuns(taskStreams, taskId, detail?.runs ?? []),
+    [taskStreams, taskId, detail?.runs],
   );
 
   useEffect(() => {
-    if (liveTaskInspection.shouldClear) {
-      clearTaskStream(taskId);
+    for (const staleKey of liveTaskRuns.staleRunIds) {
+      clearTaskStream(staleKey);
     }
-  }, [liveTaskInspection.shouldClear, clearTaskStream, taskId]);
+  }, [liveTaskRuns.staleRunIds, clearTaskStream]);
+
+  const jobMap = useMemo(() => {
+    const map = new Map<string, RunnerJob>();
+    for (const job of runnerJobsQuery.data ?? []) {
+      map.set(job.runId, job);
+    }
+    return map;
+  }, [runnerJobsQuery.data]);
 
   const roleMap = useMemo(() => indexById(roles), [roles]);
 
@@ -82,6 +95,7 @@ export function useTaskDetail({
 
   const invalidateTask = () => {
     void qc.invalidateQueries({ queryKey: qk.taskDetail(taskId) });
+    void qc.invalidateQueries({ queryKey: qk.runnerJobs(taskId) });
     void qc.invalidateQueries({ queryKey: qk.tasksAll() });
   };
   const onError = (err: unknown) => setActionError(errorMessage(err));
@@ -140,7 +154,7 @@ export function useTaskDetail({
 
   const rerunMutation = useMutation({
     mutationFn: () =>
-      rpcCall(
+      rpcCall<TaskRerunLaunchResult | TaskDetail>(
         "tasks.rerun",
         {
           id: taskId,
@@ -149,13 +163,35 @@ export function useTaskDetail({
         },
         { mutate: true },
       ),
-    onSuccess: () => {
+    onSuccess: (res) => {
       setActionError(null);
       setRerunInstruction("");
       invalidateTask();
-      toastManager.add({ title: "已重新派发任务", type: "info" });
+      const isQueued = "queued" in res && res.queued;
+      toastManager.add({
+        title: isQueued ? "已加入执行队列（等待当前写者释放）" : "已发起后台执行",
+        type: "info",
+      });
     },
     onError,
+  });
+
+  const cancelRunMutation = useMutation({
+    mutationFn: (runId: string) => {
+      setCancellingRunId(runId);
+      return rpcCall("task_runs.cancel", { runId }, { mutate: true });
+    },
+    onSuccess: (res) => {
+      setActionError(null);
+      invalidateTask();
+      void qc.invalidateQueries({ queryKey: qk.runnerJobLogs(res.runId) });
+      toastManager.add({
+        title: res.cancelled ? "已取消指定运行" : (res.message ?? "当前运行不可取消"),
+        type: res.cancelled ? "info" : "warning",
+      });
+    },
+    onError,
+    onSettled: () => setCancellingRunId(null),
   });
 
   return {
@@ -168,7 +204,14 @@ export function useTaskDetail({
       addDepMutation, removeDepMutation,
     },
     history: {
-      highlightRunId, onOpenDoc, liveEntry, liveTaskInspection, roleMap,
+      highlightRunId,
+      onOpenDoc,
+      taskStreams,
+      liveTaskRuns,
+      roleMap,
+      jobMap,
+      cancellingRunId,
+      onCancelRun: (runId: string) => cancelRunMutation.mutate(runId),
     },
   };
 }

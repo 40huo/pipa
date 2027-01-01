@@ -68,7 +68,7 @@ export function consumeSseBuffer(
   return { events, rest: combined.slice(cursor) };
 }
 
-/** 收到服务端 sync 首帧后，按权威活跃列表收敛本地滞留流并列出需失效刷新的资源 */
+/** 收到服务端 sync 首帧后，按权威活跃列表收敛本地滞留流并列出需失效刷新的资源（任务流按 runId 独立维护） */
 export function reconcileStreamsOnSync<T extends LiveStreamRecord>(
   prevChats: Record<string, T>,
   prevTasks: Record<string, T>,
@@ -82,7 +82,7 @@ export function reconcileStreamsOnSync<T extends LiveStreamRecord>(
   staleRunIds: string[];
 } {
   const activeChatMap = new Map(activeChats.map((c) => [c.threadId, c.turnId]));
-  const activeTaskMap = new Map(activeTasks.map((t) => [t.taskId, t.runId]));
+  const activeRunMap = new Map(activeTasks.map((t) => [t.runId, t.taskId]));
 
   const nextChats: Record<string, T> = {};
   const staleChatThreadIds: string[] = [];
@@ -100,26 +100,29 @@ export function reconcileStreamsOnSync<T extends LiveStreamRecord>(
   }
 
   const nextTasks: Record<string, T> = {};
-  const staleTaskIds: string[] = [];
+  const staleTaskIdSet = new Set<string>();
   const staleRunIds: string[] = [];
-  for (const [taskId, entry] of Object.entries(prevTasks)) {
-    const serverRunId = activeTaskMap.get(taskId);
-    if (!serverRunId) {
+  for (const [streamKey, entry] of Object.entries(prevTasks)) {
+    const runId = entry.runId ?? streamKey;
+    const serverTaskId = activeRunMap.get(runId);
+    if (!serverTaskId) {
       if (entry.active) {
-        staleTaskIds.push(taskId);
+        const tid = entry.taskId ?? streamKey;
+        staleTaskIdSet.add(tid);
         if (entry.runId) staleRunIds.push(entry.runId);
       }
       continue;
     }
-    if (entry.runId && entry.runId !== serverRunId) {
-      staleTaskIds.push(taskId);
-      staleRunIds.push(entry.runId);
-      continue;
-    }
-    nextTasks[taskId] = entry;
+    nextTasks[streamKey] = entry;
   }
 
-  return { nextChats, nextTasks, staleChatThreadIds, staleTaskIds, staleRunIds };
+  return {
+    nextChats,
+    nextTasks,
+    staleChatThreadIds,
+    staleTaskIds: [...staleTaskIdSet],
+    staleRunIds,
+  };
 }
 
 function hasFinishedTraceStep(
@@ -218,6 +221,43 @@ export function inspectLiveChatStream(
   };
 }
 
+/** 任务详情页按 runId 独立对账同任务全部活跃执行流 */
+export function inspectLiveTaskRuns(
+  taskStreams: Record<string, LiveStreamRecord>,
+  taskId: string,
+  runs: TaskRun[],
+): {
+  liveEntries: LiveStreamRecord[];
+  staleRunIds: string[];
+  activeRunIds: string[];
+} {
+  const liveEntries: LiveStreamRecord[] = [];
+  const staleRunIds: string[] = [];
+  const activeRunIds: string[] = [];
+  const runMap = new Map(runs.map((r) => [r.id, r]));
+
+  for (const [streamKey, entry] of Object.entries(taskStreams)) {
+    if (entry.taskId !== taskId && streamKey !== taskId) continue;
+    if (!entry.active) continue;
+    const runId = entry.runId ?? streamKey;
+    const matched = runMap.get(runId);
+    if (
+      matched &&
+      ((matched.status !== "running" && matched.status !== "queued") ||
+        hasFinishedTraceStep(matched.traceSteps))
+    ) {
+      staleRunIds.push(streamKey);
+      continue;
+    }
+    if (entry.trace.steps.length > 0) {
+      liveEntries.push(entry);
+    }
+    activeRunIds.push(runId);
+  }
+
+  return { liveEntries, staleRunIds, activeRunIds };
+}
+
 /** 任务详情页按 runId 与持久化运行记录对账，避免已完成运行滞留「实时执行中」 */
 export function inspectLiveTaskStream(
   liveEntry: LiveStreamRecord | undefined,
@@ -232,7 +272,11 @@ export function inspectLiveTaskStream(
   }
   if (liveEntry.runId) {
     const matched = runs.find((r) => r.id === liveEntry.runId);
-    if (matched && (matched.status !== "running" || hasFinishedTraceStep(matched.traceSteps))) {
+    if (
+      matched &&
+      ((matched.status !== "running" && matched.status !== "queued") ||
+        hasFinishedTraceStep(matched.traceSteps))
+    ) {
       return { showLiveBlock: false, shouldClear: true, activeRunId: null };
     }
   }

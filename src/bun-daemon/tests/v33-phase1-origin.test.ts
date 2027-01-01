@@ -339,6 +339,7 @@ describe("PiPa v3.3 Phase 1: Schema 迁移与 origin_intent_ref", () => {
         id: createdTaskId,
         roleId: "writer",
         instruction: "补充：强调向后兼容",
+        wait: true,
       });
       expect(rerunRes.ok).toBe(true);
       expect(rerunRes.result.task.originMessageId).toBe(boundOriginId);

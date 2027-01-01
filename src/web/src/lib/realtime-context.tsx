@@ -33,7 +33,7 @@ interface RealtimeContextValue {
   chatStreams: Record<string, LiveStreamRecord>;
   taskStreams: Record<string, LiveStreamRecord>;
   clearChatStream: (threadId: string) => void;
-  clearTaskStream: (taskId: string) => void;
+  clearTaskStream: (runId: string) => void;
   updatePresenceContext: (ctx: PresencePayload) => void;
 }
 
@@ -170,10 +170,10 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
       if (frame.type === "task.stream") {
         const terminal = isTerminalServerChunk(frame);
         setTaskStreams((prev) => {
-          const streamKey = frame.taskId;
+          // 以 runId 为键维护活跃执行流，防止同一任务多 Run 并发/排队时互相覆盖
+          const streamKey = frame.runId;
           const cur = prev[streamKey];
-          const isNewRun = cur && cur.runId !== frame.runId;
-          const baseTrace = !cur || isNewRun ? createEmptyStreamTrace() : cur.trace;
+          const baseTrace = !cur ? createEmptyStreamTrace() : cur.trace;
           const nextTrace = appendStreamChunk(baseTrace, frame.seq, frame.chunk, {
             taskId: frame.taskId,
             runId: frame.runId,
@@ -235,11 +235,11 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  const clearTaskStream = useCallback((taskId: string) => {
+  const clearTaskStream = useCallback((runId: string) => {
     setTaskStreams((prev) => {
-      if (!(taskId in prev)) return prev;
+      if (!(runId in prev)) return prev;
       const copy = { ...prev };
-      delete copy[taskId];
+      delete copy[runId];
       return copy;
     });
   }, []);

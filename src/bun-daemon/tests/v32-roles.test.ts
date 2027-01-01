@@ -66,7 +66,7 @@ test("鉴权 RPC CRUD、幂等、防密钥泄漏与空工具白名单", async ()
     );
     expect(await rpc("roles.get", { id: a.id })).toMatchObject(params);
     expect(await rpc("runtimes.list", {})).toMatchObject([{ id: "pi-durable", ok: true }]);
-    const run = await rpc("roles.run", { roleId: a.id, inputText: "测试空清单" });
+    const run = await rpc("roles.run", { roleId: a.id, inputText: "测试空清单", wait: true });
     expect(run).toMatchObject({ status: "done", summary: "结束" });
     expect(outcome).toContain("isError");
     expect(await orch.bb.read("bb://denied")).toBeNull();

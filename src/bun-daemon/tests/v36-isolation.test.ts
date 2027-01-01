@@ -268,8 +268,8 @@ test("重复重派互斥：并发两次不同 clientMutationId 的 tasks.rerun �
     });
 
     const [r1, r2] = await Promise.all([
-      rpc("tasks.rerun", { id: task.id, instruction: "FIRST" }, "rerun-mut-1"),
-      rpc("tasks.rerun", { id: task.id, instruction: "SECOND" }, "rerun-mut-2"),
+      rpc("tasks.rerun", { id: task.id, instruction: "FIRST", wait: true }, "rerun-mut-1"),
+      rpc("tasks.rerun", { id: task.id, instruction: "SECOND", wait: true }, "rerun-mut-2"),
     ]);
 
     expect(r1.status).toBe(200);

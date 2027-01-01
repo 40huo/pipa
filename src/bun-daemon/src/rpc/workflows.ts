@@ -112,8 +112,13 @@ export async function workflowsRpc({ c, orch, opts, req, p, ok, fail, mutate }: 
             p.actor === "agent" ? "agent" : "human", receipt,
           );
           if (task?.status === "cancelled") {
-            for (const run of await orch.taskRuns.listRuns({ taskId: task.id, status: "running" }))
-              orch.runner.cancel(run.id);
+            const toCancel = [
+              ...(await orch.taskRuns.listRuns({ taskId: task.id, status: "running" })),
+              ...(await orch.taskRuns.listRuns({ taskId: task.id, status: "queued" })),
+            ];
+            for (const run of toCancel) {
+              await orch.cancelRun(run.id, "任务已取消");
+            }
           }
           return task;
         }),
@@ -130,8 +135,25 @@ export async function workflowsRpc({ c, orch, opts, req, p, ok, fail, mutate }: 
             instruction: typeof p.instruction === "string" ? p.instruction : undefined,
             workspaceDir: typeof p.workspaceDir === "string" ? p.workspaceDir : undefined,
             idempotencyKey: req.clientMutationId ?? req.id,
-            signal: c.req.raw.signal,
+            wait: Boolean(p.wait),
           });
+        }),
+      );
+    case "task_runs.get": {
+      const run = await orch.taskRuns.getRun(String(p.runId ?? p.id ?? ""));
+      if (!run) return ok(null);
+      const [enriched] = await orch.traces.withRuns([run]);
+      return ok(enriched ?? run);
+    }
+    case "task_runs.cancel":
+      if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再取消运行", 403);
+      return ok(
+        await mutate(async () => {
+          await orch.recordUserActivity();
+          return orch.cancelRun(
+            String(p.runId ?? p.id ?? ""),
+            typeof p.reason === "string" && p.reason.trim() ? p.reason.trim() : undefined,
+          );
         }),
       );
     case "tasks.reconcile":

@@ -1,3 +1,4 @@
+import { killProcessGroup } from "@pipa/platform/bun";
 import type { AcpEndpoint } from "./config.ts";
 
 export interface Transport {
@@ -52,6 +53,7 @@ export async function connect(
     stdin: "pipe",
     stdout: "pipe",
     stderr: "ignore",
+    detached: process.platform !== "win32",
   });
   const read = async () => {
     const decoder = new TextDecoder();
@@ -73,9 +75,7 @@ export async function connect(
     },
     close() {
       proc.stdin.end();
-      proc.kill();
-      const deadline = setTimeout(() => proc.kill("SIGKILL"), 500);
-      void proc.exited.then(() => clearTimeout(deadline));
+      void killProcessGroup(proc.pid, { graceMs: 500, exited: proc.exited });
     },
   };
 }

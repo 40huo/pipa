@@ -1,8 +1,17 @@
-import type { TaskDetail, TaskRun, TraceStep } from "@pipa/protocol";
+import type { RunnerJob, TaskDetail, TaskRun, TraceStep } from "@pipa/protocol";
 import { useQuery } from "@tanstack/react-query";
-import { ChevronDown, ChevronRight, FileText, ShieldCheck, UserCheck } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  FileText,
+  ShieldCheck,
+  Square,
+  Terminal,
+  UserCheck,
+} from "lucide-react";
 import { useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge.tsx";
+import { Button } from "@/components/ui/button.tsx";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible.tsx";
 import { Skeleton } from "@/components/ui/skeleton.tsx";
 import { Spinner } from "@/components/ui/spinner.tsx";
@@ -18,23 +27,60 @@ import { AgentTraceTimeline } from "../AgentTraceTimeline.tsx";
 import { MarkdownRenderer } from "../MarkdownRenderer.tsx";
 import type { useTaskDetail } from "./useTaskDetail.ts";
 
+function RunJobLogs({ runId, isLive }: { runId: string; isLive: boolean }) {
+  const { data: chunks, isLoading } = useQuery({
+    queryKey: qk.runnerJobLogs(runId),
+    queryFn: () => api.runnerJobLogs(runId),
+    refetchInterval: isLive ? 1500 : false,
+  });
+
+  if (isLoading) return <Skeleton className="h-14 w-full" />;
+  if (!chunks?.length) return null;
+
+  return (
+    <div className="flex flex-col gap-1 border-t border-border pt-2.5">
+      <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+        <Terminal className="size-3" />
+        <span>分段作业日志（{chunks.length} 段）</span>
+      </div>
+      <pre className="max-h-60 overflow-auto rounded-lg border border-border bg-muted/40 p-2.5 font-mono text-[11px] leading-relaxed text-foreground whitespace-pre-wrap">
+        {chunks.map((c) => (
+          <span
+            key={c.chunkIndex}
+            className={c.stream === "stderr" ? "text-destructive-foreground" : undefined}
+          >
+            {c.text}
+          </span>
+        ))}
+      </pre>
+    </div>
+  );
+}
+
 function RunTraceCard({
   run,
+  job,
   roleName,
   defaultExpanded,
   liveSteps,
   isLive,
+  isCancelling,
+  onCancelRun,
   onOpenDoc,
 }: {
   run: TaskRun;
+  job?: RunnerJob;
   roleName: string;
   defaultExpanded: boolean;
   liveSteps?: TraceStep[];
   isLive: boolean;
+  isCancelling: boolean;
+  onCancelRun: (runId: string) => void;
   onOpenDoc: (uri: string) => void;
 }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
-  const meta = RUN_STATUS_META[run.status];
+  const meta = RUN_STATUS_META[run.status] ?? { label: run.status, variant: "outline" as const };
+  const canCancel = run.status === "running" || run.status === "queued";
 
   const { data: fetchedTrace, isLoading: loadingTrace } = useQuery({
     queryKey: qk.traceByRun(run.id),
@@ -61,32 +107,69 @@ function RunTraceCard({
     <Collapsible
       open={expanded}
       onOpenChange={setExpanded}
+      data-run-id={run.id}
       className="rounded-xl border border-border bg-card"
     >
-      <CollapsibleTrigger className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-left transition-colors hover:bg-accent/40">
-        <div className="flex min-w-0 items-center gap-2">
-          {expanded ? (
-            <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
-          ) : (
-            <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
-          )}
-          <Badge size="sm" variant={meta.variant}>
-            {meta.label}
-          </Badge>
-          <span className="truncate text-xs font-medium text-foreground">{roleName}</span>
-          <span className="hidden font-mono text-[11px] text-muted-foreground sm:inline">
-            {run.runtimeId}
-          </span>
-        </div>
-        <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums text-muted-foreground">
-          {tokenSummary ? <span>{tokenSummary}</span> : null}
-          <span>{formatDuration(run.startedAt, run.endedAt)}</span>
-          <span>{formatDateTime(run.startedAt)}</span>
-        </div>
-      </CollapsibleTrigger>
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2.5">
+        <CollapsibleTrigger className="flex min-w-0 flex-1 cursor-pointer flex-wrap items-center justify-between gap-2 text-left transition-colors hover:opacity-85">
+          <div className="flex min-w-0 items-center gap-2">
+            {expanded ? (
+              <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+            ) : (
+              <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+            )}
+            <Badge size="sm" variant={meta.variant}>
+              {meta.label}
+            </Badge>
+            <span className="truncate text-xs font-medium text-foreground">{roleName}</span>
+            <span className="hidden font-mono text-[11px] text-muted-foreground sm:inline">
+              {run.runtimeId}
+            </span>
+            <span className="font-mono text-[10px] text-muted-foreground">
+              {run.id.slice(0, 8)}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums text-muted-foreground">
+            {job && job.exitCode !== null ? (
+              <span>exit={job.exitCode}</span>
+            ) : null}
+            {tokenSummary ? <span>{tokenSummary}</span> : null}
+            <span>{run.status === "queued" ? "排队中" : formatDuration(run.startedAt, run.endedAt)}</span>
+            <span>{formatDateTime(run.startedAt)}</span>
+          </div>
+        </CollapsibleTrigger>
+
+        {canCancel ? (
+          <Button
+            variant="outline"
+            size="xs"
+            loading={isCancelling}
+            onClick={() => onCancelRun(run.id)}
+          >
+            <Square className="size-3" />
+            <span>{run.status === "queued" ? "取消排队" : "取消运行"}</span>
+          </Button>
+        ) : null}
+      </div>
 
       <CollapsiblePanel className="border-t border-border px-3.5 py-3">
         <div className="flex flex-col gap-3">
+          {job ? (
+            <div className="grid gap-1 rounded-lg border border-border bg-muted/30 px-3 py-2 font-mono text-[11px] text-muted-foreground">
+              <div className="text-foreground">{job.commandSummary}</div>
+              <div>
+                目录：{job.cwd}
+                {job.headSha ? ` · HEAD: ${job.headSha.slice(0, 12)}` : ""}
+                {job.exitCode !== null ? ` · exitCode=${job.exitCode}` : ""}
+              </div>
+              {job.preview ? (
+                <div>
+                  隔离实例：{job.preview.url}（端口 {job.preview.port}）
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           {loadingTrace ? (
             <Skeleton className="h-12 w-full" />
           ) : mergedSteps.length > 0 ? (
@@ -99,9 +182,13 @@ function RunTraceCard({
             />
           ) : (
             <div className="text-xs text-muted-foreground">
-              此条执行记录未包含详细轨迹数据。
+              {run.status === "queued"
+                ? "正在等待同任务上一轮运行释放写租约…"
+                : "此条执行记录未包含详细轨迹数据。"}
             </div>
           )}
+
+          {job ? <RunJobLogs runId={run.id} isLive={run.status === "running"} /> : null}
 
           {run.summary ? (
             <div className="border-t border-border pt-2.5 text-xs text-foreground">
@@ -111,7 +198,7 @@ function RunTraceCard({
 
           {run.artifactUris.length > 0 ? (
             <div className="flex flex-col gap-1.5 border-t border-border pt-2.5">
-              <div className="text-[11px] font-medium text-muted-foreground">产出文档</div>
+              <div className="text-[11px] font-medium text-muted-foreground">产出与引用</div>
               <div className="flex flex-wrap gap-1.5">
                 {run.artifactUris.map((uri) => (
                   <button
@@ -152,34 +239,82 @@ function RunTraceCard({
 }
 
 export function TaskRunHistory({
-  highlightRunId, onOpenDoc, liveEntry, liveTaskInspection, roleMap, detail,
+  highlightRunId,
+  onOpenDoc,
+  taskStreams,
+  liveTaskRuns,
+  roleMap,
+  jobMap,
+  cancellingRunId,
+  onCancelRun,
+  detail,
 }: ReturnType<typeof useTaskDetail>["history"] & { detail: TaskDetail }) {
   const { task, runs, originIntentRef } = detail;
   const assignedRole = task.roleId ? roleMap.get(task.roleId) : null;
-  const hasActiveLive = liveTaskInspection.showLiveBlock;
+  const activeRunIdSet = new Set(liveTaskRuns.activeRunIds);
   const sortedRuns = [...runs].sort((a, b) => b.startedAt - a.startedAt);
+  const hasRunningOrQueued =
+    liveTaskRuns.liveEntries.length > 0 ||
+    runs.some((r) => r.status === "running" || r.status === "queued") ||
+    task.status === "doing";
 
   return (
     <>
-      {/* 实时 Worker 执行流 */}
-      {hasActiveLive || task.status === "doing" ? (
+      {/* 实时执行流（按 runId 独立渲染，杜绝多 Run 互相覆盖） */}
+      {hasRunningOrQueued ? (
         <section className="flex flex-col gap-2">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-xs font-medium text-foreground">实时执行中</h3>
+            <h3 className="text-xs font-medium text-foreground">
+              实时执行中
+              {liveTaskRuns.liveEntries.length > 1 ? (
+                <span className="ms-1 font-mono tabular-nums text-muted-foreground">
+                  （{liveTaskRuns.liveEntries.length} 条并行）
+                </span>
+              ) : null}
+            </h3>
             <Badge variant="info" size="sm">
               <Spinner className="size-2.5" />
-              <span>{assignedRole?.name ?? "Worker"} 执行中</span>
+              <span>{assignedRole?.name ?? "Worker"} 活跃中</span>
             </Badge>
           </div>
-          {hasActiveLive && liveEntry && liveEntry.trace.steps.length > 0 ? (
-            <div className="rounded-xl border border-border bg-card p-3.5">
-              <AgentTraceTimeline
-                steps={liveEntry.trace.steps}
-                isLive={liveEntry.active}
-                actorName={assignedRole?.name ?? "Worker"}
-                onOpenDoc={onOpenDoc}
-                hideWhenEmpty={false}
-              />
+          {liveTaskRuns.liveEntries.length > 0 ? (
+            <div className="flex flex-col gap-2">
+              {liveTaskRuns.liveEntries.map((entry) => {
+                const runId = entry.runId ?? entry.key;
+                const matchedRun = runs.find((r) => r.id === runId);
+                const actor = matchedRun?.roleId
+                  ? (roleMap.get(matchedRun.roleId)?.name ?? matchedRun.roleId)
+                  : (assignedRole?.name ?? "Worker");
+                return (
+                  <div
+                    key={runId}
+                    data-live-run-id={runId}
+                    className="rounded-xl border border-border bg-card p-3.5"
+                  >
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <span className="font-mono text-[11px] text-muted-foreground">
+                        Run {runId.slice(0, 8)}
+                      </span>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        loading={cancellingRunId === runId}
+                        onClick={() => onCancelRun(runId)}
+                      >
+                        <Square className="size-3" />
+                        <span>取消此 Run</span>
+                      </Button>
+                    </div>
+                    <AgentTraceTimeline
+                      steps={entry.trace.steps}
+                      isLive={entry.active}
+                      actorName={actor}
+                      onOpenDoc={onOpenDoc}
+                      hideWhenEmpty={false}
+                    />
+                  </div>
+                );
+              })}
             </div>
           ) : (
             <div className="rounded-lg border border-border bg-muted/40 px-3.5 py-2.5 text-xs text-muted-foreground">
@@ -189,7 +324,7 @@ export function TaskRunHistory({
         </section>
       ) : null}
 
-      {/* 历史执行轨迹（TaskRuns） */}
+      {/* 历史与排队执行轨迹（TaskRuns） */}
       <section className="flex flex-col gap-2">
         <h3 className="text-xs font-medium text-foreground">
           执行历史（<span className="font-mono tabular-nums">{sortedRuns.length}</span>）
@@ -201,24 +336,28 @@ export function TaskRunHistory({
         ) : (
           <div className="flex flex-col gap-2">
             {sortedRuns.map((run, idx) => {
-              const rRole = run.roleId
-                ? (roleMap.get(run.roleId)?.name ?? run.roleId)
-                : "Worker";
-              const isRunLive = Boolean(
-                liveTaskInspection.activeRunId && liveTaskInspection.activeRunId === run.id,
-              );
-              const liveSteps =
-                liveTaskInspection.activeRunId && liveEntry?.runId === run.id
-                  ? liveEntry.trace.steps
-                  : undefined;
+              const job = jobMap.get(run.id);
+              const rRole = job
+                ? `受限作业 · ${job.kind}`
+                : run.roleId
+                  ? (roleMap.get(run.roleId)?.name ?? run.roleId)
+                  : "Worker";
+              const isRunLive = activeRunIdSet.has(run.id) || run.status === "running";
+              const liveSteps = taskStreams[run.id]?.trace.steps;
+              const expandedByDefault = highlightRunId
+                ? run.id === highlightRunId
+                : idx === 0 || run.status === "running" || run.status === "queued";
               return (
                 <RunTraceCard
                   key={run.id}
                   run={run}
+                  job={job}
                   roleName={rRole}
-                  defaultExpanded={highlightRunId ? run.id === highlightRunId : idx === 0}
+                  defaultExpanded={expandedByDefault}
                   liveSteps={liveSteps}
                   isLive={isRunLive}
+                  isCancelling={cancellingRunId === run.id}
+                  onCancelRun={onCancelRun}
                   onOpenDoc={onOpenDoc}
                 />
               );

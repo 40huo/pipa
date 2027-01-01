@@ -2,6 +2,14 @@
 
 > 架构演进版本独立于 npm 包版本，历史记录中的路径和章节编号以当时为准。
 
+## v3.6 独立长程执行（ALNI-53）
+
+- `roles.run` 与 `tasks.rerun` 改为先落库 `queued` 态 `TaskRun` 并脱离 HTTP `AbortSignal` 后台执行，默认立即返回 `runId` 与当前状态（显式 `wait: true` 仍保持等待结果但不绑定请求取消信号）；与单写者租约衔接，排队态在 SQLite 与任务详情中清晰可见。
+- 新增 `runner_jobs` 与 `runner_job_logs` 不可变账本及 `DaemonJobExecutor`（支持 `check` / `test` / `build` / `preview` 受限作业），记录 `runId`、`cwd`、`headSha`、命令摘要、退出码、分段流式日志与产物引用；远端 `/ws/runner` 同步支持 `job.start` / `job.cancel` / `job.chunk` / `job.finished`。
+- `BunSandboxHost` 新增 `execStreaming` 与 POSIX 独立进程组 `killProcessGroup`（取消与超时完整回收整棵子进程树，ACP transport 同步复用），解除 120s 硬截断限制，支持可配置作业超时与心跳，并通过显式 `allowEnvKeys` 隔离密钥透传。
+- 全局 SSE 事件中心 `sse-hub`、前端 `realtime-context` 与 `stream-reconcile` 改为按 `runId` 维护活跃执行流与断线补帧；新增 `task_runs.get` / `task_runs.cancel` 与 `runner.jobs.*` RPC，任务详情页按 `runId` 独立展示日志、作业元信息并支持单独取消排队/运行中 Run。
+- 新增 `allocateLoopbackPort` / `prepareIsolatedInstance` 支撑临时数据目录与动态隔离端口预览实例（退出/取消自动清理），`src/web/vite.config.ts` 支持 `PIPA_PROXY_TARGET`、`PIPA_WEB_PORT`、`PIPA_WEB_OUT_DIR` 覆盖，避免与控制面 `7421` / `web-dist` 冲突。
+
 ## v3.6 隔离写入（ALNI-52）
 
 - 项目配置与协议新增可选 `repoConfig`（`repoRef`、`localPath`、`defaultBranch`、`defaultBaseSha`、`trustedRunners`、`worktreeRoot`），兼容无仓库非研发项目，存量库幂等迁移。

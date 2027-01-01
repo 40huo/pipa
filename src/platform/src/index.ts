@@ -5,6 +5,8 @@ export type {
   MessagingHost,
   PlatformEnv,
   PrecheckResult,
+  SandboxExecResult,
+  SandboxExecStreamOptions,
   SandboxHost,
   SecretProxy,
   SqlRunResult,

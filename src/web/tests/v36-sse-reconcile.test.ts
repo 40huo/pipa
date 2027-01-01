@@ -144,4 +144,34 @@ describe("v3.6 ChatPage & TaskDetailView 去重守卫", () => {
       activeRunId: "run-1",
     });
   });
+
+  test("同一任务多 Run 按 runId 独立对账：互不覆盖、各自清理", () => {
+    const { inspectLiveTaskRuns } = require("../src/lib/stream-reconcile.ts") as typeof import("../src/lib/stream-reconcile.ts");
+    const prevTasks = {
+      "run-a": makeLive({ key: "run-a", taskId: "task-shared", runId: "run-a", active: true, seq: 10, text: "A" }),
+      "run-b": makeLive({ key: "run-b", taskId: "task-shared", runId: "run-b", active: true, seq: 11, text: "B" }),
+      "run-c": makeLive({ key: "run-c", taskId: "task-shared", runId: "run-c", active: true, seq: 12, text: "C" }),
+    };
+
+    const synced = reconcileStreamsOnSync(
+      {},
+      prevTasks,
+      [],
+      [
+        { taskId: "task-shared", runId: "run-a" },
+        { taskId: "task-shared", runId: "run-b" },
+      ],
+    );
+    expect(Object.keys(synced.nextTasks).sort()).toEqual(["run-a", "run-b"]);
+    expect(synced.staleRunIds).toEqual(["run-c"]);
+    expect(synced.staleTaskIds).toEqual(["task-shared"]);
+
+    const inspected = inspectLiveTaskRuns(synced.nextTasks, "task-shared", [
+      { id: "run-a", status: "done", traceSteps: [] } as unknown as TaskRun,
+      { id: "run-b", status: "running", traceSteps: [] } as unknown as TaskRun,
+    ]);
+    expect(inspected.staleRunIds).toEqual(["run-a"]);
+    expect(inspected.activeRunIds).toEqual(["run-b"]);
+    expect(inspected.liveEntries.map((e) => e.runId)).toEqual(["run-b"]);
+  });
 });

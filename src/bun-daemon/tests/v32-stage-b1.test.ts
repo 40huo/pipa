@@ -253,6 +253,7 @@ describe("PiPa v3.2 Stage B1：单总管家收敛、轻量任务流、日程绑�
         roleId: editor.id,
         note: "语气改为面向外部客户，去掉内部术语",
         instruction: "输出精简版对外清单",
+        wait: true,
       });
       expect(rerunRes.ok).toBe(true);
       expect(rerunRes.result.task.id).toBe(task.id);

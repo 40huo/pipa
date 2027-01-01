@@ -1,6 +1,6 @@
 import type { ServerWebSocket } from "bun";
 import { constantTimeEqual, sha256Hex } from "@pipa/core";
-import type { UnifiedDB } from "@pipa/platform";
+import type { SandboxExecResult, UnifiedDB } from "@pipa/platform";
 import { RemoteNodeAdapter, type RuntimeRegistry } from "@pipa/runtime";
 
 export interface RunnerWsData {
@@ -9,11 +9,23 @@ export interface RunnerWsData {
 }
 
 type Socket = ServerWebSocket<RunnerWsData>;
+interface PendingRemoteJob {
+  onChunk: (stream: "stdout" | "stderr", text: string) => void;
+  onHeartbeat: (elapsedMs: number) => void;
+  resolve: (res: SandboxExecResult) => void;
+  stdout: string;
+  stderr: string;
+  stdoutBytes: number;
+  stderrBytes: number;
+  signal: AbortSignal;
+  cleanup: () => void;
+}
 type Connection = {
   ws: Socket;
   deadline: ReturnType<typeof setTimeout>;
   capabilities?: string;
   adapter?: InstanceType<typeof RemoteNodeAdapter>;
+  jobs: Map<string, PendingRemoteJob>;
 };
 interface NodeRow {
   id: string;
@@ -40,6 +52,9 @@ function capabilities(input: unknown) {
     runtimes: read("runtimes", /^acp:[\w-]{1,64}$/),
     workdirs: read("workdirs", /^[\w-]{1,64}$/),
     mcp: read("mcp", /^[\w-]{1,64}$/),
+    ...(Array.isArray((input as Record<string, unknown>).jobs)
+      ? { jobs: read("jobs", /^(check|test|build|preview)$/) }
+      : {}),
   };
 }
 
@@ -127,7 +142,77 @@ export class RunnerHub {
       ws.close(4001, "心跳超时");
     }, 45_000);
     deadline.unref();
-    this.connections.set(id, { ws, deadline });
+    this.connections.set(id, { ws, deadline, jobs: new Map() });
+  }
+
+  /** 向已在线远端节点下发受限长程作业，流式回传 stdout/stderr 与退出状态 */
+  runJob(
+    nodeId: string,
+    payload: {
+      runId: string;
+      workdir: string;
+      command: string;
+      timeoutMs: number;
+      onChunk: (stream: "stdout" | "stderr", text: string) => void;
+      onHeartbeat: (elapsedMs: number) => void;
+      signal: AbortSignal;
+    },
+  ): Promise<SandboxExecResult> {
+    const conn = this.connections.get(nodeId);
+    if (!conn) {
+      return Promise.resolve({
+        exitCode: 1,
+        stdout: "",
+        stderr: `节点 ${nodeId} 不在线`,
+      });
+    }
+    if (payload.signal.aborted) {
+      return Promise.resolve({
+        exitCode: 130,
+        stdout: "",
+        stderr: "作业已取消",
+        cancelled: true,
+      });
+    }
+    return new Promise<SandboxExecResult>((resolve) => {
+      const onAbort = () => {
+        try {
+          conn.ws.send(JSON.stringify({ type: "job.cancel", runId: payload.runId }));
+        } catch {
+          // 连接可能已断开
+        }
+      };
+      payload.signal.addEventListener("abort", onAbort, { once: true });
+      conn.jobs.set(payload.runId, {
+        onChunk: payload.onChunk,
+        onHeartbeat: payload.onHeartbeat,
+        resolve,
+        stdout: "",
+        stderr: "",
+        stdoutBytes: 0,
+        stderrBytes: 0,
+        signal: payload.signal,
+        cleanup: () => {
+          payload.signal.removeEventListener("abort", onAbort);
+          conn.jobs.delete(payload.runId);
+        },
+      });
+      if (
+        conn.ws.send(
+          JSON.stringify({
+            type: "job.start",
+            runId: payload.runId,
+            workdir: payload.workdir,
+            command: payload.command,
+            timeoutMs: payload.timeoutMs,
+          }),
+        ) === 0
+      ) {
+        const entry = conn.jobs.get(payload.runId);
+        entry?.cleanup();
+        resolve({ exitCode: 1, stdout: "", stderr: `向节点 ${nodeId} 发送作业失败` });
+      }
+    });
   }
 
   async message(ws: Socket, raw: string | Buffer) {
@@ -136,6 +221,47 @@ export class RunnerHub {
     if (conn?.ws !== ws) return;
     try {
       const frame = JSON.parse(String(raw));
+      if (typeof frame.type === "string" && frame.type.startsWith("job.")) {
+        const runId = typeof frame.runId === "string" ? frame.runId : "";
+        const pending = conn.jobs.get(runId);
+        if (!pending) return;
+        if (frame.type === "job.chunk") {
+          const stream = frame.stream === "stderr" ? "stderr" : "stdout";
+          const text = typeof frame.text === "string" ? frame.text : "";
+          if (text) {
+            const bytes = Buffer.byteLength(text, "utf8");
+            if (stream === "stdout") {
+              pending.stdoutBytes += bytes;
+              pending.stdout += text;
+            } else {
+              pending.stderrBytes += bytes;
+              pending.stderr += text;
+            }
+            pending.onChunk(stream, text);
+          }
+          return;
+        }
+        if (frame.type === "job.heartbeat") {
+          pending.onHeartbeat(typeof frame.elapsedMs === "number" ? frame.elapsedMs : 0);
+          return;
+        }
+        if (frame.type === "job.finished" || frame.type === "job.failed") {
+          pending.cleanup();
+          const exitCode = typeof frame.exitCode === "number" ? frame.exitCode : 1;
+          const errText = typeof frame.errorText === "string" ? frame.errorText : "";
+          pending.resolve({
+            exitCode,
+            stdout: pending.stdout,
+            stderr: errText ? `${pending.stderr}\n${errText}`.trim() : pending.stderr,
+            timedOut: Boolean(frame.timedOut),
+            cancelled: Boolean(frame.cancelled || pending.signal.aborted),
+            stdoutBytes: pending.stdoutBytes,
+            stderrBytes: pending.stderrBytes,
+          });
+          return;
+        }
+        return;
+      }
       if (frame.type !== "heartbeat") {
         await conn.adapter?.receive(frame);
         return;
@@ -184,6 +310,16 @@ export class RunnerHub {
     if (conn?.ws !== ws) return;
     this.connections.delete(id);
     clearTimeout(conn.deadline);
+    for (const pending of conn.jobs.values()) {
+      pending.cleanup();
+      pending.resolve({
+        exitCode: 1,
+        stdout: pending.stdout,
+        stderr: `${pending.stderr}\n节点 ${id} 连接断开`.trim(),
+        stdoutBytes: pending.stdoutBytes,
+        stderrBytes: pending.stderrBytes,
+      });
+    }
     if (conn.adapter) {
       this.registry.removeNode(conn.adapter);
       void conn.adapter.close();
