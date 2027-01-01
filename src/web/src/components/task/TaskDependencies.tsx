@@ -154,6 +154,7 @@ export function TaskDependencies({
       ) : (
         <TaskStagePipeline
           parentTask={task}
+          hasRepo={!!projects.find(p => p.id === task.projectId)?.repoConfig}
           roles={roles}
           onSelectTask={onSelectTask}
         />

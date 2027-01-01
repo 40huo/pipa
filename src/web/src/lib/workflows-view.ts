@@ -383,11 +383,15 @@ interface ChildProgressSummary {
   allFinished: boolean;
 }
 
+export function clearsStage(task: Task): boolean {
+  return task.status === "done" || (task.status === "cancelled" && !task.requiredChecks?.length);
+}
+
 export function computeChildProgress(children: Task[]): ChildProgressSummary {
   const total = children.length;
   const done = children.filter((c) => c.status === "done").length;
   const cancelled = children.filter((c) => c.status === "cancelled").length;
-  const finished = done + cancelled;
+  const finished = children.filter(clearsStage).length;
   const inReview = children.filter((c) => c.status === "in_review").length;
   const blocked = children.filter((c) => (c.blockedCount ?? 0) > 0).length;
 
@@ -396,7 +400,7 @@ export function computeChildProgress(children: Task[]): ChildProgressSummary {
     .sort((a, b) => (a.stage ?? 0) - (b.stage ?? 0));
 
   let currentStage: number | null = null;
-  const unfinishedStaged = staged.filter((c) => c.status !== "done" && c.status !== "cancelled");
+  const unfinishedStaged = staged.filter((c) => !clearsStage(c));
   if (unfinishedStaged.length > 0) {
     currentStage = unfinishedStaged[0]!.stage ?? null;
   } else if (staged.length > 0) {
@@ -527,16 +531,16 @@ export function getStageGroupMeta(
   if (tasks.length === 0) {
     return { status: "empty", label: "空阶段", variant: "secondary" };
   }
-  const allEnded = tasks.every((t) => t.status === "done" || t.status === "cancelled");
+  const allEnded = tasks.every(clearsStage);
   if (allEnded) {
     return { status: "done", label: "已完成", variant: "success" };
   }
   if (stage !== null && priorUnfinishedStage !== null && priorUnfinishedStage < stage) {
     return { status: "waiting", label: `等待 Stage ${priorUnfinishedStage}`, variant: "secondary" };
   }
-  const allReadyOrEnded = tasks.every(
-    (t) => t.status === "in_review" || t.status === "done" || t.status === "cancelled",
-  );
+  if (tasks.some(t => t.status === "cancelled" && !clearsStage(t)))
+    return { status: "waiting", label: "必需检查已取消，待重开", variant: "warning" };
+  const allReadyOrEnded = tasks.every(t => t.status === "in_review" || clearsStage(t));
   if (allReadyOrEnded && tasks.some((t) => t.status === "in_review")) {
     return { status: "review", label: "待验收放行", variant: "warning" };
   }
@@ -620,12 +624,12 @@ export function summarizeWakeupConditionProgress(
 
   const isMet = (t: Task, mode: string): boolean => {
     if (mode === "done") return t.status === "done";
-    if (mode === "ended") return t.status === "done" || t.status === "cancelled";
+    if (mode === "ended") return clearsStage(t);
     if (mode === "blocked") {
-      return t.status === "waiting" || (t.blockedCount ?? 0) > 0;
+      return t.status === "waiting" || (t.blockedCount ?? 0) > 0 || (t.status === "cancelled" && !clearsStage(t));
     }
     // ready
-    return t.status === "in_review" || t.status === "done" || t.status === "cancelled";
+    return t.status === "in_review" || clearsStage(t);
   };
 
   if (wakeup.conditionType === "until_task" || wakeup.conditionType === "until_tasks") {

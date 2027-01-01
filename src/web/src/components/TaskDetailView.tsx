@@ -46,6 +46,7 @@ import { MarkdownRenderer } from "./MarkdownRenderer.tsx";
 import { useTaskDetail, type TaskDetailViewProps } from "./task/useTaskDetail.ts";
 import { TaskDependencies } from "./task/TaskDependencies.tsx";
 import { TaskRunHistory } from "./task/TaskRunHistory.tsx";
+import { TaskChecks } from "./task/TaskChecks.tsx";
 
 export function TaskDetailView(props: TaskDetailViewProps) {
   const {
@@ -312,6 +313,7 @@ export function TaskDetailView(props: TaskDetailViewProps) {
         </Frame>
       ) : null}
 
+      {task.requiredChecks?.length ? <TaskChecks key={task.id} task={task} /> : null}
       <TaskDependencies {...dependencies} detail={detail} />
       <TaskRunHistory {...history} detail={detail} />
 

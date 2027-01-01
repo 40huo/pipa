@@ -1,4 +1,4 @@
-import { indexById } from "@/lib/utils.ts";
+import { errorMessage, indexById } from "@/lib/utils.ts";
 import type { AgentRole, Project, Task } from "@pipa/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
@@ -98,6 +98,7 @@ export function useTasks({ lockedProjectId }: TasksPageProps) {
       void qc.invalidateQueries({ queryKey: qk.now() });
       toastManager.add({ title: "已确认完成任务", type: "success" });
     },
+    onError: err => toastManager.add({ title: errorMessage(err), type: "error" }),
   });
 
   const cancelMutation = useMutation({
