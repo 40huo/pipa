@@ -13,6 +13,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PRESENCE_STATE_META } from "../../lib/format.ts";
 import { api, qk } from "../../lib/query.ts";
 import { rpcCall } from "../../lib/rpc.ts";
+import {
+  CHAT_BOTTOM_PIN_THRESHOLD_PX,
+  createScrollPinState,
+  resolvePinStateOnScroll,
+} from "../../lib/scroll-pin.ts";
 import { inspectLiveChatStream } from "../../lib/stream-reconcile.ts";
 import { reduceTraceSteps } from "../../lib/trace-adapter.ts";
 import { useRealtime } from "../../lib/realtime-context.tsx";
@@ -62,6 +67,8 @@ export function useChat({
   const [pinnedBottom, setPinnedBottom] = useState(true);
 
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
+  const scrollContentRef = useRef<HTMLDivElement | null>(null);
+  const pinStateRef = useRef(createScrollPinState(true, 0));
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
@@ -197,21 +204,78 @@ export function useChat({
     }
   }, [liveInspection.shouldClear, clearChatStream, resolvedThreadId]);
 
+  const liveThinkingLength = useMemo(() => {
+    if (!liveVm) return 0;
+    let total = 0;
+    for (const seg of liveVm.segments) {
+      if (seg.kind === "thinking") total += seg.text.length;
+    }
+    return total;
+  }, [liveVm]);
+  const liveTraceVersion = liveStream?.trace.steps.length ?? 0;
+
   const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
     const el = scrollViewportRef.current;
     if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior });
-    setPinnedBottom(true);
+    if (behavior === "smooth" && typeof el.scrollTo === "function") {
+      // 记录起点以便后续 smooth 滚动中间帧不被误判为用户上滑
+      pinStateRef.current = { pinned: true, lastScrollTop: el.scrollTop };
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+      pinStateRef.current = { pinned: true, lastScrollTop: el.scrollTop };
+    }
+    setPinnedBottom((prev) => (prev ? prev : true));
+  }, []);
+
+  const handleViewportScroll = useCallback((el: HTMLElement) => {
+    const next = resolvePinStateOnScroll(
+      pinStateRef.current,
+      {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+        clientHeight: el.clientHeight,
+      },
+      CHAT_BOTTOM_PIN_THRESHOLD_PX,
+    );
+    pinStateRef.current = next;
+    setPinnedBottom((prev) => (prev === next.pinned ? prev : next.pinned));
   }, []);
 
   useEffect(() => {
-    if (pinnedBottom) {
+    if (pinnedBottom && pinStateRef.current.pinned) {
       scrollToBottom("auto");
     }
-  }, [visibleMessages.length, isRunning, liveVm?.text, liveVm?.segments.length, pinnedBottom, scrollToBottom]);
+  }, [
+    visibleMessages.length,
+    isRunning,
+    liveVm?.text,
+    liveVm?.segments.length,
+    liveThinkingLength,
+    liveTraceVersion,
+    pinnedBottom,
+    scrollToBottom,
+  ]);
+
+  // 监听消息内容与视口尺寸变化，覆盖流式 thinking/工具输出/Markdown 渲染及输入框增高等场景
+  useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    const viewport = scrollViewportRef.current;
+    const content = scrollContentRef.current;
+    if (!viewport && !content) return;
+    const observer = new ResizeObserver(() => {
+      if (pinStateRef.current.pinned) {
+        scrollToBottom("auto");
+      }
+    });
+    if (content) observer.observe(content);
+    if (viewport) observer.observe(viewport);
+    return () => observer.disconnect();
+  }, [scrollToBottom]);
 
   useEffect(() => {
     setSendError(null);
+    pinStateRef.current = createScrollPinState(true, 0);
     setPinnedBottom(true);
   }, [resolvedThreadId]);
 
@@ -240,6 +304,7 @@ export function useChat({
       }
       void qc.invalidateQueries({ queryKey: qk.chatMessages(resolvedThreadId) });
       void qc.invalidateQueries({ queryKey: ["chat", "threads"] });
+      pinStateRef.current = createScrollPinState(true, scrollViewportRef.current?.scrollTop ?? 0);
       setPinnedBottom(true);
     },
     onError: (err) => {
@@ -376,9 +441,9 @@ export function useChat({
       threadsByProject, selectThread,
     },
     messages: {
-      setDraft, pinnedBottom, setPinnedBottom, scrollViewportRef, textareaRef, currentProject,
+      setDraft, pinnedBottom, scrollViewportRef, scrollContentRef, textareaRef, currentProject,
       actorName, messagesQuery, visibleMessages, liveStream, liveVm, liveInspection, isRunning,
-      scrollToBottom, handleOpenDoc,
+      scrollToBottom, handleViewportScroll, handleOpenDoc,
     },
     composer: {
       draft, setDraft, contextProjectId, setContextProjectId, sendError, docPickerOpen,

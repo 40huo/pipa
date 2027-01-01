@@ -17,9 +17,14 @@ import {
   LayoutGrid,
   Sparkles,
 } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { cn, errorMessage } from "@/lib/utils.ts";
 import { api } from "../lib/query.ts";
+import {
+  createScrollPinState,
+  resolvePinStateOnScroll,
+  THINKING_BOTTOM_PIN_THRESHOLD_PX,
+} from "../lib/scroll-pin.ts";
 import {
   buildTraceDisplayRows,
   extractToolTargetLabel,
@@ -191,6 +196,144 @@ function TimelineRow({
   );
 }
 
+export interface TraceRowExpansionState {
+  expandedRowIds: ReadonlySet<string>;
+  collapsedRowIds: ReadonlySet<string>;
+}
+
+/** 计算思考块是否展开：流式思考默认展开，但允许用户显式折叠覆盖；结束后未主动固定展开则收起 */
+export function isTraceThinkingRowOpen(
+  rowId: string,
+  isLiveThinking: boolean,
+  state: TraceRowExpansionState,
+): boolean {
+  if (state.expandedRowIds.has(rowId)) return true;
+  if (isLiveThinking && !state.collapsedRowIds.has(rowId)) return true;
+  return false;
+}
+
+/** 切换思考块展开态，避免流式期间被 isLiveThinking 死锁 */
+export function toggleTraceThinkingRow(
+  prev: TraceRowExpansionState,
+  rowId: string,
+  isLiveThinking: boolean,
+): { expandedRowIds: Set<string>; collapsedRowIds: Set<string> } {
+  const isOpen = isTraceThinkingRowOpen(rowId, isLiveThinking, prev);
+  const expandedRowIds = new Set(prev.expandedRowIds);
+  const collapsedRowIds = new Set(prev.collapsedRowIds);
+  if (isOpen) {
+    expandedRowIds.delete(rowId);
+    if (isLiveThinking) collapsedRowIds.add(rowId);
+    else collapsedRowIds.delete(rowId);
+  } else {
+    collapsedRowIds.delete(rowId);
+    expandedRowIds.add(rowId);
+  }
+  return { expandedRowIds, collapsedRowIds };
+}
+
+/** 独立思考块子组件：限高内部滚动，流式期间贴底跟随且尊重用户上滑停住阅读 */
+function ThinkingTraceRow({
+  row,
+  isFirstLine,
+  isLiveThinking,
+  isOpen,
+  actorName,
+  onToggle,
+}: {
+  row: {
+    id: string;
+    text: string;
+    status: "thinking" | "done" | "stopped" | "error";
+    durationSec?: number;
+  };
+  isFirstLine: boolean;
+  isLiveThinking: boolean;
+  isOpen: boolean;
+  actorName: string;
+  onToggle: () => void;
+}) {
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const pinStateRef = useRef(createScrollPinState(true, 0));
+  const prevOpenRef = useRef(isOpen);
+
+  useEffect(() => {
+    const justOpened = isOpen && !prevOpenRef.current;
+    prevOpenRef.current = isOpen;
+    if (!isOpen || !isLiveThinking) return;
+    const el = contentRef.current;
+    if (!el) return;
+    // 流式期间用户重新展开时回到最新推理尾部并恢复跟随
+    if (justOpened) {
+      pinStateRef.current = createScrollPinState(true, el.scrollTop);
+    }
+    if (!pinStateRef.current.pinned) return;
+    el.scrollTop = el.scrollHeight;
+    pinStateRef.current = {
+      pinned: true,
+      lastScrollTop: el.scrollTop,
+    };
+  }, [isOpen, isLiveThinking, row.text]);
+
+  const singleLine = row.text.replace(/\s+/g, " ").trim();
+  const preview = singleLine.length > 64 ? `${singleLine.slice(0, 63)}…` : singleLine;
+
+  return (
+    <TimelineRow
+      isFirstLine={isFirstLine}
+      marker={
+        row.status === "thinking" ? (
+          <Spinner className="size-3 text-info" />
+        ) : (
+          <Sparkles className="size-3.5 text-muted-foreground" />
+        )
+      }
+    >
+      <button
+        type="button"
+        aria-expanded={isOpen}
+        onClick={onToggle}
+        className="flex w-full cursor-pointer items-baseline gap-2 rounded-md py-0.5 text-left text-xs transition-colors hover:bg-accent/50"
+      >
+        <span className="shrink-0 font-medium text-muted-foreground">思考</span>
+        <span className="min-w-0 flex-1 truncate text-muted-foreground/90">
+          {preview || `${actorName} 推理中…`}
+        </span>
+        {row.durationSec && row.durationSec > 0 ? (
+          <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
+            {row.durationSec}s
+          </span>
+        ) : null}
+        {isOpen ? (
+          <ChevronDown className="size-3 shrink-0 self-center text-muted-foreground" />
+        ) : (
+          <ChevronRight className="size-3 shrink-0 self-center text-muted-foreground" />
+        )}
+      </button>
+      {isOpen ? (
+        <div
+          ref={contentRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            pinStateRef.current = resolvePinStateOnScroll(
+              pinStateRef.current,
+              {
+                scrollHeight: el.scrollHeight,
+                scrollTop: el.scrollTop,
+                clientHeight: el.clientHeight,
+              },
+              THINKING_BOTTOM_PIN_THRESHOLD_PX,
+            );
+          }}
+          className="pipa-scroll-thin mt-1 mb-1.5 max-h-48 overflow-y-auto rounded-md border border-border bg-muted/35 px-3 py-2 text-xs leading-relaxed text-muted-foreground whitespace-pre-wrap"
+        >
+          {row.text}
+        </div>
+      ) : null}
+    </TimelineRow>
+  );
+}
+
 export function AgentTraceTimeline({
   steps,
   isLive = false,
@@ -208,14 +351,17 @@ export function AgentTraceTimeline({
 
   const shouldDefaultOpen = isLive || vm.hasError;
   const [outerOpen, setOuterOpen] = useState(shouldDefaultOpen);
-  const [expandedRowIds, setExpandedRowIds] = useState<Set<string>>(() => {
-    const initial = new Set<string>();
+  const [rowExpansion, setRowExpansion] = useState<{
+    expandedRowIds: Set<string>;
+    collapsedRowIds: Set<string>;
+  }>(() => {
+    const expandedRowIds = new Set<string>();
     for (const r of rows) {
       if (r.kind === "tool" && r.call.status === "error") {
-        initial.add(r.id);
+        expandedRowIds.add(r.id);
       }
     }
-    return initial;
+    return { expandedRowIds, collapsedRowIds: new Set<string>() };
   });
   const [selectedReadCall, setSelectedReadCall] = useState<NormalizedToolStep | null>(null);
   const [spillModal, setSpillModal] = useState<{
@@ -233,12 +379,16 @@ export function AgentTraceTimeline({
   }, [isLive, vm.hasError, vm.activeRetryId]);
 
   const toggleRow = (id: string) => {
-    setExpandedRowIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
+    setRowExpansion((prev) => {
+      const expandedRowIds = new Set(prev.expandedRowIds);
+      if (expandedRowIds.has(id)) expandedRowIds.delete(id);
+      else expandedRowIds.add(id);
+      return { expandedRowIds, collapsedRowIds: prev.collapsedRowIds };
     });
+  };
+
+  const toggleThinkingRow = (id: string, isLiveThinking: boolean) => {
+    setRowExpansion((prev) => toggleTraceThinkingRow(prev, id, isLiveThinking));
   };
 
   const openSpill = async (uri: string) => {
@@ -317,48 +467,18 @@ export function AgentTraceTimeline({
             {rows.map((row, rowIndex) => {
               const isFirstLine = rowIndex === 0;
               if (row.kind === "thinking") {
-                const isOpen = expandedRowIds.has(row.id) || (isRunning && row.status === "thinking");
-                const singleLine = row.text.replace(/\s+/g, " ").trim();
-                const preview =
-                  singleLine.length > 64 ? `${singleLine.slice(0, 63)}…` : singleLine;
+                const isLiveThinking = isRunning && row.status === "thinking";
+                const isOpen = isTraceThinkingRowOpen(row.id, isLiveThinking, rowExpansion);
                 return (
-                  <TimelineRow
+                  <ThinkingTraceRow
                     key={row.id}
+                    row={row}
                     isFirstLine={isFirstLine}
-                    marker={
-                      row.status === "thinking" ? (
-                        <Spinner className="size-3 text-info" />
-                      ) : (
-                        <Sparkles className="size-3.5 text-muted-foreground" />
-                      )
-                    }
-                  >
-                    <button
-                      type="button"
-                      onClick={() => toggleRow(row.id)}
-                      className="flex w-full cursor-pointer items-baseline gap-2 rounded-md py-0.5 text-left text-xs transition-colors hover:bg-accent/50"
-                    >
-                      <span className="shrink-0 font-medium text-muted-foreground">思考</span>
-                      <span className="min-w-0 flex-1 truncate text-muted-foreground/90">
-                        {preview || `${actorName} 推理中…`}
-                      </span>
-                      {row.durationSec && row.durationSec > 0 ? (
-                        <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
-                          {row.durationSec}s
-                        </span>
-                      ) : null}
-                      {isOpen ? (
-                        <ChevronDown className="size-3 shrink-0 self-center text-muted-foreground" />
-                      ) : (
-                        <ChevronRight className="size-3 shrink-0 self-center text-muted-foreground" />
-                      )}
-                    </button>
-                    {isOpen ? (
-                      <div className="mt-1 mb-1.5 rounded-md border border-border bg-muted/35 px-3 py-2 text-xs leading-relaxed text-muted-foreground whitespace-pre-wrap">
-                        {row.text}
-                      </div>
-                    ) : null}
-                  </TimelineRow>
+                    isLiveThinking={isLiveThinking}
+                    isOpen={isOpen}
+                    actorName={actorName}
+                    onToggle={() => toggleThinkingRow(row.id, isLiveThinking)}
+                  />
                 );
               }
 
@@ -487,7 +607,7 @@ export function AgentTraceTimeline({
 
               // 常规工具调用单行
               const { call } = row;
-              const isOpen = expandedRowIds.has(row.id);
+              const isOpen = rowExpansion.expandedRowIds.has(row.id);
               const compactArgs = formatToolCompactArgs(call);
               const dur = formatMs(call.durationMs);
               const isErr = call.status === "error";
