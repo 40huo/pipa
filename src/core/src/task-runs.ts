@@ -1,5 +1,7 @@
 import { parseStoredJson } from "./stored-json.ts";
 import { WorkflowStore } from "./workflow-store.ts";
+import { commitRefs, requiredChecks } from "./commit-delivery.ts";
+import { readDeliveryHead } from "./worktree.ts";
 import type { BunSqliteDB } from "@pipa/platform/bun";
 // L1 强制不可变执行留档账本（task_runs）：记录全部执行，成果汇总按 task_id 去重且按实际发生日 outcome_at 归期
 import type {
@@ -69,6 +71,10 @@ interface TaskRunRow {
   worktree_path: string | null;
   branch: string | null;
   base_sha: string | null;
+  head_sha: string | null;
+  delivery_run_id: string | null;
+  required_checks_json: string;
+  pr_ref: string | null;
   owner_run_id: string | null;
   status: TaskRunStatus;
   request_text: string;
@@ -95,6 +101,11 @@ function rowToTaskRun(r: TaskRunRow): TaskRun {
     worktreePath: r.worktree_path,
     branch: r.branch,
     baseSha: r.base_sha,
+    headSha: r.head_sha,
+    deliveryRunId: r.delivery_run_id ?? (r.head_sha ? r.id : null),
+    requiredChecks: requiredChecks(JSON.parse(r.required_checks_json)),
+    prRef: r.pr_ref,
+    ...commitRefs(r.base_sha, r.head_sha),
     ownerRunId: r.owner_run_id ?? r.id,
     status: r.status,
     requestText: r.request_text,
@@ -162,6 +173,7 @@ export class TaskRunService {
   /** 预先落库排队态 TaskRun（不占用写租约），用于异步返回 runId 与 UI 排队展示 */
   async enqueueRun(input: {
     id?: string;
+    delivery?: { runId: string; headSha: string };
     intent?: RunIntent;
     taskId: string;
     projectId: string;
@@ -188,13 +200,18 @@ export class TaskRunService {
     if (task?.project_id !== input.projectId) throw new Error("任务不存在或不属于当前项目");
 
     this.workflow.write(() => {
+      if (input.delivery && !this.workflow.get(`SELECT 1 FROM tasks t JOIN task_runs d ON t.delivery_run_id=d.id
+          WHERE t.id=? AND d.id=? AND d.head_sha=? AND t.worktree_path=? AND t.status NOT IN ('done','cancelled')`,
+          input.taskId, input.delivery.runId, input.delivery.headSha, input.worktreePath ?? null))
+        throw new Error("CHECK_REQUIRED：任务已关闭或交付已变更，请刷新后重新检查");
       this.workflow.execute({
         sql: `INSERT INTO task_runs (
           id, task_id, project_id, focus_id, role_id, runtime_id, node_id, session_id,
           repo_ref, worktree_path, branch, base_sha, owner_run_id,
           status, request_text, artifact_uris_json, evidence_refs_json, summary,
-          outcome_at, started_at, ended_at, usage_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'queued', ?, '[]', '[]', '', ?, ?, NULL, '{}')`,
+          outcome_at, started_at, ended_at, usage_json, required_checks_json, pr_ref, delivery_run_id, head_sha
+        ) SELECT ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'queued', ?, '[]', '[]', '', ?, ?, NULL, '{}',
+            required_checks_json, pr_ref, ?, ? FROM tasks WHERE id=?`,
         params: [
           id,
           input.taskId,
@@ -211,6 +228,9 @@ export class TaskRunService {
           input.requestText,
           outcomeAt,
           startedAt,
+          input.delivery?.runId ?? null,
+          input.delivery?.headSha ?? null,
+          input.taskId,
         ],
       });
       if (input.intent) {
@@ -327,6 +347,7 @@ export class TaskRunService {
                 worktree_path = COALESCE(?, worktree_path),
                 branch = COALESCE(?, branch),
                 base_sha = COALESCE(?, base_sha),
+                delivery_run_id = NULL,
                 owner_run_id = ?,
                 updated_at = ?
               WHERE id = ?`,
@@ -477,9 +498,10 @@ export class TaskRunService {
           id, task_id, project_id, focus_id, role_id, runtime_id, node_id, session_id,
           repo_ref, worktree_path, branch, base_sha, owner_run_id,
           status, request_text, artifact_uris_json, evidence_refs_json, summary,
-          outcome_at, started_at, ended_at, usage_json
-        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, '[]', '[]', '', ?, ?, NULL, '{}'
-          WHERE ? IS NULL OR EXISTS (${retryable} AND r.task_id=? AND r.role_id=?)`,
+          outcome_at, started_at, ended_at, usage_json, required_checks_json, pr_ref
+        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, '[]', '[]', '', ?, ?, NULL, '{}',
+            required_checks_json, pr_ref FROM tasks
+          WHERE id=? AND (? IS NULL OR EXISTS (${retryable} AND r.task_id=? AND r.role_id=?))`,
         params: [
           id,
           input.taskId,
@@ -497,6 +519,7 @@ export class TaskRunService {
           input.requestText,
           outcomeAt,
           startedAt,
+          input.taskId,
           input.retryOf ?? null, input.retryOf ?? null, input.taskId, input.roleId ?? null,
         ],
       });
@@ -524,6 +547,7 @@ export class TaskRunService {
                 worktree_path = COALESCE(?, worktree_path),
                 branch = COALESCE(?, branch),
                 base_sha = COALESCE(?, base_sha),
+                delivery_run_id = NULL,
                 owner_run_id = ?,
                 updated_at = ?
               WHERE id = ?`,
@@ -614,7 +638,18 @@ export class TaskRunService {
     const outcomeAt = input.outcomeAt ?? existing.outcomeAt ?? endedAt;
     const artifacts = [...new Set([...existing.artifactUris, ...(input.artifactUris ?? [])])];
     const evidenceRefs = input.evidenceRefs ?? existing.evidenceRefs;
-    const summary = input.summary ?? existing.summary;
+    let summary = input.summary ?? existing.summary;
+    let headSha: string | null = null;
+    if (!input.skipTaskStatusUpdate && input.status === "done" && existing.nodeId === "server" &&
+        existing.repoRef && existing.worktreePath && existing.branch && existing.baseSha) {
+      try {
+        headSha = await readDeliveryHead(existing.worktreePath, existing.branch);
+      } catch (error) {
+        // 保留未提交现场与 Worker 终态，不能把无法核实的 HEAD 当作候选。
+        if (existing.requiredChecks?.length)
+          summary += `\n未登记交付：${error instanceof Error ? error.message : "无法核实工作树"}`;
+      }
+    }
     const usage = input.usage ?? existing.usage;
     const eventId = ulid();
     const retry = input.status === "retried" ? input.retry : undefined;
@@ -623,7 +658,7 @@ export class TaskRunService {
       {
         sql: `UPDATE task_runs
               SET status = ?, summary = ?, artifact_uris_json = ?, evidence_refs_json = ?,
-                  outcome_at = ?, ended_at = ?, usage_json = ?
+                  outcome_at = ?, ended_at = ?, usage_json = ?, head_sha = COALESCE(?, head_sha)
               WHERE id = ? AND status IN ('running', 'queued')`,
         params: [
           input.status,
@@ -633,6 +668,7 @@ export class TaskRunService {
           outcomeAt,
           endedAt,
           JSON.stringify(usage),
+          headSha,
           runId,
         ],
       },
@@ -687,9 +723,9 @@ export class TaskRunService {
                     outcome_at=CASE WHEN ?='done' THEN ? ELSE outcome_at END, updated_at=?
               WHERE id=? AND changes()=1 AND status IN ('todo','doing','waiting')
               AND (? IS NULL OR role_id=?)
-              AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id=tasks.id AND status='running')
+              AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id=tasks.id AND status='running' AND focus_id NOT LIKE 'job:%')
               AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id=tasks.id
-                AND rowid > (SELECT rowid FROM task_runs WHERE id=?))`,
+                AND focus_id NOT LIKE 'job:%' AND rowid > (SELECT rowid FROM task_runs WHERE id=?))`,
         params: [
           input.status,
           input.status,
@@ -722,6 +758,11 @@ export class TaskRunService {
         createdAt: endedAt,
         whereClause: "changes()=1",
       })] : []),
+      ...(headSha ? [{
+        sql: `UPDATE tasks SET delivery_run_id=?,updated_at=? WHERE id=? AND owner_run_id=?
+          AND status NOT IN ('done','cancelled') AND EXISTS (SELECT 1 FROM events WHERE id=?)`,
+        params: [runId, endedAt, existing.taskId, runId, eventId],
+      }] : []),
       {
         sql: `UPDATE action_gates SET status='expired', resolved_at=?
               WHERE focus_id=? AND status='pending'

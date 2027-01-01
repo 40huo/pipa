@@ -7,11 +7,14 @@ import {
   DEFAULT_JOB_TIMEOUT_MS,
   detectGitHeadSha,
   hashPayload,
+  inspectDelivery,
   isValidRunnerJobKind,
   MAX_JOB_TIMEOUT_MS,
   prepareIsolatedInstance,
+  readDeliveryHead,
   resolveRestrictedJobCommand,
   type ExecutionTraceService,
+  type InspectedDelivery,
   type PreparedIsolatedInstance,
   type RunnerJobService,
   type TaskRunService,
@@ -114,12 +117,20 @@ export class DaemonJobExecutor {
 
     let taskId = input.taskId;
     let taskWorktree: string | null = null;
+    let candidate: InspectedDelivery | undefined;
+    const nodeId = input.nodeId?.trim() || "server";
     if (taskId) {
       const task = await this.deps.workspace.getTask(taskId);
       if (!task || task.projectId !== projectId) {
         throw new Error("任务不存在或不属于指定项目");
       }
       taskWorktree = task.worktreePath ?? null;
+      if (input.kind !== "preview" && task.requiredChecks?.includes(input.kind)) {
+        if (nodeId !== "server" || input.command !== undefined || input.env !== undefined ||
+            input.cwd !== undefined || input.authorizedRoot !== undefined || input.outDir !== undefined)
+          throw new Error("CHECK_REQUIRED：必需检查只能在任务工作树执行本机预设命令，不可覆盖节点、命令、目录或环境");
+        candidate = await inspectDelivery(this.deps.workspace.graph.db, task);
+      }
     } else {
       taskId = `task-${runId}`;
       await this.deps.workspace.createTask({
@@ -132,9 +143,8 @@ export class DaemonJobExecutor {
       });
     }
 
-    const nodeId = input.nodeId?.trim() || "server";
     const isRemote = nodeId !== "server";
-    const useIsolated = input.isolated ?? input.kind === "preview";
+    const useIsolated = !!candidate || (input.isolated ?? input.kind === "preview");
     let isolated: PreparedIsolatedInstance | undefined;
     if (!isRemote && useIsolated) {
       isolated = await prepareIsolatedInstance({
@@ -151,7 +161,7 @@ export class DaemonJobExecutor {
     const authorizedRoot = !isRemote
       ? resolve(input.authorizedRoot?.trim() || taskWorktree || effectiveCwd)
       : undefined;
-    const headSha = !isRemote ? await detectGitHeadSha(effectiveCwd) : null;
+    const headSha = candidate?.headSha ?? (isRemote ? null : await detectGitHeadSha(effectiveCwd));
 
     const initialArtifacts = [`job-log://${runId}`];
     if (isolated?.info.outDir) initialArtifacts.push(`file://${isolated.info.outDir}`);
@@ -167,8 +177,14 @@ export class DaemonJobExecutor {
       runtimeId: isRemote ? `remote:${nodeId}` : `runner-job:${input.kind}`,
       nodeId,
       worktreePath: isRemote ? null : effectiveCwd,
-      baseSha: headSha,
+      baseSha: candidate?.baseSha ?? headSha,
+      branch: candidate?.branch,
+      repoRef: candidate?.repoRef,
+      delivery: candidate,
       requestText: summary,
+    }).catch(async error => {
+      await isolated?.cleanup();
+      throw error;
     });
     const job = await this.deps.jobs.create({
       runId,
@@ -206,13 +222,15 @@ export class DaemonJobExecutor {
     };
 
     const done = (async (): Promise<RunnerJob> => {
-      // 直接将本条独立作业记录标记为 running（不占用任务写租约，允许多条独立作业并发观测）
-      await this.deps.taskRuns.promoteQueuedRunForJob(runId);
-      trace.record({ kind: "state", state: "running" });
-      await trace.flush();
-
       let result: SandboxExecResult;
+      let verificationError: string | undefined;
       try {
+        const promoted = await this.deps.taskRuns.promoteQueuedRunForJob(runId);
+        if (promoted?.status !== "running") abort.abort("排队作业已取消");
+        abort.signal.throwIfAborted();
+        trace.record({ kind: "state", state: "running" });
+        await trace.flush();
+        if (candidate) await readDeliveryHead(effectiveCwd, candidate.branch, candidate.headSha);
         if (isRemote) {
           if (!this.deps.dispatchRemoteJob) {
             throw new Error(`未配置远端节点作业通道：${nodeId}`);
@@ -259,6 +277,15 @@ export class DaemonJobExecutor {
             });
           }
         }
+        if (candidate && result.exitCode === 0 && !abort.signal.aborted) {
+          try {
+            await readDeliveryHead(effectiveCwd, candidate.branch, candidate.headSha);
+          } catch (err) {
+            // 命令退出码保留原值，但执行期间变更的工作树不能产出有效绿灯。
+            verificationError = err instanceof Error ? err.message : "无法核实检查结束时的工作树";
+            appendChunk("system", `${verificationError}\n`);
+          }
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         appendChunk("system", `${msg}\n`);
@@ -277,25 +304,23 @@ export class DaemonJobExecutor {
         }
       }
 
-      const finalStatus: "done" | "failed" | "cancelled" =
+      let finalStatus: "done" | "failed" | "cancelled" =
         result.cancelled || abort.signal.aborted
           ? "cancelled"
-          : result.exitCode === 0
+          : result.exitCode === 0 && !result.timedOut && !verificationError
             ? "done"
             : "failed";
-      const summaryText =
-        finalStatus === "cancelled"
-          ? `作业已取消（${summary}）`
-          : finalStatus === "done"
-            ? `作业通过（exit=${result.exitCode}，${summary}）`
-            : `作业失败（exit=${result.exitCode}${result.timedOut ? "，超时" : ""}，${summary}）`;
-
+      const failure = verificationError ?? `作业失败（exit=${result.exitCode}${result.timedOut ? "，超时" : ""}，${summary}）`;
       const finishedJob = await this.deps.jobs.finish(runId, {
         status: finalStatus,
         exitCode: result.exitCode,
         artifacts: initialArtifacts,
-        errorText: finalStatus === "done" ? null : (result.stderr.trim().slice(-1000) || summaryText),
+        errorText: finalStatus === "done" ? null : verificationError ?? (result.stderr.trim().slice(-1000) || failure),
+        signal: abort.signal,
       });
+      if (finishedJob?.status === "cancelled") finalStatus = "cancelled";
+      const summaryText = finalStatus === "cancelled" ? `作业已取消（${summary}）` :
+        finalStatus === "done" ? `作业通过（exit=${result.exitCode}，${summary}）` : failure;
       await this.deps.taskRuns.finishRun(runId, {
         status: finalStatus,
         summary: summaryText,
@@ -345,13 +370,12 @@ export class DaemonJobExecutor {
     }
 
     entry.abort.abort(reason);
-    await entry.done;
-    const cur = await this.deps.jobs.get(runId);
+    const cur = await entry.done;
     return {
       runId,
-      cancelled: true,
-      status: cur?.status ?? "cancelled",
-      message: reason,
+      cancelled: cur.status === "cancelled",
+      status: cur.status,
+      message: cur.status === "cancelled" ? reason : "作业结果已落库，无法取消",
     };
   }
 

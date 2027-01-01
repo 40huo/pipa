@@ -153,6 +153,7 @@ export type * from "./jobs.ts";
 export type * from "./workflows.ts";
 import type { TaskBlocker, TaskPriority, WorkflowFrame } from "./workflows.ts";
 import type { TraceStep, ExecutionChunk } from "./chat.ts";
+import type { CheckEvidence, CommitDelivery } from "./jobs.ts";
 
 export interface ProjectRepoConfig {
   /** 代码仓库标识（如 github.com/org/repo 或本地仓库名） */
@@ -303,7 +304,8 @@ export interface ConciergeMessageItem {
   isUserInitiated?: boolean;
 }
 
-export interface Task {
+export interface Task extends CommitDelivery {
+  checkResults?: CheckEvidence[];
   parentTaskId?: string | null;
   stage?: number | null;
   requiresHumanReview?: boolean;
@@ -353,7 +355,7 @@ export interface TaskRunUsage {
   costUsd?: number;
 }
 
-export interface TaskRun {
+export interface TaskRun extends CommitDelivery {
   traceSteps?: TraceStep[];
   roleId: string | null;
   runtimeId: string;

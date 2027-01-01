@@ -67,11 +67,12 @@ export function workflowRegistrations(context: ToolContext) {
   const manageTask = defineTool({
     name: "manage_task",
     description:
-      "创建或更新任务。Worker 最多推进至 in_review。主管可用 approve_subtask 验收已交付且无需人工终审的子任务。",
+      "创建或更新任务。研发任务创建时可声明 requiredChecks，验收须全部通过本次提交的预设检查。Worker 最多推进至 in_review。主管可用 approve_subtask 验收已交付且无需人工终审的子任务。",
     parameters: obj({
       action: union([lit("create"), lit("update"), lit("approve_subtask"), lit("complete_subtask")]),
       parentTaskId: opt(str()), stage: opt(nullable(num())), blockedBy: opt(arr(str())),
       requiresHumanReview: opt(bool()), dispatchMode: opt(mode),
+      requiredChecks: opt(arr(union([lit("check"), lit("test"), lit("build")]))),
       id: opt(str()),
       project_id: opt(str({ description: "可选目标项目 ID（仅总管家可跨项目归类）" })),
       title: opt(str()),
@@ -84,6 +85,8 @@ export function workflowRegistrations(context: ToolContext) {
     }),
     async execute(args, api, ctx) {
       const meta = await readFocusMeta(api, ctx);
+      if (args.action !== "create" && args.requiredChecks !== undefined)
+        return textResult("必需检查清单仅可在创建任务时声明", true);
       if ((meta?.kind === "worker" || run?.spec.role.kind === "worker") &&
           (args.action !== "update" || args.status === "cancelled" || !run?.spec.taskId || args.id !== run.spec.taskId ||
            args.parentTaskId !== undefined || args.stage !== undefined || args.blockedBy !== undefined ||
@@ -99,7 +102,7 @@ export function workflowRegistrations(context: ToolContext) {
         if (args.action === "approve_subtask" || args.action === "complete_subtask") {
           if (!args.id || (meta?.kind !== "concierge" && meta?.kind !== "project_lead"))
             return textResult("仅主管可验收指定子任务", true);
-          return textResult(JSON.stringify(deps.workspace.graph.approveSubtask(args.id, meta.kind === "project_lead" ? deps.projectId : scope)));
+          return textResult(JSON.stringify(await deps.workspace.graph.approveSubtask(args.id, meta.kind === "project_lead" ? deps.projectId : scope)));
         }
         const graph = { parentTaskId: args.parentTaskId, stage: args.stage,
           blockedBy: args.blockedBy ? [...args.blockedBy] : undefined, requiresHumanReview: args.requiresHumanReview };
@@ -107,6 +110,7 @@ export function workflowRegistrations(context: ToolContext) {
           if (!args.title) return textResult("创建任务必须提供 title。", true);
           const task = await deps.workspace.createTask({
             ...graph, dispatchMode: args.parentTaskId ? args.dispatchMode ?? "auto_lead" : undefined,
+            requiredChecks: args.requiredChecks ? [...args.requiredChecks] : undefined,
             projectId: targetProjectId,
             originMessageId: meta?.activeOriginMessageId || null,
             title: args.title,

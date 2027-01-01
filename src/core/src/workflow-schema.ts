@@ -15,6 +15,9 @@ export const taskColumns = [
   ["base_sha", "TEXT"],
   ["owner_run_id", "TEXT"],
   ["disconnect_snapshot_json", "TEXT"],
+  ["required_checks_json", "TEXT NOT NULL DEFAULT '[]'"],
+  ["pr_ref", "TEXT"],
+  ["delivery_run_id", "TEXT REFERENCES task_runs(id)"],
 ];
 
 export const workflowTables = [
@@ -73,12 +76,23 @@ export const graphSchema = [
     UNION ALL
     SELECT t.id,b.id,'stage' FROM tasks t JOIN tasks b
       ON b.parent_task_id=t.parent_task_id AND b.stage<t.stage`,
-  `CREATE VIEW IF NOT EXISTS task_blockers AS
+  // 旧库已有同名视图。取消普通任务仍解锁，声明必需检查的任务必须重开并通过。
+  `DROP VIEW IF EXISTS task_blockers`,
+  `CREATE VIEW task_blockers AS
     SELECT e.task_id,b.id AS taskId,b.title,b.status,b.stage,e.via FROM task_edges e
-    JOIN tasks b ON b.id=e.blocked_by_task_id WHERE b.status NOT IN ('done','cancelled')`,
+    JOIN tasks b ON b.id=e.blocked_by_task_id
+    WHERE b.status!='done' AND (b.status!='cancelled' OR b.required_checks_json!='[]')`,
   `CREATE TRIGGER IF NOT EXISTS task_runs_barrier BEFORE INSERT ON task_runs
     WHEN EXISTS (SELECT 1 FROM task_blockers WHERE task_id=NEW.task_id)
     BEGIN SELECT RAISE(ABORT,'TASK_BLOCKED：前置任务尚未结束'); END`,
+  // 编译角色、准备工作树期间任务可能已验收。此时不能再由新写者清空已验收的交付。
+  `CREATE TRIGGER IF NOT EXISTS task_run_closed_delivery BEFORE INSERT ON task_runs
+    WHEN EXISTS (SELECT 1 FROM tasks WHERE id=NEW.task_id AND required_checks_json!='[]' AND status IN ('done','cancelled'))
+    BEGIN SELECT RAISE(ABORT,'CHECK_REQUIRED：任务已关闭，请先重开任务'); END`,
+  `CREATE TRIGGER IF NOT EXISTS task_runs_queue_barrier BEFORE UPDATE OF status ON task_runs
+    WHEN NEW.status='running' AND OLD.status='queued' AND EXISTS (SELECT 1 FROM task_blockers WHERE task_id=NEW.task_id)
+    BEGIN SELECT RAISE(ABORT,'TASK_BLOCKED：前置任务尚未结束'); END`,
+  `CREATE INDEX IF NOT EXISTS idx_task_checks ON task_runs(task_id,focus_id) WHERE delivery_run_id IS NOT NULL`,
   ...["INSERT", "UPDATE"].map(op =>
     `CREATE TRIGGER IF NOT EXISTS task_changed_${op} AFTER ${op} ON tasks WHEN NEW.collector_id IS NULL BEGIN
        INSERT INTO events(id,type,target,payload,created_at)

@@ -152,6 +152,7 @@ export {
 export { WorkflowStore, type DeliveryType } from "./workflow-store.ts";
 export { WakeupService } from "./wakeups.ts";
 export { TaskGraph, type TaskPatch, type NewTask } from "./task-graph.ts";
+export { inspectDelivery, type InspectedDelivery } from "./commit-delivery.ts";
 export { InboxService } from "./inbox.ts";
 export {
   buildLeaseResourceKeys,
@@ -177,6 +178,7 @@ export {
   assertTrustedRunner,
   GitWorktreeManager,
   inspectWorktreeState,
+  readDeliveryHead,
   normalizeProjectRepoConfig,
   type GitCommandResult,
   type GitWorktreeManagerOptions,

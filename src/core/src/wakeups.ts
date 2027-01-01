@@ -21,6 +21,7 @@ function decode({ config, ...row }: Row): Wakeup {
 type TaskFact = {
   id: string; projectId: string; docUri: string; status: TaskStatus; stage: number | null; waitReason: string | null;
   requiresHumanReview: number; blocked: number; manualBlocked: number; dispatchMode: string;
+  cancelledCheck: number;
 };
 function condition(db: WorkflowStore, rule: Wakeup): Record<string, unknown> | null {
   const c = rule.conditionConfig;
@@ -31,6 +32,7 @@ function condition(db: WorkflowStore, rule: Wakeup): Record<string, unknown> | n
   const children = rule.conditionType === "until_children_done";
   const tasks = db.all<TaskFact>(`SELECT t.id,t.project_id projectId,t.doc_uri docUri,t.status,t.stage,t.wait_reason waitReason,
     t.requires_human_review requiresHumanReview,t.dispatch_mode dispatchMode,
+    (t.status='cancelled' AND t.required_checks_json!='[]') cancelledCheck,
     EXISTS(SELECT 1 FROM task_blockers WHERE task_id=t.id) blocked,
     EXISTS(SELECT 1 FROM task_blockers WHERE task_id=t.id AND via='manual') manualBlocked
     FROM tasks t WHERE ${children
@@ -38,8 +40,8 @@ function condition(db: WorkflowStore, rule: Wakeup): Record<string, unknown> | n
     children ? c.parentTaskId! : JSON.stringify(c.taskIds));
   let watched = c.upToStage ? tasks.filter(t => t.stage !== null && t.stage <= c.upToStage!) : tasks;
   if (!watched.length) return null;
-  const ended = (t: TaskFact) => t.status === "done" || t.status === "cancelled";
-  const blocked = (t: TaskFact) => !ended(t) && ((t.status === "waiting" && t.waitReason !== "watch_url") ||
+  const ended = (t: TaskFact) => t.status === "done" || (t.status === "cancelled" && !t.cancelledCheck);
+  const blocked = (t: TaskFact) => !ended(t) && (!!t.cancelledCheck || (t.status === "waiting" && t.waitReason !== "watch_url") ||
     !!(children ? t.manualBlocked : t.blocked));
   const ready = (t: TaskFact) => t.status === "in_review" || ended(t);
   const target = c.targetState ?? (children ? "ready" : "done");

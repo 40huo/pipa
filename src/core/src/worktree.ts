@@ -175,6 +175,26 @@ export async function inspectWorktreeState(worktreePath: string): Promise<Worktr
   };
 }
 
+/** 取证必须能确认目录、分支、提交和干净状态，不能沿用断连快照的容错默认值。 */
+export async function readDeliveryHead(worktreePath: string, branch: string, expected?: string): Promise<string> {
+  const [top, ref, status] = await Promise.all([
+    runGit(worktreePath, ["rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"]),
+    runGit(worktreePath, ["symbolic-ref", "--quiet", "HEAD"]),
+    runGit(worktreePath, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"]),
+  ]).catch(() => {
+    throw new Error("CHECK_REQUIRED：无法访问任务工作树或启动 Git，请检查目录和执行权限");
+  });
+  const [root, sha] = top.stdout.trim().split(/\r?\n/);
+  if (top.exitCode || !root || !sha || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha) ||
+      resolve(root) !== resolve(worktreePath) || ref.exitCode || ref.stdout.trim() !== `refs/heads/${branch}`)
+    throw new Error("CHECK_REQUIRED：无法核实任务工作树的分支或 HEAD，请检查仓库后重新交付");
+  if (status.exitCode || status.stdout)
+    throw new Error("CHECK_REQUIRED：工作树未提交、冲突未解决或无法核实，请提交干净版本后重新交付并检查");
+  if (expected !== undefined && sha !== expected)
+    throw new Error(`CHECK_REQUIRED：工作树 HEAD 已变更（${expected} → ${sha}），请重新交付并检查新提交`);
+  return sha;
+}
+
 export interface PreparedTaskWorktree {
   repoRef: string;
   repoRoot: string | null;
