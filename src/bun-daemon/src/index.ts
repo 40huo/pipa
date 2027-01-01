@@ -1,6 +1,7 @@
 // 单机自托管 Bun HTTP + 全局 SSE + 远端 Runner WebSocket + Web SPA 统一入口（PiPa v3）
 // - 仅绑回环地址，所有写 RPC 经过 clientMutationId 持久化幂等去重
 // - 托管 web-dist/ 静态产物（真实路径 + 禁止符号链接逃逸校验）与 /api/export 数据主权导出
+import { PIPA_DISPLAY_VERSION, PIPA_VERSION } from "@pipa/protocol";
 import { parseAllowedHosts, sha256Hex, verifyBearerAuth } from "@pipa/core";
 import {
   ExternalIngressService,
@@ -8,6 +9,7 @@ import {
   normalizeFeishuEvent,
   normalizeGenericWebhook,
   normalizeTelegramUpdate,
+  resolveEmailProjectSlug,
   verifyDingtalkTimestampSign,
   verifyFeishuSignature,
   verifyFeishuToken,
@@ -35,6 +37,7 @@ export interface BunDaemonAppOptions {
   dingtalkSecret?: string;
   telegramSecret?: string;
   webhookSecret?: string;
+  emailWebhookSecret?: string;
   defaultModelLabel?: string;
   hasRealModel?: boolean;
   fetchImpl?: typeof fetch;
@@ -113,7 +116,7 @@ export function createBunDaemonApp(
   });
 
   app.get("/health", (c) =>
-    c.json({ ok: !orch.isDraining(), runtime: "bun-daemon", version: "3.5" }),
+    c.json({ ok: !orch.isDraining(), runtime: "bun-daemon", version: PIPA_VERSION }),
   );
 
   // 生产级健康探针：汇总 DB / Scheduler / Outbox / 在线节点状态，停机排水态返回 503
@@ -253,6 +256,93 @@ export function createBunDaemonApp(
     return c.json({ ok: true, ...(await ingress.ingestSignal(signal)) });
   });
 
+  app.post("/hooks/email", async (c) => {
+    const rawBody = await c.req.text();
+    const emailSecret = opts.emailWebhookSecret ?? opts.webhookSecret;
+    if (emailSecret) {
+      const sig = c.req.header("x-hub-signature-256") ?? c.req.header("x-pipa-signature");
+      const okBearer = verifyBearerAuth(c.req.header("authorization"), emailSecret);
+      const okHmac = await verifyHmacSha256(rawBody, sig, emailSecret);
+      if (!okBearer && !okHmac) {
+        return c.json({ ok: false, error: "INVALID_SIGNATURE" }, 401);
+      }
+    }
+    const contentType = (c.req.header("content-type") ?? "").toLowerCase();
+    const trimmed = rawBody.trim();
+    if (!trimmed) {
+      return c.json({ ok: false, error: "EMPTY_EMAIL" }, 400);
+    }
+    if (contentType.includes("application/json") || trimmed.startsWith("{")) {
+      let payload: unknown;
+      try {
+        payload = JSON.parse(rawBody);
+      } catch {
+        return c.json({ ok: false, error: "INVALID_JSON" }, 400);
+      }
+      if (!payload || typeof payload !== "object") {
+        return c.json({ ok: false, error: "INVALID_JSON" }, 400);
+      }
+      const obj = payload as Record<string, unknown>;
+      const from = typeof obj.from === "string" && obj.from.trim() ? obj.from.trim() : undefined;
+      const to = typeof obj.to === "string" && obj.to.trim() ? obj.to.trim() : undefined;
+      if (typeof obj.raw === "string") {
+        if (!obj.raw.trim()) {
+          return c.json({ ok: false, error: "EMPTY_EMAIL" }, 400);
+        }
+        return c.json({ ok: true, ...(await ingress.ingestRawEmail(obj.raw, { from, to })) });
+      }
+      const sender = from ?? "unknown@sender";
+      const recipient = to ?? "inbox@pipa.local";
+      const subject =
+        typeof obj.subject === "string" && obj.subject.trim() ? obj.subject.trim() : "(无主题)";
+      const text =
+        typeof obj.text === "string" ? obj.text : typeof obj.body === "string" ? obj.body : "";
+      const date = typeof obj.date === "string" && obj.date.trim() ? obj.date.trim() : undefined;
+      const rawMsgId =
+        typeof obj.messageId === "string" && obj.messageId.trim()
+          ? obj.messageId.trim()
+          : typeof obj.message_id === "string" && obj.message_id.trim()
+            ? obj.message_id.trim()
+            : `${sender}:${subject}:${text.slice(0, 48)}`;
+      const messageId = rawMsgId.replace(/^<|>$/g, "");
+      const projectSlug = resolveEmailProjectSlug(recipient);
+      const markdown = [
+        `# ${subject}`,
+        "",
+        `- **From**: ${sender}`,
+        `- **To**: ${recipient}`,
+        date ? `- **Date**: ${date}` : "",
+        `- **Message-ID**: ${messageId}`,
+        "",
+        "---",
+        "",
+        text,
+      ]
+        .filter((line, idx, arr) => !(line === "" && arr[idx - 1] === ""))
+        .join("\n");
+      return c.json({
+        ok: true,
+        ...(await ingress.ingestSignal({
+          source: "email",
+          idempotencyKey: `email:${messageId}`,
+          sender,
+          title: subject,
+          body: markdown,
+          projectSlug,
+          tags: ["inbox", "email", ...(projectSlug ? [`project:${projectSlug}`] : [])],
+          rawMeta: { from: sender, to: recipient, messageId },
+        })),
+      });
+    }
+    return c.json({
+      ok: true,
+      ...(await ingress.ingestRawEmail(rawBody, {
+        from: c.req.header("x-email-from") ?? undefined,
+        to: c.req.header("x-email-to") ?? undefined,
+      })),
+    });
+  });
+
   app.post("/hooks/:source", async (c) => {
     const source = c.req.param("source");
     const rawBody = await c.req.text();
@@ -288,7 +378,7 @@ export function createBunDaemonApp(
     if (!exact && asset) return c.notFound();
     const filePath = exact ?? await resolveSafeStaticFile(staticRoot, "/index.html");
     if (!filePath) {
-      return c.text("PiPa v3 Web 工作台尚未构建，请运行 bun run build:web", 404);
+      return c.text(`PiPa ${PIPA_DISPLAY_VERSION} Web 工作台尚未构建，请运行 bun run build:web`, 404);
     }
     const mime = MIME_BY_EXT[extname(filePath).toLowerCase()] ?? "application/octet-stream";
     return new Response(Bun.file(filePath), {
@@ -407,6 +497,7 @@ async function startDaemon() {
     dingtalkSecret: process.env.PIPA_DINGTALK_SECRET,
     telegramSecret: process.env.PIPA_TELEGRAM_SECRET,
     webhookSecret: process.env.PIPA_WEBHOOK_SECRET,
+    emailWebhookSecret: process.env.PIPA_EMAIL_WEBHOOK_SECRET,
   });
   const timer = setInterval(() => {
     if (!orch.isDraining()) void orch.tickAlarms();
@@ -436,13 +527,13 @@ async function startDaemon() {
   };
   const shutdown = async (sig: string) => {
     if (orch.isDraining()) return;
-    console.log(`PiPa v3.5 received ${sig}, starting graceful shutdown...`);
+    console.log(`PiPa ${PIPA_DISPLAY_VERSION} received ${sig}, starting graceful shutdown...`);
     try {
       await drain(false);
-      console.log("PiPa v3.5 graceful shutdown completed.");
+      console.log(`PiPa ${PIPA_DISPLAY_VERSION} graceful shutdown completed.`);
       process.exit(0);
     } catch (err) {
-      console.error("PiPa v3.5 shutdown error:", err instanceof Error ? err.message : String(err));
+      console.error(`PiPa ${PIPA_DISPLAY_VERSION} shutdown error:`, err instanceof Error ? err.message : String(err));
       process.exit(1);
     }
   };
@@ -450,7 +541,7 @@ async function startDaemon() {
   process.once("SIGINT", shutdown);
 
   console.log(
-    `PiPa v3.5 daemon listening on http://${host}:${server.port ?? port} (healthz: /healthz, events: /api/events, runner: /ws/runner, export: /api/export, model: ${status.defaultModel})`,
+    `PiPa ${PIPA_DISPLAY_VERSION} daemon listening on http://${host}:${server.port ?? port} (healthz: /healthz, events: /api/events, runner: /ws/runner, export: /api/export, model: ${status.defaultModel})`,
   );
   return async () => {
     process.off("SIGTERM", shutdown);

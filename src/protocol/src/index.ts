@@ -1,5 +1,10 @@
 // @pipa/protocol — 零运行时依赖，前后端与单机 Bun 内核共享的唯一数据契约（PiPa v3）
 
+/** PiPa 当前统一版本（与根 package.json、/health、/healthz、settings.info 与前端展示对齐） */
+export const PIPA_VERSION = "3.6.0";
+/** PiPa 对外展示短版本（如 v3.6） */
+export const PIPA_DISPLAY_VERSION = `v${PIPA_VERSION.split(".").slice(0, 2).join(".")}`;
+
 export type IsoTimestamp = string;
 export type ActorKind = "human" | "agent" | "system";
 

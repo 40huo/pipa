@@ -1,6 +1,6 @@
 {
   "name": "@pipaio/pipa",
-  "version": "3.0.0-alpha.0",
+  "version": "3.6.0",
   "type": "module",
   "description": "PiPa v3：面向个人常驻 VPS 的 Document-First、Attention-First 个人 AI 管家（Bun + 单文件 SQLite WAL + pi-durable + 3 页 Web 工作台）。",
   "repository": {

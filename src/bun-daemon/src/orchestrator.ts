@@ -2,27 +2,28 @@
 // - 全局默认对话兼容旧入口，其他全局与项目线程懒加载独立持久会话
 // - 定时日程支持绑定 role_id 直派 Worker 或唤醒全局总管家；冷启动自动发现并调度所有活跃日程
 // - 事务级 Outbox 崩溃重启自动补送；飞书/钉钉/Telegram 入站双向路由至全局总管家
-import type {
-  ActionGate,
-  AgentRole,
-  BbEntrySummary,
-  ConciergeNextWakeHint,
-  ChatThread,
-  ChatReceipt,
-  ProjectDetail,
-  TaskCreateParams,
-  ConciergeStatus,
-  DomainEvent,
-  ExecutionReceipt,
-  PresenceState,
-  PushNotification,
-  ScheduleFireMeta,
-  SilentReason,
-  TaskDetail,
-  TaskRerunLaunchResult,
-  TaskRun,
-  TaskRunCancelResult,
-  WorkflowFrame,
+import {
+  type ActionGate,
+  type AgentRole,
+  type BbEntrySummary,
+  type ConciergeNextWakeHint,
+  type ChatThread,
+  type ChatReceipt,
+  type ProjectDetail,
+  type TaskCreateParams,
+  type ConciergeStatus,
+  type DomainEvent,
+  type ExecutionReceipt,
+  PIPA_VERSION,
+  type PresenceState,
+  type PushNotification,
+  type ScheduleFireMeta,
+  type SilentReason,
+  type TaskDetail,
+  type TaskRerunLaunchResult,
+  type TaskRun,
+  type TaskRunCancelResult,
+  type WorkflowFrame,
 } from "@pipa/protocol";
 import type { BlobStore, SandboxHost, SecretProxy } from "@pipa/platform";
 import { BunSandboxHost, BunSqliteDB, MemoryAlarmHost, MemoryBlobStore } from "@pipa/platform/bun";
@@ -482,6 +483,14 @@ export class PipaLocalOrchestrator {
 
   async recordUserActivity(nowMs = this.now()) {
     const res = await this.conciergeState.recordUserActivity(nowMs);
+    const idleTargets = await this.db.query<{ target: string }>(
+      `SELECT DISTINCT target FROM schedules WHERE status = 'active' AND kind = 'idle'`,
+    );
+    for (const row of idleTargets) {
+      if (!row.target.startsWith("project:")) continue;
+      const pid = row.target.slice("project:".length);
+      await this.projectAlarms(pid).schedules.deferIdleSchedules(nowMs);
+    }
     if (res.triggeredWake === "catch_up" && !this.opts.deferDeliveryToOutbox) {
       await this.drainOutbox(nowMs);
     }
@@ -997,6 +1006,8 @@ export class PipaLocalOrchestrator {
       db: this.db,
       alarmHost,
       now: this.now,
+      getLastUserActivityAt: async () =>
+        (await this.conciergeState.getSnapshot(this.now())).lastUserActivityAt,
       sandbox: this.opts.sandbox,
       deferDeliveryToOutbox: this.opts.deferDeliveryToOutbox,
       readBlackboardScript: async (uri) => {
@@ -1209,7 +1220,7 @@ export class PipaLocalOrchestrator {
       ok: status === "ok",
       status,
       runtime: "bun-daemon",
-      version: "3.5",
+      version: PIPA_VERSION,
       uptimeSec: Math.max(0, Math.floor((Date.now() - this.startedAt) / 1000)),
       draining: this.draining || this.closed,
       db: dbStatus,

@@ -8,6 +8,23 @@ import {
 } from "@pipa/connectors";
 import type { LocalOrchestratorOptions, PipaLocalOrchestrator } from "./orchestrator.ts";
 
+/** 暂缓通知去重时间窗口（1 分钟桶，归并同一项目/类别/标题的短时重复告警） */
+export const DEFERRED_PUSH_DEDUPE_WINDOW_MS = 60_000;
+
+/** 构造稳定的暂缓通知去重键：按 projectId + bypassKind/urgency + title + 时间窗口桶归并 */
+export function buildDeferredPushSourceRef(
+  msg: PushNotification,
+  nowMs: number,
+  opts?: { bypassKind?: CriticalBypassKind; windowMs?: number },
+): string {
+  const windowMs = opts?.windowMs ?? DEFERRED_PUSH_DEDUPE_WINDOW_MS;
+  const bucket = Math.floor(nowMs / windowMs);
+  const projectKey = encodeURIComponent(msg.projectId?.trim() || "hub");
+  const kindOrUrgency = encodeURIComponent(opts?.bypassKind ?? msg.urgency ?? "normal");
+  const title = msg.title.trim();
+  return `push:${projectKey}:${kindOrUrgency}:${bucket}:${title}`;
+}
+
 export function createMessaging(
   orch: Pick<PipaLocalOrchestrator,
     "imChannels" | "db" | "originMessages" | "pushedNotifications" | "conciergeState" |
@@ -24,15 +41,19 @@ export function createMessaging(
   ): Promise<void> {
     const silent = msg.urgency === "silent";
     if (!silent) {
-      const snap = await orch.conciergeState.getSnapshot(now());
+      const nowMs = now();
+      const snap = await orch.conciergeState.getSnapshot(nowMs);
       if (!orch.conciergeState.shouldDeliverPushNow(snap.presenceState, msg, opts?.bypassKind)) {
-        await orch.conciergeState.enqueueHeldUpdate({
+        const { inserted } = await orch.conciergeState.enqueueHeldUpdate({
           sourceKind: "deferred_push",
-          sourceRef: `push:${now()}:${msg.title}:${msg.body.slice(0, 48)}`,
+          sourceRef: buildDeferredPushSourceRef(msg, nowMs, opts),
           summary: `${msg.title}：${msg.body}`.slice(0, 500),
           severity: "info",
+          nowMs,
         });
-        await orch.emitConciergeState();
+        if (inserted) {
+          await orch.emitConciergeState();
+        }
         return;
       }
     }
