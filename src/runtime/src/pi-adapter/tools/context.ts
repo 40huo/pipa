@@ -12,6 +12,7 @@ import {
   type WakeupService,
   type TaskRunService,
   type UnifiedBlackboard,
+  type UrlSafetyOptions,
   type UrlWatchService,
   type WorkspaceService,
 } from "@pipa/core";
@@ -59,6 +60,8 @@ export interface PipaToolsDeps {
   sandbox: SandboxHost;
   secrets?: SecretProxy;
   fetchImpl?: typeof fetch;
+  /** 可选覆盖 http_request 的 URL 安全策略（默认复用 urlWatches 配置的 allowedHosts / dnsLookup） */
+  httpUrlSafety?: UrlSafetyOptions;
   messaging: MessagingHost;
   defaultModel: ModelRef;
   getDefaultModel?: () => ModelRef;

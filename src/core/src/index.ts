@@ -98,8 +98,11 @@ export {
 export {
   AllowlistedSecretProxy,
   checkCommandSafety,
+  classifySandboxCommand,
   constantTimeEqual,
   verifyBearerAuth,
+  type SandboxCommandAssessment,
+  type SandboxCommandTier,
   type SecretRule,
 } from "./security.ts";
 export { deduplicateTaskOutcomes, TaskRunService, type RunIntent } from "./task-runs.ts";
@@ -139,14 +142,20 @@ export {
 } from "./concierge-state.ts";
 export {
   defaultDnsLookup,
+  HTTP_REQUEST_MAX_BODY_BYTES,
+  HTTP_REQUEST_MAX_REDIRECTS,
   isBlockedIp,
+  mockTransportDnsLookup,
   parseAllowedHosts,
   readBodyWithLimit,
+  safeFetchWithRedirects,
   sanitizeDisplayTarget,
   validateWatchUrl,
   WATCH_FETCH_TIMEOUT_MS,
   WATCH_MAX_BODY_BYTES,
   type DnsLookupFn,
+  type SafeFetchRedirectOptions,
+  type SafeFetchResult,
   type UrlSafetyOptions,
 } from "./url-safety.ts";
 export {
