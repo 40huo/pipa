@@ -1,0 +1,114 @@
+import type { PresenceUpdateInput, ProjectFields } from "@pipa/protocol";
+import { chatScope } from "@pipa/core";
+import type { RpcContext } from "./router.ts";
+
+function projectFields(p: Record<string, unknown>): ProjectFields {
+  return {
+    leadRoleId: p.leadRoleId as ProjectFields["leadRoleId"],
+    status: p.status as ProjectFields["status"],
+    pulseText: p.pulseText as string | undefined,
+    description: p.description as string | undefined,
+    instructionsMd: p.instructionsMd as string | undefined,
+  };
+}
+
+export async function workspaceRpc({ orch, opts, req, p, ok, mutate }: RpcContext) {
+  switch (req.method) {
+    case "now.snapshot":
+      return ok(
+        await orch.workspace.nowSnapshot({
+          runnerOfflineAlertMs: orch.runnerOfflineAlertMs,
+        }),
+      );
+
+    case "projects.detail":
+      return ok(await orch.projectDetail(String(p.id ?? p.projectId ?? "")));
+    case "projects.list":
+      return ok(await orch.workspace.listProjects());
+    case "projects.create":
+      return ok(
+        await mutate(() =>
+          orch.workspace.createProject({
+            ...projectFields(p),
+            title: String(p.title ?? ""),
+            slug: p.slug ? String(p.slug) : undefined,
+            charterMd: p.charterMd ? String(p.charterMd) : undefined,
+            updatedBy: "human",
+          }),
+        ),
+      );
+    case "projects.update":
+      return ok(
+        await mutate(() =>
+          orch.workspace.updateProject(String(p.id ?? ""), {
+            ...projectFields(p),
+            title: p.title === undefined ? undefined : String(p.title ?? ""),
+            bumpGoalRevision: Boolean(p.bumpGoalRevision),
+          }),
+        ),
+      );
+    case "projects.charter.update":
+      return ok(
+        await mutate(() =>
+          orch.workspace.updateProjectCharter({
+            projectId: String(p.projectId ?? ""),
+            body: String(p.body ?? ""),
+            actor: p.actor === "agent" ? "agent" : "human",
+            updatedBy: p.updatedBy ? String(p.updatedBy) : "human",
+            bumpGoalRevision: Boolean(p.bumpGoalRevision),
+            message: p.message ? String(p.message) : undefined,
+          }),
+        ),
+      );
+
+    // 总管家默认线程始终为 concierge，兼容旧项目客户端的默认对话入口。
+    case "concierge.status":
+      return ok(await orch.getConciergeStatus());
+    case "concierge.flushHolding":
+      return ok(await mutate(async () => {
+        await orch.recordUserActivity();
+        return orch.flushHolding();
+      }));
+    // 被动在场态上报：绑定 SSE clientId，绝不刷新 last_user_activity_at
+    case "presence.update":
+      return ok(
+        opts.sseHub
+          ? opts.sseHub.updatePresence(p as unknown as PresenceUpdateInput)
+          : { applied: false },
+      );
+    case "chat.threads.list":
+      return ok(await orch.chat.list(chatScope(p)));
+    case "chat.threads.create":
+      return ok(await mutate(() => orch.chat.create(chatScope(p), String(p.title ?? ""))));
+    case "chat.abort":
+      return ok(await mutate(() => orch.abortChat(String(p.threadId ?? ""))));
+    case "concierge.send":
+    case "projects.send":
+    case "chat.send":
+    case "chat.messages.list":
+    case "projects.messages":
+    case "concierge.messages": {
+      const threadId = req.method.startsWith("chat.") ? String(p.threadId ?? "") :
+        req.method.startsWith("projects.") && p.projectId !== "concierge"
+          ? `project:${p.projectId ?? "personal-ops"}` : "concierge";
+      if (req.method.endsWith(".send")) {
+        return ok(await mutate(() => orch.sendChat({
+          threadId, turnId: req.clientMutationId?.trim() || req.id,
+          text: String(p.text ?? ""), wait: Boolean(p.wait),
+          mode: req.method === "concierge.send" && p.mode === "steer" ? "steer" : "queue",
+          contextProjectId: req.method === "concierge.send" && typeof p.projectId === "string" &&
+            p.projectId !== "concierge" ? p.projectId : undefined,
+        })));
+      }
+      return ok({ messages: await orch.listChatMessages(threadId, Number(p.limit ?? 50)) });
+    }
+    case "traces.byMessage":
+      return ok(await orch.traces.byMessage(String(p.messageId ?? "")));
+    case "traces.byTurn":
+      return ok(await orch.traces.byTurn(String(p.threadId ?? ""), String(p.turnId ?? "")));
+    case "traces.byRun":
+      return ok(await orch.traces.byRun(String(p.runId ?? "")));
+    case "traces.spill":
+      return ok(await orch.traces.spill(String(p.uri ?? "")));
+  }
+}
