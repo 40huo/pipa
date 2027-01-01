@@ -28,7 +28,9 @@ export function buildDeferredPushSourceRef(
 export function createMessaging(
   orch: Pick<PipaLocalOrchestrator,
     "imChannels" | "db" | "originMessages" | "pushedNotifications" | "conciergeState" |
-    "emitConciergeState" | "getConcierge" | "recordUserActivity" | "replyToIm">,
+    "emitConciergeState" | "getConcierge" | "recordUserActivity" | "replyToIm"> & {
+      budget?: PipaLocalOrchestrator["budget"];
+    },
   config: Pick<LocalOrchestratorOptions, "onPush" | "fetchImpl" | "onImPushResults">,
   now: () => number,
   pendingReplies: Set<Promise<void>>,
@@ -37,11 +39,26 @@ export function createMessaging(
   async function dispatchPush(
     msg: PushNotification,
     channelIds?: readonly string[],
-    opts?: { bypassKind?: CriticalBypassKind },
+    opts?: { bypassKind?: CriticalBypassKind; isBudgetAlert?: boolean },
   ): Promise<void> {
     const silent = msg.urgency === "silent";
     if (!silent) {
       const nowMs = now();
+      // 全局预算硬熔断：暂停非紧急自动提醒，关键告警（action_gate / unknown_halt / critical）按配置放行
+      if (!opts?.isBudgetAlert && orch.budget) {
+        const budgetState = await orch.budget.getGuardState(nowMs);
+        if (budgetState.hardCircuitOpen) {
+          const isCritical =
+            msg.urgency === "critical" ||
+            Boolean(msg.gateId) ||
+            opts?.bypassKind === "action_gate" ||
+            opts?.bypassKind === "unknown_halt" ||
+            opts?.bypassKind === "budget_limit";
+          if (!isCritical || !budgetState.config.allowCriticalAlertsWhenExceeded) {
+            return;
+          }
+        }
+      }
       const snap = await orch.conciergeState.getSnapshot(nowMs);
       if (!orch.conciergeState.shouldDeliverPushNow(snap.presenceState, msg, opts?.bypassKind)) {
         const { inserted } = await orch.conciergeState.enqueueHeldUpdate({

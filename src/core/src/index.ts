@@ -55,6 +55,26 @@ export {
 } from "./idempotency.ts";
 export { ImChannelService, type StoredImChannel } from "./im-channels.ts";
 export {
+  BUILTIN_MODEL_CATALOG,
+  calculateModelUsageCost,
+  DEFAULT_FALLBACK_MODEL_METADATA,
+  isLoopbackBaseUrl,
+  matchBuiltinModelCatalog,
+  resolveModelMetadata,
+  sanitizeModelOverrides,
+} from "./model-catalog.ts";
+export {
+  BudgetService,
+  DEFAULT_BUDGET_SOFT_WARN_RATIO,
+  DEFAULT_BUDGET_TIMEZONE,
+  formatLocalDayKey,
+  formatLocalMonthKey,
+  getBudgetPeriodWindows,
+  localDateMidnightToUtcMs,
+  type BudgetServiceOptions,
+  type TriggeredBudgetAlert,
+} from "./budget.ts";
+export {
   LLM_PROVIDER_PRESETS,
   LlmConfigService,
   requestProviderModels,

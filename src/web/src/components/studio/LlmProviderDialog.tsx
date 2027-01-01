@@ -1,10 +1,12 @@
-import type { LlmApiProtocol, LlmProviderProfile } from "@pipa/protocol";
+import type { LlmApiProtocol, LlmModelOverride, LlmProviderProfile } from "@pipa/protocol";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Download } from "lucide-react";
+import { ChevronDown, ChevronRight, Download, RotateCcw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { SecretInput } from "../SecretInput.tsx";
+import { Badge } from "@/components/ui/badge.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { Checkbox } from "@/components/ui/checkbox.tsx";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible.tsx";
 import {
   Dialog, DialogClose, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle,
 } from "@/components/ui/dialog.tsx";
@@ -13,6 +15,7 @@ import { Input } from "@/components/ui/input.tsx";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select.tsx";
 import { Switch } from "@/components/ui/switch.tsx";
 import { Textarea } from "@/components/ui/textarea.tsx";
+import { formatContextWindow } from "../../lib/format.ts";
 import { refreshLlmQueries } from "../../lib/query.ts";
 import { rpcCall } from "../../lib/rpc.ts";
 
@@ -41,8 +44,49 @@ export function LlmProviderDialog({ provider, first, onClose }: {
   const [preferred, setPreferred] = useState(provider?.defaultModel ?? "");
   const [makeDefault, setMakeDefault] = useState(provider?.isDefault ?? true);
   const [filter, setFilter] = useState("");
+  const [overridesOpen, setOverridesOpen] = useState(
+    Boolean(provider?.modelOverrides && Object.keys(provider.modelOverrides).length > 0),
+  );
+  const [modelOverrides, setModelOverrides] = useState<Record<string, LlmModelOverride>>(
+    () => ({ ...(provider?.modelOverrides ?? {}) }),
+  );
+  const [overrideModelId, setOverrideModelId] = useState(provider?.defaultModel ?? "");
   const models = parseModelList(modelText);
   const defaultModel = models.includes(preferred) ? preferred : models[0] ?? "";
+  const activeOverrideModel = models.includes(overrideModelId) ? overrideModelId : defaultModel;
+  const activeOverride = activeOverrideModel ? modelOverrides[activeOverrideModel] : undefined;
+  const activeResolved = activeOverrideModel ? provider?.resolvedModels?.[activeOverrideModel] : undefined;
+
+  const updateModelOverride = (modelId: string, patch: Partial<LlmModelOverride>) => {
+    setModelOverrides((prev) => {
+      const current = prev[modelId] ?? {};
+      const next: LlmModelOverride = {
+        ...current,
+        ...patch,
+        ...(patch.cost !== undefined ? { cost: { ...current.cost, ...patch.cost } } : {}),
+      };
+      if (next.cost) {
+        for (const k of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+          if (next.cost[k] === undefined) delete next.cost[k];
+        }
+        if (Object.keys(next.cost).length === 0) delete next.cost;
+      }
+      if (next.contextWindow === undefined) delete next.contextWindow;
+      if (next.maxTokens === undefined) delete next.maxTokens;
+      const copy = { ...prev };
+      if (Object.keys(next).length === 0) delete copy[modelId];
+      else copy[modelId] = next;
+      return copy;
+    });
+  };
+
+  const parseNum = (raw: string): number | undefined => {
+    const t = raw.trim();
+    if (!t) return undefined;
+    const n = Number(t);
+    return Number.isFinite(n) ? n : undefined;
+  };
+
   const connection = {
     id: provider?.id, protocol, baseUrl: baseUrl.trim(), apiKey: apiKey.trim() || undefined,
   };
@@ -66,7 +110,12 @@ export function LlmProviderDialog({ provider, first, onClose }: {
   const save = useMutation({
     gcTime: 0,
     mutationFn: () => rpcCall("llm.upsert", {
-      ...connection, name: name.trim(), models, defaultModel, setAsDefault: makeDefault,
+      ...connection,
+      name: name.trim(),
+      models,
+      defaultModel,
+      modelOverrides,
+      setAsDefault: makeDefault,
     }, { mutate: true }),
     onSuccess: snapshot => {
       refreshLlmQueries(qc, snapshot);
@@ -179,6 +228,176 @@ export function LlmProviderDialog({ provider, first, onClose }: {
                 </SelectPopup>
               </Select>
             </Field>
+            {models.length > 0 ? (
+              <Collapsible
+                open={overridesOpen}
+                onOpenChange={setOverridesOpen}
+                className="rounded-lg border border-border bg-muted/20"
+              >
+                <CollapsibleTrigger className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-foreground">
+                  <span className="flex items-center gap-1.5">
+                    {overridesOpen ? (
+                      <ChevronDown className="size-3.5 text-muted-foreground" />
+                    ) : (
+                      <ChevronRight className="size-3.5 text-muted-foreground" />
+                    )}
+                    <span>自定义模型单价与上下文窗口（可选）</span>
+                  </span>
+                  {Object.keys(modelOverrides).length > 0 ? (
+                    <Badge size="sm" variant="info">
+                      已覆盖 {Object.keys(modelOverrides).length} 个
+                    </Badge>
+                  ) : (
+                    <span className="text-[11px] font-normal text-muted-foreground">默认使用内置目录</span>
+                  )}
+                </CollapsibleTrigger>
+                <CollapsiblePanel className="flex flex-col gap-3 border-t border-border px-3 py-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Select
+                      value={activeOverrideModel || null}
+                      onValueChange={(v) => setOverrideModelId(v ?? "")}
+                    >
+                      <SelectTrigger aria-label="选择要覆盖的模型" className="min-w-0 flex-1 font-mono text-xs">
+                        <SelectValue placeholder="选择模型" />
+                      </SelectTrigger>
+                      <SelectPopup alignItemWithTrigger={false} className="w-(--anchor-width)">
+                        {models.map((m) => (
+                          <SelectItem key={m} value={m}>
+                            {m}
+                            {modelOverrides[m] ? " · 自定义" : ""}
+                          </SelectItem>
+                        ))}
+                      </SelectPopup>
+                    </Select>
+                    {activeOverrideModel && modelOverrides[activeOverrideModel] ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => {
+                          setModelOverrides((prev) => {
+                            const copy = { ...prev };
+                            delete copy[activeOverrideModel];
+                            return copy;
+                          });
+                        }}
+                      >
+                        <RotateCcw className="size-3" />
+                        <span>恢复默认</span>
+                      </Button>
+                    ) : null}
+                  </div>
+                  {activeResolved ? (
+                    <div className="text-[11px] text-muted-foreground">
+                      当前目录默认：窗口 {formatContextWindow(activeResolved.contextWindow)} / 输出{" "}
+                      {formatContextWindow(activeResolved.maxTokens)} · 单价 $/1M（入{" "}
+                      {activeResolved.cost.input} / 出 {activeResolved.cost.output} / 缓存读{" "}
+                      {activeResolved.cost.cacheRead} / 缓存写 {activeResolved.cost.cacheWrite}）
+                    </div>
+                  ) : null}
+                  {activeOverrideModel ? (
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <Field>
+                        <FieldLabel className="text-xs">上下文窗口 (tokens)</FieldLabel>
+                        <Input
+                          type="number"
+                          min="1"
+                          step="1024"
+                          className="font-mono text-xs"
+                          placeholder={activeResolved ? String(activeResolved.contextWindow) : "200000"}
+                          value={activeOverride?.contextWindow ?? ""}
+                          onChange={(e) =>
+                            updateModelOverride(activeOverrideModel, {
+                              contextWindow: parseNum(e.target.value),
+                            })
+                          }
+                        />
+                      </Field>
+                      <Field>
+                        <FieldLabel className="text-xs">最大输出 (tokens)</FieldLabel>
+                        <Input
+                          type="number"
+                          min="1"
+                          step="1024"
+                          className="font-mono text-xs"
+                          placeholder={activeResolved ? String(activeResolved.maxTokens) : "64000"}
+                          value={activeOverride?.maxTokens ?? ""}
+                          onChange={(e) =>
+                            updateModelOverride(activeOverrideModel, {
+                              maxTokens: parseNum(e.target.value),
+                            })
+                          }
+                        />
+                      </Field>
+                      <Field>
+                        <FieldLabel className="text-xs">输入单价 ($/1M)</FieldLabel>
+                        <Input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          className="font-mono text-xs"
+                          placeholder={activeResolved ? String(activeResolved.cost.input) : "3"}
+                          value={activeOverride?.cost?.input ?? ""}
+                          onChange={(e) =>
+                            updateModelOverride(activeOverrideModel, {
+                              cost: { input: parseNum(e.target.value) },
+                            })
+                          }
+                        />
+                      </Field>
+                      <Field>
+                        <FieldLabel className="text-xs">输出单价 ($/1M)</FieldLabel>
+                        <Input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          className="font-mono text-xs"
+                          placeholder={activeResolved ? String(activeResolved.cost.output) : "15"}
+                          value={activeOverride?.cost?.output ?? ""}
+                          onChange={(e) =>
+                            updateModelOverride(activeOverrideModel, {
+                              cost: { output: parseNum(e.target.value) },
+                            })
+                          }
+                        />
+                      </Field>
+                      <Field>
+                        <FieldLabel className="text-xs">缓存读取 ($/1M)</FieldLabel>
+                        <Input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          className="font-mono text-xs"
+                          placeholder={activeResolved ? String(activeResolved.cost.cacheRead) : "0.3"}
+                          value={activeOverride?.cost?.cacheRead ?? ""}
+                          onChange={(e) =>
+                            updateModelOverride(activeOverrideModel, {
+                              cost: { cacheRead: parseNum(e.target.value) },
+                            })
+                          }
+                        />
+                      </Field>
+                      <Field>
+                        <FieldLabel className="text-xs">缓存写入 ($/1M)</FieldLabel>
+                        <Input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          className="font-mono text-xs"
+                          placeholder={activeResolved ? String(activeResolved.cost.cacheWrite) : "3.75"}
+                          value={activeOverride?.cost?.cacheWrite ?? ""}
+                          onChange={(e) =>
+                            updateModelOverride(activeOverrideModel, {
+                              cost: { cacheWrite: parseNum(e.target.value) },
+                            })
+                          }
+                        />
+                      </Field>
+                    </div>
+                  ) : null}
+                </CollapsiblePanel>
+              </Collapsible>
+            ) : null}
             <label className="flex items-center justify-between gap-2 text-sm">
               设为默认供应商
               <Switch checked={makeDefault} onCheckedChange={setMakeDefault} disabled={first || provider?.isDefault} />

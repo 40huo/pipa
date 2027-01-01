@@ -53,10 +53,14 @@ export function StudioPage(props: StudioPageProps) {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => void qc.invalidateQueries({ queryKey: qk.runtimes() })}
+                onClick={() => {
+                  void qc.invalidateQueries({ queryKey: qk.runtimes() });
+                  void qc.invalidateQueries({ queryKey: qk.usageSummaryAll() });
+                  void qc.invalidateQueries({ queryKey: qk.budget() });
+                }}
               >
                 <RefreshCw />
-                <span className="max-sm:sr-only">刷新节点</span>
+                <span className="max-sm:sr-only">刷新</span>
               </Button>
               <Button size="sm" onClick={() => setLlmEditor({})}>
                 <Plus />

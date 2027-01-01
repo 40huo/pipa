@@ -1,6 +1,7 @@
 import type {
-  DispatchMode, LlmConfigSnapshot, LlmFetchModelsInput, LlmProviderUpsertInput,
-  Task, TaskListFilter, TaskStatus, TaskStatusInput, V34RpcMethods,
+  BudgetConfigInput, BudgetGuardState, DispatchMode, LlmCatalogEntry, LlmConfigSnapshot,
+  LlmFetchModelsInput, LlmProviderUpsertInput, Task, TaskListFilter, TaskStatus, TaskStatusInput,
+  UsageAnalyticsSnapshot, V34RpcMethods,
 } from "./index.ts";
 
 export type TaskPriority = "urgent" | "high" | "medium" | "low" | "none";
@@ -187,9 +188,13 @@ type Dependency = { taskId: string; blockedByTaskId: string };
 type Method<P, R> = { params: P; result: R };
 type Empty = Record<string, never>;
 export interface V35RpcMethods extends V34RpcMethods {
+  "llm.catalog": Method<Empty, LlmCatalogEntry[]>;
   "llm.fetchModels": Method<LlmFetchModelsInput, { models: string[] }>;
   "llm.upsert": Method<LlmProviderUpsertInput, LlmConfigSnapshot>;
   "llm.setDefault": Method<{ providerId: string; model?: string }, LlmConfigSnapshot>;
+  "budget.get": Method<Empty, BudgetGuardState>;
+  "budget.update": Method<BudgetConfigInput, BudgetGuardState>;
+  "usage.summary": Method<{ days?: number }, UsageAnalyticsSnapshot>;
   "tasks.list": Method<TaskListFilter, Task[]>;
   "tasks.update": Method<TaskUpdateParams, Task | null>;
   "tasks.deliver": Method<Id & { headSha?: string; prRef?: string }, Task>;

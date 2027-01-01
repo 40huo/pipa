@@ -23,12 +23,14 @@ import { Frame, FramePanel } from "@/components/ui/frame.tsx";
 import { Skeleton } from "@/components/ui/skeleton.tsx";
 import { StatusDot } from "../../components/StatusDot.tsx";
 import { ProviderModelMenu } from "../../components/ModelMenu.tsx";
+import { BudgetUsagePanel } from "../../components/studio/BudgetUsagePanel.tsx";
+import { formatContextWindow } from "../../lib/format.ts";
 import { refreshLlmQueries } from "../../lib/query.ts";
 import { rpcCall } from "../../lib/rpc.ts";
 import type { useStudio } from "./useStudio.ts";
 
 export function ModelsPanel({
-  qc, llmQuery, runtimesQuery, showNotice, setLlmEditor,
+  qc, llmQuery, runtimesQuery, usageSummaryQuery, usageDays, setUsageDays, showNotice, setLlmEditor,
 }: ReturnType<typeof useStudio>["models"]) {
   return (
     <div className="flex flex-col gap-6">
@@ -74,6 +76,25 @@ export function ModelsPanel({
                         {p.defaultModel}
                         {p.models.length > 1 ? <span className="text-muted-foreground"> · 共 {p.models.length} 个模型</span> : null}
                       </div>
+                      {(() => {
+                        const resolved = p.resolvedModels?.[p.defaultModel];
+                        if (!resolved) return null;
+                        return (
+                          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
+                            <span>窗口 {formatContextWindow(resolved.contextWindow)}</span>
+                            <span>·</span>
+                            <span>
+                              $/1M: {resolved.cost.input}/{resolved.cost.output}
+                              {resolved.cost.cacheRead > 0 ? ` (缓存 ${resolved.cost.cacheRead})` : ""}
+                            </span>
+                            {resolved.source === "custom" ? (
+                              <Badge size="sm" variant="info">
+                                自定义单价
+                              </Badge>
+                            ) : null}
+                          </div>
+                        );
+                      })()}
                       <div className="truncate text-xs text-muted-foreground" title={p.baseUrl}>
                         {p.baseUrl} · {p.apiKeyHint || "未设置密钥"}
                       </div>
@@ -149,6 +170,14 @@ export function ModelsPanel({
           </Frame>
         )}
       </section>
+
+      <BudgetUsagePanel
+        summary={usageSummaryQuery.data}
+        isLoading={usageSummaryQuery.isLoading}
+        days={usageDays}
+        onDaysChange={setUsageDays}
+        onNotice={showNotice}
+      />
 
       <section className="flex flex-col gap-2.5">
         <h2 className="text-sm font-semibold text-foreground">Runtime 执行节点</h2>

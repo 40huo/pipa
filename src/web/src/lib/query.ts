@@ -86,6 +86,10 @@ export const qk = {
   roles: () => ["roles"] as const,
   runtimes: () => ["runtimes"] as const,
   llm: () => ["llm"] as const,
+  llmCatalog: () => ["llm", "catalog"] as const,
+  budget: () => ["budget"] as const,
+  usageSummary: (days = 30) => ["usage", "summary", days] as const,
+  usageSummaryAll: () => ["usage", "summary"] as const,
   im: () => ["im"] as const,
   settings: () => ["settings", "info"] as const,
   projects: () => ["projects"] as const,
@@ -164,6 +168,8 @@ export function invalidateQueriesForFrame(qc: QueryClient, frame: ServerFrame): 
         void qc.invalidateQueries({ queryKey: ["chat", "threads"] });
         void qc.invalidateQueries({ queryKey: qk.tasksAll() });
         void qc.invalidateQueries({ queryKey: qk.now() });
+        void qc.invalidateQueries({ queryKey: qk.budget() });
+        void qc.invalidateQueries({ queryKey: qk.usageSummaryAll() });
         if (frame.threadId.startsWith("project:")) {
           const pid = frame.threadId.slice("project:".length);
           void qc.invalidateQueries({ queryKey: qk.projectDetail(pid) });
@@ -179,6 +185,8 @@ export function invalidateQueriesForFrame(qc: QueryClient, frame: ServerFrame): 
         void qc.invalidateQueries({ queryKey: qk.runnerJobLogs(frame.runId) });
         void qc.invalidateQueries({ queryKey: qk.tasksAll() });
         void qc.invalidateQueries({ queryKey: qk.now() });
+        void qc.invalidateQueries({ queryKey: qk.budget() });
+        void qc.invalidateQueries({ queryKey: qk.usageSummaryAll() });
       }
       return;
     }
@@ -239,6 +247,9 @@ export const api = {
   mcps: () => rpcCall<McpServer[]>("mcp.list"),
   runtimes: () => rpcCall<RuntimeHealthItem[]>("runtimes.list"),
   llm: () => rpcCall<LlmConfigSnapshot>("llm.list"),
+  llmCatalog: () => rpcCall("llm.catalog", {}),
+  budget: () => rpcCall("budget.get", {}),
+  usageSummary: (days = 30) => rpcCall("usage.summary", { days }),
   im: () => rpcCall<ImChannelProfile[]>("im.list"),
   settings: () =>
     rpcCall<{ runtime: string; version: string; defaultModel: string; hasRealModel: boolean }>(

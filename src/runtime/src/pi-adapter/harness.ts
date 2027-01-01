@@ -55,6 +55,7 @@ export interface PipaFocusRuntimeOptions
   defaultTimezone?: string;
   traces?: ExecutionTraceService;
   onImplicitReply?: (info: { turnId: string; text: string }) => Promise<void> | void;
+  onUsageRecorded?: (usage: Required<TaskRunUsage>) => Promise<void> | void;
   reviewRules?: ReviewRuleService;
   now?: () => number;
   onWake?: (wake: Wake) => void;
@@ -466,11 +467,13 @@ export class PipaFocusRuntime {
     let isConcierge = false;
     let turnTimezone = this.defaultTimezone;
     let activeOriginMessageId = "";
+    let turnMaxCostUsd = 5;
 
     await conv.commit(async (tx) => {
       const doc = await tx.doc(FocusMetaDoc, conv.id);
       isConcierge = !this.opts.run && doc.kind === "concierge";
       turnTimezone = doc.timezone || this.defaultTimezone;
+      turnMaxCostUsd = typeof doc.maxCostUsd === "number" && doc.maxCostUsd > 0 ? doc.maxCostUsd : 5;
       doc.lastTrigger = input.triggerHeader ?? "";
       if (isConcierge || input.originMessageId !== undefined) {
         doc.activeOriginMessageId = input.originMessageId ?? "";
@@ -511,16 +514,30 @@ export class PipaFocusRuntime {
 
     const trace = isConcierge && this.opts.conciergeState
       ? this.opts.traces?.recorder({ threadId: this.opts.conciergeState.threadId, turnId }) : undefined;
-    const base = trace ? await this.usage() : undefined;
+    const base = isConcierge ? await this.usage() : undefined;
     let stop: (() => Promise<void>) | undefined;
     let aborted = false;
-    if (trace) {
-      trace.record({ kind: "state", state: "running" });
-      stop = await this.watchFocus(undefined, chunk => {
-        if (chunk.kind === "state" && chunk.state === "idle") return;
-        if (chunk.kind === "state" && chunk.state === "aborted") aborted = true;
-        trace.record(chunk);
-      });
+    let costExceeded = false;
+    if (trace || isConcierge) {
+      trace?.record({ kind: "state", state: "running" });
+      stop = await this.watchFocus(
+        undefined,
+        (chunk) => {
+          if (chunk.kind === "state" && chunk.state === "idle") return;
+          if (chunk.kind === "state" && chunk.state === "aborted") aborted = true;
+          trace?.record(chunk);
+        },
+        base
+          ? (currentUsage) => {
+              const turnDelta = diffUsage(currentUsage, base);
+              if (turnMaxCostUsd > 0 && turnDelta.costUsd > turnMaxCostUsd && !costExceeded) {
+                costExceeded = true;
+                aborted = true;
+                void conv.abort(BACKGROUND_CONTEXT);
+              }
+            }
+          : undefined,
+      );
     }
     // 提交或归档出错时必须解绑，否则下一轮的事件也会写进本轮。
     const detach = async () => {
@@ -620,21 +637,48 @@ export class PipaFocusRuntime {
           this.opts.onConciergeStateChanged?.();
         }
       }
-      if (trace && base) {
+      if (base) {
         await detach();
         const usage = await this.usage();
-        trace.record({ kind: "usage", usage: diffUsage(usage, base) });
-        const failed = settled.status !== "done";
-        const reason = failed ? String(settled.detail ?? settled.reason ?? "对话未完成") : "";
+        const delta = diffUsage(usage, base);
+        if (turnMaxCostUsd > 0 && delta.costUsd > turnMaxCostUsd) {
+          costExceeded = true;
+        }
+        trace?.record({ kind: "usage", usage: delta });
+        const failed = settled.status !== "done" || costExceeded;
+        const reason = costExceeded
+          ? `超出单轮执行费用上限（$${turnMaxCostUsd}）`
+          : failed
+            ? String(settled.detail ?? settled.reason ?? "对话未完成")
+            : "";
         if (failed && userInitiated) {
           await this.opts.conciergeState?.appendMessage({
-            role: "assistant", category: "failed", body: aborted ? "已中止对话" : `对话未完成（${reason}）`,
-            originMessageId: input.originMessageId, turnId, isUserInitiated: true,
+            role: "assistant",
+            category: "failed",
+            body: costExceeded
+              ? `已中止对话：${reason}`
+              : aborted
+                ? "已中止对话"
+                : `对话未完成（${reason}）`,
+            originMessageId: input.originMessageId,
+            turnId,
+            isUserInitiated: true,
           });
         }
-        trace.record({ kind: "finished", status: failed ? (aborted ? "cancelled" : "failed") : "done",
-          text: failed ? reason : answerText ?? "" });
-        await trace.flush();
+        trace?.record({
+          kind: "finished",
+          status: failed ? (aborted || costExceeded ? "cancelled" : "failed") : "done",
+          text: failed ? reason : answerText ?? "",
+        });
+        await trace?.flush();
+        try {
+          await this.opts.onUsageRecorded?.(delta);
+        } catch {
+          // 预算告警检查异常不阻断已完成对话的留档返回
+        }
+        if (costExceeded) {
+          return { status: "unanswered", answerText };
+        }
       }
       return { status: settled.status, answerText };
     };

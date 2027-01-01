@@ -1,4 +1,5 @@
 import {
+  type BudgetConfigInput,
   type ImChannelUpsertInput,
   type LlmApiProtocol,
   type LlmProviderUpsertInput,
@@ -9,7 +10,7 @@ import {
   type RunnerJobKind,
   type RunnerJobStatus,
 } from "@pipa/protocol";
-import { sha256Hex, TeachRecorderService } from "@pipa/core";
+import { BUILTIN_MODEL_CATALOG, sha256Hex, TeachRecorderService } from "@pipa/core";
 import { sendImPush } from "@pipa/connectors";
 import { probeLlmProvider } from "@pipa/runtime";
 import type { RpcContext } from "./router.ts";
@@ -81,6 +82,12 @@ export async function settingsRpc({ c, orch, opts, req, p, ok, fail, mutate }: R
     case "roles.run":
       if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再运行角色", 403);
       return ok(await mutate(async () => {
+        const budgetState = await orch.budget.getGuardState();
+        if (budgetState.hardCircuitOpen && !budgetState.config.allowManualWhenExceeded) {
+          throw new Error(
+            `BUDGET_EXCEEDED：${budgetState.warningMessage ?? "已达到全局预算上限，当前配置禁止继续运行角色"}`,
+          );
+        }
         // 关键：绝不将 HTTP 请求 AbortSignal 传入后台 Run，确保关闭页面或断连不中止执行
         const launched = await orch.runner.start({
           roleId: String(p.roleId ?? ""), projectId: String(p.projectId ?? "personal-ops"),
@@ -167,8 +174,26 @@ export async function settingsRpc({ c, orch, opts, req, p, ok, fail, mutate }: R
       );
     }
 
+    case "llm.catalog":
+      return ok([...BUILTIN_MODEL_CATALOG]);
     case "llm.list":
       return ok(await orch.llmConfig.getSnapshot());
+    case "budget.get":
+      return ok(await orch.budget.getGuardState());
+    case "budget.update":
+      return ok(
+        await mutate(async () => {
+          const state = await orch.budget.updateConfig(p as unknown as BudgetConfigInput);
+          await orch.checkBudgetAlerts();
+          return state;
+        }),
+      );
+    case "usage.summary":
+      return ok(
+        await orch.budget.getAnalytics({
+          days: typeof p.days === "number" ? p.days : undefined,
+        }),
+      );
     case "llm.upsert":
       return ok(
         await mutate(async () => {

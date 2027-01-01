@@ -19,7 +19,7 @@ const STUDIO_SECTIONS: Record<StudioTab, { title: string; description: string }>
   },
   models: {
     title: "模型与节点",
-    description: "管理 LLM 供应商与 Runtime 执行节点",
+    description: "管理 LLM 供应商、真实费用与缓存命中率、全局预算护栏及执行节点",
   },
   integrations: {
     title: "外部通道",
@@ -46,8 +46,14 @@ export function useStudio({ activeTab }: StudioPageProps) {
   const cadencesQuery = useQuery({ queryKey: qk.cadences(), queryFn: api.cadences });
   const presetsQuery = useQuery({ queryKey: qk.cadencePresets(), queryFn: api.cadencePresets });
   const schedulesQuery = useQuery({ queryKey: qk.schedules(), queryFn: api.schedules });
+  const [usageDays, setUsageDays] = useState(30);
   const llmQuery = useQuery({ queryKey: qk.llm(), queryFn: api.llm });
   const runtimesQuery = useQuery({ queryKey: qk.runtimes(), queryFn: api.runtimes });
+  const usageSummaryQuery = useQuery({
+    queryKey: qk.usageSummary(usageDays),
+    queryFn: () => api.usageSummary(usageDays),
+    enabled: activeTab === "models",
+  });
   const imQuery = useQuery({ queryKey: qk.im(), queryFn: api.im });
   const settingsQuery = useQuery({ queryKey: qk.settings(), queryFn: api.settings });
 
@@ -166,7 +172,7 @@ export function useStudio({ activeTab }: StudioPageProps) {
       setCollectorCreateOpen, setSchedDialogOpen, wakeupStats, installedCadenceIds, installedSlugs,
     },
     models: {
-      qc, llmQuery, runtimesQuery, showNotice, setLlmEditor,
+      qc, llmQuery, runtimesQuery, usageSummaryQuery, usageDays, setUsageDays, showNotice, setLlmEditor,
     },
     integrations: {
       qc, imQuery, showNotice, setImDialogOpen,

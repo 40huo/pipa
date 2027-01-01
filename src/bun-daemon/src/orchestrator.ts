@@ -6,6 +6,7 @@ import {
   type ActionGate,
   type AgentRole,
   type BbEntrySummary,
+  type BudgetGuardState,
   type ConciergeNextWakeHint,
   type ChatThread,
   type ChatReceipt,
@@ -33,6 +34,7 @@ import {
   AgentPackageService,
   AlarmMultiplexer,
   applyCoreMigrations,
+  BudgetService,
   ChatAttachmentService,
   ConciergeStateService,
   ChatService,
@@ -201,6 +203,7 @@ export class PipaLocalOrchestrator {
   readonly gates: ActionGateService;
   readonly receipts: ExecutionReceiptService;
   readonly llmConfig: LlmConfigService;
+  readonly budget: BudgetService;
   readonly imChannels: ImChannelService;
   readonly pushedNotifications: PushNotification[] = [];
 
@@ -215,6 +218,10 @@ export class PipaLocalOrchestrator {
       encryptionSecret: opts.masterSecret,
       fetchImpl: opts.fetchImpl,
       now: this.now,
+    });
+    this.budget = new BudgetService(this.db, {
+      now: this.now,
+      defaultTimezone: opts.defaultTimezone,
     });
     this.imChannels = new ImChannelService(this.db, {
       encryptionSecret: opts.masterSecret,
@@ -418,7 +425,30 @@ export class PipaLocalOrchestrator {
       worktrees: this.worktrees,
       now: this.now,
       onDeferred: (run, target, gateId) => this.onDeferred(run, target, gateId),
+      onRunFinished: async () => {
+        await this.checkBudgetAlerts();
+      },
     });
+  }
+
+  /** 评估当前全局日/月预算，并在首次跨越 80% 软告警或 100% 硬熔断线时发出通知 */
+  async checkBudgetAlerts(nowMs = this.now()): Promise<BudgetGuardState> {
+    const { state, triggered } = await this.budget.evaluateAndRecordAlerts(nowMs);
+    for (const alert of triggered) {
+      await this.messaging.dispatchPush(
+        {
+          title: alert.title,
+          body: alert.body,
+          urgency: alert.level === "hard_limit" ? "critical" : "normal",
+        },
+        undefined,
+        {
+          bypassKind: alert.level === "hard_limit" ? "budget_limit" : undefined,
+          isBudgetAlert: true,
+        },
+      );
+    }
+    return state;
   }
 
   // 只唤醒续跑记录，避免递归投递尚在执行的日程。终态后再检查一次，覆盖“刚断线就重连”。
@@ -651,6 +681,12 @@ export class PipaLocalOrchestrator {
     if (!rawText.trim() && attachmentIds.length === 0) {
       throw new Error("对话消息与附件不能同时为空");
     }
+    const budgetState = await this.budget.getGuardState(this.now());
+    if (budgetState.hardCircuitOpen && !budgetState.config.allowManualWhenExceeded) {
+      throw new Error(
+        `BUDGET_EXCEEDED：${budgetState.warningMessage ?? "已达到全局预算上限，当前配置禁止继续发起执行"}`,
+      );
+    }
     const thread = await this.chat.get(input.threadId);
     const unit = await this.threadSession(thread);
     const context = input.contextProjectId;
@@ -719,7 +755,12 @@ export class PipaLocalOrchestrator {
         mode: input.mode,
         wait: input.wait,
       });
-      return { threadId: thread.id, turnId: input.turnId, ...receipt };
+      return {
+        threadId: thread.id,
+        turnId: input.turnId,
+        ...receipt,
+        ...(budgetState.warningMessage ? { budgetWarning: budgetState.warningMessage } : {}),
+      };
     } finally {
       for (const id of attachmentIds) this.inflightAttachmentIds.delete(id);
     }
@@ -830,6 +871,12 @@ export class PipaLocalOrchestrator {
     if (!initial) throw new Error(`未找到任务：${input.taskId}`);
     if (initial.status === "done" || initial.status === "cancelled") {
       throw new Error(`任务已处于终态（${initial.status}），不可直接重跑`);
+    }
+    const budgetState = await this.budget.getGuardState(this.now());
+    if (budgetState.hardCircuitOpen && !budgetState.config.allowManualWhenExceeded) {
+      throw new Error(
+        `BUDGET_EXCEEDED：${budgetState.warningMessage ?? "已达到全局预算上限，当前配置禁止继续发起重跑"}`,
+      );
     }
     const targetRoleRef = input.roleId ?? initial.roleId ?? "researcher";
     const role = await this.resolveRole(targetRoleRef);
@@ -1047,6 +1094,9 @@ export class PipaLocalOrchestrator {
       onConciergeStateChanged: () => {
         void this.emitConciergeState();
       },
+      onUsageRecorded: async () => {
+        await this.checkBudgetAlerts();
+      },
       onImplicitReply: async ({ turnId, text }) => {
         await this.db.run(
           `INSERT INTO events (id, type, target, payload, created_at)
@@ -1134,6 +1184,9 @@ export class PipaLocalOrchestrator {
     if (woke) {
       await this.emitConciergeState();
     }
+
+    // 检查全局日/月预算并触发软告警/硬熔断状态同步
+    await this.checkBudgetAlerts(currentMs);
 
     if (!this.opts.deferDeliveryToOutbox) {
       await this.drainOutbox(currentMs);
