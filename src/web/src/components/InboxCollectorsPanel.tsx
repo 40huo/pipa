@@ -1,4 +1,5 @@
 // Inbox 定时采集器与外部入站源配置面板（供 Inbox 抽屉与 /studio/automations 复用）
+import { errorMessage } from "@/lib/utils.ts";
 import type { AgentRole, CollectorInput, InboxCollector, InboxSource, Project } from "@pipa/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -216,7 +217,7 @@ function CollectorFormDialog({
       });
       onOpenChange(false);
     },
-    onError: (err) => setError(err instanceof Error ? err.message : String(err)),
+    onError: (err) => setError(errorMessage(err)),
   });
 
   return (
@@ -492,7 +493,7 @@ export function InboxCollectorsPanel({
     },
     onError: (err) =>
       toastManager.add({
-        title: err instanceof Error ? err.message : String(err),
+        title: errorMessage(err),
         type: "error",
       }),
   });
@@ -510,7 +511,7 @@ export function InboxCollectorsPanel({
     },
     onError: (err) =>
       toastManager.add({
-        title: err instanceof Error ? err.message : String(err),
+        title: errorMessage(err),
         type: "error",
       }),
   });
@@ -527,7 +528,7 @@ export function InboxCollectorsPanel({
     },
     onError: (err) =>
       toastManager.add({
-        title: err instanceof Error ? err.message : String(err),
+        title: errorMessage(err),
         type: "error",
       }),
   });
@@ -540,7 +541,7 @@ export function InboxCollectorsPanel({
     },
     onError: (err) =>
       toastManager.add({
-        title: err instanceof Error ? err.message : String(err),
+        title: errorMessage(err),
         type: "error",
       }),
   });

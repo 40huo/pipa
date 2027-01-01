@@ -18,7 +18,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { cn } from "@/lib/utils";
+import { cn, errorMessage } from "@/lib/utils.ts";
 import { api } from "../lib/query.ts";
 import {
   buildTraceDisplayRows,
@@ -28,9 +28,9 @@ import {
   reduceTraceSteps,
   resolveSpillUriKind,
 } from "../lib/trace-adapter.ts";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Button } from "@/components/ui/button";
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
+import { Button } from "@/components/ui/button.tsx";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible.tsx";
 import {
   Dialog,
   DialogClose,
@@ -40,8 +40,8 @@ import {
   DialogPanel,
   DialogPopup,
   DialogTitle,
-} from "@/components/ui/dialog";
-import { Spinner } from "@/components/ui/spinner";
+} from "@/components/ui/dialog.tsx";
+import { Spinner } from "@/components/ui/spinner.tsx";
 import { CodeBlock } from "./CodeBlock.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 
@@ -261,7 +261,7 @@ export function AgentTraceTimeline({
         uri,
         loading: false,
         text: null,
-        error: err instanceof Error ? err.message : String(err),
+        error: errorMessage(err),
       });
     }
   };

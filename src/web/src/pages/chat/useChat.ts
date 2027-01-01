@@ -1,0 +1,390 @@
+import { errorMessage } from "@/lib/utils.ts";
+import type {
+  AgentRole,
+  BbEntrySummary,
+  ChatScope,
+  ChatThread,
+  ConciergeMessageItem,
+  Project,
+} from "@pipa/protocol";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { PRESENCE_STATE_META } from "../../lib/format.ts";
+import { api, qk } from "../../lib/query.ts";
+import { rpcCall } from "../../lib/rpc.ts";
+import { inspectLiveChatStream } from "../../lib/stream-reconcile.ts";
+import { reduceTraceSteps } from "../../lib/trace-adapter.ts";
+import { useRealtime } from "../../lib/realtime-context.tsx";
+
+export interface ChatPageProps {
+  activeThreadId?: string;
+  lockedProjectId?: string;
+  initialDraft?: string;
+}
+
+/** 聚合全局与各项目独立线程列表，按 id 去重并保持最新活跃排序 */
+function mergeChatThreads(lists: ChatThread[][]): ChatThread[] {
+  const byId = new Map<string, ChatThread>();
+  for (const list of lists) {
+    for (const t of list) {
+      const prev = byId.get(t.id);
+      if (!prev || t.updatedAt >= prev.updatedAt) {
+        byId.set(t.id, t);
+      }
+    }
+  }
+  return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export function useChat({
+  activeThreadId,
+  lockedProjectId,
+  initialDraft = "",
+}: ChatPageProps) {
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const {
+    chatStreams,
+    clearChatStream,
+    presenceState,
+    holdingUpdatesCount,
+  } = useRealtime();
+
+  const [threadListOpen, setThreadListOpen] = useState(true);
+  const [mobileThreadsOpen, setMobileThreadsOpen] = useState(false);
+  const [threadSearch, setThreadSearch] = useState("");
+  const [draft, setDraft] = useState(initialDraft);
+  const [contextProjectId, setContextProjectId] = useState<string>("");
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [docPickerOpen, setDocPickerOpen] = useState(false);
+  const [docSearch, setDocSearch] = useState("");
+  const [pinnedBottom, setPinnedBottom] = useState(true);
+
+  const scrollViewportRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    if (initialDraft) setDraft(initialDraft);
+  }, [initialDraft]);
+
+  const projectsQuery = useQuery({
+    queryKey: qk.projects(),
+    queryFn: api.projects,
+  });
+  const rolesQuery = useQuery({
+    queryKey: qk.roles(),
+    queryFn: api.roles,
+  });
+  const docsQuery = useQuery({
+    queryKey: qk.docsList(),
+    queryFn: api.docsList,
+  });
+  const statusQuery = useQuery({
+    queryKey: qk.conciergeStatus(),
+    queryFn: api.conciergeStatus,
+  });
+
+  const projects: Project[] = projectsQuery.data ?? [];
+  const roles: AgentRole[] = rolesQuery.data ?? [];
+  const docs: BbEntrySummary[] = docsQuery.data ?? [];
+
+  const scopeFilter: ChatScope | undefined = lockedProjectId
+    ? `project:${lockedProjectId}`
+    : undefined;
+
+  // 全局模式并发拉取 global + 每个项目的 project:<id> 独立线程，确保「项目独立对话」分组完整呈现
+  const threadScopesToFetch = useMemo<ChatScope[]>(() => {
+    if (scopeFilter) return [scopeFilter];
+    const scopes: ChatScope[] = ["global"];
+    for (const p of projects) {
+      if (p.status !== "archived") {
+        scopes.push(`project:${p.id}`);
+      }
+    }
+    return scopes;
+  }, [scopeFilter, projects]);
+
+  const threadQueries = useQueries({
+    queries: threadScopesToFetch.map((scope) => ({
+      queryKey: qk.chatThreads(scope),
+      queryFn: () => api.chatThreads(scope),
+    })),
+  });
+
+  const threadsLoading = threadQueries.some((q) => q.isLoading);
+  const threads = useMemo(
+    () => mergeChatThreads(threadQueries.map((q) => q.data ?? [])),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [threadQueries.map((q) => q.dataUpdatedAt).join(",")],
+  );
+
+  const resolvedThreadId =
+    activeThreadId || (lockedProjectId ? `project:${lockedProjectId}` : "concierge");
+
+  const activeThread = useMemo(
+    () => threads.find((t) => t.id === resolvedThreadId) ?? null,
+    [threads, resolvedThreadId],
+  );
+
+  const currentProjectId = lockedProjectId ?? activeThread?.projectId ?? null;
+  const currentProject = useMemo(
+    () => (currentProjectId ? (projects.find((p) => p.id === currentProjectId) ?? null) : null),
+    [projects, currentProjectId],
+  );
+
+  const activeRole = useMemo(() => {
+    if (currentProject?.leadRoleId && currentProject.leadRoleId !== "concierge") {
+      return (
+        roles.find(
+          (r) => r.id === currentProject.leadRoleId || r.slug === currentProject.leadRoleId,
+        ) ??
+        roles.find((r) => r.kind === "concierge") ??
+        null
+      );
+    }
+    return roles.find((r) => r.kind === "concierge") ?? null;
+  }, [currentProject, roles]);
+
+  const actorName = activeRole?.name ?? (currentProject ? "项目主管" : "总管家");
+
+  const messagesQuery = useQuery({
+    queryKey: qk.chatMessages(resolvedThreadId),
+    queryFn: () => api.chatMessages(resolvedThreadId, 120),
+    enabled: Boolean(resolvedThreadId),
+  });
+
+  const visibleMessages: ConciergeMessageItem[] = useMemo(() => {
+    const raw = messagesQuery.data?.messages ?? [];
+    return raw.filter((m) => {
+      if (m.kind === "silent_ack") return m.isUserInitiated === true;
+      return true;
+    });
+  }, [messagesQuery.data?.messages]);
+
+  const liveStream = chatStreams[resolvedThreadId];
+  const liveVm = useMemo(
+    () =>
+      liveStream && liveStream.trace.steps.length > 0
+        ? reduceTraceSteps(liveStream.trace.steps, { isLive: liveStream.active })
+        : null,
+    [liveStream],
+  );
+
+  const liveInspection = useMemo(
+    () => inspectLiveChatStream(liveStream, visibleMessages, liveVm?.text ?? ""),
+    [liveStream, visibleMessages, liveVm?.text],
+  );
+  const isRunning = liveInspection.isTurnRunning;
+
+  const prevTurnRef = useRef<{ threadId: string; active: boolean; turnId?: string } | null>(null);
+  useEffect(() => {
+    const prev = prevTurnRef.current;
+    const rawActive = Boolean(liveStream?.active);
+    prevTurnRef.current = { threadId: resolvedThreadId, active: rawActive, turnId: liveStream?.turnId };
+    // 仅在同一线程内发生 active: true -> false 时刷新历史并清理，避免切线程误清目标线程
+    if (prev && prev.threadId === resolvedThreadId && prev.active && !rawActive) {
+      void qc.invalidateQueries({ queryKey: qk.chatMessages(resolvedThreadId) }).then(() => {
+        clearChatStream(resolvedThreadId);
+      });
+    }
+  }, [liveStream?.active, liveStream?.turnId, qc, resolvedThreadId, clearChatStream]);
+
+  // 当已落盘消息包含同 turnId 的 finished 终态（或已完成）时，立即收敛清除残留实时块
+  useEffect(() => {
+    if (liveInspection.shouldClear) {
+      clearChatStream(resolvedThreadId);
+    }
+  }, [liveInspection.shouldClear, clearChatStream, resolvedThreadId]);
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
+    const el = scrollViewportRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior });
+    setPinnedBottom(true);
+  }, []);
+
+  useEffect(() => {
+    if (pinnedBottom) {
+      scrollToBottom("auto");
+    }
+  }, [visibleMessages.length, isRunning, liveVm?.text, liveVm?.segments.length, pinnedBottom, scrollToBottom]);
+
+  useEffect(() => {
+    setSendError(null);
+    setPinnedBottom(true);
+  }, [resolvedThreadId]);
+
+  const sendMutation = useMutation({
+    mutationFn: async (opts: { text: string; mode?: "queue" | "steer" }) => {
+      const text = opts.text.trim();
+      if (!text) return;
+      if (resolvedThreadId === "concierge" && (opts.mode === "steer" || contextProjectId)) {
+        return rpcCall(
+          "concierge.send",
+          {
+            text,
+            mode: opts.mode ?? "queue",
+            ...(contextProjectId ? { projectId: contextProjectId } : {}),
+          },
+          { mutate: true },
+        );
+      }
+      return rpcCall("chat.send", { threadId: resolvedThreadId, text }, { mutate: true });
+    },
+    onSuccess: () => {
+      setSendError(null);
+      setDraft("");
+      if (textareaRef.current) {
+        textareaRef.current.style.height = "auto";
+      }
+      void qc.invalidateQueries({ queryKey: qk.chatMessages(resolvedThreadId) });
+      void qc.invalidateQueries({ queryKey: ["chat", "threads"] });
+      setPinnedBottom(true);
+    },
+    onError: (err) => {
+      setSendError(errorMessage(err));
+    },
+  });
+
+  const abortMutation = useMutation({
+    mutationFn: () => rpcCall("chat.abort", { threadId: resolvedThreadId }, { mutate: true }),
+    onError: (err) => setSendError(errorMessage(err)),
+  });
+
+  const flushMutation = useMutation({
+    mutationFn: () => rpcCall("concierge.flushHolding", {}, { mutate: true }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: qk.conciergeStatus() });
+      void qc.invalidateQueries({ queryKey: qk.chatMessages("concierge") });
+    },
+  });
+
+  const createThreadMutation = useMutation({
+    mutationFn: async (scope?: ChatScope) => {
+      const targetScope: ChatScope =
+        scope ??
+        (lockedProjectId
+          ? `project:${lockedProjectId}`
+          : currentProjectId
+            ? `project:${currentProjectId}`
+            : "global");
+      return rpcCall(
+        "chat.threads.create",
+        {
+          scope: targetScope,
+          title: `新对话 ${new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}`,
+        },
+        { mutate: true },
+      );
+    },
+    onSuccess: (thread) => {
+      void qc.invalidateQueries({ queryKey: ["chat", "threads"] });
+      setMobileThreadsOpen(false);
+      if (lockedProjectId) {
+        void navigate({
+          to: "/projects/$projectId/chat/$threadId",
+          params: { projectId: lockedProjectId, threadId: thread.id },
+        });
+      } else {
+        void navigate({
+          to: "/chat/$threadId",
+          params: { threadId: thread.id },
+        });
+      }
+    },
+    onError: (err) => setSendError(errorMessage(err)),
+  });
+
+  const handleOpenDoc = useCallback(
+    (uri: string) => {
+      void navigate({ to: "/docs", search: { uri } });
+    },
+    [navigate],
+  );
+
+  const filteredThreads = useMemo(() => {
+    const q = threadSearch.trim().toLowerCase();
+    if (!q) return threads;
+    return threads.filter(
+      (t) =>
+        t.title.toLowerCase().includes(q) || (t.lastMessage ?? "").toLowerCase().includes(q),
+    );
+  }, [threads, threadSearch]);
+
+  const globalThreads = useMemo(
+    () => filteredThreads.filter((t) => t.scope === "global"),
+    [filteredThreads],
+  );
+
+  const threadsByProject = useMemo(() => {
+    const map = new Map<string, ChatThread[]>();
+    for (const t of filteredThreads) {
+      const pid =
+        t.projectId ?? (t.scope.startsWith("project:") ? t.scope.slice("project:".length) : null);
+      if (!pid) continue;
+      const list = map.get(pid) ?? [];
+      list.push(t);
+      map.set(pid, list);
+    }
+    return map;
+  }, [filteredThreads]);
+
+  const filteredDocRefs = useMemo(() => {
+    const q = docSearch.trim().toLowerCase();
+    const base = currentProjectId
+      ? docs.filter((d) => d.projectId === currentProjectId || !d.projectId)
+      : docs;
+    const list = q
+      ? base.filter((d) => d.title.toLowerCase().includes(q) || d.uri.toLowerCase().includes(q))
+      : base;
+    return list.slice(0, 12);
+  }, [docs, currentProjectId, docSearch]);
+
+  const selectThread = (thread: ChatThread) => {
+    setMobileThreadsOpen(false);
+    if (lockedProjectId) {
+      void navigate({
+        to: "/projects/$projectId/chat/$threadId",
+        params: { projectId: lockedProjectId, threadId: thread.id },
+      });
+    } else {
+      void navigate({
+        to: "/chat/$threadId",
+        params: { threadId: thread.id },
+      });
+    }
+  };
+
+  const handleSubmit = (mode: "queue" | "steer" = "queue") => {
+    if (!draft.trim() || sendMutation.isPending) return;
+    sendMutation.mutate({ text: draft, mode });
+  };
+
+  const effectivePresence = statusQuery.data?.presenceState ?? presenceState;
+  const presenceMeta = PRESENCE_STATE_META[effectivePresence];
+  const effectiveHolding = statusQuery.data?.holdingUpdatesCount ?? holdingUpdatesCount;
+
+  return {
+    navigate, qc, threadListOpen, setThreadListOpen, mobileThreadsOpen, setMobileThreadsOpen,
+    statusQuery, scopeFilter, resolvedThreadId, activeThread, currentProjectId, currentProject,
+    actorName, flushMutation, createThreadMutation, effectivePresence, presenceMeta,
+    effectiveHolding,
+    threads: {
+      lockedProjectId, chatStreams, threadSearch, setThreadSearch, projects, scopeFilter,
+      threadsLoading, resolvedThreadId, createThreadMutation, filteredThreads, globalThreads,
+      threadsByProject, selectThread,
+    },
+    messages: {
+      setDraft, pinnedBottom, setPinnedBottom, scrollViewportRef, textareaRef, currentProject,
+      actorName, messagesQuery, visibleMessages, liveStream, liveVm, liveInspection, isRunning,
+      scrollToBottom, handleOpenDoc,
+    },
+    composer: {
+      draft, setDraft, contextProjectId, setContextProjectId, sendError, docPickerOpen,
+      setDocPickerOpen, docSearch, setDocSearch, textareaRef, projects, resolvedThreadId,
+      currentProject, activeRole, actorName, isRunning, sendMutation, abortMutation,
+      filteredDocRefs, handleSubmit,
+    },
+  };
+}

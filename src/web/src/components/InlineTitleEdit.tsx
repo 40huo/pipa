@@ -1,7 +1,7 @@
 // 行内可编辑标题（点击编辑，Enter 保存 / Esc 取消）
 import { useEffect, useRef, useState } from "react";
-import { cn } from "@/lib/utils";
-import { Input } from "@/components/ui/input";
+import { cn } from "@/lib/utils.ts";
+import { Input } from "@/components/ui/input.tsx";
 
 interface InlineTitleEditProps {
   value: string;

@@ -1,8 +1,8 @@
 // 轻量 Coss 风格代码块（仅走 --code / --border 语义 Token，支持折叠与复制）
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { useMemo, useState } from "react";
-import { cn } from "@/lib/utils";
-import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils.ts";
+import { Button } from "@/components/ui/button.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 
 interface CodeBlockProps {

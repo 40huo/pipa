@@ -5,7 +5,7 @@ import { FileText, Lock } from "lucide-react";
 import { useMemo } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/utils.ts";
 import { parseHumanLockedSections, stripLockCommentMarkers } from "../lib/markdown-doc.ts";
 import { CodeBlock } from "./CodeBlock.tsx";
 

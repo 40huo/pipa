@@ -1,5 +1,5 @@
 // 极薄语义状态点封装（替代 UIArc StatusDot，仅走 Coss 语义 Token）
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/utils.ts";
 
 type StatusDotState = "online" | "degraded" | "offline" | "running" | "idle";
 

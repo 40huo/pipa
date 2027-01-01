@@ -33,7 +33,7 @@ import { Skeleton } from "@/components/ui/skeleton.tsx";
 import { Switch } from "@/components/ui/switch.tsx";
 import { Textarea } from "@/components/ui/textarea.tsx";
 import { toastManager } from "@/components/ui/toast.tsx";
-import { cn } from "@/lib/utils.ts";
+import { cn, errorMessage, indexById } from "@/lib/utils.ts";
 import { formatRelativeTime, getTaskStatusMeta } from "../lib/format.ts";
 import { api, qk } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
@@ -73,11 +73,7 @@ export function TaskStagePipeline({
     queryFn: () => api.taskChildren(parentTask.id),
   });
 
-  const roleMap = useMemo(() => {
-    const map = new Map<string, AgentRole>();
-    for (const r of roles) map.set(r.id, r);
-    return map;
-  }, [roles]);
+  const roleMap = useMemo(() => indexById(roles), [roles]);
 
   const roleItems = useMemo(
     () =>
@@ -167,7 +163,7 @@ export function TaskStagePipeline({
       invalidateTree();
       toastManager.add({ title: `已添加子任务「${created.title}」`, type: "success" });
     },
-    onError: (err) => setFormError(err instanceof Error ? err.message : String(err)),
+    onError: (err) => setFormError(errorMessage(err)),
   });
 
   const updateSubtaskMutation = useMutation({
@@ -194,9 +190,9 @@ export function TaskStagePipeline({
       invalidateTree();
     },
     onError: (err) => {
-      setFormError(err instanceof Error ? err.message : String(err));
+      setFormError(errorMessage(err));
       toastManager.add({
-        title: err instanceof Error ? err.message : String(err),
+        title: errorMessage(err),
         type: "error",
       });
     },
@@ -210,7 +206,7 @@ export function TaskStagePipeline({
     },
     onError: (err) =>
       toastManager.add({
-        title: err instanceof Error ? err.message : String(err),
+        title: errorMessage(err),
         type: "error",
       }),
   });

@@ -1,5 +1,6 @@
 // 纯文档解析与无损往返序列化工具（YAML Front Matter + <!-- human-locked --> + GFM/TipTap 辅助）
 // 不依赖 DOM / React，可在 Node/Bun 离线单测中直接验证双向保真。
+import { errorMessage } from "./utils.ts";
 import { Document, isMap, isPair, isScalar, parseDocument } from "yaml";
 
 export interface FrontMatterEntry {
@@ -112,7 +113,7 @@ export function parseYamlSafe(rawYaml: string): {
     return {
       data: {},
       entries: [],
-      error: `YAML 解析异常：${err instanceof Error ? err.message : String(err)}`,
+      error: `YAML 解析异常：${errorMessage(err)}`,
     };
   }
 }

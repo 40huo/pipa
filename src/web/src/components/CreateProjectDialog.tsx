@@ -1,4 +1,5 @@
 // 新建项目弹窗（Coss UI DialogPanel 内部滚动 + DialogFooter 固定不裁切）
+import { errorMessage } from "@/lib/utils.ts";
 import type { AgentRole, Project } from "@pipa/protocol";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle } from "lucide-react";
@@ -91,7 +92,7 @@ export function CreateProjectDialog({
       onOpenChange(false);
     },
     onError: (err) => {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorMessage(err));
     },
   });
 

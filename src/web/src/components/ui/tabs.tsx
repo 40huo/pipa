@@ -2,13 +2,13 @@
 
 import { Tabs as TabsPrimitive } from "@base-ui/react/tabs";
 import * as React from "react";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/utils.ts";
 import {
   type SegmentedControlSize,
   segmentedControlIndicatorSurfaceClassName,
   segmentedControlItemLayoutClassName,
   segmentedControlItemSizeClassNames,
-} from "@/components/ui/segmented-control";
+} from "@/components/ui/segmented-control.tsx";
 
 type TabsVariant = "default" | "underline";
 type TabsSize = SegmentedControlSize;

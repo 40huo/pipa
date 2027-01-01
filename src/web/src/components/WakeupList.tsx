@@ -40,7 +40,7 @@ import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmente
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select.tsx";
 import { Skeleton } from "@/components/ui/skeleton.tsx";
 import { toastManager } from "@/components/ui/toast.tsx";
-import { cn } from "@/lib/utils.ts";
+import { cn, errorMessage, indexById } from "@/lib/utils.ts";
 import { formatDateTime } from "../lib/format.ts";
 import { api, qk } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
@@ -153,23 +153,11 @@ export function WakeupList({
     queryFn: () => api.wakeups(),
   });
 
-  const projectMap = useMemo(() => {
-    const map = new Map<string, Project>();
-    for (const p of projects) map.set(p.id, p);
-    return map;
-  }, [projects]);
+  const projectMap = useMemo(() => indexById(projects), [projects]);
 
-  const roleMap = useMemo(() => {
-    const map = new Map<string, AgentRole>();
-    for (const r of roles) map.set(r.id, r);
-    return map;
-  }, [roles]);
+  const roleMap = useMemo(() => indexById(roles), [roles]);
 
-  const taskMap = useMemo(() => {
-    const map = new Map<string, Task>();
-    for (const t of tasks) map.set(t.id, t);
-    return map;
-  }, [tasks]);
+  const taskMap = useMemo(() => indexById(tasks), [tasks]);
 
   const projectTaskIds = useMemo(() => {
     if (!scope?.projectId) return null;
@@ -245,7 +233,7 @@ export function WakeupList({
     },
     onError: (err) =>
       toastManager.add({
-        title: err instanceof Error ? err.message : String(err),
+        title: errorMessage(err),
         type: "error",
       }),
   });
@@ -260,7 +248,7 @@ export function WakeupList({
     },
     onError: (err) =>
       toastManager.add({
-        title: err instanceof Error ? err.message : String(err),
+        title: errorMessage(err),
         type: "error",
       }),
   });

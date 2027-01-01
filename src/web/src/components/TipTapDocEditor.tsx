@@ -28,18 +28,18 @@ import {
   Undo2,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/button.tsx";
 import {
   Menu,
   MenuItem,
   MenuPopup,
   MenuSeparator,
   MenuTrigger,
-} from "@/components/ui/menu";
-import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
-import { Textarea } from "@/components/ui/textarea";
-import { Toggle } from "@/components/ui/toggle";
-import { Toolbar, ToolbarSeparator } from "@/components/ui/toolbar";
+} from "@/components/ui/menu.tsx";
+import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control.tsx";
+import { Textarea } from "@/components/ui/textarea.tsx";
+import { Toggle } from "@/components/ui/toggle.tsx";
+import { Toolbar, ToolbarSeparator } from "@/components/ui/toolbar.tsx";
 import { joinFrontMatter, splitFrontMatter } from "../lib/markdown-doc.ts";
 import {
   markdownToTipTapDoc,

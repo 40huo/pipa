@@ -1,4 +1,5 @@
 // 通用条件与时间唤醒创建弹窗（Coss UI DialogPanel 内部滚动 + DialogFooter 固定不裁切）
+import { errorMessage, indexById } from "@/lib/utils.ts";
 import type {
   AgentRole,
   ConditionConfig,
@@ -133,11 +134,7 @@ export function CreateWakeupDialog({
   const [error, setError] = useState<string | null>(null);
 
   const topLevelTasks = useMemo(() => tasks.filter((t) => !t.parentTaskId), [tasks]);
-  const taskMap = useMemo(() => {
-    const map = new Map<string, Task>();
-    for (const t of tasks) map.set(t.id, t);
-    return map;
-  }, [tasks]);
+  const taskMap = useMemo(() => indexById(tasks), [tasks]);
 
   useEffect(() => {
     if (!open) return;
@@ -312,7 +309,7 @@ export function CreateWakeupDialog({
       toastManager.add({ title: `已创建唤醒规则「${created.title}」`, type: "success" });
       onOpenChange(false);
     },
-    onError: (err) => setError(err instanceof Error ? err.message : String(err)),
+    onError: (err) => setError(errorMessage(err)),
   });
 
   return (

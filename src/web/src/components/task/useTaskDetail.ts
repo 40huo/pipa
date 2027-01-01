@@ -1,0 +1,174 @@
+import { errorMessage, indexById } from "@/lib/utils.ts";
+import type { AgentRole, Project } from "@pipa/protocol";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
+import { toastManager } from "@/components/ui/toast.tsx";
+import { api, qk } from "../../lib/query.ts";
+import { rpcCall } from "../../lib/rpc.ts";
+import { inspectLiveTaskStream } from "../../lib/stream-reconcile.ts";
+import { useRealtime } from "../../lib/realtime-context.tsx";
+
+export interface TaskDetailViewProps {
+  taskId: string;
+  projects: Project[];
+  roles: AgentRole[];
+  highlightRunId?: string;
+  inDrawer?: boolean;
+  onOpenDoc: (uri: string) => void;
+  onSelectTask?: (taskId: string) => void;
+}
+
+export function useTaskDetail({
+  taskId,
+  projects,
+  roles,
+  highlightRunId,
+  inDrawer = false,
+  onOpenDoc,
+  onSelectTask,
+}: TaskDetailViewProps) {
+  const qc = useQueryClient();
+  const { taskStreams, clearTaskStream } = useRealtime();
+  const [noteDraft, setNoteDraft] = useState("");
+  const [rerunRoleId, setRerunRoleId] = useState("");
+  const [rerunInstruction, setRerunInstruction] = useState("");
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [depPopoverOpen, setDepPopoverOpen] = useState(false);
+  const [inboxContextOpen, setInboxContextOpen] = useState(false);
+
+  const { data: detail, isLoading, error } = useQuery({
+    queryKey: qk.taskDetail(taskId),
+    queryFn: () => api.taskDetail(taskId),
+    enabled: Boolean(taskId),
+  });
+  const allTasksQuery = useQuery({
+    queryKey: qk.tasks(),
+    queryFn: () => api.tasks(),
+  });
+
+  useEffect(() => {
+    if (detail?.task) {
+      setNoteDraft(detail.task.note ?? "");
+      setRerunRoleId(detail.task.roleId ?? "");
+    }
+  }, [detail?.task?.id, detail?.task?.note, detail?.task?.roleId]);
+
+  const liveEntry = taskStreams[taskId];
+  const liveTaskInspection = useMemo(
+    () => inspectLiveTaskStream(liveEntry, detail?.runs ?? []),
+    [liveEntry, detail?.runs],
+  );
+
+  useEffect(() => {
+    if (liveTaskInspection.shouldClear) {
+      clearTaskStream(taskId);
+    }
+  }, [liveTaskInspection.shouldClear, clearTaskStream, taskId]);
+
+  const roleMap = useMemo(() => indexById(roles), [roles]);
+
+  const projectMap = useMemo(() => indexById(projects), [projects]);
+
+  const roleOptions = useMemo(
+    () =>
+      roles
+        .filter((r) => r.enabled)
+        .map((r) => ({
+          value: r.id,
+          label: r.kind === "concierge" ? `${r.name}（总管家）` : r.name,
+        })),
+    [roles],
+  );
+
+  const invalidateTask = () => {
+    void qc.invalidateQueries({ queryKey: qk.taskDetail(taskId) });
+    void qc.invalidateQueries({ queryKey: qk.tasksAll() });
+  };
+  const onError = (err: unknown) => setActionError(errorMessage(err));
+
+  const addDepMutation = useMutation({
+    mutationFn: (blockedByTaskId: string) =>
+      rpcCall("tasks.dependencies.add", { taskId, blockedByTaskId }, { mutate: true }),
+    onSuccess: () => {
+      setActionError(null);
+      setDepPopoverOpen(false);
+      invalidateTask();
+      toastManager.add({ title: "已添加手动前置依赖", type: "success" });
+    },
+    onError,
+  });
+
+  const removeDepMutation = useMutation({
+    mutationFn: (blockedByTaskId: string) =>
+      rpcCall("tasks.dependencies.remove", { taskId, blockedByTaskId }, { mutate: true }),
+    onSuccess: () => {
+      setActionError(null);
+      invalidateTask();
+      toastManager.add({ title: "已移除手动依赖", type: "info" });
+    },
+    onError,
+  });
+
+  const completeMutation = useMutation({
+    mutationFn: () =>
+      rpcCall("tasks.complete", { id: taskId, actor: "human" }, { mutate: true }),
+    onSuccess: () => {
+      setActionError(null);
+      invalidateTask();
+      void qc.invalidateQueries({ queryKey: qk.now() });
+      if (detail?.task.parentTaskId) {
+        void qc.invalidateQueries({ queryKey: qk.taskChildren(detail.task.parentTaskId) });
+      }
+      toastManager.add({ title: "已确认完成任务", type: "success" });
+    },
+    onError,
+  });
+
+  const saveNoteMutation = useMutation({
+    mutationFn: () =>
+      rpcCall(
+        "tasks.update",
+        { id: taskId, note: noteDraft, actor: "human" },
+        { mutate: true },
+      ),
+    onSuccess: () => {
+      invalidateTask();
+      toastManager.add({ title: "备注已保存", type: "success" });
+    },
+    onError,
+  });
+
+  const rerunMutation = useMutation({
+    mutationFn: () =>
+      rpcCall(
+        "tasks.rerun",
+        {
+          id: taskId,
+          roleId: rerunRoleId || undefined,
+          instruction: rerunInstruction.trim() || undefined,
+        },
+        { mutate: true },
+      ),
+    onSuccess: () => {
+      setActionError(null);
+      setRerunInstruction("");
+      invalidateTask();
+      toastManager.add({ title: "已重新派发任务", type: "info" });
+    },
+    onError,
+  });
+
+  return {
+    taskId, inDrawer, onOpenDoc, qc, noteDraft, setNoteDraft, rerunRoleId, setRerunRoleId,
+    rerunInstruction, setRerunInstruction, actionError, inboxContextOpen, setInboxContextOpen,
+    detail, isLoading, error, roleMap, projectMap, roleOptions, completeMutation, saveNoteMutation,
+    rerunMutation,
+    dependencies: {
+      projects, roles, onSelectTask, depPopoverOpen, setDepPopoverOpen, allTasksQuery,
+      addDepMutation, removeDepMutation,
+    },
+    history: {
+      highlightRunId, onOpenDoc, liveEntry, liveTaskInspection, roleMap,
+    },
+  };
+}

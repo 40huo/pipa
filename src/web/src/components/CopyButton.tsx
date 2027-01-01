@@ -1,8 +1,8 @@
 // 轻量复制按钮（复用 Coss @/hooks/use-copy-to-clipboard + Button + Tooltip）
 import { Check, Copy } from "lucide-react";
-import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard";
-import { Button } from "@/components/ui/button";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
+import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard.ts";
+import { Button } from "@/components/ui/button.tsx";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip.tsx";
 
 interface CopyButtonProps {
   value: string;

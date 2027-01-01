@@ -2,8 +2,8 @@
 import { Eye, EyeOff } from "lucide-react";
 import type { ComponentProps } from "react";
 import { useState } from "react";
-import { Button } from "@/components/ui/button";
-import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
+import { Button } from "@/components/ui/button.tsx";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group.tsx";
 
 interface SecretInputProps extends Omit<ComponentProps<typeof InputGroupInput>, "type"> {
   showLabel?: string;

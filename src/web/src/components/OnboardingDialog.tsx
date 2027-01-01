@@ -7,7 +7,7 @@ import type {
 } from "@pipa/protocol";
 import { AlertCircle, ArrowRight, Check, CheckCircle2, Sparkles } from "lucide-react";
 import { useState } from "react";
-import { cn } from "@/lib/utils.ts";
+import { cn, errorMessage } from "@/lib/utils.ts";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
 import { Badge } from "@/components/ui/badge.tsx";
 import { Button } from "@/components/ui/button.tsx";
@@ -113,7 +113,7 @@ export function OnboardingDialog({
       setFeedback({
         variant: "error",
         title: "测试失败",
-        detail: err instanceof Error ? err.message : String(err),
+        detail: errorMessage(err),
       });
     } finally {
       setBusy(false);
@@ -145,7 +145,7 @@ export function OnboardingDialog({
       setFeedback({
         variant: "error",
         title: "保存失败",
-        detail: err instanceof Error ? err.message : String(err),
+        detail: errorMessage(err),
       });
     } finally {
       setBusy(false);

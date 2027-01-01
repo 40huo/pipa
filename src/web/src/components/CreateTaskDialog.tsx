@@ -4,7 +4,7 @@ import type { AgentRole, DispatchMode, Project, Task, TaskPriority } from "@pipa
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, GitBranch, Inbox, UserCheck } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { cn } from "@/lib/utils.ts";
+import { cn, errorMessage } from "@/lib/utils.ts";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
 import { Badge } from "@/components/ui/badge.tsx";
 import { Button } from "@/components/ui/button.tsx";
@@ -175,7 +175,7 @@ export function CreateTaskDialog({
       onOpenChange(false);
     },
     onError: (err) => {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorMessage(err));
     },
   });
 

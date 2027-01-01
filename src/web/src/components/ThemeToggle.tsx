@@ -1,7 +1,7 @@
 // 亮/暗主题切换按钮（仅切换 <html>.dark 与 color-scheme）
 import { Moon, Sun } from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
+import { Button } from "@/components/ui/button.tsx";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip.tsx";
 
 export type ThemeMode = "light" | "dark";
 

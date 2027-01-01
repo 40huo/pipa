@@ -8,7 +8,7 @@ import {
   BreadcrumbList,
   BreadcrumbPage,
   BreadcrumbSeparator,
-} from "@/components/ui/breadcrumb";
+} from "@/components/ui/breadcrumb.tsx";
 import { TaskDetailView } from "../components/TaskDetailView.tsx";
 import { api, qk } from "../lib/query.ts";
 
