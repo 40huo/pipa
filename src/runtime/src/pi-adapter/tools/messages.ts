@@ -6,7 +6,7 @@ import {
   SILENT_REASONS,
   utf8ByteLength,
 } from "@pipa/core";
-import { defineTool, arr, lit, obj, opt, str, union, unknown } from "../../host.ts";
+import { defineTool, arr, bool, lit, obj, opt, str, union } from "../../host.ts";
 import { FocusMetaDoc } from "../signals.ts";
 import { type ToolContext, textResult, readFocusMeta } from "./context.ts";
 
@@ -40,12 +40,12 @@ export function messageTools(context: ToolContext) {
             "总管家显式对外汇报工具（仅 Needs you / Finished / Failed / 回归汇总使用）。默认 notify=false，last_message=true 显式终结本轮。",
           parameters: obj({
             body: str({ description: "向用户汇报的正文（非空且 UTF-8 ≤8192 bytes）" }),
-            notify: opt(unknown({ description: "是否主动触发推送提醒（默认 false）" })),
+            notify: opt(bool({ description: "是否主动触发推送提醒（默认 false）" })),
             attached_outputs: opt(arr(str(), { description: "交付物 bb:// URI 列表（须真实存在）" })),
             category: opt(
               union([lit("needs_you"), lit("finished"), lit("failed"), lit("general")]),
             ),
-            last_message: opt(unknown({ description: "是否显式终结当前 Turn（默认 true）" })),
+            last_message: opt(bool({ description: "是否显式终结当前 Turn（默认 true）" })),
           }),
           async execute(args, api, ctx) {
             const allowedKeys = new Set([
