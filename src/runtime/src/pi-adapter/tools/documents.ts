@@ -6,7 +6,7 @@ import {
   normalizeBbUri,
   type WorkspaceService,
 } from "@pipa/core";
-import { defineTool, arr, lit, num, obj, opt, str, union, unknown } from "../../host.ts";
+import { defineTool, arr, bool, lit, num, obj, opt, str, union } from "../../host.ts";
 import { maybeSpillOutput } from "../spill.ts";
 import { type ToolContext, textResult, readFocusMeta } from "./context.ts";
 
@@ -172,7 +172,7 @@ export function documentTools(context: ToolContext) {
       uri: str({ description: "文档 URI，必须以 bb:// 开头" }),
       old_text: str({ description: "待替换原文片段" }),
       new_text: str({ description: "替换后的新文本" }),
-      replace_all: opt(unknown({ description: "可选布尔值：设为 true 允许替换全部命中" })),
+      replace_all: opt(bool({ description: "可选布尔值：设为 true 允许替换全部命中" })),
       if_version: opt(str({ description: "必填：OCC 短版本令牌 v<rev>-<hash8>" })),
       message: opt(str({ description: "可选修订说明" })),
     }),
@@ -219,7 +219,7 @@ export function documentTools(context: ToolContext) {
         ]),
       ),
       project_id: opt(str({ description: "可选项目 ID 过滤" })),
-      include_preview: opt(unknown({ description: "可选布尔值：返回 preview / frontmatter / byte_size" })),
+      include_preview: opt(bool({ description: "可选布尔值：返回 preview / frontmatter / byte_size" })),
       limit: opt(num({ description: "返回上限（默认 100，最大 500）" })),
     }),
     async execute(args) {
