@@ -59,6 +59,9 @@ export interface PrecheckResult {
   summary?: string;
 }
 
+export type SandboxMode = "auto" | "os" | "process";
+export type SandboxBackendKind = "sandbox-exec" | "bwrap" | "process";
+
 export interface SandboxExecResult {
   exitCode: number;
   stdout: string;
@@ -68,6 +71,12 @@ export interface SandboxExecResult {
   durationMs?: number;
   stdoutBytes?: number;
   stderrBytes?: number;
+  /** 实际使用的沙箱后端（macOS sandbox-exec / Linux bwrap / 受控子进程） */
+  sandboxBackend?: SandboxBackendKind;
+  /** 当 auto 模式下 OS 沙箱不可用并降级为受控子进程时为 true */
+  sandboxDegraded?: boolean;
+  /** 降级原因说明 */
+  sandboxDegradeReason?: string;
 }
 
 export interface SandboxExecStreamOptions {
@@ -76,6 +85,8 @@ export interface SandboxExecStreamOptions {
   /** 允许的超时上限（默认：execContainer 为 120s 或宿主配置，execStreaming 为 1h） */
   maxTimeoutMs?: number;
   authorizedRoot?: string;
+  /** 可选单次调用覆盖沙箱模式（auto / os / process） */
+  sandboxMode?: SandboxMode;
   signal?: AbortSignal;
   /** 可选隔离 HOME 目录（仅受控作业如 preview 使用，防止缓存写入代码仓库） */
   homeDir?: string;
@@ -102,8 +113,15 @@ export interface SandboxHost {
   execContainer(
     projectId: string,
     cmd: string,
-    opts?: { cwd?: string; timeoutMs?: number; authorizedRoot?: string },
-  ): Promise<{ exitCode: number; stdout: string; stderr: string }>;
+    opts?: { cwd?: string; timeoutMs?: number; authorizedRoot?: string; sandboxMode?: SandboxMode },
+  ): Promise<{
+    exitCode: number;
+    stdout: string;
+    stderr: string;
+    sandboxBackend?: SandboxBackendKind;
+    sandboxDegraded?: boolean;
+    sandboxDegradeReason?: string;
+  }>;
   /** 长程流式隔离命令（进程组回收 + 分段输出 + 心跳 + 可配置超时） */
   execStreaming?(
     projectId: string,

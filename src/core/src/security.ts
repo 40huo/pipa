@@ -87,3 +87,458 @@ export function checkCommandSafety(cmd: string): { ok: true } | { ok: false; rea
   }
   return { ok: true };
 }
+
+export type SandboxCommandTier = "deny" | "readonly" | "worktree_write" | "require_gate";
+
+export interface SandboxCommandAssessment {
+  tier: SandboxCommandTier;
+  requiresGate: boolean;
+  reason: string;
+}
+
+const ALWAYS_GATED_NETWORK_CMDS = new Set([
+  "curl", "wget", "nc", "ncat", "netcat", "socat",
+  "ssh", "scp", "sftp", "rsync", "ftp", "telnet",
+  "ping", "dig", "nslookup", "host", "whois", "nmap",
+  "gh", "aws", "gcloud", "az", "docker", "podman", "kubectl", "helm",
+]);
+
+const ALWAYS_GATED_DANGEROUS_CMDS = new Set([
+  "rm", "rmdir", "unlink", "shred",
+  "chmod", "chown", "chgrp",
+  "sudo", "su", "doas",
+  "kill", "pkill", "killall",
+  "launchctl", "systemctl", "service",
+  "mount", "umount", "dd", "mkfs", "fdisk", "diskutil",
+  "crontab", "at", "shutdown", "reboot",
+  "eval", "exec", "source", ".",
+  "npx", "bunx", "pip", "pip3", "brew", "apt", "apt-get", "yum", "dnf", "apk", "gem", "composer",
+]);
+
+const READONLY_UTILITY_CMDS = new Set([
+  "ls", "ll", "pwd", "echo", "printf", "cat", "head", "tail", "wc",
+  "grep", "egrep", "fgrep", "rg", "ag", "stat", "file", "which", "whereis",
+  "command", "type", "test", "[", "[[", "true", "false", "exit",
+  "date", "uname", "whoami", "id", "hostname",
+  "diff", "cmp", "comm", "sort", "uniq", "cut", "tr", "paste", "fold", "fmt", "column",
+  "jq", "tree", "du", "df", "realpath", "readlink", "dirname", "basename",
+  "md5", "md5sum", "shasum", "sha256sum", "cksum", "strings", "hexdump", "xxd", "od",
+  "env", "printenv",
+]);
+
+const GIT_READONLY_SUBCMDS = new Set([
+  "status", "diff", "log", "show", "rev-parse", "rev-list", "ls-files", "ls-tree",
+  "cat-file", "blame", "grep", "describe", "shortlog", "merge-base", "check-ignore",
+  "name-rev", "for-each-ref", "symbolic-ref", "--version", "-v",
+]);
+
+const GIT_ALWAYS_GATED_SUBCMDS = new Set([
+  "push", "fetch", "pull", "clone", "remote", "reset", "clean", "rebase",
+  "filter-branch", "submodule", "config",
+]);
+
+const PKG_MUTATING_SUBCMDS = new Set([
+  "install", "i", "add", "remove", "uninstall", "rm", "publish",
+  "update", "upgrade", "link", "unlink", "x", "dlx", "create", "init",
+]);
+
+const BUN_READONLY_SCRIPTS = new Set([
+  "check", "check:backend", "check:web", "test", "test:backend", "lint", "typecheck",
+]);
+
+const WORKTREE_LOCAL_WRITE_CMDS = new Set(["mkdir", "touch", "cp", "tee"]);
+
+const SENSITIVE_ASSIGN_RE = /^(?:PATH|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_|NODE_OPTIONS|BUN_|GIT_SSH|GIT_PROXY|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY)/i;
+
+interface ParsedSegment {
+  tokens: string[];
+  writeRedirects: string[];
+  hasDangerousEnvAssign: boolean;
+}
+
+function splitShellSegments(cmd: string): {
+  segments: ParsedSegment[];
+  hasSubshellOrSubstitution: boolean;
+  reason?: string;
+} {
+  const segments: ParsedSegment[] = [];
+  let tokens: string[] = [];
+  let writeRedirects: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  let expectingRedirectTarget = false;
+  let isSafeDevNullRedirect = false;
+
+  const pushToken = () => {
+    if (!cur) return;
+    if (expectingRedirectTarget) {
+      if (!isSafeDevNullRedirect && cur !== "/dev/null") {
+        writeRedirects.push(cur);
+      }
+      expectingRedirectTarget = false;
+      isSafeDevNullRedirect = false;
+    } else {
+      tokens.push(cur);
+    }
+    cur = "";
+  };
+
+  const finishSegment = () => {
+    pushToken();
+    if (expectingRedirectTarget) {
+      writeRedirects.push("");
+      expectingRedirectTarget = false;
+    }
+    if (tokens.length > 0 || writeRedirects.length > 0) {
+      let hasDangerousEnvAssign = false;
+      let idx = 0;
+      while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]!)) {
+        if (SENSITIVE_ASSIGN_RE.test(tokens[idx]!)) hasDangerousEnvAssign = true;
+        idx++;
+      }
+      segments.push({
+        tokens: tokens.slice(idx),
+        writeRedirects,
+        hasDangerousEnvAssign,
+      });
+    }
+    tokens = [];
+    writeRedirects = [];
+  };
+
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i]!;
+    const next = cmd[i + 1] ?? "";
+
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else cur += ch;
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < cmd.length) {
+        cur += cmd[i + 1]!;
+        i++;
+        continue;
+      }
+      if (ch === "`" || (ch === "$" && next === "(")) {
+        return { segments: [], hasSubshellOrSubstitution: true, reason: "包含命令替换表达式，需人工审批" };
+      }
+      if (ch === '"') quote = null;
+      else cur += ch;
+      continue;
+    }
+
+    // 未加引号区域
+    if (ch === "\\" && i + 1 < cmd.length) {
+      cur += cmd[i + 1]!;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "`" || (ch === "$" && next === "(")) {
+      return { segments: [], hasSubshellOrSubstitution: true, reason: "包含命令替换表达式，需人工审批" };
+    }
+    if ((ch === "<" || ch === ">") && next === "(") {
+      return { segments: [], hasSubshellOrSubstitution: true, reason: "包含进程替换，需人工审批" };
+    }
+    if (ch === "(" || ch === ")" || ch === "{" || ch === "}") {
+      return { segments: [], hasSubshellOrSubstitution: true, reason: "包含子 Shell 分组，需人工审批" };
+    }
+    if (ch === "\n" || ch === ";") {
+      finishSegment();
+      continue;
+    }
+    if (ch === "|" && next === "|") {
+      finishSegment();
+      i++;
+      continue;
+    }
+    if (ch === "&" && next === "&") {
+      finishSegment();
+      i++;
+      continue;
+    }
+    if (ch === "|") {
+      finishSegment();
+      continue;
+    }
+    if (ch === "&" && next === ">") {
+      pushToken();
+      expectingRedirectTarget = true;
+      isSafeDevNullRedirect = false;
+      i++;
+      if (cmd[i + 1] === ">") i++;
+      continue;
+    }
+    if (ch === "&") {
+      // 后台运行符 & 视作非只读高风险
+      return { segments: [], hasSubshellOrSubstitution: true, reason: "包含后台执行操作符 &，需人工审批" };
+    }
+    if (ch === ">") {
+      // 检查是否为纯 fd 重定向（如 2>&1 / 1>&2）
+      const fdPrefix = cur === "1" || cur === "2";
+      if (fdPrefix) cur = "";
+      else pushToken();
+      if (next === "&") {
+        // 形如 2>&1：读取目标 fd 并跳过
+        i += 2;
+        while (i < cmd.length && /\d/.test(cmd[i]!)) i++;
+        i--;
+        continue;
+      }
+      if (next === ">" || next === "|") i++;
+      expectingRedirectTarget = true;
+      isSafeDevNullRedirect = false;
+      continue;
+    }
+    if (ch === "<" && next === ">") {
+      pushToken();
+      expectingRedirectTarget = true;
+      isSafeDevNullRedirect = false;
+      i++;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      pushToken();
+      continue;
+    }
+    cur += ch;
+  }
+
+  finishSegment();
+  return { segments, hasSubshellOrSubstitution: false };
+}
+
+function isSafeRelativeTarget(target: string): boolean {
+  if (!target || target.startsWith("/") || target.startsWith("~") || target.includes("$")) {
+    return false;
+  }
+  const parts = target.split(/[\\/]+/);
+  return !parts.includes("..");
+}
+
+function isReadOnlySegment(tokens: string[]): boolean {
+  if (tokens.length === 0) return true;
+  const rawBin = tokens[0]!;
+  const bin = rawBin.includes("/") ? rawBin.slice(rawBin.lastIndexOf("/") + 1) : rawBin;
+  const args = tokens.slice(1);
+
+  if (READONLY_UTILITY_CMDS.has(bin)) return true;
+
+  if (bin === "find") {
+    const mutatingFlags = new Set([
+      "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fls", "-fprint", "-fprint0", "-fprintf",
+    ]);
+    return !args.some((a) => mutatingFlags.has(a));
+  }
+
+  if (bin === "sed") {
+    return !args.some((a) => a === "-i" || a.startsWith("-i") || a.startsWith("--in-place"));
+  }
+
+  if (bin === "git") {
+    // 跳过如 -C <dir> / --no-pager 等全局只读前置参数
+    let i = 0;
+    while (i < args.length) {
+      const a = args[i]!;
+      if (a === "-C" || a === "--git-dir" || a === "--work-tree") {
+        i += 2;
+        continue;
+      }
+      if (a === "--no-pager" || a === "-p" || a === "--paginate") {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    const sub = args[i];
+    const rest = args.slice(i + 1);
+    if (!sub) return true;
+    if (GIT_READONLY_SUBCMDS.has(sub)) return true;
+    if (sub === "branch") {
+      const mutFlags = new Set(["-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy", "-f"]);
+      return !rest.some((a) => mutFlags.has(a)) && !rest.some((a) => !a.startsWith("-"));
+    }
+    if (sub === "tag") {
+      return rest.length === 0 || rest.every((a) => a === "-l" || a === "--list" || a.startsWith("-n"));
+    }
+    if (sub === "stash" && rest[0] === "list") return true;
+    if (sub === "worktree" && rest[0] === "list") return true;
+    return false;
+  }
+
+  if (bin === "bun") {
+    const sub = args[0];
+    if (sub === "--version" || sub === "-v" || sub === "test") return true;
+    if (sub === "run" && args[1] && BUN_READONLY_SCRIPTS.has(args[1])) return true;
+    return false;
+  }
+
+  if (bin === "tsc") {
+    return args.includes("--noEmit") || args.includes("--version") || args.includes("-v");
+  }
+
+  if (bin === "node" || bin === "npm" || bin === "pnpm" || bin === "yarn" || bin === "python" || bin === "python3" || bin === "rustc") {
+    return args.length === 1 && (args[0] === "--version" || args[0] === "-v");
+  }
+
+  if (bin === "cargo") {
+    return args[0] === "--version" || args[0] === "-v" || args[0] === "check" || args[0] === "test";
+  }
+
+  if (bin === "go") {
+    return args[0] === "version" || args[0] === "test" || args[0] === "vet";
+  }
+
+  if (bin === "pytest" || bin === "vitest" || bin === "jest" || bin === "oxlint") {
+    return true;
+  }
+  if (bin === "eslint") {
+    return !args.includes("--fix");
+  }
+  if (bin === "biome") {
+    return args[0] === "check" && !args.includes("--write") && !args.includes("--apply");
+  }
+
+  return false;
+}
+
+function checkAlwaysGatedSegment(tokens: string[]): string | null {
+  if (tokens.length === 0) return null;
+  const rawBin = tokens[0]!;
+  const bin = rawBin.includes("/") ? rawBin.slice(rawBin.lastIndexOf("/") + 1) : rawBin;
+  const args = tokens.slice(1);
+
+  if (ALWAYS_GATED_NETWORK_CMDS.has(bin)) {
+    return `高风险网络或外部系统命令 "${bin}" 需人工审批`;
+  }
+  if (ALWAYS_GATED_DANGEROUS_CMDS.has(bin)) {
+    return `高风险破坏性或系统级命令 "${bin}" 需人工审批`;
+  }
+  if (bin === "npm" || bin === "pnpm" || bin === "yarn" || bin === "bun") {
+    const sub = args[0];
+    if (sub && PKG_MUTATING_SUBCMDS.has(sub)) {
+      return `包管理变更或网络拉取命令 "${bin} ${sub}" 需人工审批`;
+    }
+  }
+  if (bin === "git") {
+    let i = 0;
+    while (i < args.length) {
+      const a = args[i]!;
+      if (a === "-C" || a === "--git-dir" || a === "--work-tree") {
+        i += 2;
+        continue;
+      }
+      if (a.startsWith("-")) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    const sub = args[i];
+    if (sub && GIT_ALWAYS_GATED_SUBCMDS.has(sub)) {
+      return `高风险 Git 命令 "git ${sub}" 需人工审批`;
+    }
+  }
+  if ((bin === "cargo" && (args[0] === "install" || args[0] === "publish")) ||
+      (bin === "go" && (args[0] === "install" || args[0] === "get"))) {
+    return `包安装或发布命令 "${bin} ${args[0]}" 需人工审批`;
+  }
+  return null;
+}
+
+function isAllowedWorktreeLocalWriteSegment(tokens: string[]): boolean {
+  if (isReadOnlySegment(tokens)) return true;
+  if (tokens.length === 0) return true;
+  const rawBin = tokens[0]!;
+  const bin = rawBin.includes("/") ? rawBin.slice(rawBin.lastIndexOf("/") + 1) : rawBin;
+  const args = tokens.slice(1);
+  if (WORKTREE_LOCAL_WRITE_CMDS.has(bin)) {
+    const pathArgs = args.filter((a) => !a.startsWith("-"));
+    return pathArgs.length > 0 && pathArgs.every(isSafeRelativeTarget);
+  }
+  if (bin === "git" && (args[0] === "add" || args[0] === "commit")) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 沙箱命令分级策略：
+ * - deny：触发 checkCommandSafety 硬拦截，永不执行且不创建审批单
+ * - readonly：纯只读检查/查询白名单命令，直接执行不打断研发流
+ * - worktree_write：隔离任务 worktree 内受限相对路径本地写入，保留常规研发流
+ * - require_gate：高风险网络/破坏/提权/非只读白名单写命令，必须经 ActionGate 人工批准
+ */
+export function classifySandboxCommand(
+  cmd: string,
+  opts?: { inIsolatedWorktree?: boolean },
+): SandboxCommandAssessment {
+  const safety = checkCommandSafety(cmd);
+  if (!safety.ok) {
+    return { tier: "deny", requiresGate: false, reason: safety.reason };
+  }
+
+  const parsed = splitShellSegments(cmd);
+  if (parsed.hasSubshellOrSubstitution) {
+    return {
+      tier: "require_gate",
+      requiresGate: true,
+      reason: parsed.reason ?? "包含高风险 Shell 语法，需人工审批",
+    };
+  }
+
+  if (parsed.segments.length === 0) {
+    return { tier: "readonly", requiresGate: false, reason: "空命令" };
+  }
+
+  let hasWriteRedirect = false;
+  let allReadOnly = true;
+  let allWorktreeLocalWrite = true;
+
+  for (const seg of parsed.segments) {
+    if (seg.hasDangerousEnvAssign) {
+      return { tier: "require_gate", requiresGate: true, reason: "修改敏感环境变量需人工审批" };
+    }
+    const gatedReason = checkAlwaysGatedSegment(seg.tokens);
+    if (gatedReason) {
+      return { tier: "require_gate", requiresGate: true, reason: gatedReason };
+    }
+    if (seg.writeRedirects.length > 0) {
+      hasWriteRedirect = true;
+      allReadOnly = false;
+      if (!seg.writeRedirects.every(isSafeRelativeTarget)) {
+        return {
+          tier: "require_gate",
+          requiresGate: true,
+          reason: "输出重定向指向工作区外或动态路径，需人工审批",
+        };
+      }
+    }
+    if (!isReadOnlySegment(seg.tokens)) {
+      allReadOnly = false;
+    }
+    if (!isAllowedWorktreeLocalWriteSegment(seg.tokens)) {
+      allWorktreeLocalWrite = false;
+    }
+  }
+
+  if (allReadOnly && !hasWriteRedirect) {
+    return { tier: "readonly", requiresGate: false, reason: "只读检查命令" };
+  }
+
+  if (opts?.inIsolatedWorktree && allWorktreeLocalWrite) {
+    return { tier: "worktree_write", requiresGate: false, reason: "隔离工作树内受限本地写入" };
+  }
+
+  return {
+    tier: "require_gate",
+    requiresGate: true,
+    reason: "非只读白名单写操作命令，需人工审批",
+  };
+}

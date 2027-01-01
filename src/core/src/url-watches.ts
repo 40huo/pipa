@@ -13,6 +13,7 @@ import {
   WATCH_FETCH_TIMEOUT_MS,
   WATCH_MAX_BODY_BYTES,
   type DnsLookupFn,
+  type UrlSafetyOptions,
 } from "./url-safety.ts";
 
 export const WATCH_MIN_INTERVAL_SEC = 60;
@@ -251,6 +252,14 @@ export class UrlWatchService {
     this.opts = opts;
     this.now = opts.now ?? (() => Date.now());
     this.workflow = workflow ?? new WorkflowStore(db, this.now);
+  }
+
+  /** 暴露已配置的 URL 安全策略（域名白名单与 DNS 解析器），供 http_request 等出站工具复用 */
+  getUrlSafetyOptions(): UrlSafetyOptions {
+    return {
+      allowedHosts: this.opts.allowedHosts,
+      dnsLookup: this.opts.dnsLookup,
+    };
   }
 
   async create(input: CreateUrlWatchInput): Promise<UrlWatchSummary> {

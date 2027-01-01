@@ -1,5 +1,15 @@
 import type { ActionGate } from "@pipa/protocol";
-import { checkCommandSafety } from "@pipa/core";
+import {
+  checkCommandSafety,
+  classifySandboxCommand,
+  HTTP_REQUEST_MAX_BODY_BYTES,
+  HTTP_REQUEST_MAX_REDIRECTS,
+  mockTransportDnsLookup,
+  readBodyWithLimit,
+  safeFetchWithRedirects,
+  validateWatchUrl,
+  type UrlSafetyOptions,
+} from "@pipa/core";
 import { defineTool, lit, num, obj, opt, str, union, unknown } from "../../host.ts";
 import { GateDecisionSignal } from "../signals.ts";
 import { maybeSpillOutput } from "../spill.ts";
@@ -100,7 +110,7 @@ export function actionTools(context: ToolContext) {
   const httpRequest = defineTool({
     name: "http_request",
     description:
-      "发起 HTTP 请求。GET/HEAD 只读请求自动执行；POST/PUT/PATCH/DELETE 写入请求自动触发 Action Gate 等待批准。",
+      "发起 HTTP 请求（内置 SSRF 与重定向安全校验，最多 5 跳）。GET/HEAD 只读请求自动执行；POST/PUT/PATCH/DELETE 写入请求自动触发 Action Gate 等待批准。",
     parameters: obj({
       url: str({ description: "完整 http/https URL" }),
       method: opt(union([lit("GET"), lit("HEAD"), lit("POST"), lit("PUT"), lit("PATCH"), lit("DELETE")])),
@@ -114,9 +124,23 @@ export function actionTools(context: ToolContext) {
       if (run && !run.spec.role.policy.allowExternalActions && method !== "GET" && method !== "HEAD") {
         return textResult("角色未获外部写入授权", true);
       }
-      const parsedUrl = new URL(args.url);
-      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-        return textResult(`仅允许 http/https 协议：${args.url}`, true);
+
+      const watchSafety = deps.urlWatches?.getUrlSafetyOptions?.();
+      const baseSafety: UrlSafetyOptions = {
+        allowedHosts: deps.httpUrlSafety?.allowedHosts ?? watchSafety?.allowedHosts,
+        dnsLookup: deps.httpUrlSafety?.dnsLookup ?? watchSafety?.dnsLookup,
+      };
+      const effectiveSafety: UrlSafetyOptions = {
+        allowedHosts: baseSafety.allowedHosts,
+        dnsLookup: baseSafety.dnsLookup ?? (deps.fetchImpl ? mockTransportDnsLookup : undefined),
+      };
+
+      let parsedUrl: URL;
+      try {
+        const checked = await validateWatchUrl(args.url, effectiveSafety);
+        parsedUrl = checked.url;
+      } catch (err) {
+        return textResult(err instanceof Error ? err.message : String(err), true);
       }
 
       const executeHttp = async (locked: {
@@ -126,36 +150,44 @@ export function actionTools(context: ToolContext) {
         body?: string;
         secret_alias?: string;
       }) => {
-        const u = new URL(locked.url);
-        const mergedHeaders: Record<string, string> = { ...locked.headers };
-        if (locked.secret_alias) {
-          if (!deps.secrets) {
-            return textResult(`未配置凭证代理，无法解析别名 "${locked.secret_alias}"`, true);
-          }
-          const injected = await deps.secrets.resolveHeaders(u.hostname, locked.secret_alias);
-          if (!injected) {
-            return textResult(`未找到凭证别名 "${locked.secret_alias}"`, true);
-          }
-          Object.assign(mergedHeaders, injected);
+        try {
+          const { response: resp } = await safeFetchWithRedirects(locked.url, {
+            method: locked.method,
+            headers: locked.headers,
+            body: locked.method === "GET" || locked.method === "HEAD" ? undefined : locked.body,
+            signal: ctx.abortSignal,
+            fetchImpl: deps.fetchImpl,
+            allowedHosts: baseSafety.allowedHosts,
+            dnsLookup: baseSafety.dnsLookup,
+            maxRedirects: HTTP_REQUEST_MAX_REDIRECTS,
+            resolveSecretHeaders: locked.secret_alias
+              ? async (hostname) => {
+                  if (!deps.secrets) {
+                    throw new Error(`未配置凭证代理，无法解析别名 "${locked.secret_alias}"`);
+                  }
+                  const injected = await deps.secrets.resolveHeaders(hostname, locked.secret_alias!);
+                  if (!injected) {
+                    throw new Error(`未找到凭证别名 "${locked.secret_alias}"`);
+                  }
+                  return injected;
+                }
+              : undefined,
+          });
+          const rawText = locked.method === "HEAD"
+            ? ""
+            : await readBodyWithLimit(resp, HTTP_REQUEST_MAX_BODY_BYTES);
+          const combined = `HTTP ${resp.status} ${resp.statusText}\n---\n${rawText}`;
+          const meta = await readFocusMeta(api, ctx);
+          const spilled = await maybeSpillOutput(combined, {
+            blobs: deps.blobs,
+            bb: deps.bb,
+            updatedBy: `focus:${meta?.focusId || api.conversationId}`,
+          });
+          if (spilled.spillUri) run?.onArtifact(spilled.spillUri);
+          return textResult(spilled.text, !resp.ok);
+        } catch (err) {
+          return textResult(err instanceof Error ? err.message : String(err), true);
         }
-        const doFetch = deps.fetchImpl ?? fetch;
-        const resp = await doFetch(locked.url, {
-          signal: ctx.abortSignal,
-          redirect: "error",
-          method: locked.method,
-          headers: mergedHeaders,
-          body: locked.method === "GET" || locked.method === "HEAD" ? undefined : locked.body,
-        });
-        const rawText = await resp.text();
-        const combined = `HTTP ${resp.status} ${resp.statusText}\n---\n${rawText}`;
-        const meta = await readFocusMeta(api, ctx);
-        const spilled = await maybeSpillOutput(combined, {
-          blobs: deps.blobs,
-          bb: deps.bb,
-          updatedBy: `focus:${meta?.focusId || api.conversationId}`,
-        });
-        if (spilled.spillUri) run?.onArtifact(spilled.spillUri);
-        return textResult(spilled.text, !resp.ok);
       };
 
       const safeHeaders: Record<string, string> = {};
@@ -235,11 +267,13 @@ export function actionTools(context: ToolContext) {
 
   const sandboxExec = defineTool({
     name: "sandbox_exec",
-    description: "在项目隔离沙箱或任务独立工作树中执行 shell 命令，输出自动防爆窗。",
+    description:
+      "在项目隔离沙箱或任务独立工作树中执行 shell 命令，输出自动防爆窗。高风险写/网络命令将触发 Action Gate 审批。",
     parameters: obj({
       cmd: str({ description: "要执行的 shell 命令" }),
       cwd: opt(str({ description: "可选工作目录（省略时默认使用本轮隔离工作树或已授权目录）" })),
       timeout_ms: opt(num({ description: "可选超时毫秒（默认 30000）" })),
+      preview: opt(str({ description: "高风险命令给人类展示的审批摘要" })),
     }),
     async execute(args, api, ctx) {
       const worktreePath = run?.spec.worktreePath;
@@ -263,30 +297,91 @@ export function actionTools(context: ToolContext) {
           }
         }
       }
-      const check = checkCommandSafety(args.cmd);
-      if (!check.ok) {
-        return textResult(`命令被安全基线拦截：${check.reason}`, true);
+
+      const assessment = classifySandboxCommand(args.cmd, {
+        inIsolatedWorktree: Boolean(worktreePath),
+      });
+      if (assessment.tier === "deny") {
+        return textResult(`命令被安全基线拦截：${assessment.reason}`, true);
       }
-      const res = await deps.sandbox.execContainer(deps.projectId, args.cmd, {
-        cwd: effectiveCwd,
-        authorizedRoot: worktreePath,
-        timeoutMs: args.timeout_ms ?? 30_000,
-      });
-      const combined = [
-        `exit_code: ${res.exitCode}`,
-        res.stdout ? `--- stdout ---\n${res.stdout}` : "",
-        res.stderr ? `--- stderr ---\n${res.stderr}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n");
+
+      const executeShell = async (locked: { cmd: string; cwd?: string; timeoutMs: number }) => {
+        const safety = checkCommandSafety(locked.cmd);
+        if (!safety.ok) {
+          return textResult(`命令被安全基线拦截：${safety.reason}`, true);
+        }
+        const res = await deps.sandbox.execContainer(deps.projectId, locked.cmd, {
+          cwd: locked.cwd,
+          authorizedRoot: worktreePath,
+          timeoutMs: locked.timeoutMs,
+        });
+        const combined = [
+          `exit_code: ${res.exitCode}`,
+          res.sandboxDegraded
+            ? `sandbox_degraded: true (${res.sandboxDegradeReason ?? "os_sandbox_unavailable"})`
+            : "",
+          res.stdout ? `--- stdout ---\n${res.stdout}` : "",
+          res.stderr ? `--- stderr ---\n${res.stderr}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+        const meta = await readFocusMeta(api, ctx);
+        const spilled = await maybeSpillOutput(combined, {
+          blobs: deps.blobs,
+          bb: deps.bb,
+          updatedBy: `focus:${meta?.focusId || api.conversationId}`,
+        });
+        if (spilled.spillUri) run?.onArtifact(spilled.spillUri);
+        return textResult(spilled.text, res.exitCode !== 0);
+      };
+
+      if (!assessment.requiresGate) {
+        return executeShell({
+          cmd: args.cmd,
+          cwd: effectiveCwd,
+          timeoutMs: args.timeout_ms ?? 30_000,
+        });
+      }
+
+      const checkpoint = api.checkpoint as { gateId: string; payloadHash?: string } | undefined;
+      if (checkpoint) {
+        const sig = await api.readSignal(GateDecisionSignal, checkpoint.gateId, ctx);
+        if (sig?.kind === "value") {
+          if (sig.value.decision !== "approved") {
+            return textResult(
+              `人类已拒绝该沙箱命令（gate=${checkpoint.gateId}，备注：${sig.value.resolution ?? "无"}）。`,
+              true,
+            );
+          }
+          const locked = sig.value.verifiedPayload as {
+            cmd: string;
+            cwd?: string;
+            timeoutMs: number;
+          };
+          return executeShell(locked);
+        }
+      }
+
       const meta = await readFocusMeta(api, ctx);
-      const spilled = await maybeSpillOutput(combined, {
-        blobs: deps.blobs,
-        bb: deps.bb,
-        updatedBy: `focus:${meta?.focusId || api.conversationId}`,
+      const lockedPayload = {
+        cmd: args.cmd,
+        cwd: effectiveCwd,
+        timeoutMs: args.timeout_ms ?? 30_000,
+      };
+      const gate = await deps.gates.create({
+        projectId: deps.projectId,
+        focusId: gateFocus(meta?.focusId || String(api.conversationId)),
+        taskId: String(api.taskId),
+        kind: "approve",
+        title: "sandbox_exec",
+        preview: args.preview ?? `[${assessment.reason}] ${args.cmd}`,
+        payload: lockedPayload,
       });
-      if (spilled.spillUri) run?.onArtifact(spilled.spillUri);
-      return textResult(spilled.text, res.exitCode !== 0);
+      return {
+        kind: "sleep" as const,
+        checkpoint: { gateId: gate.id, payloadHash: gate.payloadHash },
+        signals: [GateDecisionSignal.key(gate.id)],
+      };
     },
   });
 

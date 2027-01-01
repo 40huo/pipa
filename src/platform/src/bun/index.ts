@@ -293,7 +293,14 @@ function cosine(a: number[], b: number[]): number {
   return denom === 0 ? 0 : dot / denom;
 }
 
-export { BunSandboxHost, killProcessGroup, type BunSandboxHostOptions } from "./sandbox.ts";
+export {
+  buildOsSandboxCommand,
+  BunSandboxHost,
+  killProcessGroup,
+  type BunSandboxHostOptions,
+  type OsSandboxBuildInput,
+  type OsSandboxCommandSpec,
+} from "./sandbox.ts";
 
 /** 可控内存 AlarmHost（供单机墙钟或模拟时钟单测精确校验武装时刻） */
 export class MemoryAlarmHost implements AlarmHost {

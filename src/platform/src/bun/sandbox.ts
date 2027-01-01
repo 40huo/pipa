@@ -1,8 +1,15 @@
-// 单机 Bun 弹性沙箱执行驱动：项目级隔离工作目录 + 超时强杀 + 0-Token 预检脚本执行器
-import { realpathSync } from "node:fs";
+// 单机 Bun 弹性沙箱执行驱动：项目级隔离工作目录 + 可选 OS 级沙箱 + 超时强杀 + 隔离短生命周期子进程 0-Token 预检脚本执行器
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { mkdir, realpath } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
-import type { SandboxExecResult, SandboxExecStreamOptions, SandboxHost } from "../types.ts";
+import type {
+  SandboxBackendKind,
+  SandboxExecResult,
+  SandboxExecStreamOptions,
+  SandboxHost,
+  SandboxMode,
+} from "../types.ts";
 
 export interface BunSandboxHostOptions {
   /** 所有项目沙箱工作目录根路径 */
@@ -15,10 +22,38 @@ export interface BunSandboxHostOptions {
   controlDataDir?: string;
   /** 长程流式作业默认最大超时上限（毫秒，默认 60 分钟） */
   maxJobTimeoutMs?: number;
+  /** 沙箱隔离模式：auto（默认，优先 OS 沙箱不可用则降级标注）/ os（强制 OS 沙箱）/ process（仅受控子进程） */
+  sandboxMode?: SandboxMode;
+  /** 仅测试/自定义用：覆盖运行平台（darwin / linux / win32） */
+  platform?: NodeJS.Platform;
+  /** 仅测试/自定义用：覆盖可执行文件探测（如模拟 sandbox-exec / bwrap 存在或缺失） */
+  whichBin?: (bin: string) => string | null;
+}
+
+export interface OsSandboxBuildInput {
+  cmd: string;
+  cwd: string;
+  homeDir: string;
+  tmpDir: string;
+  controlDataDir?: string;
+  extraWritableDirs?: string[];
+  platform: NodeJS.Platform;
+  sandboxMode: SandboxMode;
+  whichBin: (bin: string) => string | null;
+}
+
+export interface OsSandboxCommandSpec {
+  argv: string[];
+  backend: SandboxBackendKind;
+  degraded: boolean;
+  degradeReason?: string;
+  profile?: string;
 }
 
 const DEFAULT_MAX_JOB_TIMEOUT_MS = 60 * 60_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
+const RUN_SCRIPT_MAX_OUTPUT_BYTES = 1024 * 1024;
+const RUN_SCRIPT_RESULT_MARKER = "__PIPA_RUNSCRIPT_RESULT__:";
 const BLOCKED_ENV_KEY_PATTERN = /(SECRET|TOKEN|KEY|PASSWORD|CREDENTIAL|AUTH|COOKIE)/i;
 const ALLOWED_PREVIEW_ENV_KEYS = new Set([
   "PIPA_DATA_DIR",
@@ -31,6 +66,307 @@ const ALLOWED_PREVIEW_ENV_KEYS = new Set([
   "NO_COLOR",
   "CI",
 ]);
+
+/**
+ * 独立短生命周期子进程求值引导脚本：
+ * - 子进程在父进程侧以空敏感环境启动（无 PIPA_* / 主密钥 / 宿主 env），物理隔离主进程内存
+ * - 在执行用户代码前先锁定外层 globalThis 危险全局，再于禁用 eval/Function 代码生成的独立 node:vm 上下文中执行
+ * - 仅通过 stdin/stdout JSON 管道交换入参与结果，异常或超时由父进程按进程组强杀
+ */
+const RUN_SCRIPT_WORKER_SOURCE = `
+import fs from "node:fs";
+import vm from "node:vm";
+
+const MARKER = ${JSON.stringify(RUN_SCRIPT_RESULT_MARKER)};
+const writeOut = (s) => fs.writeSync(1, s);
+const exitNow = process.exit.bind(process);
+const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
+const hostClearTimeout = globalThis.clearTimeout.bind(globalThis);
+const rawStdin = fs.readFileSync(0, "utf8");
+
+for (const key of [
+  "process",
+  "Bun",
+  "require",
+  "fetch",
+  "WebSocket",
+  "XMLHttpRequest",
+  "Worker",
+  "SharedArrayBuffer",
+  "Atomics",
+  "importScripts",
+  "setImmediate",
+  "clearImmediate",
+]) {
+  try {
+    Object.defineProperty(globalThis, key, {
+      value: undefined,
+      writable: false,
+      configurable: false,
+    });
+  } catch {
+    // 不可重配置属性保持原样
+  }
+}
+
+function emit(payload) {
+  let encoded;
+  try {
+    encoded = JSON.stringify(payload);
+  } catch {
+    encoded = JSON.stringify({
+      ok: false,
+      output: "脚本返回值无法序列化为 JSON",
+      logs: typeof payload.logs === "string" ? payload.logs : "",
+    });
+  }
+  writeOut("\\n" + MARKER + encoded + "\\n");
+  exitNow(0);
+}
+
+const logs = [];
+try {
+  const req = JSON.parse(rawStdin || "{}");
+  const code = typeof req.code === "string" ? req.code : "";
+  const hasInput = Boolean(req.hasInput);
+  const inputJson = typeof req.inputJson === "string" ? req.inputJson : "";
+
+  const pushLog = (line) => {
+    if (logs.length < 500) logs.push(String(line));
+  };
+  const safeSetTimeout = (fn, ms) => {
+    if (typeof fn !== "function") return 0;
+    const delay = Number.isFinite(ms) ? Math.max(0, Math.min(Number(ms), 15_000)) : 0;
+    return Number(hostSetTimeout(() => fn(), delay));
+  };
+  const safeClearTimeout = (id) => {
+    hostClearTimeout(id);
+  };
+
+  const ctx = vm.createContext(
+    {
+      __hasInput: hasInput,
+      __inputJson: inputJson,
+      __pushLog: pushLog,
+      __setTimeout: safeSetTimeout,
+      __clearTimeout: safeClearTimeout,
+    },
+    { codeGeneration: { strings: false, wasm: false } },
+  );
+
+  // 在 VM 内部 Realm 构造 input / console / setTimeout，切断通过原型链触达外层 Function 构造器的通道
+  vm.runInContext(\`
+    const __bootPush = __pushLog;
+    const __bootSetTimeout = __setTimeout;
+    const __bootClearTimeout = __clearTimeout;
+    const input = __hasInput ? JSON.parse(__inputJson) : undefined;
+    const console = Object.freeze({
+      log: (...args) => __bootPush(args.map(String).join(" ")),
+      warn: (...args) => __bootPush("[warn] " + args.map(String).join(" ")),
+      error: (...args) => __bootPush("[err] " + args.map(String).join(" ")),
+    });
+    const setTimeout = (fn, ms) => __bootSetTimeout(fn, ms);
+    const clearTimeout = (id) => __bootClearTimeout(id);
+    delete globalThis.__hasInput;
+    delete globalThis.__inputJson;
+    delete globalThis.__pushLog;
+    delete globalThis.__setTimeout;
+    delete globalThis.__clearTimeout;
+  \`, ctx);
+
+  const output = await vm.runInContext(
+    "(async () => {\\n\\"use strict\\";\\n" + code + "\\n})()",
+    ctx,
+  );
+  emit({ ok: true, output, logs: logs.join("\\n") });
+} catch (err) {
+  const msg = err && typeof err === "object" && "message" in err ? String(err.message) : String(err);
+  emit({ ok: false, output: msg, logs: logs.join("\\n") });
+}
+`;
+
+function escapeSbplString(p: string): string {
+  return p.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function collectAncestorDirs(ancestor: string, descendant: string): string[] {
+  const normAnc = resolve(ancestor);
+  let cur = resolve(descendant);
+  if (!isInsideOrEqual(cur, normAnc)) return [];
+  const out: string[] = [];
+  while (cur !== normAnc) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    out.push(parent);
+    cur = parent;
+  }
+  return out;
+}
+
+/** 构造 macOS sandbox-exec（Seatbelt）与 Linux bwrap 命令封装；环境缺失时按 sandboxMode 决定降级或报错 */
+export function buildOsSandboxCommand(input: OsSandboxBuildInput): OsSandboxCommandSpec {
+  const shellArgv = ["/bin/sh", "-c", input.cmd];
+  if (input.sandboxMode === "process") {
+    return { argv: shellArgv, backend: "process", degraded: false };
+  }
+
+  const writableDirs = [
+    ...new Set(
+      [
+        input.cwd,
+        input.homeDir,
+        input.tmpDir,
+        ...(input.extraWritableDirs ?? []),
+      ]
+        .filter(Boolean)
+        .map((d) => resolveRealOrAbs(d)),
+    ),
+  ];
+
+  if (input.platform === "darwin") {
+    const bin = input.whichBin("sandbox-exec");
+    if (!bin) {
+      if (input.sandboxMode === "os") {
+        throw new Error(
+          "SANDBOX_OS_UNAVAILABLE：当前 macOS 环境未找到 sandbox-exec，且已显式要求 os 沙箱模式",
+        );
+      }
+      return {
+        argv: shellArgv,
+        backend: "process",
+        degraded: true,
+        degradeReason: "未找到 macOS sandbox-exec，已降级为受控子进程",
+      };
+    }
+
+    const macWritableDirs = [...new Set([...writableDirs, "/private/tmp", "/tmp"])];
+    const writeAllowEntries = [
+      `  (literal "/dev/null")`,
+      `  (literal "/dev/tty")`,
+      `  (literal "/dev/dtracehelper")`,
+      ...macWritableDirs.map((d) => `  (subpath "${escapeSbplString(d)}")`),
+    ].join("\n");
+
+    const lines: string[] = [
+      "(version 1)",
+      "(allow default)",
+      "(deny file-write*)",
+      "(allow file-write*",
+      `${writeAllowEntries})`,
+    ];
+
+    if (input.controlDataDir) {
+      const ctrl = resolveRealOrAbs(input.controlDataDir);
+      lines.push(`(deny file-read* file-write* (subpath "${escapeSbplString(ctrl)}"))`);
+      // 若 cwd / homeDir 位于 controlDataDir/sandboxes/... 下，仅恢复目标目录及其祖先目录 metadata 遍历权限
+      const allowedInsideCtrl = writableDirs.filter((d) => isInsideOrEqual(d, ctrl));
+      if (allowedInsideCtrl.length > 0) {
+        const ancestors = [
+          ...new Set(allowedInsideCtrl.flatMap((d) => collectAncestorDirs(ctrl, d))),
+        ];
+        if (ancestors.length > 0) {
+          lines.push(
+            `(allow file-read-metadata\n${ancestors.map((a) => `  (literal "${escapeSbplString(a)}")`).join("\n")})`,
+          );
+        }
+        lines.push(
+          `(allow file-read* file-write*\n${allowedInsideCtrl.map((d) => `  (subpath "${escapeSbplString(d)}")`).join("\n")})`,
+        );
+      }
+    }
+
+    const profile = `${lines.join("\n")}\n`;
+    return {
+      argv: [bin, "-p", profile, "/bin/sh", "-c", input.cmd],
+      backend: "sandbox-exec",
+      degraded: false,
+      profile,
+    };
+  }
+
+  if (input.platform === "linux") {
+    const bin = input.whichBin("bwrap");
+    if (!bin) {
+      if (input.sandboxMode === "os") {
+        throw new Error(
+          "SANDBOX_OS_UNAVAILABLE：当前 Linux 环境未找到 bwrap，且已显式要求 os 沙箱模式",
+        );
+      }
+      return {
+        argv: shellArgv,
+        backend: "process",
+        degraded: true,
+        degradeReason: "未找到 Linux bwrap，已降级为受控子进程",
+      };
+    }
+
+    const args: string[] = [
+      "--die-with-parent",
+      "--new-session",
+      "--ro-bind",
+      "/",
+      "/",
+      "--dev",
+      "/dev",
+      "--proc",
+      "/proc",
+      "--tmpfs",
+      "/tmp",
+    ];
+    if (input.controlDataDir) {
+      const ctrl = resolveRealOrAbs(input.controlDataDir);
+      args.push("--tmpfs", ctrl);
+    }
+    for (const dir of writableDirs) {
+      if (dir === "/tmp") continue;
+      args.push("--bind", dir, dir);
+    }
+    args.push("--chdir", input.cwd, "--", "/bin/sh", "-c", input.cmd);
+    return {
+      argv: [bin, ...args],
+      backend: "bwrap",
+      degraded: false,
+    };
+  }
+
+  if (input.sandboxMode === "os") {
+    throw new Error(`SANDBOX_OS_UNAVAILABLE：当前平台 ${input.platform} 尚不支持 OS 级沙箱后端`);
+  }
+  return {
+    argv: shellArgv,
+    backend: "process",
+    degraded: true,
+    degradeReason: `当前平台 ${input.platform} 尚不支持 OS 级沙箱，已降级为受控子进程`,
+  };
+}
+
+/** 若 cwd 为 git worktree，解析其关联的 .git worktree 元数据目录以便正常 git add/commit */
+function resolveGitWorktreeWritableDirs(cwd: string, controlDataDir?: string): string[] {
+  const dotGit = join(cwd, ".git");
+  try {
+    if (!existsSync(dotGit) || !statSync(dotGit).isFile()) return [];
+    const content = readFileSync(dotGit, "utf8");
+    const match = content.match(/^gitdir:\s*(.+)$/m);
+    if (!match?.[1]) return [];
+    const rawGitDir = match[1].trim();
+    const resolvedGitDir = resolveRealOrAbs(isAbsolute(rawGitDir) ? rawGitDir : resolve(cwd, rawGitDir));
+    const dirs = [resolvedGitDir];
+    const commonDirFile = join(resolvedGitDir, "commondir");
+    if (existsSync(commonDirFile) && statSync(commonDirFile).isFile()) {
+      const relCommon = readFileSync(commonDirFile, "utf8").trim();
+      if (relCommon) {
+        dirs.push(resolveRealOrAbs(resolve(resolvedGitDir, relCommon)));
+      }
+    }
+    if (!controlDataDir) return [...new Set(dirs)];
+    const ctrl = resolveRealOrAbs(controlDataDir);
+    return [...new Set(dirs)].filter(
+      (d) => !isInsideOrEqual(d, ctrl) && !isInsideOrEqual(ctrl, d),
+    );
+  } catch {
+    return [];
+  }
+}
 
 /** 按 POSIX 进程组可靠终止整棵子进程树（防止孙进程或后台构建进程残留） */
 export async function killProcessGroup(
@@ -151,6 +487,11 @@ export class BunSandboxHost implements SandboxHost {
   private readonly controlDataDir?: string;
   private readonly controlledPath: string;
   private readonly maxJobTimeoutMs: number;
+  private readonly sandboxMode: SandboxMode;
+  private readonly platform: NodeJS.Platform;
+  private readonly whichBin: (bin: string) => string | null;
+  private readonly customWhichBin: boolean;
+  private bwrapRuntimeUsable: boolean | null = null;
 
   constructor(opts: BunSandboxHostOptions) {
     this.root = resolveRealOrAbs(opts.workspaceRoot);
@@ -166,6 +507,26 @@ export class BunSandboxHost implements SandboxHost {
     this.controlDataDir = opts.controlDataDir ? resolveRealOrAbs(opts.controlDataDir) : undefined;
     this.controlledPath = buildControlledPath();
     this.maxJobTimeoutMs = Math.max(1_000, opts.maxJobTimeoutMs ?? DEFAULT_MAX_JOB_TIMEOUT_MS);
+    this.sandboxMode = opts.sandboxMode ?? "auto";
+    this.platform = opts.platform ?? process.platform;
+    this.customWhichBin = Boolean(opts.whichBin);
+    this.whichBin = opts.whichBin ?? ((bin) => Bun.which(bin));
+  }
+
+  /** 检测 Linux 容器内 bwrap 是否具备 user namespace 运行权限（仅在真实默认环境首次探测并缓存） */
+  private isBwrapUsable(bin: string): boolean {
+    if (this.customWhichBin) return true;
+    if (this.bwrapRuntimeUsable !== null) return this.bwrapRuntimeUsable;
+    try {
+      const probe = Bun.spawnSync([bin, "--ro-bind", "/", "/", "/bin/true"], {
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      this.bwrapRuntimeUsable = probe.exitCode === 0;
+    } catch {
+      this.bwrapRuntimeUsable = false;
+    }
+    return this.bwrapRuntimeUsable;
   }
 
   /** 校验目标目录不重叠控制面敏感数据目录（允许 dedicated sandboxes 根目录） */
@@ -236,50 +597,139 @@ export class BunSandboxHost implements SandboxHost {
     input: unknown,
     opts?: { timeoutMs?: number },
   ): Promise<{ ok: boolean; output: unknown; logs?: string }> {
-    const timeoutMs = Math.min(opts?.timeoutMs ?? 5_000, 15_000);
-    const logs: string[] = [];
-    const miniConsole = {
-      log: (...args: unknown[]) => logs.push(args.map(String).join(" ")),
-      warn: (...args: unknown[]) => logs.push(`[warn] ${args.map(String).join(" ")}`),
-      error: (...args: unknown[]) => logs.push(`[err] ${args.map(String).join(" ")}`),
-    };
+    const timeoutMs = Math.min(Math.max(50, opts?.timeoutMs ?? 5_000), 15_000);
+    await mkdir(this.root, { recursive: true });
+
+    let payloadJson: string;
     try {
-      // 屏蔽常见宿主全局引用，仅注入 input 与精简 console
-      const AsyncFn = Object.getPrototypeOf(async function () {}).constructor as new (
-        ...args: string[]
-      ) => (input: unknown, console: typeof miniConsole) => Promise<unknown>;
-      const fn = new AsyncFn(
-        "input",
-        "console",
-        `"use strict"; const process = undefined; const Bun = undefined; const require = undefined;\n${code}`,
-      );
-      const output = await Promise.race([
-        fn(input, miniConsole),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error(`脚本执行超时（${timeoutMs}ms）`)), timeoutMs),
-        ),
-      ]);
-      return { ok: true, output, logs: logs.join("\n") };
-    } catch (err) {
+      const hasInput = input !== undefined;
+      payloadJson = JSON.stringify({
+        code,
+        hasInput,
+        inputJson: hasInput ? JSON.stringify(input) : "",
+      });
+    } catch {
+      return { ok: false, output: "脚本入参无法序列化为 JSON", logs: "" };
+    }
+
+    const proc = Bun.spawn([process.execPath, "-e", RUN_SCRIPT_WORKER_SOURCE], {
+      cwd: this.root,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      // 独立进程组，确保同步死循环或异常挂起时可通过 killProcessGroup 彻底回收
+      detached: process.platform !== "win32",
+      // 极简空环境：绝不继承 PIPA_MASTER_SECRET、API Key 或其他宿主敏感环境变量
+      env: {
+        NODE_ENV: "production",
+        NO_COLOR: "1",
+      },
+    });
+
+    try {
+      proc.stdin.write(payloadJson);
+      proc.stdin.end();
+    } catch {
+      // 子进程提前退出时忽略写入错误，后续读取退出结果
+    }
+
+    let timedOut = false;
+    let killing: Promise<void> | null = null;
+    const exited = proc.exited;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (!killing) {
+        killing = killProcessGroup(proc.pid, { graceMs: 200, exited });
+      }
+    }, timeoutMs);
+    timer.unref?.();
+
+    const readStreamCapped = async (stream: ReadableStream<Uint8Array>): Promise<string> => {
+      const reader = stream.getReader();
+      const decoder = new TextDecoder();
+      let acc = "";
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          acc = appendTail(acc, decoder.decode(value, { stream: true }), RUN_SCRIPT_MAX_OUTPUT_BYTES);
+        }
+        acc = appendTail(acc, decoder.decode(), RUN_SCRIPT_MAX_OUTPUT_BYTES);
+        return acc;
+      } catch {
+        return acc;
+      } finally {
+        reader.releaseLock();
+      }
+    };
+
+    try {
+      const stdoutPromise = readStreamCapped(proc.stdout);
+      const stderrPromise = readStreamCapped(proc.stderr);
+      await exited;
+      if (killing) await killing;
+      const [rawStdout, rawStderr] = await Promise.all([stdoutPromise, stderrPromise]);
+
+      if (timedOut) {
+        return {
+          ok: false,
+          output: `脚本执行超时（${timeoutMs}ms）`,
+          logs: "",
+        };
+      }
+
+      const markerIdx = rawStdout.lastIndexOf(RUN_SCRIPT_RESULT_MARKER);
+      if (markerIdx !== -1) {
+        const jsonPart = rawStdout.slice(markerIdx + RUN_SCRIPT_RESULT_MARKER.length).trim();
+        try {
+          const parsed = JSON.parse(jsonPart) as { ok?: boolean; output?: unknown; logs?: string };
+          return {
+            ok: Boolean(parsed.ok),
+            output: parsed.output,
+            logs: typeof parsed.logs === "string" ? parsed.logs : "",
+          };
+        } catch {
+          // 回退到异常信息
+        }
+      }
+
       return {
         ok: false,
-        output: err instanceof Error ? err.message : String(err),
-        logs: logs.join("\n"),
+        output: rawStderr.trim() || "隔离脚本子进程异常退出",
+        logs: "",
       };
+    } finally {
+      clearTimeout(timer);
     }
   }
 
   async execContainer(
     projectId: string,
     cmd: string,
-    opts?: { cwd?: string; timeoutMs?: number; authorizedRoot?: string },
-  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    opts?: { cwd?: string; timeoutMs?: number; authorizedRoot?: string; sandboxMode?: SandboxMode },
+  ): Promise<{
+    exitCode: number;
+    stdout: string;
+    stderr: string;
+    sandboxBackend?: SandboxBackendKind;
+    sandboxDegraded?: boolean;
+    sandboxDegradeReason?: string;
+  }> {
     const res = await this.execStreaming(projectId, cmd, {
       ...opts,
       timeoutMs: opts?.timeoutMs ?? 30_000,
       maxTimeoutMs: this.maxJobTimeoutMs,
     });
-    return { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
+    return {
+      exitCode: res.exitCode,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      sandboxBackend: res.sandboxBackend,
+      sandboxDegraded: res.sandboxDegraded,
+      sandboxDegradeReason: res.sandboxDegradeReason,
+    };
   }
 
   async execStreaming(
@@ -326,7 +776,29 @@ export class BunSandboxHost implements SandboxHost {
       this.assertNotControlPlaneDir(effectiveHome);
       await mkdir(effectiveHome, { recursive: true });
     }
-    const proc = Bun.spawn(["/bin/sh", "-c", cmd], {
+
+    const effectiveMode = opts?.sandboxMode ?? this.sandboxMode;
+    const effectiveWhich = (bin: string): string | null => {
+      const found = this.whichBin(bin);
+      if (!found) return null;
+      if (bin === "bwrap" && this.platform === "linux" && !this.isBwrapUsable(found)) {
+        return null;
+      }
+      return found;
+    };
+    const sandboxSpec = buildOsSandboxCommand({
+      cmd,
+      cwd,
+      homeDir: effectiveHome,
+      tmpDir: resolveRealOrAbs(tmpdir()),
+      controlDataDir: this.controlDataDir,
+      extraWritableDirs: resolveGitWorktreeWritableDirs(cwd, this.controlDataDir),
+      platform: this.platform,
+      sandboxMode: effectiveMode,
+      whichBin: effectiveWhich,
+    });
+
+    const proc = Bun.spawn(sandboxSpec.argv, {
       cwd,
       stdout: "pipe",
       stderr: "pipe",
@@ -444,6 +916,11 @@ export class BunSandboxHost implements SandboxHost {
       await chain;
 
       const durationMs = Math.max(0, Date.now() - startedAt);
+      const sandboxMeta = {
+        sandboxBackend: sandboxSpec.backend,
+        sandboxDegraded: sandboxSpec.degraded,
+        ...(sandboxSpec.degradeReason ? { sandboxDegradeReason: sandboxSpec.degradeReason } : {}),
+      };
       if (timedOut) {
         return {
           exitCode: 124,
@@ -453,6 +930,7 @@ export class BunSandboxHost implements SandboxHost {
           durationMs,
           stdoutBytes,
           stderrBytes,
+          ...sandboxMeta,
         };
       }
       if (cancelled) {
@@ -464,6 +942,7 @@ export class BunSandboxHost implements SandboxHost {
           durationMs,
           stdoutBytes,
           stderrBytes,
+          ...sandboxMeta,
         };
       }
       return {
@@ -473,6 +952,7 @@ export class BunSandboxHost implements SandboxHost {
         durationMs,
         stdoutBytes,
         stderrBytes,
+        ...sandboxMeta,
       };
     } finally {
       clearTimeout(timer);

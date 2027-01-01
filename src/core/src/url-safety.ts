@@ -7,6 +7,18 @@ import { lookup } from "node:dns/promises";
 
 export const WATCH_FETCH_TIMEOUT_MS = 10_000;
 export const WATCH_MAX_BODY_BYTES = 262_144; // 256KB
+export const HTTP_REQUEST_MAX_REDIRECTS = 5;
+export const HTTP_REQUEST_MAX_BODY_BYTES = 5 * 1024 * 1024; // 5MB
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const CROSS_ORIGIN_SENSITIVE_HEADERS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "x-api-key",
+  "api-key",
+  "x-auth-token",
+]);
 
 export type DnsLookupFn = (hostname: string) => Promise<string[]>;
 
@@ -152,7 +164,7 @@ export async function validateWatchUrl(
   if (u.username || u.password) {
     throw new Error(`URL_USERINFO_FORBIDDEN：禁止在 URL 中内嵌账号或密码`);
   }
-  const hostname = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const hostname = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   if (!hostname) {
     throw new Error(`INVALID_URL：缺少目标主机名`);
   }
@@ -162,6 +174,9 @@ export async function validateWatchUrl(
     hostname.endsWith(".local")
   ) {
     throw new Error(`SSRF_BLOCKED：禁止访问本机或内网域名 "${hostname}"`);
+  }
+  if ((parseIpv4(hostname) || isIpv6Literal(hostname)) && isBlockedIp(hostname)) {
+    throw new Error(`SSRF_BLOCKED：禁止访问受限 IP 地址 (${hostname})`);
   }
   if (opts.allowedHosts && opts.allowedHosts.length > 0) {
     if (!hostMatchesAllowlist(hostname, opts.allowedHosts)) {
@@ -228,4 +243,121 @@ export async function readBodyWithLimit(
     offset += chunk.byteLength;
   }
   return new TextDecoder().decode(merged);
+}
+
+/**
+ * 仅供离线单测注入 mock fetchImpl 且未显式提供 dnsLookup 时使用：
+ * - IP 字面量（IPv4/IPv6）原样返回，交由 isBlockedIp 严格拦截私网/环回/云元数据
+ * - 普通虚拟域名不触网查真实 DNS，返回占位公网 IP，确保单测遵守「测试三不」且仍受协议/主机名/白名单/IP 策略约束
+ */
+export const mockTransportDnsLookup: DnsLookupFn = async (hostname: string) => {
+  const clean = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (parseIpv4(clean) || isIpv6Literal(clean)) {
+    return [clean];
+  }
+  return ["93.184.216.34"];
+};
+
+export interface SafeFetchRedirectOptions extends UrlSafetyOptions {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+  maxRedirects?: number;
+  /** 按每一跳目标域名动态解析凭据头，避免跨站重定向泄露密钥 */
+  resolveSecretHeaders?: (hostname: string) => Promise<Record<string, string> | null>;
+}
+
+export interface SafeFetchResult {
+  response: Response;
+  finalUrl: string;
+  redirects: number;
+}
+
+function stripCrossOriginSensitiveHeaders(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (!CROSS_ORIGIN_SENSITIVE_HEADERS.has(k.toLowerCase())) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+/**
+ * 带 SSRF 防护与受控手动重定向（默认最多 5 跳）的安全 HTTP 请求：
+ * - 初始目标与每一跳 Location 均经过 validateWatchUrl（阻断私网/回环/云元数据/DNS 重绑定）
+ * - 跨源重定向自动剥离敏感鉴权头并按新域名重新校验 secret_alias
+ */
+export async function safeFetchWithRedirects(
+  rawUrl: string,
+  opts: SafeFetchRedirectOptions = {},
+): Promise<SafeFetchResult> {
+  const maxRedirects = Math.max(0, Math.min(opts.maxRedirects ?? HTTP_REQUEST_MAX_REDIRECTS, 10));
+  const doFetch = opts.fetchImpl ?? fetch;
+  const safetyOpts: UrlSafetyOptions = {
+    allowedHosts: opts.allowedHosts,
+    // 生产路径（使用真实 fetch）始终强制走真实 DNS 校验；仅测试注入 fetchImpl 且未提供 dnsLookup 时跳过真实网络 DNS
+    dnsLookup: opts.dnsLookup ?? (opts.fetchImpl ? mockTransportDnsLookup : undefined),
+  };
+
+  let currentUrl = rawUrl;
+  let currentMethod = (opts.method ?? "GET").toUpperCase();
+  let currentBody = currentMethod === "GET" || currentMethod === "HEAD" ? undefined : opts.body;
+  let baseHeaders: Record<string, string> = { ...(opts.headers ?? {}) };
+  let redirects = 0;
+
+  while (true) {
+    const checked = await validateWatchUrl(currentUrl, safetyOpts);
+    const reqHeaders: Record<string, string> = { ...baseHeaders };
+    if (opts.resolveSecretHeaders) {
+      const injected = await opts.resolveSecretHeaders(checked.url.hostname);
+      if (injected) Object.assign(reqHeaders, injected);
+    }
+
+    const resp = await doFetch(checked.url.toString(), {
+      signal: opts.signal,
+      redirect: "manual",
+      method: currentMethod,
+      headers: reqHeaders,
+      body: currentMethod === "GET" || currentMethod === "HEAD" ? undefined : currentBody,
+    });
+
+    if (!REDIRECT_STATUSES.has(resp.status)) {
+      return { response: resp, finalUrl: checked.url.toString(), redirects };
+    }
+
+    const location = resp.headers.get("location");
+    if (!location) {
+      return { response: resp, finalUrl: checked.url.toString(), redirects };
+    }
+
+    await resp.body?.cancel().catch(() => {});
+
+    if (redirects >= maxRedirects) {
+      throw new Error(`REDIRECT_LIMIT_EXCEEDED：HTTP 重定向超过上限（最多 ${maxRedirects} 跳）`);
+    }
+
+    let nextUrl: URL;
+    try {
+      nextUrl = new URL(location, checked.url);
+    } catch {
+      throw new Error(`INVALID_REDIRECT_URL：无法解析重定向目标 "${location}"`);
+    }
+
+    if (nextUrl.origin !== checked.url.origin) {
+      baseHeaders = stripCrossOriginSensitiveHeaders(baseHeaders);
+    }
+    if (resp.status === 303 && currentMethod !== "HEAD") {
+      currentMethod = "GET";
+      currentBody = undefined;
+    } else if ((resp.status === 301 || resp.status === 302) && currentMethod === "POST") {
+      currentMethod = "GET";
+      currentBody = undefined;
+    }
+
+    currentUrl = nextUrl.toString();
+    redirects += 1;
+  }
 }
