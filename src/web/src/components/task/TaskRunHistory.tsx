@@ -154,6 +154,13 @@ function RunTraceCard({
 
       <CollapsiblePanel className="border-t border-border px-3.5 py-3">
         <div className="flex flex-col gap-3">
+          {run.headSha ? (
+            <div className="break-all font-mono text-[11px] text-muted-foreground">
+              {job ? "检查提交" : "候选提交"} {run.headSha}
+              {run.rollbackRef ? <div>回退点 {run.rollbackRef}</div> : null}
+              {run.prRef ? <div>PR {run.prRef}</div> : null}
+            </div>
+          ) : null}
           {job ? (
             <div className="grid gap-1 rounded-lg border border-border bg-muted/30 px-3 py-2 font-mono text-[11px] text-muted-foreground">
               <div className="text-foreground">{job.commandSummary}</div>
@@ -339,7 +346,7 @@ export function TaskRunHistory({
               const job = jobMap.get(run.id);
               const rRole = job
                 ? `受限作业 · ${job.kind}`
-                : run.roleId
+                : run.runtimeId === "git:integration" ? "人工登记集成提交" : run.roleId
                   ? (roleMap.get(run.roleId)?.name ?? run.roleId)
                   : "Worker";
               const isRunLive = activeRunIdSet.has(run.id) || run.status === "running";

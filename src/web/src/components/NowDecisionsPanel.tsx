@@ -27,6 +27,7 @@ import {
 import { Frame, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame.tsx";
 import { Skeleton } from "@/components/ui/skeleton.tsx";
 import { toastManager } from "@/components/ui/toast.tsx";
+import { errorMessage } from "@/lib/utils.ts";
 import { StatusDot } from "../components/StatusDot.tsx";
 import { formatDateTime } from "../lib/format.ts";
 import { api, qk } from "../lib/query.ts";
@@ -74,6 +75,7 @@ export function NowDecisionsPanel({ onOpenInboxPlan }: NowDecisionsPanelProps) {
       void qc.invalidateQueries({ queryKey: qk.tasksAll() });
       toastManager.add({ title: "已确认完成任务", type: "success" });
     },
+    onError: err => toastManager.add({ title: errorMessage(err), type: "error" }),
   });
 
   const ruleMutation = useMutation({

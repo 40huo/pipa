@@ -1,5 +1,5 @@
 // 主/子任务分阶段流水线组件（对标 Multica Sub-issues & Stages · 支持拖拽与下拉换阶段、快速内联新增子任务）
-import type { AgentRole, DispatchMode, Task } from "@pipa/protocol";
+import type { AgentRole, DispatchMode, RequiredCheck, Task } from "@pipa/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import {
@@ -37,10 +37,12 @@ import { cn, errorMessage, indexById } from "@/lib/utils.ts";
 import { formatRelativeTime, getTaskStatusMeta } from "../lib/format.ts";
 import { api, qk } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
-import { getStageGroupMeta, summarizeTaskBlockers } from "../lib/workflows-view.ts";
+import { clearsStage, getStageGroupMeta, summarizeTaskBlockers } from "../lib/workflows-view.ts";
+import { CheckPicker } from "./task/TaskChecks.tsx";
 
 interface TaskStagePipelineProps {
   parentTask: Task;
+  hasRepo: boolean;
   roles: AgentRole[];
   onSelectTask?: (taskId: string) => void;
 }
@@ -53,6 +55,7 @@ const DISPATCH_ITEMS: Array<{ value: DispatchMode; label: string }> = [
 
 export function TaskStagePipeline({
   parentTask,
+  hasRepo,
   roles,
   onSelectTask,
 }: TaskStagePipelineProps) {
@@ -63,6 +66,7 @@ export function TaskStagePipeline({
   const [draftDispatch, setDraftDispatch] = useState<DispatchMode>("auto_lead");
   const [draftRoleId, setDraftRoleId] = useState<string>("");
   const [draftHumanReview, setDraftHumanReview] = useState(false);
+  const [checks, setChecks] = useState<RequiredCheck[]>([]);
   const [draftRequestText, setDraftRequestText] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
   const [dragTaskId, setDragTaskId] = useState<string | null>(null);
@@ -118,7 +122,7 @@ export function TaskStagePipeline({
   // 计算最早未终结阶段，用来判断后续阶段是否处于自然屏障等待中
   const earliestUnfinishedStage = useMemo(() => {
     for (const s of stages) {
-      const hasUnfinished = s.tasks.some((t) => t.status !== "done" && t.status !== "cancelled");
+      const hasUnfinished = s.tasks.some(t => !clearsStage(t));
       if (hasUnfinished) return s.stage;
     }
     return null;
@@ -149,6 +153,7 @@ export function TaskStagePipeline({
           dispatchMode: draftDispatch,
           roleId: draftDispatch === "direct_worker" ? draftRoleId : undefined,
           requiresHumanReview: draftHumanReview,
+          requiredChecks: hasRepo && checks.length ? checks : undefined,
           requestText: draftRequestText.trim() || undefined,
         },
         { mutate: true },
@@ -158,6 +163,7 @@ export function TaskStagePipeline({
       setDraftTitle("");
       setDraftRequestText("");
       setDraftHumanReview(false);
+      setChecks([]);
       setFormError(null);
       setQuickAddOpen(false);
       invalidateTree();
@@ -583,6 +589,7 @@ export function TaskStagePipeline({
             </label>
           </div>
 
+          {hasRepo ? <CheckPicker value={checks} onChange={setChecks} /> : null}
           {selectedStageBlockedHint ? (
             <p className="text-[11px] text-warning-foreground">
               提示：当前所选阶段晚于未终结的 Stage {earliestUnfinishedStage}，创建后自动停靠等待前置阶段完成，解锁后立即启动。

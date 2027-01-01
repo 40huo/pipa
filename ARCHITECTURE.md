@@ -2,11 +2,21 @@
 
 > **面向个人常驻 VPS 的 AI 管家**
 >
-> 版本 v3.5（模型热切换、重试轨迹与数据目录锁） · [RPC 与 WebSocket 契约](docs/v3.5-protocol.md) · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
+> 版本 v3.6（隔离执行与按提交验收） · [工作流与交付协议](docs/v3.5-protocol.md) · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
 
-## 当前实现（v3.5）
+## 当前实现（v3.6）
 
 单进程 Bun 通过 Hono 提供鉴权 RPC、实时流与 SPA 静态托管。控制面 SQLite WAL 保存项目、原意、会话索引、消息、执行记录与 Outbox。pi 的会话存储只用于模型上下文与运行恢复。前端按 [v3.4 协议](docs/v3.4-protocol.md) 和 [v3.5 工作流契约](docs/v3.5-protocol.md) 读取控制面，协议类型从 `@pipa/protocol` 导出。
+
+### 研发任务与按提交验收
+
+1. 在项目登记 `repoConfig`，可写 Worker 使用固定 `baseSha` 的独立 Git 工作树。SQLite 写租约按任务和目录互斥。断连保留 `disconnectSnapshot`，未对账的现场不能换机续写或验收。手动运行、重派与作业先持久化 Run，再脱离 HTTP 连接执行，日志与取消按 Run 定位。
+2. 创建任务时可选 `requiredChecks`，取值为 `check`、`test`、`build`。清单固定，旧任务默认空清单。集成阶段沿用独立任务分支。Worker 成功结束时，控制面从干净的本机任务分支读取完整 HEAD。人整理提交或解决冲突后可用 `tasks.deliver` 登记新版本。每次交付都有独立的 Run，`tasks.delivery_run_id` 指向当前版本。重新派工开始、取消或从完成态重开时撤销当前关联，保留历史。
+3. 必需检查只采信控制面在受信本机工作树上启动的预设 Runner 作业。运行前后校验分支、干净状态与提交，作业 Run 记录交付 Run、基线、候选 SHA、清单与 PR。差异引用按 `baseSha..headSha` 生成，固定基线即回退点。远端节点目前无法证明检出的提交，须在本机集成后复核。普通作业、Shell 文本、模型自报、PR 链接不能提供通过证据。
+4. 主管两种验收动作与人工完成 RPC 共用 `TaskGraph`。在 SQLite 事务外核实 Git 现场，随后在同一个 IMMEDIATE 事务内复核权限、阻塞、写者和交付编号。每项取最后入队的检查 Run，关联 `runner_jobs` 核对任务、作业、`checkedSha`、成功终态和退出码 0。缺失、未结束、失败、取消和旧版本都拒绝放行。按入队顺序取证，迟到的旧回执只能更新自己的记录。检查通过后仍需验收动作。顶层任务、人工终审子任务、Git 合并和发布由人确认。
+5. `task_blockers` 同时约束手动依赖、阶段、派发与 Run 启动。取消带必需检查的任务仍阻塞后续任务和父任务验收，条件唤醒将其视为受阻。恢复路径为重开、重新交付、重新检查和验收。普通任务的取消语义保持不变。
+
+CI 在 `main`、`feature/v3` 的 push 和以这两个分支为目标的 PR 上执行类型检查、Web 构建和全量测试。发布工作流在发布提交上执行 `bun run verify:publish`，三项全部成功才执行 npm 发布。
 
 ### 数据目录单实例
 
@@ -21,7 +31,7 @@
 - 同项目任务最多两层。普通 Worker 没有派生和验收权限。总管家或所属项目主管只能通过专用验收动作完成已交付、无阻塞且无需人工终审的子任务。顶层任务和人工终审子任务由人确认。
 - `InboxService` 将定时采集、独立令牌入站和人工投入按来源去重。采集执行复用不可变 Run 账本，排除在正式任务和待验收列表外。外部来源保留不可信标记。规划轮次仅可保存草案。人工勾选后原意、主子任务、条目回填和派发同事务提交。只有显式开启自动转化的采集源可跳过草案，归属及主管由本地配置确定。
 - `WakeupService` 在任务变化和 Tick 时检查条件。单次与周期时间使用注入的毫秒墙钟，Cron 按 IANA 时区计算。命中后原子写规则、只追加的 `wakeup_events` 与 Outbox。目标收到 `[WAKEUP]`、事实 JSON 和原指令。按规则 ID 和触发次数去重，重启时复用原轮次或执行记录。默认 48 小时过期，上限 168 小时。
-- `/ws` 在提交后推送带事件序号的 `inbox.updated`、`task.updated` 和 `wakeup.fired`。断线后以快照和列表重建视图。
+- 浏览器通过全局 SSE `/api/events` 接收提交后带事件序号的 `inbox.updated`、`task.updated` 和 `wakeup.fired`。断线后以快照和列表重建视图。远端节点沿用 `/ws/runner`。
 
 ### 项目与对话
 
