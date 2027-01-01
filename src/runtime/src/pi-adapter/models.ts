@@ -1,6 +1,11 @@
-// 多协议动态 LLM 供应商工厂：支持用户在产品内配置任意端点、协议、密钥与模型，并热生效（零环境变量依赖）
+// 多协议动态 LLM 供应商工厂：支持用户在产品内配置任意端点、协议、密钥、模型与自定义单价/窗口，并热生效（零环境变量依赖）
 import type { LlmApiProtocol, LlmProbeResult } from "@pipa/protocol";
-import { requestProviderModels, type StoredLlmProvider } from "@pipa/core";
+import {
+  isLoopbackBaseUrl,
+  requestProviderModels,
+  resolveModelMetadata,
+  type StoredLlmProvider,
+} from "@pipa/core";
 import {
   createAssistantMessageEventStream,
   createModels,
@@ -48,31 +53,27 @@ export function parseModelRef(spec: string): ModelRef {
   };
 }
 
-function isLoopbackEndpoint(baseUrl: string): boolean {
-  try {
-    const u = new URL(baseUrl);
-    return u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1";
-  } catch {
-    return false;
-  }
-}
-
-/** 将用户在产品中配置的任意端点/协议/密钥/模型编译为 pi-ai Provider */
+/** 将用户在产品中配置的任意端点/协议/密钥/模型编译为 pi-ai Provider（注入内置目录或用户覆盖的真实单价与上下文窗口） */
 export function buildCustomLlmProvider(record: StoredLlmProvider): Provider {
-  const modelsList: Model<LlmApiProtocol>[] = record.models.map((modelId) => ({
-    id: modelId,
-    name: `${record.name} · ${modelId}`,
-    api: record.protocol,
-    provider: record.id,
-    baseUrl: record.baseUrl,
-    reasoning: true,
-    input: ["text", "image"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 128_000,
-    maxTokens: 16_384,
-  }));
-
-  const allowKeyless = isLoopbackEndpoint(record.baseUrl);
+  const allowKeyless = isLoopbackBaseUrl(record.baseUrl);
+  const modelsList: Model<LlmApiProtocol>[] = record.models.map((modelId) => {
+    const resolved = resolveModelMetadata(modelId, {
+      override: record.modelOverrides?.[modelId],
+      localEndpoint: allowKeyless,
+    });
+    return {
+      id: modelId,
+      name: `${record.name} · ${modelId}`,
+      api: record.protocol,
+      provider: record.id,
+      baseUrl: record.baseUrl,
+      reasoning: resolved.reasoning ?? true,
+      input: resolved.input ?? ["text", "image"],
+      cost: { ...resolved.cost },
+      contextWindow: resolved.contextWindow,
+      maxTokens: resolved.maxTokens,
+    };
+  });
 
   return createProvider({
     id: record.id,

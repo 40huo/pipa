@@ -47,6 +47,7 @@ interface RunnerDeps extends RoleCompilerDeps {
   worktrees?: GitWorktreeManager;
   now?: () => number;
   onDeferred?: (run: TaskRun, target: string, gateId?: string) => void;
+  onRunFinished?: (run: TaskRun) => Promise<void> | void;
 }
 
 interface Continuation {
@@ -752,6 +753,11 @@ export class RuntimeRunner {
       trace?.record({ kind: "finished", status, text: summary });
       await trace?.flush();
       if (deferred) this.deps.onDeferred?.(result, deferred.target, deferred.gateId);
+      try {
+        await this.deps.onRunFinished?.(result);
+      } catch {
+        // 预算告警检查异常不影响已留档的任务执行结果
+      }
       return result;
     };
 

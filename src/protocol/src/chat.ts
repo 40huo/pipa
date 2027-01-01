@@ -110,6 +110,7 @@ export interface ChatReceipt {
   submissionId: string;
   status?: "done" | "unanswered";
   answerText?: string;
+  budgetWarning?: string | null;
 }
 type Method<P, R> = { params: P; result: R };
 type ScopeFilter = { scope?: ChatScope; projectId?: string };

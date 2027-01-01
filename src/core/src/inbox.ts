@@ -137,7 +137,7 @@ export class InboxService {
     const next = scheduled && c.scheduleExpr ? nextCron(c.scheduleExpr, c.timezone, ts) : c.nextRunAt;
     this.db.run("UPDATE inbox_collectors SET last_run_at=?,next_run_at=?,last_error=NULL,updated_at=? WHERE id=?",
       ts, next, ts, c.id);
-    this.db.enqueue("inbox.collect", jobId, c.id, { collectorId: c.id }, ts);
+    this.db.enqueue("inbox.collect", jobId, c.id, { collectorId: c.id, scheduled }, ts);
     this.changed("collector", c.id);
     return { queued: true, jobId };
   }
@@ -270,15 +270,15 @@ export class InboxService {
     }, receipt);
   }
 
-  private queuePlan(ts: number): InboxJob {
+  private queuePlan(ts: number, scheduled: boolean): InboxJob {
     const itemIds = this.db.all<{ id: string }>("SELECT id FROM inbox_items WHERE status='new' ORDER BY rowid").map(i => i.id);
     if (!itemIds.length) return { jobId: null, queued: false, itemIds };
     const jobId = `inbox.plan:${ulid()}`;
-    this.db.enqueue("inbox.plan", jobId, "concierge", { itemIds }, ts);
+    this.db.enqueue("inbox.plan", jobId, "concierge", { itemIds, scheduled }, ts);
     return { jobId, queued: true, itemIds };
   }
   generate(receipt?: MutationReceipt) {
-    return this.db.write(() => this.queuePlan(this.db.now()), receipt);
+    return this.db.write(() => this.queuePlan(this.db.now(), false), receipt);
   }
   tick(ts = this.db.now()) {
     this.db.write(() => {
@@ -292,7 +292,7 @@ export class InboxService {
       const s = this.getSchedule();
       if (s.scheduleExpr && s.nextRunAt !== null && s.nextRunAt <= ts) {
         this.db.run("UPDATE inbox_planning SET last_run_at=?,next_run_at=? WHERE id=1", ts, nextCron(s.scheduleExpr, s.timezone, ts));
-        this.queuePlan(ts);
+        this.queuePlan(ts, true);
         this.changed("schedule", "1");
       }
     }, undefined, ts);

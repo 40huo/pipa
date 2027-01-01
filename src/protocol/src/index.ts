@@ -939,6 +939,46 @@ export type LlmApiProtocol =
 
 export type LlmAuthMode = "api_key" | "oauth";
 
+/** 模型费用单价（单位：USD / 1M tokens，与 pi-ai Model.cost 语义完全对齐） */
+export interface LlmModelCost {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+/** 模型窗口与计费元数据 */
+export interface LlmModelMetadata {
+  contextWindow: number;
+  maxTokens: number;
+  cost: LlmModelCost;
+  reasoning?: boolean;
+  input?: Array<"text" | "image">;
+}
+
+/** 用户针对单个模型的部分覆盖配置（未填写字段回退内置目录或安全默认值） */
+export interface LlmModelOverride {
+  contextWindow?: number;
+  maxTokens?: number;
+  cost?: Partial<LlmModelCost>;
+  reasoning?: boolean;
+  input?: Array<"text" | "image">;
+}
+
+export interface LlmResolvedModelMetadata extends LlmModelMetadata {
+  modelId: string;
+  /** 元数据来源：custom（用户自定义覆盖）、catalog（内置目录匹配）、fallback（通用默认） */
+  source: "custom" | "catalog" | "fallback";
+  /** 命中的内置目录规则键（若有） */
+  catalogMatch?: string | null;
+}
+
+export interface LlmCatalogEntry extends LlmModelMetadata {
+  id: string;
+  family: "anthropic" | "openai" | "google" | "deepseek" | "qwen" | "meta";
+  label: string;
+}
+
 export interface LlmProviderProfile {
   id: string;
   name: string;
@@ -950,6 +990,10 @@ export interface LlmProviderProfile {
   models: string[];
   defaultModel: string;
   isDefault: boolean;
+  /** 按模型 ID 存放的用户自定义单价与窗口覆盖 */
+  modelOverrides?: Record<string, LlmModelOverride>;
+  /** 各模型解析后的有效元数据（内置目录 + 用户覆盖合并后的只读视图） */
+  resolvedModels?: Record<string, LlmResolvedModelMetadata>;
   updatedAt: number;
 }
 
@@ -965,6 +1009,7 @@ export interface LlmProviderUpsertInput extends LlmFetchModelsInput {
   authMode?: LlmAuthMode;
   models: string[];
   defaultModel: string;
+  modelOverrides?: Record<string, LlmModelOverride>;
   setAsDefault?: boolean;
 }
 
@@ -979,4 +1024,81 @@ export interface LlmProbeResult {
   latencyMs: number;
   message: string;
   discoveredModels?: string[];
+}
+
+// ============================================================
+// 12. 全局费用预算护栏与 Token / Prompt Cache 聚合视图
+// ============================================================
+
+export type BudgetStatusLevel = "ok" | "soft_warn" | "hard_limit";
+
+export interface BudgetConfig {
+  enabled: boolean;
+  /** 全局日预算上限（USD），null 表示不限制 */
+  dailyLimitUsd: number | null;
+  /** 全局月预算上限（USD），null 表示不限制 */
+  monthlyLimitUsd: number | null;
+  /** 软告警比例（0 < r < 1，默认 0.8 即 80%） */
+  softWarnRatio: number;
+  /** 日/月归期时区（默认 Asia/Shanghai） */
+  timezone: string;
+  /** 触达硬熔断时，是否允许用户手动发起的对话/任务放行（默认 true，放行并提示） */
+  allowManualWhenExceeded: boolean;
+  /** 触达硬熔断时，是否放行关键告警（action_gate / unknown_halt / critical，默认 true） */
+  allowCriticalAlertsWhenExceeded: boolean;
+  updatedAt: number;
+}
+
+export type BudgetConfigInput = Partial<Omit<BudgetConfig, "updatedAt">>;
+
+export interface BudgetPeriodStatus {
+  periodKey: string;
+  periodStart: number;
+  periodEnd: number;
+  spentUsd: number;
+  limitUsd: number | null;
+  ratio: number | null;
+  level: BudgetStatusLevel;
+}
+
+export interface BudgetGuardState {
+  config: BudgetConfig;
+  level: BudgetStatusLevel;
+  /** 是否处于 100% 硬熔断态（暂停非关键后台采集与非紧急自动提醒） */
+  hardCircuitOpen: boolean;
+  daily: BudgetPeriodStatus;
+  monthly: BudgetPeriodStatus;
+  warningMessage: string | null;
+}
+
+export interface UsageMetrics {
+  runCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+  /** Prompt Cache 命中率（0..1）：cacheRead / (input + cacheRead + cacheWrite) */
+  cacheHitRate: number;
+  costUsd: number;
+}
+
+export interface UsageBucketItem extends UsageMetrics {
+  key: string;
+  label: string;
+  subtitle?: string;
+}
+
+export interface UsageAnalyticsSnapshot {
+  generatedAt: number;
+  timezone: string;
+  days: number;
+  budget: BudgetGuardState;
+  today: UsageMetrics;
+  thisMonth: UsageMetrics;
+  rangeTotal: UsageMetrics;
+  byDay: UsageBucketItem[];
+  byMonth: UsageBucketItem[];
+  byProject: UsageBucketItem[];
+  byRole: UsageBucketItem[];
 }

@@ -1,4 +1,6 @@
-// 零网络、零真实密钥的确定性 Fake Model Provider（供测试验证 pi-durable 工具调用、派工、挂起与崩溃恢复）
+// 零网络、零真实密钥的确定性 Fake Model Provider（供测试验证 pi-durable 工具调用、派工、挂起、费用熔断与崩溃恢复）
+import type { LlmModelCost } from "@pipa/protocol";
+import { calculateModelUsageCost } from "@pipa/core";
 import {
   type JsonObject,
   type ModelRef,
@@ -91,10 +93,16 @@ export const FAKE_MODEL_REF: ModelRef = {
 
 export function createScriptedTestModels(
   handler: ScriptedModelStep,
-  opts?: { input?: Array<"text" | "image"> },
+  opts?: {
+    input?: Array<"text" | "image">;
+    cost?: LlmModelCost;
+    contextWindow?: number;
+    maxTokens?: number;
+  },
 ): Models {
   let callIndex = 0;
 
+  const modelCost: LlmModelCost = opts?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   const modelDef: Model<"openai-completions"> = {
     id: FAKE_MODEL_REF.modelId,
     name: "Fake Test Model v2",
@@ -103,9 +111,9 @@ export function createScriptedTestModels(
     baseUrl: "http://fake.local",
     reasoning: false,
     input: opts?.input ?? ["text", "image"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 128_000,
-    maxTokens: 4096,
+    cost: modelCost,
+    contextWindow: opts?.contextWindow ?? 128_000,
+    maxTokens: opts?.maxTokens ?? 4096,
   };
 
   const runStream = (
@@ -133,7 +141,15 @@ export function createScriptedTestModels(
       const usageOutput = plan.usage?.output ?? 50;
       const usageCacheRead = plan.usage?.cacheRead ?? 0;
       const usageCacheWrite = plan.usage?.cacheWrite ?? 0;
-      const usageCostTotal = plan.usage?.costUsd ?? 0;
+      const computedCost =
+        plan.usage?.costUsd !== undefined
+          ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: plan.usage.costUsd }
+          : calculateModelUsageCost(modelCost, {
+              inputTokens: usageInput,
+              outputTokens: usageOutput,
+              cacheReadTokens: usageCacheRead,
+              cacheWriteTokens: usageCacheWrite,
+            });
 
       const makeMsg = (content: AssistantMessage["content"]): AssistantMessage => ({
         role: "assistant",
@@ -147,7 +163,7 @@ export function createScriptedTestModels(
           cacheRead: usageCacheRead,
           cacheWrite: usageCacheWrite,
           totalTokens: usageInput + usageOutput + usageCacheRead + usageCacheWrite,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: usageCostTotal },
+          cost: computedCost,
         },
         stopReason,
         timestamp: Date.now(),

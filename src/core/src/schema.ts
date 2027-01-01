@@ -344,10 +344,38 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     api_key_enc TEXT NOT NULL DEFAULT '',
     api_key_hint TEXT NOT NULL DEFAULT '',
     models_json TEXT NOT NULL DEFAULT '[]',
+    model_overrides_json TEXT NOT NULL DEFAULT '{}',
     default_model TEXT NOT NULL,
     is_default INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
   )`,
+
+  // ============================================================
+  // 8b. 全局费用预算护栏配置与周期告警去重账本
+  // ============================================================
+  `CREATE TABLE IF NOT EXISTS budget_settings (
+    id TEXT PRIMARY KEY CHECK(id = 'singleton'),
+    enabled INTEGER NOT NULL DEFAULT 1,
+    daily_limit_usd REAL,
+    monthly_limit_usd REAL,
+    soft_warn_ratio REAL NOT NULL DEFAULT 0.8,
+    timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+    allow_manual_when_exceeded INTEGER NOT NULL DEFAULT 1,
+    allow_critical_alerts_when_exceeded INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL DEFAULT 0
+  )`,
+  `INSERT OR IGNORE INTO budget_settings (id, updated_at) VALUES ('singleton', 0)`,
+
+  `CREATE TABLE IF NOT EXISTS budget_alert_log (
+    alert_key TEXT PRIMARY KEY,
+    period_kind TEXT NOT NULL CHECK(period_kind IN ('daily','monthly')),
+    period_key TEXT NOT NULL,
+    level TEXT NOT NULL CHECK(level IN ('soft_warn','hard_limit')),
+    spent_usd REAL NOT NULL,
+    limit_usd REAL NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_budget_alert_period ON budget_alert_log(period_kind, period_key)`,
 
   // 9. 角色可删除，账本只留标识快照，不做级联删除。
   `CREATE TABLE IF NOT EXISTS agent_roles (
@@ -626,6 +654,7 @@ const V3_COLUMN_UPGRADES: ReadonlyArray<{ table: string; column: string; alterSq
     ["task_runs", "delivery_run_id", "TEXT REFERENCES task_runs(id)"],
     ["task_runs", "required_checks_json", "TEXT NOT NULL DEFAULT '[]'"],
     ["task_runs", "pr_ref", "TEXT"],
+    ["llm_providers", "model_overrides_json", "TEXT NOT NULL DEFAULT '{}'"],
     ["task_runs", "owner_run_id", "TEXT"],
   ].map(([table, column, type]) => ({
     table, column, alterSql: `ALTER TABLE ${table} ADD COLUMN ${column} ${type}`,

@@ -54,6 +54,8 @@ function handlerFor(method: string) {
     case "agents":
     case "im":
     case "llm":
+    case "budget":
+    case "usage":
     case "settings":
     case "teach":
       return settingsRpc;
@@ -130,7 +132,8 @@ export function createRpcHandler(orch: PipaLocalOrchestrator, opts: BunDaemonApp
         code === "LEASE_BUSY" ||
         code === "UNRECONCILED_DISCONNECT" ||
         code === "CHECK_REQUIRED" ||
-        code === "ATTACHMENT_BOUND"
+        code === "ATTACHMENT_BOUND" ||
+        code === "BUDGET_EXCEEDED"
       ) {
         return fail(code, msg, 409);
       }

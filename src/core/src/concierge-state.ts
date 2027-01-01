@@ -77,7 +77,7 @@ export interface ConciergeStateOptions {
   timeLimitHoldMs?: number;
 }
 
-export type CriticalBypassKind = "action_gate" | "unknown_halt";
+export type CriticalBypassKind = "action_gate" | "unknown_halt" | "budget_limit";
 
 interface WakeStateRow {
   id: string;
@@ -226,7 +226,7 @@ export class ConciergeStateService {
     return { ...this.viewContext };
   }
 
-  /** 落实 bypass_critical：Away 时普通进展/完工/一般 needs_human 全暂缓，仅 ActionGate 待批与 unknown_halt 穿透提醒 */
+  /** 落实 bypass_critical：Away 时普通进展/完工/一般 needs_human 全暂缓，仅 ActionGate 待批、unknown_halt 与预算硬熔断穿透提醒 */
   shouldDeliverPushNow(
     presenceState: PresenceState,
     msg: PushNotification,
@@ -234,7 +234,12 @@ export class ConciergeStateService {
   ): boolean {
     if (msg.urgency === "silent") return false;
     if (presenceState !== "away") return true;
-    return Boolean(msg.gateId) || bypassKind === "action_gate" || bypassKind === "unknown_halt";
+    return (
+      Boolean(msg.gateId) ||
+      bypassKind === "action_gate" ||
+      bypassKind === "unknown_halt" ||
+      bypassKind === "budget_limit"
+    );
   }
 
   private async ensureSingleton(): Promise<WakeStateRow> {

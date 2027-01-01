@@ -1,15 +1,34 @@
 import { decryptSecret, encryptSecret } from "./secret-store.ts";
-// 产品内置 LLM API 供应商配置服务（不进黑板/Vault，支持自定义端点、协议、密钥、模型，预留 OAuth 扩展）
+import {
+  BUILTIN_MODEL_CATALOG,
+  calculateModelUsageCost,
+  isLoopbackBaseUrl,
+  matchBuiltinModelCatalog,
+  resolveModelMetadata,
+  sanitizeModelOverrides,
+} from "./model-catalog.ts";
+// 产品内置 LLM API 供应商配置服务（不进黑板/Vault，支持自定义端点、协议、密钥、模型与自定义单价/窗口覆盖）
 import type {
   LlmApiProtocol,
   LlmAuthMode,
   LlmConfigSnapshot,
   LlmFetchModelsInput,
+  LlmModelOverride,
   LlmProviderProfile,
   LlmProviderUpsertInput,
+  LlmResolvedModelMetadata,
 } from "@pipa/protocol";
 import type { UnifiedDB } from "@pipa/platform";
 import { ulid } from "ulid";
+
+export {
+  BUILTIN_MODEL_CATALOG,
+  calculateModelUsageCost,
+  isLoopbackBaseUrl,
+  matchBuiltinModelCatalog,
+  resolveModelMetadata,
+  sanitizeModelOverrides,
+};
 
 const VALID_PROTOCOLS = new Set<LlmApiProtocol>([
   "anthropic-messages",
@@ -99,6 +118,7 @@ interface LlmProviderRow {
   api_key_enc: string;
   api_key_hint: string;
   models_json: string;
+  model_overrides_json?: string;
   default_model: string;
   is_default: number;
   updated_at: number;
@@ -203,6 +223,17 @@ function normalizeModels(models: string[], defaultModel: string): { models: stri
   return { models: list, defaultModel: def };
 }
 
+function parseStoredOverrides(raw: string | undefined): Record<string, LlmModelOverride> {
+  if (!raw || raw === "{}") return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return sanitizeModelOverrides(parsed as Record<string, LlmModelOverride>);
+  } catch {
+    return {};
+  }
+}
+
 function rowToProfile(r: LlmProviderRow): LlmProviderProfile {
   let models: string[] = [];
   try {
@@ -213,6 +244,15 @@ function rowToProfile(r: LlmProviderRow): LlmProviderProfile {
   }
   if (!models.includes(r.default_model)) {
     models.unshift(r.default_model);
+  }
+  const modelOverrides = parseStoredOverrides(r.model_overrides_json);
+  const localEndpoint = isLoopbackBaseUrl(r.base_url);
+  const resolvedModels: Record<string, LlmResolvedModelMetadata> = {};
+  for (const modelId of models) {
+    resolvedModels[modelId] = resolveModelMetadata(modelId, {
+      override: modelOverrides[modelId],
+      localEndpoint,
+    });
   }
   return {
     id: r.id,
@@ -225,6 +265,8 @@ function rowToProfile(r: LlmProviderRow): LlmProviderProfile {
     models,
     defaultModel: r.default_model,
     isDefault: r.is_default === 1,
+    ...(Object.keys(modelOverrides).length > 0 ? { modelOverrides } : {}),
+    resolvedModels,
     updatedAt: r.updated_at,
   };
 }
@@ -331,6 +373,17 @@ export class LlmConfigService {
       ? await this.db.first<LlmProviderRow>(`SELECT * FROM llm_providers WHERE id = ?`, [input.id])
       : null;
 
+    // 未显式传入 modelOverrides 时保留既有覆盖，避免仅改名/切模型时静默丢失自定义单价。
+    const rawOverrides =
+      input.modelOverrides !== undefined
+        ? sanitizeModelOverrides(input.modelOverrides)
+        : parseStoredOverrides(existing?.model_overrides_json);
+    const activeModelSet = new Set(models);
+    const modelOverrides: Record<string, LlmModelOverride> = {};
+    for (const [mid, ov] of Object.entries(rawOverrides)) {
+      if (activeModelSet.has(mid)) modelOverrides[mid] = ov;
+    }
+
     const id = existing?.id ?? (input.id?.trim() || `llm-${ulid().toLowerCase()}`);
     const newKeyProvided = typeof input.apiKey === "string" && input.apiKey.trim().length > 0;
     const apiKeyEnc = newKeyProvided
@@ -354,8 +407,8 @@ export class LlmConfigService {
     stmts.push({
       sql: `INSERT INTO llm_providers (
         id, name, protocol, base_url, auth_mode, api_key_enc, api_key_hint,
-        models_json, default_model, is_default, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        models_json, model_overrides_json, default_model, is_default, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         protocol = excluded.protocol,
@@ -364,6 +417,7 @@ export class LlmConfigService {
         api_key_enc = excluded.api_key_enc,
         api_key_hint = excluded.api_key_hint,
         models_json = excluded.models_json,
+        model_overrides_json = excluded.model_overrides_json,
         default_model = excluded.default_model,
         is_default = excluded.is_default,
         updated_at = excluded.updated_at`,
@@ -376,6 +430,7 @@ export class LlmConfigService {
         apiKeyEnc,
         apiKeyHint,
         JSON.stringify(models),
+        JSON.stringify(modelOverrides),
         defaultModel,
         makeDefault ? 1 : 0,
         ts,

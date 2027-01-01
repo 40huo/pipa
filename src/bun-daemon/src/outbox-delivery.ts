@@ -11,18 +11,28 @@ import type { ChatSessions } from "./chat-sessions.ts";
 // 直接唤醒与重启补送共用相同的目标解析、权限校验及幂等键。
 export function createOutboxDelivery(
   orch: Pick<PipaLocalOrchestrator,
-    "db" | "inbox" | "wakeups" | "chat" | "workspace" | "originMessages" | "conciergeState" |
+    "db" | "budget" | "inbox" | "wakeups" | "chat" | "workspace" | "originMessages" | "conciergeState" |
     "runner" | "taskRuns" | "resolveRole" | "getConcierge" | "emitConciergeState">,
   sessions: Pick<ChatSessions, "threadSession" | "lead">,
   now: () => number,
   opts: Pick<LocalOrchestratorOptions, "onScheduleFired">,
 ) {
+  const BUDGET_PAUSED_COLLECT_MSG = "已触发全局预算硬熔断，暂停非关键后台采集";
+  const BUDGET_PAUSED_WAKEUP_MSG = "已触发全局预算硬熔断，暂停非关键自动唤醒";
+
+  async function isBackgroundBudgetPaused(manual = false): Promise<boolean> {
+    const state = await orch.budget.getGuardState(now());
+    if (!state.hardCircuitOpen) return false;
+    if (manual && state.config.allowManualWhenExceeded) return false;
+    return true;
+  }
   async function deliverSubscriptionWake(
     sub: Subscription,
     eventId: string,
     eventPayload: Record<string, unknown>,
   ): Promise<void> {
     if (!sub.target.startsWith("project:")) return;
+    if (await isBackgroundBudgetPaused(false)) return;
     const targetProjectId = sub.target.slice("project:".length);
     const concierge = await orch.getConcierge();
     await concierge.runtime.enqueue({
@@ -38,6 +48,7 @@ export function createOutboxDelivery(
     meta: ScheduleFireMeta,
     event: DomainEvent,
   ): Promise<void> {
+    if (await isBackgroundBudgetPaused(false)) return;
     await opts.onScheduleFired?.(projectId, meta);
     const totalTag = meta.estimatedTotal
       ? `${meta.runIndex}/${meta.estimatedTotal}`
@@ -79,6 +90,11 @@ export function createOutboxDelivery(
     if (item.eventType === "inbox.collect") {
       const collector = orch.inbox.listCollectors().find(c => c.id === item.target);
       if (!collector?.enabled) return;
+      const isManual = item.payload.scheduled === false;
+      if (await isBackgroundBudgetPaused(isManual)) {
+        orch.inbox.finishCollector(collector.id, BUDGET_PAUSED_COLLECT_MSG);
+        return;
+      }
       const role = await sessions.lead(collector.roleId);
       if (!role?.enabled) throw new Error("采集角色已停用");
       const run = await orch.runner.run({
@@ -90,6 +106,8 @@ export function createOutboxDelivery(
       return;
     }
     if (item.eventType === "inbox.plan") {
+      const isManual = item.payload.scheduled === false;
+      if (await isBackgroundBudgetPaused(isManual)) return;
       const ids = new Set(item.payload.itemIds as string[]);
       const data = orch.inbox.list({ status: "new" }).filter(i => ids.has(i.id))
         .map(({ id, title, bodyMd, suggestedProjectId, suggestedPriority, trustLevel, externalUrl }) =>
@@ -106,6 +124,11 @@ export function createOutboxDelivery(
     const rule = orch.wakeups.get(String(item.payload.wakeupId));
     const [event] = orch.wakeups.events(rule?.id, String(item.payload.eventId));
     if (!rule || !event) throw new Error("缺少唤醒事实");
+    const isManualWakeup = Boolean(event.facts?.manual);
+    if (await isBackgroundBudgetPaused(isManualWakeup)) {
+      await orch.db.run("UPDATE wakeups SET last_error=? WHERE id=?", [BUDGET_PAUSED_WAKEUP_MSG, rule.id]);
+      return;
+    }
     const text = `[WAKEUP]\n${JSON.stringify({ id: rule.id, eventId: event.id, firedAt: event.createdAt,
       condition: rule.conditionType, facts: event.facts })}\n${rule.instructionMd}`;
     const triggerHeader = `wakeup.fired id=${rule.id} event=${event.id}`;
@@ -259,6 +282,7 @@ export function createOutboxDelivery(
 
     if (item.eventType === "concierge.wake") {
       const payload = item.payload as { kind: WakeKind; wakeSeq: number; holdingCount?: number };
+      if (payload.kind !== "catch_up" && (await isBackgroundBudgetPaused(false))) return;
       const updates = await orch.conciergeState.listUnflushedUpdates(50);
       if (updates.length === 0) return;
       const concierge = await orch.getConcierge();
