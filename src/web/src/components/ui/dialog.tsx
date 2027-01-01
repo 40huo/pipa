@@ -9,19 +9,10 @@ import { cn } from "@/lib/utils.ts";
 import { Button } from "@/components/ui/button.tsx";
 import { ScrollArea } from "@/components/ui/scroll-area.tsx";
 
-export const DialogCreateHandle: typeof DialogPrimitive.createHandle =
-  DialogPrimitive.createHandle;
-
 export const Dialog: typeof DialogPrimitive.Root = DialogPrimitive.Root;
 
-export const DialogPortal: typeof DialogPrimitive.Portal =
+const DialogPortal: typeof DialogPrimitive.Portal =
   DialogPrimitive.Portal;
-
-export function DialogTrigger(
-  props: DialogPrimitive.Trigger.Props,
-): React.ReactElement {
-  return <DialogPrimitive.Trigger data-slot="dialog-trigger" {...props} />;
-}
 
 export function DialogClose(
   props: DialogPrimitive.Close.Props,
@@ -29,7 +20,7 @@ export function DialogClose(
   return <DialogPrimitive.Close data-slot="dialog-close" {...props} />;
 }
 
-export function DialogBackdrop({
+function DialogBackdrop({
   className,
   ...props
 }: DialogPrimitive.Backdrop.Props): React.ReactElement {
@@ -45,7 +36,7 @@ export function DialogBackdrop({
   );
 }
 
-export function DialogViewport({
+function DialogViewport({
   className,
   ...props
 }: DialogPrimitive.Viewport.Props): React.ReactElement {
@@ -209,9 +200,3 @@ export function DialogPanel({
     </ScrollArea>
   );
 }
-
-export {
-  DialogPrimitive,
-  DialogBackdrop as DialogOverlay,
-  DialogPopup as DialogContent,
-};

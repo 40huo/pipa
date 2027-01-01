@@ -2,7 +2,7 @@
 import { portableRole, portableSkill } from "@pipa/core";
 import type { PipaLocalOrchestrator } from "./orchestrator.ts";
 
-export interface ExportBundlePayload {
+interface ExportBundlePayload {
   schemaVersion: "pipa-v3-export-1";
   exportedAt: string;
   projects: unknown[];

@@ -38,5 +38,3 @@ export function Radio({
     </RadioPrimitive.Root>
   );
 }
-
-export { RadioGroupPrimitive, RadioPrimitive, Radio as RadioGroupItem };

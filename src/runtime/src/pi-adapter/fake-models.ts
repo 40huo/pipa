@@ -11,7 +11,7 @@ import {
   type TranscriptContext,
 } from "../host.ts";
 
-export interface ScriptedContext {
+interface ScriptedContext {
   messages: TranscriptContext["messages"];
   systemText: string;
 }

@@ -11,21 +11,9 @@ import { ScrollArea } from "@/components/ui/scroll-area.tsx";
 
 export const Sheet: typeof SheetPrimitive.Root = SheetPrimitive.Root;
 
-export const SheetPortal: typeof SheetPrimitive.Portal = SheetPrimitive.Portal;
+const SheetPortal: typeof SheetPrimitive.Portal = SheetPrimitive.Portal;
 
-export function SheetTrigger(
-  props: SheetPrimitive.Trigger.Props,
-): React.ReactElement {
-  return <SheetPrimitive.Trigger data-slot="sheet-trigger" {...props} />;
-}
-
-export function SheetClose(
-  props: SheetPrimitive.Close.Props,
-): React.ReactElement {
-  return <SheetPrimitive.Close data-slot="sheet-close" {...props} />;
-}
-
-export function SheetBackdrop({
+function SheetBackdrop({
   className,
   ...props
 }: SheetPrimitive.Backdrop.Props): React.ReactElement {
@@ -41,7 +29,7 @@ export function SheetBackdrop({
   );
 }
 
-export function SheetViewport({
+function SheetViewport({
   className,
   side,
   variant = "default",
@@ -142,32 +130,6 @@ export function SheetHeader({
   });
 }
 
-export function SheetFooter({
-  className,
-  variant = "default",
-  render,
-  ...props
-}: useRender.ComponentProps<"div"> & {
-  variant?: "default" | "bare";
-}): React.ReactElement {
-  const defaultProps = {
-    className: cn(
-      "flex flex-col-reverse gap-2 px-6 sm:flex-row sm:justify-end",
-      variant === "default" && "border-t bg-muted/72 py-4",
-      variant === "bare" &&
-        "in-[[data-slot=sheet-popup]:has([data-slot=sheet-panel])]:pt-3 pt-4 pb-6",
-      className,
-    ),
-    "data-slot": "sheet-footer",
-  };
-
-  return useRender({
-    defaultTagName: "div",
-    props: mergeProps<"div">(defaultProps, props),
-    render,
-  });
-}
-
 export function SheetTitle({
   className,
   ...props
@@ -176,19 +138,6 @@ export function SheetTitle({
     <SheetPrimitive.Title
       className={cn("font-bold font-heading text-xl leading-none", className)}
       data-slot="sheet-title"
-      {...props}
-    />
-  );
-}
-
-export function SheetDescription({
-  className,
-  ...props
-}: SheetPrimitive.Description.Props): React.ReactElement {
-  return (
-    <SheetPrimitive.Description
-      className={cn("text-muted-foreground text-sm", className)}
-      data-slot="sheet-description"
       {...props}
     />
   );
@@ -220,9 +169,3 @@ export function SheetPanel({
     </ScrollArea>
   );
 }
-
-export {
-  SheetPrimitive,
-  SheetBackdrop as SheetOverlay,
-  SheetPopup as SheetContent,
-};

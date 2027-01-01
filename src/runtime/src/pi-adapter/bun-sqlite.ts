@@ -32,7 +32,7 @@ class BunSqliteExecutor implements SqliteExecutor {
   }
 }
 
-export class BunPiSqliteDatabase implements SqliteDatabase {
+class BunPiSqliteDatabase implements SqliteDatabase {
   private readonly db: Database;
   private readonly executor: BunSqliteExecutor;
   private readonly ownsDb: boolean;

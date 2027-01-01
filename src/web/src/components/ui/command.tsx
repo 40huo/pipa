@@ -6,7 +6,6 @@ import type * as React from "react";
 import { cn } from "@/lib/utils.ts";
 import {
   Autocomplete,
-  AutocompleteCollection,
   AutocompleteEmpty,
   AutocompleteGroup,
   AutocompleteGroupLabel,
@@ -19,24 +18,10 @@ import {
 export const CommandDialog: typeof CommandDialogPrimitive.Root =
   CommandDialogPrimitive.Root;
 
-export const CommandDialogPortal: typeof CommandDialogPrimitive.Portal =
+const CommandDialogPortal: typeof CommandDialogPrimitive.Portal =
   CommandDialogPrimitive.Portal;
 
-export const CommandCreateHandle: typeof CommandDialogPrimitive.createHandle =
-  CommandDialogPrimitive.createHandle;
-
-export function CommandDialogTrigger(
-  props: CommandDialogPrimitive.Trigger.Props,
-): React.ReactElement {
-  return (
-    <CommandDialogPrimitive.Trigger
-      data-slot="command-dialog-trigger"
-      {...props}
-    />
-  );
-}
-
-export function CommandDialogBackdrop({
+function CommandDialogBackdrop({
   className,
   ...props
 }: CommandDialogPrimitive.Backdrop.Props): React.ReactElement {
@@ -52,7 +37,7 @@ export function CommandDialogBackdrop({
   );
 }
 
-export function CommandDialogViewport({
+function CommandDialogViewport({
   className,
   ...props
 }: CommandDialogPrimitive.Viewport.Props): React.ReactElement {
@@ -200,8 +185,6 @@ export function CommandGroupLabel({
   );
 }
 
-export const CommandCollection = AutocompleteCollection;
-
 export function CommandItem({
   className,
   ...props
@@ -228,22 +211,6 @@ export function CommandSeparator({
   );
 }
 
-export function CommandShortcut({
-  className,
-  ...props
-}: React.ComponentProps<"kbd">): React.ReactElement {
-  return (
-    <kbd
-      className={cn(
-        "ms-auto font-medium font-sans text-muted-foreground/72 text-xs tracking-widest",
-        className,
-      )}
-      data-slot="command-shortcut"
-      {...props}
-    />
-  );
-}
-
 export function CommandFooter({
   className,
   ...props
@@ -259,5 +226,3 @@ export function CommandFooter({
     />
   );
 }
-
-export { CommandDialogPrimitive };
