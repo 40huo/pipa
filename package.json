@@ -36,6 +36,7 @@
     "check:backend": "tsc -p tsconfig.json --noEmit",
     "check:web": "bun run --cwd src/web check",
     "check": "bun run check:backend && bun run check:web",
+    "verify:publish": "bun run check && bun run build:web && bun test --timeout 15000",
     "test:backend": "bun test ./src/core/tests ./src/connectors/tests ./src/runtime/tests ./src/bun-daemon/tests",
     "test": "bun run test:backend"
   },

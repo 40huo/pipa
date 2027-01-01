@@ -36,7 +36,8 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Verify release commit
+        run: bun run verify:publish
+
       - name: Publish with npm Trusted Publishing (OIDC)
         run: npm publish --provenance --access public
-        # npm publish 会自动执行 package.json 的 prepublishOnly：
-        # bun run build && bun check && bun test
