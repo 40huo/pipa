@@ -37,8 +37,8 @@ export {
   MemoryStorage,
   type ModelRef as RuntimeModelRef,
   type Storage as RuntimeStorage,
-} from "@earendil-works/pi-durable";
-export type { Models as RuntimeModels } from "@earendil-works/pi-ai";
+} from "./host.ts";
+export type { Models as RuntimeModels } from "./host.ts";
 export type * from "./spi.ts";
 export { AcpRuntimeAdapter } from "./adapters/acp/index.ts";
 export { RemoteNodeAdapter, NodeOffline } from "./adapters/remote-node/index.ts";

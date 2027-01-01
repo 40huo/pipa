@@ -1,7 +1,7 @@
 // Bun SQLite -> @earendil-works/chord/sqlite SqliteDatabase 适配器（供 pi-durable SqliteStorage 在 Bun 单机与持久化崩溃测试中运行）
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "@earendil-works/chord/sqlite";
-import { SqliteStorage, type SqliteStorageOptions } from "@earendil-works/pi-durable/storage/sqlite";
+import { SqliteStorage, type SqliteStorageOptions } from "../host.ts";
 
 class BunSqliteExecutor implements SqliteExecutor {
   private readonly db: Database;

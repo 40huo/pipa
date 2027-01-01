@@ -1,24 +1,14 @@
 // @pipa/runtime 核心封装：围绕 pi-durable 的单点防腐层 PipaFocusRuntime（PiPa v3）
 import type { ConciergeMessageItem, FocusSpec, FocusStreamChunk, TaskRunUsage } from "@pipa/protocol";
-import type { BlobStore, MessagingHost, SandboxHost, SecretProxy } from "@pipa/platform";
 import {
   formatActiveRulesForPrompt,
   formatLocalWallClock,
-  type ActionGateService,
-  type AlarmMultiplexer,
-  type ConciergeStateService,
-  type ExecutionReceiptService,
   type ExecutionTraceService,
-  type OriginMessageService,
   type ReviewRuleService,
-  type TaskRunService,
-  type UnifiedBlackboard,
-  type UrlWatchService,
-  type WorkspaceService,
 } from "@pipa/core";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { Models } from "@earendil-works/pi-ai";
 import {
+  BACKGROUND_CONTEXT,
+  type Models,
   configure,
   createRegistry,
   defineExtension,
@@ -26,61 +16,32 @@ import {
   section,
   type Conversation,
   type ConversationId,
-  type LiveState,
   type ModelRef,
   type SignalResult,
   type Storage,
   type TaskId,
   type Wake,
-  type UsageState,
   MemoryStorage,
-} from "@earendil-works/pi-durable";
+} from "../host.ts";
 import { FocusMetaDoc, GateDecisionSignal, type GateDecisionValue } from "./signals.ts";
 import { createPipaTools, defaultToolsForKind, type PipaToolsDeps } from "./tools.ts";
+import { watchConversation, extractAssistantText, usageTotals } from "./focus-stream.ts";
 
-export interface PipaFocusRuntimeOptions {
-  run?: PipaToolsDeps["run"];
-  inbox?: PipaToolsDeps["inbox"];
-  wakeups?: PipaToolsDeps["wakeups"];
-  dispatch?: PipaToolsDeps["dispatch"];
-  resolveRole?: PipaToolsDeps["resolveRole"];
-  getSchedulesForProject?: PipaToolsDeps["getSchedulesForProject"];
+export interface PipaFocusRuntimeOptions
+  extends Omit<PipaToolsDeps, "getHarness" | "getDefaultModel" | "defaultTimezone"> {
   /** 全局总管家自定义提示词（来自 agent_roles.system_prompt） */
   conciergePrompt?: string;
   thinkingLevel?: "off" | "low" | "medium" | "high";
   /** 动态读取启用中的 Worker 角色目录，供总管家选角路由 */
   listWorkerRoles?: () => Promise<Array<{ id: string; slug: string; name: string; description: string }>>;
-  projectId: string;
-  target: string; // 'hub' | 'project:<id>'
   storage: Storage;
   models: Models;
-  defaultModel: ModelRef;
   defaultTimezone?: string;
-  bb: UnifiedBlackboard;
-  workspace: WorkspaceService;
-  originMessages?: OriginMessageService;
-  conciergeState?: ConciergeStateService;
   traces?: ExecutionTraceService;
-  projectScope?: boolean;
-  urlWatches?: UrlWatchService;
-  onConciergeStateChanged?: () => void;
   onImplicitReply?: (info: { turnId: string; text: string }) => Promise<void> | void;
-  schedules: AlarmMultiplexer;
-  gates: ActionGateService;
-  taskRuns?: TaskRunService;
   reviewRules?: ReviewRuleService;
-  receipts?: ExecutionReceiptService;
-  blobs: BlobStore;
-  sandbox: SandboxHost;
-  secrets?: SecretProxy;
-  fetchImpl?: typeof fetch;
-  messaging: MessagingHost;
   now?: () => number;
   onWake?: (wake: Wake) => void;
-  executeExternalAction?: (payload: {
-    action: string;
-    params: Record<string, unknown>;
-  }) => Promise<string>;
 }
 
 const AI_NATIVE_SYSTEM_GUIDE = [
@@ -93,48 +54,19 @@ const AI_NATIVE_SYSTEM_GUIDE = [
 ].join("\n");
 
 function toConversationId(id: string): ConversationId {
-  return Number(id) as unknown as ConversationId;
+  return Number(id) as ConversationId;
 }
 
 function toTaskId(id: string): TaskId {
-  return Number(id) as unknown as TaskId;
+  return Number(id) as TaskId;
 }
 
-function extractAssistantBlocks(
-  modelMessages: readonly { role: string; content?: unknown }[] | undefined,
-): { text: string; thinking: string } {
-  if (!modelMessages) return { text: "", thinking: "" };
-  const textParts: string[] = [];
-  const thinkingParts: string[] = [];
-  for (const m of modelMessages) {
-    if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
-    for (const c of m.content) {
-      if (!c || typeof c !== "object") continue;
-      const block = c as { type?: string; text?: unknown; thinking?: unknown };
-      if (block.type === "text" && typeof block.text === "string") {
-        textParts.push(block.text);
-      } else if (block.type === "thinking" && typeof block.thinking === "string") {
-        thinkingParts.push(block.thinking);
-      }
-    }
+async function resolveConversation(harness: Harness, focusId?: string): Promise<Conversation> {
+  if (focusId) {
+    const conversation = await harness.conversation(toConversationId(focusId), BACKGROUND_CONTEXT);
+    if (conversation) return conversation;
   }
-  return { text: textParts.join("\n"), thinking: thinkingParts.join("\n") };
-}
-
-function extractAssistantText(
-  modelMessages: readonly { role: string; content?: unknown }[] | undefined,
-): string {
-  return extractAssistantBlocks(modelMessages).text;
-}
-
-function usageTotals(state: UsageState): Required<TaskRunUsage> {
-  const sum = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
-  for (const value of [...Object.values(state.models), ...Object.values(state.tools)]) {
-    sum.inputTokens += value.input;
-    sum.outputTokens += value.output;
-    sum.costUsd += value.cost.total;
-  }
-  return sum;
+  return harness.root(BACKGROUND_CONTEXT);
 }
 
 interface TurnInput {
@@ -180,7 +112,7 @@ export class PipaFocusRuntime {
 
   private readonly opts: PipaFocusRuntimeOptions;
   private readonly defaultTimezone: string;
-  private readonly toolsByName: Map<string, ReturnType<typeof createPipaTools>["all"][number]>;
+  private readonly toolsByName: ReturnType<typeof createPipaTools>["byName"];
   private readonly modelBox: { current: ModelRef };
   private readonly conciergeBox: { prompt: string };
   private turnQueue = Promise.resolve();
@@ -191,7 +123,7 @@ export class PipaFocusRuntime {
   private constructor(
     opts: PipaFocusRuntimeOptions,
     harness: Harness,
-    toolsByName: Map<string, ReturnType<typeof createPipaTools>["all"][number]>,
+    toolsByName: ReturnType<typeof createPipaTools>["byName"],
     modelBox: { current: ModelRef },
     conciergeBox: { prompt: string },
   ) {
@@ -472,10 +404,7 @@ export class PipaFocusRuntime {
   }
 
   private async submitTurn(input: TurnInput, submitted?: (r: TurnReceipt) => void): Promise<TurnReceipt> {
-    const conv = input.focusId
-      ? (await this.harness.conversation(toConversationId(input.focusId), BACKGROUND_CONTEXT)) ??
-        (await this.harness.root(BACKGROUND_CONTEXT))
-      : await this.harness.root(BACKGROUND_CONTEXT);
+    const conv = await resolveConversation(this.harness, input.focusId);
 
     // 同一个主管线程上的前一轮可能很长，排队期间任务可能已被改派或重新阻塞。
     const action = input.beforeSubmit?.();
@@ -695,151 +624,8 @@ export class PipaFocusRuntime {
     onChunk: (chunk: FocusStreamChunk) => void,
     onUsage?: (usage: Required<TaskRunUsage>) => void,
   ): Promise<() => Promise<void>> {
-    const conv = focusId
-      ? (await this.harness.conversation(toConversationId(focusId), BACKGROUND_CONTEXT)) ??
-        (await this.harness.root(BACKGROUND_CONTEXT))
-      : await this.harness.root(BACKGROUND_CONTEXT);
-
-    let initialized = false;
-    let activeRunTaskId: string | null = null;
-    const seenRetries = new Set<string>();
-    let emittedText = "";
-    let emittedThinking = "";
-    let lastState: "running" | "waiting_gate" | "idle" | "done" | "aborted" | null = null;
-    const seenEntries = new Set<string>();
-    const now = this.opts.now ?? Date.now;
-    const startedTools = new Map<string, number>();
-
-    const emitState = (next: "running" | "waiting_gate" | "idle" | "done" | "aborted") => {
-      if (lastState === next) return;
-      lastState = next;
-      onChunk({ kind: "state", state: next });
-    };
-
-    const handle = await conv.watch(BACKGROUND_CONTEXT);
-    handle.start(async (call) => {
-      if (call.kind !== "value") return;
-      const view = call.value;
-      const live = view.docs["pi.live"] as LiveState | undefined;
-      const usage = view.docs["pi.usage"] as UsageState | undefined;
-      if (usage && onUsage) onUsage(usageTotals(usage));
-
-      if (!initialized) {
-        initialized = true;
-        for (const e of view.entries) {
-          seenEntries.add(String(e.id));
-        }
-      } else {
-        for (const e of view.entries) {
-          const eid = String(e.id);
-          if (seenEntries.has(eid)) continue;
-          seenEntries.add(eid);
-          const blocks = extractAssistantBlocks(
-            e.model as readonly { role: string; content?: unknown }[] | undefined,
-          );
-          if (blocks.thinking.length > 0) {
-            const tailThink = blocks.thinking.startsWith(emittedThinking)
-              ? blocks.thinking.slice(emittedThinking.length)
-              : blocks.thinking;
-            if (tailThink) onChunk({ kind: "thinking_delta", text: tailThink });
-            emittedThinking = "";
-          }
-          if (blocks.text.length > 0) {
-            const tailText = blocks.text.startsWith(emittedText)
-              ? blocks.text.slice(emittedText.length)
-              : blocks.text;
-            if (tailText) onChunk({ kind: "text_delta", text: tailText });
-            emittedText = "";
-          }
-          // 工具槽可能在相邻两次实时快照间直接消失。以提交的调用与结果条目为准。
-          for (const message of e.model ?? []) {
-            if (message.role === "assistant") {
-              for (const block of message.content) {
-                if (block.type !== "toolCall") continue;
-                startedTools.set(block.id, now());
-                onChunk({ kind: "tool_start", callId: block.id, tool: block.name,
-                  summary: block.name, argsJson: JSON.stringify(block.arguments) });
-              }
-            } else if (message.role === "toolResult") {
-              const callId = message.toolCallId;
-              const start = startedTools.get(callId);
-              startedTools.delete(callId);
-              const resultPreview = message.content.map(c => c.type === "text" ? c.text : "[图片]").join("\n");
-              const spillUri = resultPreview.match(/bb:\/\/scratch\/spill-[a-f0-9]+\.txt/)?.[0];
-              onChunk({
-                kind: "tool_end", callId, tool: message.toolName, ok: !message.isError, resultPreview, spillUri,
-                errorText: message.isError ? resultPreview : undefined,
-                durationMs: message.durationMs ?? Math.max(0, now() - (start ?? now())),
-              });
-            }
-          }
-        }
-      }
-
-      const runTaskId = live?.run ? String(live.run.taskId) : null;
-      if (runTaskId !== activeRunTaskId) {
-        activeRunTaskId = runTaskId;
-        seenRetries.clear();
-        emittedText = "";
-        emittedThinking = "";
-      }
-
-      const generation = live?.generation;
-      if (generation?.retry) {
-        const { attempt, retry } = generation;
-        const key = `${attempt}/${retry.at}`;
-        if (!seenRetries.has(key)) {
-          seenRetries.add(key);
-          // 错误原文仅进授权轨迹。上游可能回显请求头，日志只记录重试元数据。
-          console.warn(`[pi-durable] 上游模型请求失败，第 ${attempt} 次重试时间 ${formatLocalWallClock(retry.at, this.defaultTimezone)}`);
-          onChunk({ kind: "retry", attempt, retryFrom: retry.from, retryAt: retry.at, error: retry.error });
-        }
-      }
-
-      const partialMsg = generation?.message as
-        | { role: string; content?: unknown }
-        | undefined;
-      if (partialMsg) {
-        const blocks = extractAssistantBlocks([partialMsg]);
-        if (blocks.thinking.length > 0) {
-          if (blocks.thinking.startsWith(emittedThinking)) {
-            const delta = blocks.thinking.slice(emittedThinking.length);
-            if (delta) onChunk({ kind: "thinking_delta", text: delta });
-          } else {
-            onChunk({ kind: "thinking_delta", text: blocks.thinking });
-          }
-          emittedThinking = blocks.thinking;
-        }
-        if (blocks.text.length > 0) {
-          if (blocks.text.startsWith(emittedText)) {
-            const delta = blocks.text.slice(emittedText.length);
-            if (delta) onChunk({ kind: "text_delta", text: delta });
-          } else {
-            onChunk({ kind: "text_delta", text: blocks.text });
-          }
-          emittedText = blocks.text;
-        }
-      }
-
-      const tools = live?.tools ?? [];
-      const isWaitingGate = tools.some((t) => t.status === "waiting" || t.status === "sleeping");
-      if (isWaitingGate) {
-        emitState("waiting_gate");
-      } else if (live?.run) {
-        emitState("running");
-      } else if (live?.runFailure?.reason === "aborted") {
-        emitState("aborted");
-      } else if (lastState === "running" || lastState === "waiting_gate") {
-        emitState("done");
-        emitState("idle");
-      } else {
-        emitState("idle");
-      }
-    });
-
-    return async () => {
-      await handle.stop();
-    };
+    const conv = await resolveConversation(this.harness, focusId);
+    return watchConversation(conv, this.opts.now ?? Date.now, this.defaultTimezone, onChunk, onUsage);
   }
 
   async listMessages(focusId?: string, limit = 50): Promise<ConciergeMessageItem[]> {
@@ -848,10 +634,7 @@ export class PipaFocusRuntime {
       if (structured.length > 0 || this.opts.conciergeState.threadId !== "concierge")
         return this.opts.traces?.withMessages(structured) ?? structured;
     }
-    const conv = focusId
-      ? (await this.harness.conversation(toConversationId(focusId), BACKGROUND_CONTEXT)) ??
-        (await this.harness.root(BACKGROUND_CONTEXT))
-      : await this.harness.root(BACKGROUND_CONTEXT);
+    const conv = await resolveConversation(this.harness, focusId);
     const page = await conv.entries({ order: "ascending" }, limit, undefined, BACKGROUND_CONTEXT);
     const out: ConciergeMessageItem[] = [];
     for (const entry of page.items) {
@@ -867,11 +650,11 @@ export class PipaFocusRuntime {
                     .map((c) => c.text)
                     .join("\n")
                 : "";
-          const ts = (m as { timestamp?: number }).timestamp ?? this.opts.now?.() ?? Date.now();
+          const ts = m.timestamp ?? this.opts.now?.() ?? Date.now();
           if (text) out.push({ id: String(entry.id), role: "user", text, createdAt: ts, kind: "message" });
         } else if (m.role === "assistant") {
           const text = extractAssistantText([m]);
-          const ts = (m as { timestamp?: number }).timestamp ?? this.opts.now?.() ?? Date.now();
+          const ts = m.timestamp ?? this.opts.now?.() ?? Date.now();
           if (text) {
             out.push({ id: String(entry.id), role: "assistant", text, createdAt: ts, kind: "message" });
           }

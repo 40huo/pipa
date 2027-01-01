@@ -5,20 +5,19 @@ import {
   createAssistantMessageEventStream,
   createModels,
   createProvider,
-  lazyApi,
+  apiForProtocol,
   type AssistantMessage,
   type Model,
   type Models,
   type MutableModels,
   type Provider,
-  type ProviderStreams,
-} from "@earendil-works/pi-ai";
-import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
-import { cloudflareAIGatewayProvider } from "@earendil-works/pi-ai/providers/cloudflare-ai-gateway";
-import { deepseekProvider } from "@earendil-works/pi-ai/providers/deepseek";
-import { googleProvider } from "@earendil-works/pi-ai/providers/google";
-import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
-import type { ModelRef } from "@earendil-works/pi-durable";
+  type ModelRef,
+  anthropicProvider,
+  cloudflareAIGatewayProvider,
+  deepseekProvider,
+  googleProvider,
+  openaiProvider,
+} from "../host.ts";
 
 export interface RuntimeModelEnv {
   ANTHROPIC_API_KEY?: string;
@@ -47,19 +46,6 @@ export function parseModelRef(spec: string): ModelRef {
     provider: spec.slice(0, idx).trim(),
     modelId: spec.slice(idx + 1).trim(),
   };
-}
-
-function apiForProtocol(protocol: LlmApiProtocol): ProviderStreams {
-  switch (protocol) {
-    case "anthropic-messages":
-      return lazyApi(() => import("@earendil-works/pi-ai/api/anthropic-messages"));
-    case "openai-completions":
-      return lazyApi(() => import("@earendil-works/pi-ai/api/openai-completions"));
-    case "openai-responses":
-      return lazyApi(() => import("@earendil-works/pi-ai/api/openai-responses"));
-    case "google-generative-ai":
-      return lazyApi(() => import("@earendil-works/pi-ai/api/google-generative-ai"));
-  }
 }
 
 function isLoopbackEndpoint(baseUrl: string): boolean {

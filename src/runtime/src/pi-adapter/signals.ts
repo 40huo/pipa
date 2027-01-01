@@ -1,6 +1,5 @@
 // pi-durable 持久化信号与文档定义：承载可崩溃续跑的 Action Gate 挂起与 FocusSpec 持久化
-import { defineDoc, defineSignal } from "@earendil-works/pi-durable";
-import { lit, obj, opt, str, union, unknown } from "@earendil-works/pi-schema";
+import { defineDoc, defineSignal, lit, obj, opt, str, union, unknown } from "../host.ts";
 
 /** Action Gate 人类审批结果信号：工具 park 休眠在此信号上，DO/进程崩溃重启后仍可精确唤醒 */
 export const GateDecisionSignal = defineSignal({

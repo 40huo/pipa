@@ -1,6 +1,7 @@
 // 零网络、零真实密钥的确定性 Fake Model Provider（供测试验证 pi-durable 工具调用、派工、挂起与崩溃恢复）
-import type { JsonObject, ModelRef } from "@earendil-works/pi-durable";
 import {
+  type JsonObject,
+  type ModelRef,
   createAssistantMessageEventStream,
   createModels,
   createProvider,
@@ -8,7 +9,7 @@ import {
   type Model,
   type Models,
   type TranscriptContext,
-} from "@earendil-works/pi-ai";
+} from "../host.ts";
 
 export interface ScriptedContext {
   messages: TranscriptContext["messages"];
