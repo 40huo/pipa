@@ -23,7 +23,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -33,19 +33,19 @@ import {
   AlertDialogPopup,
   AlertDialogTitle,
   AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { Field, FieldLabel } from "@/components/ui/field";
-import { Frame, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame";
-import { Popover, PopoverPopup, PopoverTrigger } from "@/components/ui/popover";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Skeleton } from "@/components/ui/skeleton";
-import { Spinner } from "@/components/ui/spinner";
-import { Textarea } from "@/components/ui/textarea";
-import { toastManager } from "@/components/ui/toast";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
+} from "@/components/ui/alert-dialog.tsx";
+import { Badge } from "@/components/ui/badge.tsx";
+import { Button } from "@/components/ui/button.tsx";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible.tsx";
+import { Field, FieldLabel } from "@/components/ui/field.tsx";
+import { Frame, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame.tsx";
+import { Popover, PopoverPopup, PopoverTrigger } from "@/components/ui/popover.tsx";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select.tsx";
+import { Skeleton } from "@/components/ui/skeleton.tsx";
+import { Spinner } from "@/components/ui/spinner.tsx";
+import { Textarea } from "@/components/ui/textarea.tsx";
+import { toastManager } from "@/components/ui/toast.tsx";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip.tsx";
 import {
   formatCountdown,
   formatDateTime,
@@ -55,7 +55,7 @@ import {
   RUN_STATUS_META,
   WATCH_STATUS_META,
 } from "../lib/format.ts";
-import { api, qk, v35Rpc } from "../lib/query.ts";
+import { api, qk } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
 import { inspectLiveTaskStream } from "../lib/stream-reconcile.ts";
 import { mergeTraceSteps } from "../lib/trace-adapter.ts";
@@ -64,13 +64,13 @@ import {
   parseInboxContextFromRequestText,
   summarizeTaskBlockers,
 } from "../lib/workflows-view.ts";
-import { useWs } from "../lib/ws-context.tsx";
+import { useRealtime } from "../lib/realtime-context.tsx";
 import { AgentTraceTimeline } from "./AgentTraceTimeline.tsx";
 import { MarkdownRenderer } from "./MarkdownRenderer.tsx";
 import { TaskStagePipeline } from "./TaskStagePipeline.tsx";
 import { WakeupList } from "./WakeupList.tsx";
 
-export interface TaskDetailViewProps {
+interface TaskDetailViewProps {
   taskId: string;
   projects: Project[];
   roles: AgentRole[];
@@ -224,7 +224,7 @@ export function TaskDetailView({
   onSelectTask,
 }: TaskDetailViewProps) {
   const qc = useQueryClient();
-  const { taskStreams, clearTaskStream } = useWs();
+  const { taskStreams, clearTaskStream } = useRealtime();
   const [noteDraft, setNoteDraft] = useState("");
   const [rerunRoleId, setRerunRoleId] = useState("");
   const [rerunInstruction, setRerunInstruction] = useState("");
@@ -286,7 +286,7 @@ export function TaskDetailView({
 
   const addDepMutation = useMutation({
     mutationFn: (blockedByTaskId: string) =>
-      v35Rpc("tasks.dependencies.add", { taskId, blockedByTaskId }, { mutate: true }),
+      rpcCall("tasks.dependencies.add", { taskId, blockedByTaskId }, { mutate: true }),
     onSuccess: () => {
       setActionError(null);
       setDepPopoverOpen(false);
@@ -301,7 +301,7 @@ export function TaskDetailView({
 
   const removeDepMutation = useMutation({
     mutationFn: (blockedByTaskId: string) =>
-      v35Rpc("tasks.dependencies.remove", { taskId, blockedByTaskId }, { mutate: true }),
+      rpcCall("tasks.dependencies.remove", { taskId, blockedByTaskId }, { mutate: true }),
     onSuccess: () => {
       setActionError(null);
       void qc.invalidateQueries({ queryKey: qk.taskDetail(taskId) });

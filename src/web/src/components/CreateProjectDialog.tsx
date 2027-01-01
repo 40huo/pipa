@@ -3,8 +3,8 @@ import type { AgentRole, Project } from "@pipa/protocol";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Button } from "@/components/ui/button";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
+import { Button } from "@/components/ui/button.tsx";
 import {
   Dialog,
   DialogClose,
@@ -14,15 +14,16 @@ import {
   DialogPanel,
   DialogPopup,
   DialogTitle,
-} from "@/components/ui/dialog";
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Textarea } from "@/components/ui/textarea";
-import { toastManager } from "@/components/ui/toast";
-import { qk, v34Rpc } from "../lib/query.ts";
+} from "@/components/ui/dialog.tsx";
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field.tsx";
+import { Input } from "@/components/ui/input.tsx";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select.tsx";
+import { Textarea } from "@/components/ui/textarea.tsx";
+import { toastManager } from "@/components/ui/toast.tsx";
+import { qk } from "../lib/query.ts";
+import { rpcCall } from "../lib/rpc.ts";
 
-export interface CreateProjectDialogProps {
+interface CreateProjectDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   roles: AgentRole[];
@@ -69,7 +70,7 @@ export function CreateProjectDialog({
   const mutation = useMutation({
     mutationFn: async () => {
       if (!title.trim()) throw new Error("请输入项目名称");
-      return v34Rpc(
+      return rpcCall(
         "projects.create",
         {
           title: title.trim(),

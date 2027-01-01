@@ -28,9 +28,9 @@ import {
   VolumeX,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { cn } from "@/lib/utils";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
+import { cn } from "@/lib/utils.ts";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
+import { Badge } from "@/components/ui/badge.tsx";
 import {
   Breadcrumb,
   BreadcrumbItem,
@@ -38,27 +38,27 @@ import {
   BreadcrumbList,
   BreadcrumbPage,
   BreadcrumbSeparator,
-} from "@/components/ui/breadcrumb";
-import { Button } from "@/components/ui/button";
+} from "@/components/ui/breadcrumb.tsx";
+import { Button } from "@/components/ui/button.tsx";
 import {
   InputGroup,
   InputGroupAddon,
   InputGroupInput,
-} from "@/components/ui/input-group";
-import { Kbd } from "@/components/ui/kbd";
+} from "@/components/ui/input-group.tsx";
+import { Kbd } from "@/components/ui/kbd.tsx";
 import {
   Menu,
   MenuItem,
   MenuPopup,
   MenuSeparator,
   MenuTrigger,
-} from "@/components/ui/menu";
-import { Popover, PopoverPopup, PopoverTrigger } from "@/components/ui/popover";
-import { ScrollArea } from "@/components/ui/scroll-area";
-import { Sheet, SheetPopup } from "@/components/ui/sheet";
-import { Skeleton } from "@/components/ui/skeleton";
-import { Spinner } from "@/components/ui/spinner";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
+} from "@/components/ui/menu.tsx";
+import { Popover, PopoverPopup, PopoverTrigger } from "@/components/ui/popover.tsx";
+import { ScrollArea } from "@/components/ui/scroll-area.tsx";
+import { Sheet, SheetPopup } from "@/components/ui/sheet.tsx";
+import { Skeleton } from "@/components/ui/skeleton.tsx";
+import { Spinner } from "@/components/ui/spinner.tsx";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip.tsx";
 import {
   CONCIERGE_CATEGORY_META,
   formatDateTime,
@@ -67,25 +67,25 @@ import {
   SILENT_REASON_TEXT,
   WAKE_KIND_LABEL,
 } from "../lib/format.ts";
-import { api, qk, v34Rpc } from "../lib/query.ts";
+import { api, qk } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
 import { inspectLiveChatStream } from "../lib/stream-reconcile.ts";
 import { reduceTraceSteps } from "../lib/trace-adapter.ts";
-import { useWs } from "../lib/ws-context.tsx";
+import { useRealtime } from "../lib/realtime-context.tsx";
 import { AgentTraceTimeline } from "../components/AgentTraceTimeline.tsx";
 import { CopyButton } from "../components/CopyButton.tsx";
 import { MarkdownRenderer } from "../components/MarkdownRenderer.tsx";
 import { ChatModelMenu } from "../components/ModelMenu.tsx";
 import { StatusDot } from "../components/StatusDot.tsx";
 
-export interface ChatWorkspaceProps {
+interface ChatPageProps {
   activeThreadId?: string;
   lockedProjectId?: string;
   initialDraft?: string;
 }
 
 /** 聚合全局与各项目独立线程列表，按 id 去重并保持最新活跃排序 */
-export function mergeChatThreads(lists: ChatThread[][]): ChatThread[] {
+function mergeChatThreads(lists: ChatThread[][]): ChatThread[] {
   const byId = new Map<string, ChatThread>();
   for (const list of lists) {
     for (const t of list) {
@@ -98,11 +98,11 @@ export function mergeChatThreads(lists: ChatThread[][]): ChatThread[] {
   return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-export function ChatWorkspace({
+export function ChatPage({
   activeThreadId,
   lockedProjectId,
   initialDraft = "",
-}: ChatWorkspaceProps) {
+}: ChatPageProps) {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const {
@@ -110,7 +110,7 @@ export function ChatWorkspace({
     clearChatStream,
     presenceState,
     holdingUpdatesCount,
-  } = useWs();
+  } = useRealtime();
 
   const [threadListOpen, setThreadListOpen] = useState(true);
   const [mobileThreadsOpen, setMobileThreadsOpen] = useState(false);
@@ -151,16 +151,16 @@ export function ChatWorkspace({
   const docs: BbEntrySummary[] = docsQuery.data ?? [];
 
   const scopeFilter: ChatScope | undefined = lockedProjectId
-    ? (`project:${lockedProjectId}` as ChatScope)
+    ? `project:${lockedProjectId}`
     : undefined;
 
-  // P0 修复 #3：全局模式并发拉取 global + 每个项目的 project:<id> 独立线程，确保「项目独立对话」分组完整呈现
+  // 全局模式并发拉取 global + 每个项目的 project:<id> 独立线程，确保「项目独立对话」分组完整呈现
   const threadScopesToFetch = useMemo<ChatScope[]>(() => {
     if (scopeFilter) return [scopeFilter];
     const scopes: ChatScope[] = ["global"];
     for (const p of projects) {
       if (p.status !== "archived") {
-        scopes.push(`project:${p.id}` as ChatScope);
+        scopes.push(`project:${p.id}`);
       }
     }
     return scopes;
@@ -208,14 +208,6 @@ export function ChatWorkspace({
   }, [currentProject, roles]);
 
   const actorName = activeRole?.name ?? (currentProject ? "项目主管" : "总管家");
-
-  const projectDocs = useMemo(
-    () =>
-      currentProjectId
-        ? docs.filter((d) => d.projectId === currentProjectId)
-        : docs.filter((d) => d.docKind !== "scratch").slice(0, 12),
-    [docs, currentProjectId],
-  );
 
   const messagesQuery = useQuery({
     queryKey: qk.chatMessages(resolvedThreadId),
@@ -299,7 +291,7 @@ export function ChatWorkspace({
           { mutate: true },
         );
       }
-      return v34Rpc("chat.send", { threadId: resolvedThreadId, text }, { mutate: true });
+      return rpcCall("chat.send", { threadId: resolvedThreadId, text }, { mutate: true });
     },
     onSuccess: () => {
       setSendError(null);
@@ -317,7 +309,7 @@ export function ChatWorkspace({
   });
 
   const abortMutation = useMutation({
-    mutationFn: () => v34Rpc("chat.abort", { threadId: resolvedThreadId }, { mutate: true }),
+    mutationFn: () => rpcCall("chat.abort", { threadId: resolvedThreadId }, { mutate: true }),
     onError: (err) => setSendError(err instanceof Error ? err.message : String(err)),
   });
 
@@ -334,11 +326,11 @@ export function ChatWorkspace({
       const targetScope: ChatScope =
         scope ??
         (lockedProjectId
-          ? (`project:${lockedProjectId}` as ChatScope)
+          ? `project:${lockedProjectId}`
           : currentProjectId
-            ? (`project:${currentProjectId}` as ChatScope)
+            ? `project:${currentProjectId}`
             : "global");
-      return v34Rpc(
+      return rpcCall(
         "chat.threads.create",
         {
           scope: targetScope,
@@ -719,7 +711,7 @@ export function ChatWorkspace({
                   onClick={() =>
                     createThreadMutation.mutate(
                       scopeFilter ??
-                        (currentProjectId ? (`project:${currentProjectId}` as ChatScope) : "global"),
+                        (currentProjectId ? `project:${currentProjectId}` : "global"),
                     )
                   }
                 >
@@ -1114,8 +1106,4 @@ export function ChatWorkspace({
       </Sheet>
     </div>
   );
-}
-
-export function ChatPage(props: ChatWorkspaceProps) {
-  return <ChatWorkspace {...props} />;
 }

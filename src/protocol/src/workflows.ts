@@ -192,7 +192,7 @@ export interface V35RpcMethods extends V34RpcMethods {
   "llm.setDefault": Method<{ providerId: string; model?: string }, LlmConfigSnapshot>;
   "tasks.list": Method<TaskListFilter, Task[]>;
   "tasks.update": Method<TaskUpdateParams, Task | null>;
-  "tasks.complete": Method<Id & { note?: string; outcomeAt?: number }, Task | null>;
+  "tasks.complete": Method<Id & { actor?: TaskUpdateParams["actor"]; note?: string; outcomeAt?: number }, Task | null>;
   "tasks.children": Method<{ parentTaskId: string }, TaskChildren>;
   "tasks.dependencies.add": Method<Dependency, Task>;
   "tasks.dependencies.remove": Method<Dependency, Task>;

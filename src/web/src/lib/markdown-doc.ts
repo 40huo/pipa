@@ -8,7 +8,7 @@ export interface FrontMatterEntry {
   kind: "string" | "number" | "boolean" | "array" | "object" | "null";
 }
 
-export interface ParsedMarkdownDoc {
+interface ParsedMarkdownDoc {
   hasFrontMatter: boolean;
   /** 原始 YAML 片段（不含 --- 分隔符），未修改时原样拼回确保注释与格式无损 */
   rawYaml: string;
@@ -183,7 +183,7 @@ export function joinFrontMatter(input: {
 // <!-- human-locked --> 人工锁定段落解析（用于项目概览与 Docs 高亮）
 // ============================================================
 
-export interface LockedSegment {
+interface LockedSegment {
   kind: "normal" | "locked";
   text: string;
 }

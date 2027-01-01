@@ -32,9 +32,9 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { useMediaQuery } from "@/hooks/use-media-query";
-import { cn } from "@/lib/utils";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { useMediaQuery } from "@/hooks/use-media-query.ts";
+import { cn } from "@/lib/utils.ts";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -44,11 +44,11 @@ import {
   AlertDialogPopup,
   AlertDialogTitle,
   AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
+} from "@/components/ui/alert-dialog.tsx";
+import { Badge } from "@/components/ui/badge.tsx";
+import { Button } from "@/components/ui/button.tsx";
+import { Checkbox } from "@/components/ui/checkbox.tsx";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible.tsx";
 import {
   Dialog,
   DialogClose,
@@ -58,7 +58,7 @@ import {
   DialogPanel,
   DialogPopup,
   DialogTitle,
-} from "@/components/ui/dialog";
+} from "@/components/ui/dialog.tsx";
 import {
   Empty,
   EmptyContent,
@@ -66,23 +66,23 @@ import {
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
-} from "@/components/ui/empty";
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
-import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
+} from "@/components/ui/empty.tsx";
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field.tsx";
+import { Input } from "@/components/ui/input.tsx";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group.tsx";
 import {
   Menu,
   MenuItem,
   MenuPopup,
   MenuTrigger,
-} from "@/components/ui/menu";
-import { ScrollArea } from "@/components/ui/scroll-area";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Sheet, SheetHeader, SheetPanel, SheetPopup, SheetTitle } from "@/components/ui/sheet";
-import { Skeleton } from "@/components/ui/skeleton";
-import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs";
-import { Textarea } from "@/components/ui/textarea";
-import { toastManager } from "@/components/ui/toast";
+} from "@/components/ui/menu.tsx";
+import { ScrollArea } from "@/components/ui/scroll-area.tsx";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select.tsx";
+import { Sheet, SheetPopup } from "@/components/ui/sheet.tsx";
+import { Skeleton } from "@/components/ui/skeleton.tsx";
+import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs.tsx";
+import { Textarea } from "@/components/ui/textarea.tsx";
+import { toastManager } from "@/components/ui/toast.tsx";
 import { CopyButton } from "../components/CopyButton.tsx";
 import { InlineTitleEdit } from "../components/InlineTitleEdit.tsx";
 import { TipTapDocEditor } from "../components/TipTapDocEditor.tsx";
@@ -90,7 +90,7 @@ import { formatDateTime } from "../lib/format.ts";
 import { api, qk } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
 
-export interface DocsPageProps {
+interface DocsPageProps {
   initialUri?: string;
   initialMode?: "edit" | "raw";
   initialPanel?: "comments" | "history" | "rules";

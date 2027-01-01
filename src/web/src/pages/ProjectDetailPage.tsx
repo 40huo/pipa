@@ -11,9 +11,9 @@ import {
   Plus,
 } from "lucide-react";
 import { useMemo, useState } from "react";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Avatar, AvatarFallback } from "@/components/ui/avatar";
-import { Badge } from "@/components/ui/badge";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar.tsx";
+import { Badge } from "@/components/ui/badge.tsx";
 import {
   Breadcrumb,
   BreadcrumbItem,
@@ -21,20 +21,21 @@ import {
   BreadcrumbList,
   BreadcrumbPage,
   BreadcrumbSeparator,
-} from "@/components/ui/breadcrumb";
-import { Button } from "@/components/ui/button";
-import { Frame, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Skeleton } from "@/components/ui/skeleton";
-import { Textarea } from "@/components/ui/textarea";
-import { toastManager } from "@/components/ui/toast";
-import { cn } from "@/lib/utils";
+} from "@/components/ui/breadcrumb.tsx";
+import { Button } from "@/components/ui/button.tsx";
+import { Frame, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame.tsx";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select.tsx";
+import { Skeleton } from "@/components/ui/skeleton.tsx";
+import { Textarea } from "@/components/ui/textarea.tsx";
+import { toastManager } from "@/components/ui/toast.tsx";
+import { cn } from "@/lib/utils.ts";
 import { CreateTaskDialog } from "../components/CreateTaskDialog.tsx";
 import { InlineTitleEdit } from "../components/InlineTitleEdit.tsx";
 import { MarkdownRenderer } from "../components/MarkdownRenderer.tsx";
 import { WakeupList } from "../components/WakeupList.tsx";
 import { formatRelativeTime } from "../lib/format.ts";
-import { api, qk, v34Rpc } from "../lib/query.ts";
+import { api, qk } from "../lib/query.ts";
+import { rpcCall } from "../lib/rpc.ts";
 
 const STATUS_ITEMS: Array<{ value: ProjectStatus; label: string }> = [
   { value: "active", label: "进行中" },
@@ -67,7 +68,7 @@ export function ProjectDetailLayout({ projectId }: { projectId: string }) {
       leadRoleId?: string | null;
       description?: string;
       instructionsMd?: string;
-    }) => v34Rpc("projects.update", { id: projectId, ...fields }, { mutate: true }),
+    }) => rpcCall("projects.update", { id: projectId, ...fields }, { mutate: true }),
     onSuccess: (updated, vars) => {
       void qc.invalidateQueries({ queryKey: qk.projectDetail(projectId) });
       void qc.invalidateQueries({ queryKey: qk.projects() });
@@ -311,7 +312,7 @@ export function ProjectOverviewView({ projectId }: { projectId: string }) {
 
   const saveMutation = useMutation({
     mutationFn: (fields: { description?: string; instructionsMd?: string }) =>
-      v34Rpc("projects.update", { id: projectId, ...fields }, { mutate: true }),
+      rpcCall("projects.update", { id: projectId, ...fields }, { mutate: true }),
     onSuccess: () => {
       setEditingInstructions(false);
       void qc.invalidateQueries({ queryKey: qk.projectDetail(projectId) });

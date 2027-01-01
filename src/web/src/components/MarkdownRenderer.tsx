@@ -9,7 +9,7 @@ import { cn } from "@/lib/utils";
 import { parseHumanLockedSections, stripLockCommentMarkers } from "../lib/markdown-doc.ts";
 import { CodeBlock } from "./CodeBlock.tsx";
 
-export interface MarkdownRendererProps {
+interface MarkdownRendererProps {
   content: string;
   onOpenDoc?: (uri: string) => void;
   highlightHumanLocked?: boolean;

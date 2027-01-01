@@ -39,7 +39,7 @@ export function computeDecisionCount(snap: NowSnapshot | null | undefined): numb
   );
 }
 
-export interface SidebarInboxBadge {
+interface SidebarInboxBadge {
   kind: "none" | "decision" | "inbox";
   count: number;
   decisionCount: number;
@@ -101,12 +101,6 @@ export const TASK_PRIORITY_META: Record<TaskPriority, { label: string; variant: 
   medium: { label: "中", variant: "warning" },
   low: { label: "低", variant: "secondary" },
   none: { label: "无", variant: "outline" },
-};
-
-export const DISPATCH_MODE_LABEL: Record<DispatchMode, string> = {
-  auto_lead: "主管自动派活",
-  direct_worker: "直派角色",
-  backlog_only: "仅建待办",
 };
 
 export function extractFirstHttpUrl(text: string): string | null {
@@ -293,7 +287,7 @@ export function countEnabledCollectors(collectors: InboxCollector[]): number {
 // 3. 主/子任务树、阶段进度、阻塞摘要与终审权限边界
 // ============================================================
 
-export interface TaskPermissionDescriptor {
+interface TaskPermissionDescriptor {
   kind: "top_level" | "human_gate" | "lead_approvable";
   label: string;
   shortLabel: string;
@@ -331,7 +325,7 @@ export function describeTaskPermission(
   };
 }
 
-export interface TaskBlockerSummary {
+interface TaskBlockerSummary {
   stageBlockers: TaskBlocker[];
   manualBlockers: TaskBlocker[];
   earliestBlockingStage: number | null;
@@ -377,7 +371,7 @@ export function summarizeTaskBlockers(
   };
 }
 
-export interface ChildProgressSummary {
+interface ChildProgressSummary {
   total: number;
   done: number;
   cancelled: number;
@@ -426,14 +420,14 @@ export function computeChildProgress(children: Task[]): ChildProgressSummary {
   };
 }
 
-export interface TaskTreeEntry {
+interface TaskTreeEntry {
   task: Task;
   children: Task[];
   progress: ChildProgressSummary | null;
   matchedChildIds: Set<string>;
 }
 
-export interface TaskTreeFilter {
+interface TaskTreeFilter {
   search?: string;
   projectId?: string;
   status?: string;
@@ -694,7 +688,7 @@ export function toLocalDateTimeInputValue(ts: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export interface ParsedInboxContextEntry {
+interface ParsedInboxContextEntry {
   id?: string;
   title: string;
   bodyMd?: string | null;
@@ -703,7 +697,7 @@ export interface ParsedInboxContextEntry {
   trustLevel?: string;
 }
 
-export interface ParsedTaskRequestText {
+interface ParsedTaskRequestText {
   bodyText: string;
   inboxEntries: ParsedInboxContextEntry[];
   isExternalUntrusted: boolean;

@@ -5,7 +5,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 
-export interface SecretInputProps extends Omit<ComponentProps<typeof InputGroupInput>, "type"> {
+interface SecretInputProps extends Omit<ComponentProps<typeof InputGroupInput>, "type"> {
   showLabel?: string;
   hideLabel?: string;
 }

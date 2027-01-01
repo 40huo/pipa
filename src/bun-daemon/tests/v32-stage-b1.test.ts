@@ -13,7 +13,6 @@ import type {
   ConciergeStatus,
   NowSnapshot,
   ReportRecord,
-  ServerFrame,
   Task,
   TaskDetail,
 } from "@pipa/protocol";

@@ -2,7 +2,7 @@
 // - 消费 GET /api/events（全量推送，彻底移除 subscribe/unsubscribe 退订漏洞）
 // - 收到 sync 首帧按服务端权威 activeChats / activeTasks 对账并立即收敛僵尸流
 // - 被动在场感知通过 POST /rpc presence.update 上报（绑定 SSE clientId，断连自动清离）
-import type { PresenceState, ServerFrame } from "@pipa/protocol";
+import type { PresenceState, PresenceUpdateInput, ServerFrame } from "@pipa/protocol";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   createContext,
@@ -14,7 +14,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { toastManager } from "@/components/ui/toast";
+import { toastManager } from "@/components/ui/toast.tsx";
 import { invalidateQueriesForFrame, qk } from "./query.ts";
 import { connectDaemonEvents, rpcCall } from "./rpc.ts";
 import {
@@ -24,35 +24,28 @@ import {
 } from "./stream-reconcile.ts";
 import { appendStreamChunk, createEmptyStreamTrace } from "./trace-adapter.ts";
 
-export type LiveStreamEntry = LiveStreamRecord;
+type PresencePayload = Omit<PresenceUpdateInput, "clientId" | "visible" | "deviceId">;
 
-interface PresencePayload {
-  activeView: "chat" | "projects" | "now" | "docs" | "tasks" | "studio";
-  activeUri?: string | null;
-  activeTaskId?: string | null;
-  conciergeOpen: boolean;
-}
-
-interface WsContextValue {
+interface RealtimeContextValue {
   connected: boolean;
   presenceState: PresenceState;
   holdingUpdatesCount: number;
-  chatStreams: Record<string, LiveStreamEntry>;
-  taskStreams: Record<string, LiveStreamEntry>;
+  chatStreams: Record<string, LiveStreamRecord>;
+  taskStreams: Record<string, LiveStreamRecord>;
   clearChatStream: (threadId: string) => void;
   clearTaskStream: (taskId: string) => void;
   updatePresenceContext: (ctx: PresencePayload) => void;
 }
 
-const WsContext = createContext<WsContextValue | null>(null);
+const RealtimeContext = createContext<RealtimeContextValue | null>(null);
 
-export function WsProvider({ children }: { children: ReactNode }) {
+export function RealtimeProvider({ children }: { children: ReactNode }) {
   const qc = useQueryClient();
   const [connected, setConnected] = useState(false);
   const [presenceState, setPresenceState] = useState<PresenceState>("active");
   const [holdingUpdatesCount, setHoldingUpdatesCount] = useState(0);
-  const [chatStreams, setChatStreams] = useState<Record<string, LiveStreamEntry>>({});
-  const [taskStreams, setTaskStreams] = useState<Record<string, LiveStreamEntry>>({});
+  const [chatStreams, setChatStreams] = useState<Record<string, LiveStreamRecord>>({});
+  const [taskStreams, setTaskStreams] = useState<Record<string, LiveStreamRecord>>({});
 
   const clientIdRef = useRef<string | null>(null);
   const lastPresenceKeyRef = useRef<string>("");
@@ -61,8 +54,8 @@ export function WsProvider({ children }: { children: ReactNode }) {
     conciergeOpen: true,
   });
 
-  const chatStreamsRef = useRef<Record<string, LiveStreamEntry>>({});
-  const taskStreamsRef = useRef<Record<string, LiveStreamEntry>>({});
+  const chatStreamsRef = useRef<Record<string, LiveStreamRecord>>({});
+  const taskStreamsRef = useRef<Record<string, LiveStreamRecord>>({});
   chatStreamsRef.current = chatStreams;
   taskStreamsRef.current = taskStreams;
 
@@ -259,7 +252,7 @@ export function WsProvider({ children }: { children: ReactNode }) {
     [postPresence],
   );
 
-  const value = useMemo<WsContextValue>(
+  const value = useMemo<RealtimeContextValue>(
     () => ({
       connected,
       presenceState,
@@ -282,11 +275,11 @@ export function WsProvider({ children }: { children: ReactNode }) {
     ],
   );
 
-  return <WsContext.Provider value={value}>{children}</WsContext.Provider>;
+  return <RealtimeContext.Provider value={value}>{children}</RealtimeContext.Provider>;
 }
 
-export function useWs(): WsContextValue {
-  const ctx = useContext(WsContext);
-  if (!ctx) throw new Error("useWs 必须在 WsProvider 内使用");
+export function useRealtime(): RealtimeContextValue {
+  const ctx = useContext(RealtimeContext);
+  if (!ctx) throw new Error("useRealtime 必须在 RealtimeProvider 内使用");
   return ctx;
 }

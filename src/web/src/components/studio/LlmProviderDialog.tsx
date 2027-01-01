@@ -3,17 +3,18 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Download } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { SecretInput } from "../SecretInput.tsx";
-import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
+import { Button } from "@/components/ui/button.tsx";
+import { Checkbox } from "@/components/ui/checkbox.tsx";
 import {
   Dialog, DialogClose, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle,
-} from "@/components/ui/dialog";
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
-import { Textarea } from "@/components/ui/textarea";
-import { refreshLlmQueries, v35Rpc } from "../../lib/query.ts";
+} from "@/components/ui/dialog.tsx";
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field.tsx";
+import { Input } from "@/components/ui/input.tsx";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select.tsx";
+import { Switch } from "@/components/ui/switch.tsx";
+import { Textarea } from "@/components/ui/textarea.tsx";
+import { refreshLlmQueries } from "../../lib/query.ts";
+import { rpcCall } from "../../lib/rpc.ts";
 
 const PROTOCOL_ITEMS = [
   { value: "openai-completions", label: "OpenAI 兼容" },
@@ -51,7 +52,7 @@ export function LlmProviderDialog({ provider, first, onClose }: {
     gcTime: 0,
     mutationFn: () => {
       request.current = new AbortController();
-      return v35Rpc("llm.fetchModels", connection, { signal: request.current.signal });
+      return rpcCall("llm.fetchModels", connection, { signal: request.current.signal });
     },
   });
   // 表单切换端点时，前一次的迟到响应不能成为新端点的候选项。
@@ -64,7 +65,7 @@ export function LlmProviderDialog({ provider, first, onClose }: {
   const matches = discover.data?.models.filter(model => model.toLowerCase().includes(keyword)) ?? [];
   const save = useMutation({
     gcTime: 0,
-    mutationFn: () => v35Rpc("llm.upsert", {
+    mutationFn: () => rpcCall("llm.upsert", {
       ...connection, name: name.trim(), models, defaultModel, setAsDefault: makeDefault,
     }, { mutate: true }),
     onSuccess: snapshot => {

@@ -13,12 +13,12 @@ import type {
 
 export type StatusBadgeVariant = "secondary" | "outline" | "info" | "success" | "warning" | "error";
 
-export interface StatusMeta {
+interface StatusMeta {
   label: string;
   variant: StatusBadgeVariant;
 }
 
-export const TASK_STATUS_META: Record<TaskStatus, StatusMeta> = {
+const TASK_STATUS_META: Record<TaskStatus, StatusMeta> = {
   todo: { label: "待办", variant: "secondary" },
   doing: { label: "执行中", variant: "info" },
   waiting: { label: "等待中", variant: "warning" },
@@ -122,7 +122,7 @@ export const WATCH_STATUS_META: Record<UrlWatchStatus, StatusMeta> = {
   failed: { label: "失败受阻", variant: "error" },
 };
 
-export interface BuiltinToolOption {
+interface BuiltinToolOption {
   id: string;
   label: string;
   hint: string;
@@ -178,14 +178,6 @@ export function formatRelativeTime(ts: number | null | undefined, nowMs = Date.n
   return formatDateTime(ts);
 }
 
-export function formatIntervalSec(sec: number | null | undefined): string {
-  if (!sec || sec <= 0) return "-";
-  if (sec < 60) return `每 ${sec}s`;
-  if (sec < 3600) return `每 ${Math.round(sec / 60)}m`;
-  const hrs = Math.round((sec / 3600) * 10) / 10;
-  return `每 ${hrs}h`;
-}
-
 export function formatCountdown(targetTs: number | null | undefined, nowMs = Date.now()): string {
   if (!targetTs) return "-";
   const diffSec = Math.floor((targetTs - nowMs) / 1000);
@@ -199,19 +191,6 @@ export function formatCountdown(targetTs: number | null | undefined, nowMs = Dat
   return `${diffDay} 天后`;
 }
 
-export function formatShortDate(ts: number | null | undefined): string {
-  if (!ts) return "-";
-  try {
-    const d = new Date(ts);
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, "0");
-    const day = String(d.getDate()).padStart(2, "0");
-    return `${y}-${m}-${day}`;
-  } catch {
-    return "-";
-  }
-}
-
 export function formatDuration(startedAt: number, endedAt: number | null): string {
   if (!endedAt || endedAt < startedAt) return "进行中";
   const sec = Math.max(0, Math.round((endedAt - startedAt) / 1000));
@@ -219,12 +198,4 @@ export function formatDuration(startedAt: number, endedAt: number | null): strin
   const min = Math.floor(sec / 60);
   const rem = sec % 60;
   return rem > 0 ? `${min}m ${rem}s` : `${min}m`;
-}
-
-/** 从对话文本中提取去重后的黑板文档 URI（bb://...），供一键跳转到 Docs */
-export function extractBbUris(text: string): string[] {
-  const matches = text.match(/bb:\/\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+/g);
-  if (!matches) return [];
-  const cleaned = matches.map((u) => u.replace(/[),.;:`'"\]>}]+$/, ""));
-  return [...new Set(cleaned.filter((u) => u.length > 5))];
 }

@@ -5,7 +5,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 
 export type ThemeMode = "light" | "dark";
 
-export interface ThemeToggleProps {
+interface ThemeToggleProps {
   theme: ThemeMode;
   onChange: (next: ThemeMode) => void;
   size?: "icon-xs" | "icon-sm";

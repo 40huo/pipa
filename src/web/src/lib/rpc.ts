@@ -1,8 +1,6 @@
 // 轻量 JSON-RPC + 全局 SSE 客户端（自动附带 clientMutationId 幂等键 + Bearer Token Header）
-import type { ConciergeMessageItem, RpcResponse, ServerFrame } from "@pipa/protocol";
+import type { RpcResponse, ServerFrame, V35RpcMethods } from "@pipa/protocol";
 import { consumeSseBuffer } from "./stream-reconcile.ts";
-
-export type { ConciergeMessageItem };
 
 export interface RuntimeHealthItem {
   id: string;
@@ -57,11 +55,28 @@ export class RpcError extends Error {
   }
 }
 
-export async function rpcCall<T = unknown>(
+interface RpcOptions {
+  mutate?: boolean;
+  clientMutationId?: string;
+  signal?: AbortSignal;
+}
+
+// 已登记的方法由协议推导参数与返回值，尚未登记的方法保留显式结果类型。
+export function rpcCall<K extends keyof V35RpcMethods>(
+  method: K,
+  params: V35RpcMethods[K]["params"],
+  opts?: RpcOptions,
+): Promise<V35RpcMethods[K]["result"]>;
+export function rpcCall<T = unknown, K extends string = string>(
+  method: Exclude<K, keyof V35RpcMethods>,
+  params?: object,
+  opts?: RpcOptions,
+): Promise<T>;
+export async function rpcCall(
   method: string,
-  params?: Record<string, unknown>,
-  opts?: { mutate?: boolean; clientMutationId?: string; signal?: AbortSignal },
-): Promise<T> {
+  params?: object,
+  opts?: RpcOptions,
+): Promise<unknown> {
   const token = getStoredToken();
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (token) headers["authorization"] = `Bearer ${token}`;
@@ -82,7 +97,7 @@ export async function rpcCall<T = unknown>(
     const err = !json.ok ? json.error : { code: "HTTP_ERROR", message: `HTTP ${res.status}` };
     throw new RpcError(err.code, err.message, res.status);
   }
-  return json.result as T;
+  return json.result;
 }
 
 export function buildExportUrl(format: "tar.gz" | "json"): string {

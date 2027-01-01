@@ -21,10 +21,10 @@ import {
   AlertDialogPopup,
   AlertDialogTitle,
   AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
+} from "@/components/ui/alert-dialog.tsx";
+import { Badge } from "@/components/ui/badge.tsx";
+import { Button } from "@/components/ui/button.tsx";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible.tsx";
 import {
   Empty,
   EmptyContent,
@@ -32,17 +32,18 @@ import {
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
-} from "@/components/ui/empty";
-import { Frame, FramePanel } from "@/components/ui/frame";
-import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
-import { Popover, PopoverClose, PopoverPopup, PopoverTrigger } from "@/components/ui/popover";
-import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Skeleton } from "@/components/ui/skeleton";
-import { toastManager } from "@/components/ui/toast";
-import { cn } from "@/lib/utils";
+} from "@/components/ui/empty.tsx";
+import { Frame, FramePanel } from "@/components/ui/frame.tsx";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group.tsx";
+import { Popover, PopoverClose, PopoverPopup, PopoverTrigger } from "@/components/ui/popover.tsx";
+import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control.tsx";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select.tsx";
+import { Skeleton } from "@/components/ui/skeleton.tsx";
+import { toastManager } from "@/components/ui/toast.tsx";
+import { cn } from "@/lib/utils.ts";
 import { formatDateTime } from "../lib/format.ts";
-import { api, qk, v35Rpc } from "../lib/query.ts";
+import { api, qk } from "../lib/query.ts";
+import { rpcCall } from "../lib/rpc.ts";
 import {
   formatExpiryCountdown,
   formatRemainingDuration,
@@ -53,7 +54,7 @@ import {
 import { CodeBlock } from "./CodeBlock.tsx";
 import { CreateWakeupDialog } from "./CreateWakeupDialog.tsx";
 
-export interface WakeupListProps {
+interface WakeupListProps {
   scope?: {
     taskId?: string;
     projectId?: string;
@@ -235,7 +236,7 @@ export function WakeupList({
   }, [scopedWakeups, compact, statusTab, typeFilter, search]);
 
   const triggerNowMutation = useMutation({
-    mutationFn: (id: string) => v35Rpc("wakeups.triggerNow", { id }, { mutate: true }),
+    mutationFn: (id: string) => rpcCall("wakeups.triggerNow", { id }, { mutate: true }),
     onSuccess: (updated) => {
       void qc.invalidateQueries({ queryKey: qk.wakeupsAll() });
       void qc.invalidateQueries({ queryKey: qk.wakeupEventsAll() });
@@ -250,7 +251,7 @@ export function WakeupList({
   });
 
   const cancelMutation = useMutation({
-    mutationFn: (id: string) => v35Rpc("wakeups.cancel", { id }, { mutate: true }),
+    mutationFn: (id: string) => rpcCall("wakeups.cancel", { id }, { mutate: true }),
     onSuccess: (updated) => {
       void qc.invalidateQueries({ queryKey: qk.wakeupsAll() });
       void qc.invalidateQueries({ queryKey: qk.wakeupEventsAll() });

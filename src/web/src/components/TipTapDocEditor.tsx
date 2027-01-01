@@ -48,7 +48,7 @@ import {
 } from "../lib/tiptap-markdown.ts";
 import { FrontMatterCard } from "./FrontMatterCard.tsx";
 
-export interface TipTapDocEditorProps {
+interface TipTapDocEditorProps {
   docKey: string;
   markdown: string;
   mode?: "edit" | "raw";

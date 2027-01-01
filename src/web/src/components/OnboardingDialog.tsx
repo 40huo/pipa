@@ -7,10 +7,10 @@ import type {
 } from "@pipa/protocol";
 import { AlertCircle, ArrowRight, Check, CheckCircle2, Sparkles } from "lucide-react";
 import { useState } from "react";
-import { cn } from "@/lib/utils";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils.ts";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
+import { Badge } from "@/components/ui/badge.tsx";
+import { Button } from "@/components/ui/button.tsx";
 import {
   Dialog,
   DialogDescription,
@@ -19,11 +19,11 @@ import {
   DialogPanel,
   DialogPopup,
   DialogTitle,
-} from "@/components/ui/dialog";
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
-import { Frame, FramePanel } from "@/components/ui/frame";
-import { Input } from "@/components/ui/input";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
+} from "@/components/ui/dialog.tsx";
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field.tsx";
+import { Frame, FramePanel } from "@/components/ui/frame.tsx";
+import { Input } from "@/components/ui/input.tsx";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select.tsx";
 import { rpcCall } from "../lib/rpc.ts";
 import { SecretInput } from "./SecretInput.tsx";
 
@@ -57,7 +57,7 @@ const PROTOCOL_ITEMS = (Object.keys(PROTOCOL_DEFAULTS) as LlmApiProtocol[]).map(
   label: PROTOCOL_DEFAULTS[k].label,
 }));
 
-export interface OnboardingDialogProps {
+interface OnboardingDialogProps {
   open: boolean;
   roles: AgentRole[];
   onClose: () => void;
@@ -137,7 +137,7 @@ export function OnboardingDialog({
         defaultModel: model.trim(),
         setAsDefault: true,
       };
-      await rpcCall("llm.upsert", payload as unknown as Record<string, unknown>, { mutate: true });
+      await rpcCall("llm.upsert", payload, { mutate: true });
       setSavedModel(true);
       onModelSaved();
       setStep(2);

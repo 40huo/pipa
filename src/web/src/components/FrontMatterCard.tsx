@@ -15,7 +15,7 @@ import {
   updateYamlEntries,
 } from "../lib/markdown-doc.ts";
 
-export interface FrontMatterCardProps {
+interface FrontMatterCardProps {
   hasFrontMatter: boolean;
   rawYaml: string;
   onChange: (next: { hasFrontMatter: boolean; rawYaml: string }) => void;

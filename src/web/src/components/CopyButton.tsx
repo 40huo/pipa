@@ -4,7 +4,7 @@ import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 
-export interface CopyButtonProps {
+interface CopyButtonProps {
   value: string;
   label?: string;
   size?: "xs" | "icon-xs" | "sm" | "icon-sm";

@@ -3,18 +3,19 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { Check, ChevronDown, Cpu, Settings2, UserRoundCog } from "lucide-react";
 import { useEffect } from "react";
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/button.tsx";
 import {
   Menu, MenuGroup, MenuGroupLabel, MenuItem, MenuPopup, MenuSeparator, MenuTrigger,
-} from "@/components/ui/menu";
-import { toastManager } from "@/components/ui/toast";
-import { api, qk, refreshLlmQueries, v35Rpc } from "../lib/query.ts";
+} from "@/components/ui/menu.tsx";
+import { toastManager } from "@/components/ui/toast.tsx";
+import { api, qk, refreshLlmQueries } from "../lib/query.ts";
+import { rpcCall } from "../lib/rpc.ts";
 
 function useSetDefaultModel() {
   const qc = useQueryClient();
   const change = useMutation({
     mutationFn: (params: { providerId: string; model: string }) =>
-      v35Rpc("llm.setDefault", params, { mutate: true }),
+      rpcCall("llm.setDefault", params, { mutate: true }),
     onSuccess: snapshot => refreshLlmQueries(qc, snapshot),
     onError: (err) => toastManager.add({ type: "error", title: "切换模型失败", description: err.message }),
   });

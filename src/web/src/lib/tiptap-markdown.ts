@@ -9,7 +9,7 @@ import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
 
-export interface TipTapMark {
+interface TipTapMark {
   type: string;
   attrs?: Record<string, unknown>;
 }

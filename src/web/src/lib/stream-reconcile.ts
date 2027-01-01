@@ -17,7 +17,7 @@ export interface LiveStreamRecord {
   active: boolean;
 }
 
-export interface ParsedSseEvent {
+interface ParsedSseEvent {
   id: number | null;
   data: string;
 }
@@ -122,13 +122,13 @@ export function reconcileStreamsOnSync<T extends LiveStreamRecord>(
   return { nextChats, nextTasks, staleChatThreadIds, staleTaskIds, staleRunIds };
 }
 
-export function hasFinishedTraceStep(
+function hasFinishedTraceStep(
   steps: ReadonlyArray<{ kind: string }> | undefined,
 ): boolean {
   return Boolean(steps?.some((s) => s.kind === "finished"));
 }
 
-export interface LiveChatInspection {
+interface LiveChatInspection {
   /** 是否在消息流底部渲染实时工作块 */
   showLiveBlock: boolean;
   /** 是否按运行中展示「中止 / 追加纠偏」按钮 */

@@ -9,14 +9,13 @@ import {
   ExternalLink,
   Inbox,
   MessageSquare,
-  RefreshCw,
   ShieldAlert,
   Sparkles,
 } from "lucide-react";
 import { useMemo } from "react";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
+import { Badge } from "@/components/ui/badge.tsx";
+import { Button } from "@/components/ui/button.tsx";
 import {
   Empty,
   EmptyContent,
@@ -24,17 +23,17 @@ import {
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
-} from "@/components/ui/empty";
-import { Frame, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame";
-import { Skeleton } from "@/components/ui/skeleton";
-import { toastManager } from "@/components/ui/toast";
+} from "@/components/ui/empty.tsx";
+import { Frame, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame.tsx";
+import { Skeleton } from "@/components/ui/skeleton.tsx";
+import { toastManager } from "@/components/ui/toast.tsx";
 import { StatusDot } from "../components/StatusDot.tsx";
 import { formatDateTime } from "../lib/format.ts";
 import { api, qk } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
 import { computeDecisionCount } from "../lib/workflows-view.ts";
 
-export interface NowDecisionsPanelProps {
+interface NowDecisionsPanelProps {
   onOpenInboxPlan?: () => void;
 }
 
@@ -482,36 +481,6 @@ export function NowDecisionsPanel({ onOpenInboxPlan }: NowDecisionsPanelProps) {
           </div>
         ) : null}
       </div>
-    </div>
-  );
-}
-
-export function NowPage() {
-  const qc = useQueryClient();
-  const snapQuery = useQuery({ queryKey: qk.now(), queryFn: api.now });
-  const totalPending = computeDecisionCount(snapQuery.data);
-
-  return (
-    <div className="flex h-full min-h-0 flex-col bg-background">
-      <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-4 sm:px-5">
-        <div className="flex items-center gap-2">
-          <h1 className="text-sm font-semibold tracking-tight text-foreground">今日待决</h1>
-          {totalPending > 0 ? (
-            <Badge variant="destructive" size="sm" className="font-mono tabular-nums">
-              {totalPending}
-            </Badge>
-          ) : null}
-        </div>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => void qc.invalidateQueries({ queryKey: qk.now() })}
-        >
-          <RefreshCw />
-          <span>刷新</span>
-        </Button>
-      </header>
-      <NowDecisionsPanel />
     </div>
   );
 }

@@ -1,9 +1,9 @@
 // 极薄语义状态点封装（替代 UIArc StatusDot，仅走 Coss 语义 Token）
 import { cn } from "@/lib/utils";
 
-export type StatusDotState = "online" | "degraded" | "offline" | "running" | "idle";
+type StatusDotState = "online" | "degraded" | "offline" | "running" | "idle";
 
-export interface StatusDotProps {
+interface StatusDotProps {
   status: StatusDotState;
   label?: string;
   showLabel?: boolean;

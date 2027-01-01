@@ -13,7 +13,6 @@ import type {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
-  AlertCircle,
   ArchiveX,
   ArrowRight,
   CheckCircle2,
@@ -32,11 +31,10 @@ import {
   Webhook,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Badge } from "@/components/ui/badge.tsx";
+import { Button } from "@/components/ui/button.tsx";
+import { Checkbox } from "@/components/ui/checkbox.tsx";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible.tsx";
 import {
   Empty,
   EmptyContent,
@@ -44,26 +42,27 @@ import {
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
-} from "@/components/ui/empty";
-import { Frame, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame";
-import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
-import { Kbd } from "@/components/ui/kbd";
-import { Popover, PopoverPopup, PopoverTrigger } from "@/components/ui/popover";
-import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Sheet, SheetHeader, SheetPanel, SheetPopup, SheetTitle } from "@/components/ui/sheet";
-import { Skeleton } from "@/components/ui/skeleton";
-import { Spinner } from "@/components/ui/spinner";
-import { Switch } from "@/components/ui/switch";
-import { toastManager } from "@/components/ui/toast";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
-import { cn } from "@/lib/utils";
+} from "@/components/ui/empty.tsx";
+import { Frame, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame.tsx";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group.tsx";
+import { Kbd } from "@/components/ui/kbd.tsx";
+import { Popover, PopoverPopup, PopoverTrigger } from "@/components/ui/popover.tsx";
+import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control.tsx";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select.tsx";
+import { Sheet, SheetHeader, SheetPanel, SheetPopup, SheetTitle } from "@/components/ui/sheet.tsx";
+import { Skeleton } from "@/components/ui/skeleton.tsx";
+import { Spinner } from "@/components/ui/spinner.tsx";
+import { Switch } from "@/components/ui/switch.tsx";
+import { toastManager } from "@/components/ui/toast.tsx";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip.tsx";
+import { cn } from "@/lib/utils.ts";
 import { CodeBlock } from "../components/CodeBlock.tsx";
 import { CreateTaskDialog } from "../components/CreateTaskDialog.tsx";
 import { InboxCollectorsPanel } from "../components/InboxCollectorsPanel.tsx";
 import { InlineTitleEdit } from "../components/InlineTitleEdit.tsx";
 import { formatDateTime, formatRelativeTime } from "../lib/format.ts";
-import { api, qk, v35Rpc } from "../lib/query.ts";
+import { api, qk } from "../lib/query.ts";
+import { rpcCall } from "../lib/rpc.ts";
 import {
   buildPlanPromotionPayload,
   buildSnoozePresetTs,
@@ -78,9 +77,9 @@ import {
   type SnoozePreset,
   TASK_PRIORITY_META,
 } from "../lib/workflows-view.ts";
-import { NowDecisionsPanel } from "./NowPage.tsx";
+import { NowDecisionsPanel } from "../components/NowDecisionsPanel.tsx";
 
-export interface InboxPageProps {
+interface InboxPageProps {
   view?: "plan" | "decisions";
   initialItemId?: string;
   initialPlanId?: string;
@@ -291,7 +290,7 @@ export function InboxPage({
     mutationFn: (rawText: string) => {
       const text = rawText.trim();
       const url = extractFirstHttpUrl(text);
-      return v35Rpc(
+      return rpcCall(
         "inbox.items.create",
         {
           title: text.slice(0, 120),
@@ -316,7 +315,7 @@ export function InboxPage({
 
   const snoozeMutation = useMutation({
     mutationFn: (input: { id: string; snoozeUntil: number }) =>
-      v35Rpc("inbox.items.snooze", input, { mutate: true }),
+      rpcCall("inbox.items.snooze", input, { mutate: true }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: qk.inboxItemsAll() });
       void qc.invalidateQueries({ queryKey: qk.now() });
@@ -325,7 +324,7 @@ export function InboxPage({
   });
 
   const dismissMutation = useMutation({
-    mutationFn: (id: string) => v35Rpc("inbox.items.dismiss", { id }, { mutate: true }),
+    mutationFn: (id: string) => rpcCall("inbox.items.dismiss", { id }, { mutate: true }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: qk.inboxItemsAll() });
       void qc.invalidateQueries({ queryKey: qk.inboxPlansAll() });
@@ -336,7 +335,7 @@ export function InboxPage({
 
   const restoreMutation = useMutation({
     mutationFn: (id: string) =>
-      v35Rpc("inbox.items.updateStatus", { id, status: "new" }, { mutate: true }),
+      rpcCall("inbox.items.updateStatus", { id, status: "new" }, { mutate: true }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: qk.inboxItemsAll() });
       void qc.invalidateQueries({ queryKey: qk.now() });
@@ -345,7 +344,7 @@ export function InboxPage({
   });
 
   const generatePlanMutation = useMutation({
-    mutationFn: () => v35Rpc("inbox.plans.generate", {}, { mutate: true }),
+    mutationFn: () => rpcCall("inbox.plans.generate", {}, { mutate: true }),
     onSuccess: (job) => {
       void qc.invalidateQueries({ queryKey: qk.inboxPlansAll() });
       if (!job.queued) {
@@ -371,7 +370,7 @@ export function InboxPage({
       if (!activePlan) throw new Error("暂无可转化的规划草案");
       const payload = buildPlanPromotionPayload(activePlan, actionDrafts, selectedActionIds);
       if (payload.actions.length === 0) throw new Error("请至少勾选一项建议");
-      return v35Rpc("inbox.plans.promote", payload, { mutate: true });
+      return rpcCall("inbox.plans.promote", payload, { mutate: true });
     },
     onSuccess: (res) => {
       void qc.invalidateQueries({ queryKey: qk.inboxPlansAll() });
@@ -1410,7 +1409,7 @@ export function InboxPage({
         onCreated={async (task: Task) => {
           if (convertingItem && convertingItem.status !== "promoted") {
             try {
-              await v35Rpc("inbox.items.dismiss", { id: convertingItem.id }, { mutate: true });
+              await rpcCall("inbox.items.dismiss", { id: convertingItem.id }, { mutate: true });
               void qc.invalidateQueries({ queryKey: qk.inboxItemsAll() });
             } catch {
               // 任务已创建，不阻断用户跳转

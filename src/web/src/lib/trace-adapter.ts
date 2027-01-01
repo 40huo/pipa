@@ -1,6 +1,6 @@
 // ADE 级统一执行轨迹（Trace）适配器与归约器
 // 同时兼容：
-// 1. 实时 WebSocket 流 ExecutionChunk（tool_start / tool_end 字段为 `tool`）
+// 1. 实时 SSE 流 ExecutionChunk（tool_start / tool_end 字段为 `tool`）
 // 2. 持久化账本 TraceStep（tool_start / tool_end 字段为 `toolName`）
 // 3. 按 seq 全局递增合并去重，按时间顺序交错产出 thinking / toolGroup / error / text 分段。
 import type { ExecutionChunk, ModelRetry, TaskRunUsage, TraceStep } from "@pipa/protocol";
@@ -23,7 +23,7 @@ export interface NormalizedToolStep {
 
 type RetryRow = ModelRetry & { id: string };
 
-export type TraceSegment =
+type TraceSegment =
   | RetryRow
   | {
       kind: "thinking";
@@ -46,7 +46,7 @@ export type TraceSegment =
       createdAt: number;
     };
 
-export interface TraceViewModel {
+interface TraceViewModel {
   segments: TraceSegment[];
   activeRetryId?: string;
   text: string;
@@ -394,7 +394,7 @@ const READ_ONLY_TOOLS = new Set([
   "grep",
 ]);
 
-export function isReadOnlyToolName(toolName: string): boolean {
+function isReadOnlyToolName(toolName: string): boolean {
   const lower = toolName.toLowerCase();
   if (READ_ONLY_TOOLS.has(lower)) return true;
   return lower.endsWith("_read") || lower.endsWith("_list") || lower.endsWith("_search");
@@ -449,7 +449,7 @@ export function formatToolCompactArgs(call: NormalizedToolStep): string {
   return "";
 }
 
-export type TraceDisplayRow =
+type TraceDisplayRow =
   | RetryRow
   | {
       kind: "thinking";

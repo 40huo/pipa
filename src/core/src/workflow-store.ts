@@ -11,7 +11,7 @@ export type DeliveryType = "task.dispatch" | "inbox.collect" | "inbox.plan" | "w
 type AfterCommit = (frames: WorkflowFrame[], deliveries: DeliveryType[]) => void;
 
 // Bun 的 SQLite 事务回调必须同步。读、校验、写、派发和回执在同一 IMMEDIATE 事务内，
-// 不跨 await 持有锁。模型、网络和 WS 均在提交之后才接触这些结果。
+// 不跨 await 持有锁。模型、网络和事件推送 均在提交之后才接触这些结果。
 export class WorkflowStore {
   private readonly db: BunSqliteDB;
   private readonly afterCommit?: AfterCommit;

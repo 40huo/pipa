@@ -46,7 +46,6 @@ import {
   type MutationReceipt,
   OriginMessageService,
   OutboxService,
-  parseAllowedHosts,
   ReportCadenceService,
   resolveOriginSource,
   ReviewRuleService,

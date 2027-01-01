@@ -1,11 +1,9 @@
-// TanStack Query 统一缓存键、类型化 v3.4 RPC 调用封装与 WebSocket 增量失效映射
+// TanStack Query 统一缓存键、只读 RPC 查询与 SSE 增量失效映射
 import type {
   AgentRole,
   BbEntry,
   BbEntrySummary,
-  CadencePreset,
   ChatScope,
-  ChatThread,
   ConciergeStatus,
   DocComment,
   DocDiffLine,
@@ -14,7 +12,6 @@ import type {
   McpServer,
   NowSnapshot,
   Project,
-  ProjectDetail,
   ReportCadence,
   ReportRecord,
   ReviewRule,
@@ -22,20 +19,9 @@ import type {
   ServerFrame,
   Skill,
   Task,
-  TaskDetail,
-  TraceStep,
-  V34RpcMethods,
-  V35RpcMethods,
-  Wakeup,
-  WakeupEvent,
   WakeupFilter,
-  InboxCollector,
   InboxFilter,
-  InboxItem,
-  InboxPlan,
-  PlanningSchedule,
   PlanStatus,
-  TaskChildren,
 } from "@pipa/protocol";
 import { QueryClient } from "@tanstack/react-query";
 import { type RuntimeHealthItem, rpcCall } from "./rpc.ts";
@@ -50,30 +36,6 @@ export const queryClient = new QueryClient({
   },
 });
 
-export function v34Rpc<K extends keyof V34RpcMethods>(
-  method: K,
-  params: V34RpcMethods[K]["params"],
-  opts?: { mutate?: boolean; clientMutationId?: string },
-): Promise<V34RpcMethods[K]["result"]> {
-  return rpcCall<V34RpcMethods[K]["result"]>(
-    method,
-    params as unknown as Record<string, unknown>,
-    opts,
-  );
-}
-
-export function v35Rpc<K extends keyof V35RpcMethods>(
-  method: K,
-  params: V35RpcMethods[K]["params"],
-  opts?: { mutate?: boolean; clientMutationId?: string; signal?: AbortSignal },
-): Promise<V35RpcMethods[K]["result"]> {
-  return rpcCall<V35RpcMethods[K]["result"]>(
-    method,
-    params as unknown as Record<string, unknown>,
-    opts,
-  );
-}
-
 export function refreshLlmQueries(qc: QueryClient, snapshot?: LlmConfigSnapshot) {
   if (snapshot) qc.setQueryData(qk.llm(), snapshot);
   for (const queryKey of [qk.llm(), qk.settings(), qk.conciergeStatus()]) {
@@ -81,7 +43,7 @@ export function refreshLlmQueries(qc: QueryClient, snapshot?: LlmConfigSnapshot)
   }
 }
 
-export interface BbGetResponse {
+interface BbGetResponse {
   entry?: BbEntry | null;
   backlinks?: string[];
   totalLines?: number;
@@ -94,12 +56,12 @@ export function unwrapBbGetResult(res: BbGetResponse | BbEntry | null | undefine
     return res.entry ?? null;
   }
   if ("uri" in res && typeof res.uri === "string") {
-    return res as BbEntry;
+    return res;
   }
   return null;
 }
 
-export interface DocsDiffResponse {
+interface DocsDiffResponse {
   uri?: string;
   fromRev?: number;
   toRev?: number;
@@ -118,12 +80,10 @@ export function unwrapDocsDiffResult(
   return [];
 }
 
-/** 全站唯一 Query Key 工厂，供页面查询与 WS 增量失效精确对齐 */
+/** 全站唯一 Query Key 工厂，供页面查询与 SSE 增量失效精确对齐 */
 export const qk = {
   now: () => ["now", "snapshot"] as const,
   roles: () => ["roles"] as const,
-  skills: () => ["skills"] as const,
-  mcps: () => ["mcps"] as const,
   runtimes: () => ["runtimes"] as const,
   llm: () => ["llm"] as const,
   im: () => ["im"] as const,
@@ -279,12 +239,12 @@ export const api = {
       "settings.info",
     ),
   projects: () => rpcCall<Project[]>("projects.list"),
-  projectDetail: (id: string) => v34Rpc("projects.detail", { id }),
+  projectDetail: (id: string) => rpcCall("projects.detail", { id }),
   conciergeStatus: () => rpcCall<ConciergeStatus>("concierge.status"),
   chatThreads: (scope?: ChatScope) =>
-    scope ? v34Rpc("chat.threads.list", { scope }) : v34Rpc("chat.threads.list", {}),
+    scope ? rpcCall("chat.threads.list", { scope }) : rpcCall("chat.threads.list", {}),
   chatMessages: (threadId: string, limit = 120) =>
-    v34Rpc("chat.messages.list", { threadId, limit }),
+    rpcCall("chat.messages.list", { threadId, limit }),
   tasks: (filters?: { projectId?: string; roleId?: string; status?: string }) =>
     rpcCall<Task[]>("tasks.list", {
       ...(filters?.projectId ? { projectId: filters.projectId } : {}),
@@ -292,18 +252,17 @@ export const api = {
       ...(filters?.status ? { status: filters.status } : {}),
       limit: 500,
     }),
-  taskDetail: (id: string) => v34Rpc("tasks.get", { id }),
-  taskChildren: (parentTaskId: string) => v35Rpc("tasks.children", { parentTaskId }),
-  inboxCollectors: () => v35Rpc("inbox.collectors.list", {}),
-  inboxSchedule: () => v35Rpc("inbox.plans.schedule.get", {}),
-  inboxItems: (filter?: InboxFilter) => v35Rpc("inbox.items.list", filter ?? {}),
+  taskDetail: (id: string) => rpcCall("tasks.get", { id }),
+  taskChildren: (parentTaskId: string) => rpcCall("tasks.children", { parentTaskId }),
+  inboxCollectors: () => rpcCall("inbox.collectors.list", {}),
+  inboxSchedule: () => rpcCall("inbox.plans.schedule.get", {}),
+  inboxItems: (filter?: InboxFilter) => rpcCall("inbox.items.list", filter ?? {}),
   inboxPlans: (status?: PlanStatus) =>
-    v35Rpc("inbox.plans.list", status ? { status } : {}),
-  inboxPlan: (id: string) => v35Rpc("inbox.plans.get", { id }),
-  wakeups: (filter?: WakeupFilter) => v35Rpc("wakeups.list", filter ?? {}),
+    rpcCall("inbox.plans.list", status ? { status } : {}),
+  wakeups: (filter?: WakeupFilter) => rpcCall("wakeups.list", filter ?? {}),
   wakeupEvents: (wakeupId?: string) =>
-    v35Rpc("wakeups.events", wakeupId ? { wakeupId } : {}),
-  traceByRun: (runId: string) => v34Rpc("traces.byRun", { runId }),
+    rpcCall("wakeups.events", wakeupId ? { wakeupId } : {}),
+  traceByRun: (runId: string) => rpcCall("traces.byRun", { runId }),
   docsList: () => rpcCall<BbEntrySummary[]>("bb.list", { includePreview: false, limit: 500 }),
   docGet: async (uri: string): Promise<BbEntry | null> => {
     const res = await rpcCall<BbGetResponse | BbEntry | null>("bb.get", { uri });
@@ -331,13 +290,13 @@ export const api = {
       }>
     >("docs.revisions", { uri }),
   cadences: () => rpcCall<ReportCadence[]>("cadences.list"),
-  cadencePresets: () => v34Rpc("cadences.presets.list", {}),
+  cadencePresets: () => rpcCall("cadences.presets.list", {}),
   reports: () => rpcCall<ReportRecord[]>("reports.list"),
   rules: () => rpcCall<ReviewRule[]>("rules.list"),
   schedules: () => rpcCall<ScheduleRecord[]>("schedules.list"),
   spillRead: async (uri: string): Promise<string | null> => {
     if (uri.startsWith("trace://")) {
-      const res = await v34Rpc("traces.spill", { uri });
+      const res = await rpcCall("traces.spill", { uri });
       return res?.text ?? null;
     }
     if (uri.startsWith("bb://")) {
@@ -346,20 +305,4 @@ export const api = {
     }
     return null;
   },
-};
-
-export type {
-  ChatThread,
-  ProjectDetail,
-  TaskDetail,
-  TaskChildren,
-  TraceStep,
-  CadencePreset,
-  DocDiffLine,
-  InboxCollector,
-  InboxItem,
-  InboxPlan,
-  PlanningSchedule,
-  Wakeup,
-  WakeupEvent,
 };

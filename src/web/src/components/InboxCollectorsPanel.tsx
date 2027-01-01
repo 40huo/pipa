@@ -14,7 +14,7 @@ import {
   Webhook,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -24,10 +24,10 @@ import {
   AlertDialogPopup,
   AlertDialogTitle,
   AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
+} from "@/components/ui/alert-dialog.tsx";
+import { Badge } from "@/components/ui/badge.tsx";
+import { Button } from "@/components/ui/button.tsx";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible.tsx";
 import {
   Dialog,
   DialogClose,
@@ -37,24 +37,25 @@ import {
   DialogPanel,
   DialogPopup,
   DialogTitle,
-} from "@/components/ui/dialog";
+} from "@/components/ui/dialog.tsx";
 import {
   Empty,
   EmptyContent,
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
-} from "@/components/ui/empty";
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
-import { Frame, FramePanel } from "@/components/ui/frame";
-import { Input } from "@/components/ui/input";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Skeleton } from "@/components/ui/skeleton";
-import { Switch } from "@/components/ui/switch";
-import { Textarea } from "@/components/ui/textarea";
-import { toastManager } from "@/components/ui/toast";
+} from "@/components/ui/empty.tsx";
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field.tsx";
+import { Frame, FramePanel } from "@/components/ui/frame.tsx";
+import { Input } from "@/components/ui/input.tsx";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select.tsx";
+import { Skeleton } from "@/components/ui/skeleton.tsx";
+import { Switch } from "@/components/ui/switch.tsx";
+import { Textarea } from "@/components/ui/textarea.tsx";
+import { toastManager } from "@/components/ui/toast.tsx";
 import { formatDateTime } from "../lib/format.ts";
-import { api, qk, v35Rpc } from "../lib/query.ts";
+import { api, qk } from "../lib/query.ts";
+import { rpcCall } from "../lib/rpc.ts";
 import { INBOX_SOURCE_LABEL } from "../lib/workflows-view.ts";
 import { CodeBlock } from "./CodeBlock.tsx";
 import { CopyButton } from "./CopyButton.tsx";
@@ -106,7 +107,7 @@ function CollectorCurlSnippet({ collectorId }: { collectorId: string }) {
   );
 }
 
-export interface CollectorFormDialogProps {
+interface CollectorFormDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editing: InboxCollector | null;
@@ -114,7 +115,7 @@ export interface CollectorFormDialogProps {
   roles: AgentRole[];
 }
 
-export function CollectorFormDialog({
+function CollectorFormDialog({
   open,
   onOpenChange,
   editing,
@@ -204,7 +205,7 @@ export function CollectorFormDialog({
       if (isInbound && webhookToken.trim()) {
         payload.webhookToken = webhookToken.trim();
       }
-      return v35Rpc("inbox.collectors.upsert", payload, { mutate: true });
+      return rpcCall("inbox.collectors.upsert", payload, { mutate: true });
     },
     onSuccess: (saved) => {
       void qc.invalidateQueries({ queryKey: qk.inboxCollectors() });
@@ -423,7 +424,7 @@ export function CollectorFormDialog({
   );
 }
 
-export interface InboxCollectorsPanelProps {
+interface InboxCollectorsPanelProps {
   projects: Project[];
   roles: AgentRole[];
   hideCreateButton?: boolean;
@@ -474,7 +475,7 @@ export function InboxCollectorsPanel({
 
   const scheduleMutation = useMutation({
     mutationFn: (expr: string | null) =>
-      v35Rpc(
+      rpcCall(
         "inbox.plans.schedule.set",
         {
           scheduleExpr: expr,
@@ -498,7 +499,7 @@ export function InboxCollectorsPanel({
 
   const toggleMutation = useMutation({
     mutationFn: (input: { collector: InboxCollector; enabled: boolean }) =>
-      v35Rpc(
+      rpcCall(
         "inbox.collectors.upsert",
         { id: input.collector.id, enabled: input.enabled },
         { mutate: true },
@@ -515,7 +516,7 @@ export function InboxCollectorsPanel({
   });
 
   const runNowMutation = useMutation({
-    mutationFn: (id: string) => v35Rpc("inbox.collectors.runNow", { id }, { mutate: true }),
+    mutationFn: (id: string) => rpcCall("inbox.collectors.runNow", { id }, { mutate: true }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: qk.inboxCollectors() });
       toastManager.add({
@@ -532,7 +533,7 @@ export function InboxCollectorsPanel({
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => v35Rpc("inbox.collectors.delete", { id }, { mutate: true }),
+    mutationFn: (id: string) => rpcCall("inbox.collectors.delete", { id }, { mutate: true }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: qk.inboxCollectors() });
       toastManager.add({ title: "已停用并隐藏该采集源", type: "info" });

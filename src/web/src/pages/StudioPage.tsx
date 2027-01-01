@@ -18,9 +18,9 @@ import {
   AlertDialogPopup,
   AlertDialogTitle,
   AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+} from "@/components/ui/alert-dialog.tsx";
+import { Badge } from "@/components/ui/badge.tsx";
+import { Button } from "@/components/ui/button.tsx";
 import {
   Card,
   CardDescription,
@@ -28,7 +28,7 @@ import {
   CardHeader,
   CardPanel,
   CardTitle,
-} from "@/components/ui/card";
+} from "@/components/ui/card.tsx";
 import {
   Dialog,
   DialogClose,
@@ -37,22 +37,22 @@ import {
   DialogPanel,
   DialogPopup,
   DialogTitle,
-} from "@/components/ui/dialog";
+} from "@/components/ui/dialog.tsx";
 import {
   Empty,
   EmptyContent,
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
-} from "@/components/ui/empty";
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
-import { Frame, FramePanel } from "@/components/ui/frame";
-import { Input } from "@/components/ui/input";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Skeleton } from "@/components/ui/skeleton";
-import { Switch } from "@/components/ui/switch";
-import { Textarea } from "@/components/ui/textarea";
-import { toastManager } from "@/components/ui/toast";
+} from "@/components/ui/empty.tsx";
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field.tsx";
+import { Frame, FramePanel } from "@/components/ui/frame.tsx";
+import { Input } from "@/components/ui/input.tsx";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select.tsx";
+import { Skeleton } from "@/components/ui/skeleton.tsx";
+import { Switch } from "@/components/ui/switch.tsx";
+import { Textarea } from "@/components/ui/textarea.tsx";
+import { toastManager } from "@/components/ui/toast.tsx";
 import { InboxCollectorsPanel } from "../components/InboxCollectorsPanel.tsx";
 import { SecretInput } from "../components/SecretInput.tsx";
 import { StatusDot } from "../components/StatusDot.tsx";
@@ -61,7 +61,7 @@ import { LlmProviderDialog } from "../components/studio/LlmProviderDialog.tsx";
 import { AgentsStudioPanel } from "../components/studio/AgentsStudioPanel.tsx";
 import { WakeupList } from "../components/WakeupList.tsx";
 import { formatDateTime } from "../lib/format.ts";
-import { api, qk, refreshLlmQueries, v34Rpc } from "../lib/query.ts";
+import { api, qk, refreshLlmQueries } from "../lib/query.ts";
 import { buildExportUrl, rpcCall } from "../lib/rpc.ts";
 
 export type StudioTab = "agents" | "automations" | "models" | "integrations" | "system";
@@ -419,7 +419,7 @@ export function StudioPage({ activeTab }: { activeTab: StudioTab }) {
                             size="xs"
                             onClick={async () => {
                               try {
-                                await v34Rpc(
+                                await rpcCall(
                                   "cadences.presets.install",
                                   { presetId: preset.id },
                                   { mutate: true },

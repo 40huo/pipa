@@ -13,7 +13,6 @@ import type {
   ConciergeMessageItem,
   ConciergeStatus,
   ExecutionReceipt,
-  ServerFrame,
 } from "@pipa/protocol";
 import {
   ACTIVE_THRESHOLD_MS,

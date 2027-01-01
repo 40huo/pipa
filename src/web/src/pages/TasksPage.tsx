@@ -78,7 +78,7 @@ import {
   summarizeTaskBlockers,
 } from "../lib/workflows-view.ts";
 
-export interface TasksPageProps {
+interface TasksPageProps {
   lockedProjectId?: string;
 }
 

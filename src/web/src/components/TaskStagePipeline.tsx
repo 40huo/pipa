@@ -16,29 +16,30 @@ import {
   Trash2,
 } from "lucide-react";
 import { useMemo, useState } from "react";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Frame, FrameHeader, FramePanel } from "@/components/ui/frame";
-import { Input } from "@/components/ui/input";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
+import { Badge } from "@/components/ui/badge.tsx";
+import { Button } from "@/components/ui/button.tsx";
+import { Frame, FrameHeader, FramePanel } from "@/components/ui/frame.tsx";
+import { Input } from "@/components/ui/input.tsx";
 import {
   Menu,
   MenuItem,
   MenuPopup,
   MenuSeparator,
   MenuTrigger,
-} from "@/components/ui/menu";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Skeleton } from "@/components/ui/skeleton";
-import { Switch } from "@/components/ui/switch";
-import { Textarea } from "@/components/ui/textarea";
-import { toastManager } from "@/components/ui/toast";
-import { cn } from "@/lib/utils";
+} from "@/components/ui/menu.tsx";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select.tsx";
+import { Skeleton } from "@/components/ui/skeleton.tsx";
+import { Switch } from "@/components/ui/switch.tsx";
+import { Textarea } from "@/components/ui/textarea.tsx";
+import { toastManager } from "@/components/ui/toast.tsx";
+import { cn } from "@/lib/utils.ts";
 import { formatRelativeTime, getTaskStatusMeta } from "../lib/format.ts";
-import { api, qk, v35Rpc } from "../lib/query.ts";
+import { api, qk } from "../lib/query.ts";
+import { rpcCall } from "../lib/rpc.ts";
 import { getStageGroupMeta, summarizeTaskBlockers } from "../lib/workflows-view.ts";
 
-export interface TaskStagePipelineProps {
+interface TaskStagePipelineProps {
   parentTask: Task;
   roles: AgentRole[];
   onSelectTask?: (taskId: string) => void;
@@ -142,7 +143,7 @@ export function TaskStagePipeline({
         throw new Error("直派角色时请选择目标角色");
       }
       const parsedStage = draftStage === "__unstaged__" ? null : Number.parseInt(draftStage, 10);
-      return v35Rpc(
+      return rpcCall(
         "tasks.create",
         {
           title: draftTitle.trim(),
@@ -153,7 +154,7 @@ export function TaskStagePipeline({
           roleId: draftDispatch === "direct_worker" ? draftRoleId : undefined,
           requiresHumanReview: draftHumanReview,
           requestText: draftRequestText.trim() || undefined,
-        } as Parameters<typeof v35Rpc<"tasks.create">>[1],
+        },
         { mutate: true },
       );
     },
@@ -176,7 +177,7 @@ export function TaskStagePipeline({
       requiresHumanReview?: boolean;
       status?: "cancelled";
     }) =>
-      v35Rpc(
+      rpcCall(
         "tasks.update",
         {
           id: input.id,
@@ -202,7 +203,7 @@ export function TaskStagePipeline({
   });
 
   const completeSubtaskMutation = useMutation({
-    mutationFn: (id: string) => v35Rpc("tasks.complete", { id }, { mutate: true }),
+    mutationFn: (id: string) => rpcCall("tasks.complete", { id }, { mutate: true }),
     onSuccess: () => {
       invalidateTree();
       toastManager.add({ title: "已确认子任务完成", type: "success" });

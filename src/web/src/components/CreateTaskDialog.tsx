@@ -4,10 +4,10 @@ import type { AgentRole, DispatchMode, Project, Task, TaskPriority } from "@pipa
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, GitBranch, Inbox, UserCheck } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { cn } from "@/lib/utils";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils.ts";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
+import { Badge } from "@/components/ui/badge.tsx";
+import { Button } from "@/components/ui/button.tsx";
 import {
   Dialog,
   DialogClose,
@@ -17,18 +17,19 @@ import {
   DialogPanel,
   DialogPopup,
   DialogTitle,
-} from "@/components/ui/dialog";
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
-import { Fieldset, FieldsetLegend } from "@/components/ui/fieldset";
-import { Input } from "@/components/ui/input";
-import { Radio, RadioGroup } from "@/components/ui/radio-group";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
-import { Textarea } from "@/components/ui/textarea";
-import { toastManager } from "@/components/ui/toast";
-import { qk, v35Rpc } from "../lib/query.ts";
+} from "@/components/ui/dialog.tsx";
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field.tsx";
+import { Fieldset, FieldsetLegend } from "@/components/ui/fieldset.tsx";
+import { Input } from "@/components/ui/input.tsx";
+import { Radio, RadioGroup } from "@/components/ui/radio-group.tsx";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select.tsx";
+import { Switch } from "@/components/ui/switch.tsx";
+import { Textarea } from "@/components/ui/textarea.tsx";
+import { toastManager } from "@/components/ui/toast.tsx";
+import { qk } from "../lib/query.ts";
+import { rpcCall } from "../lib/rpc.ts";
 
-export interface CreateTaskDialogProps {
+interface CreateTaskDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   projects: Project[];
@@ -145,7 +146,7 @@ export function CreateTaskDialog({
       if (parentTaskId && stageInput.trim() && (!Number.isFinite(parsedStage) || (parsedStage ?? 0) < 1)) {
         throw new Error("阶段编号须为正整数");
       }
-      return v35Rpc(
+      return rpcCall(
         "tasks.create",
         {
           title: title.trim(),
@@ -155,7 +156,7 @@ export function CreateTaskDialog({
           requestText: requestText.trim() || undefined,
           priority,
           ...(parentTaskId ? { parentTaskId, stage: parsedStage, requiresHumanReview } : {}),
-        } as Parameters<typeof v35Rpc<"tasks.create">>[1],
+        },
         { mutate: true },
       );
     },

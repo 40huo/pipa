@@ -14,10 +14,10 @@ import {
   Search,
 } from "lucide-react";
 import { useMemo, useState } from "react";
-import { Avatar, AvatarFallback } from "@/components/ui/avatar";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardFooter, CardHeader, CardPanel, CardTitle } from "@/components/ui/card";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar.tsx";
+import { Badge } from "@/components/ui/badge.tsx";
+import { Button } from "@/components/ui/button.tsx";
+import { Card, CardFooter, CardHeader, CardPanel, CardTitle } from "@/components/ui/card.tsx";
 import {
   Empty,
   EmptyContent,
@@ -25,22 +25,23 @@ import {
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
-} from "@/components/ui/empty";
-import { Frame, FramePanel } from "@/components/ui/frame";
-import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
+} from "@/components/ui/empty.tsx";
+import { Frame, FramePanel } from "@/components/ui/frame.tsx";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group.tsx";
 import {
   Menu,
   MenuItem,
   MenuPopup,
   MenuSeparator,
   MenuTrigger,
-} from "@/components/ui/menu";
-import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
-import { Skeleton } from "@/components/ui/skeleton";
-import { toastManager } from "@/components/ui/toast";
+} from "@/components/ui/menu.tsx";
+import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control.tsx";
+import { Skeleton } from "@/components/ui/skeleton.tsx";
+import { toastManager } from "@/components/ui/toast.tsx";
 import { CreateProjectDialog } from "../components/CreateProjectDialog.tsx";
 import { formatRelativeTime } from "../lib/format.ts";
-import { api, qk, v34Rpc } from "../lib/query.ts";
+import { api, qk } from "../lib/query.ts";
+import { rpcCall } from "../lib/rpc.ts";
 
 const STATUS_META: Record<ProjectStatus, { label: string; variant: "success" | "warning" | "secondary" }> = {
   active: { label: "进行中", variant: "success" },
@@ -66,7 +67,7 @@ export function ProjectsPage() {
 
   const updateStatusMutation = useMutation({
     mutationFn: (input: { id: string; status: ProjectStatus }) =>
-      v34Rpc("projects.update", { id: input.id, status: input.status }, { mutate: true }),
+      rpcCall("projects.update", { id: input.id, status: input.status }, { mutate: true }),
     onSuccess: (updated) => {
       void qc.invalidateQueries({ queryKey: qk.projects() });
       if (updated) {

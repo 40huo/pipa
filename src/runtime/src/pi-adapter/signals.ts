@@ -1,6 +1,6 @@
 // pi-durable 持久化信号与文档定义：承载可崩溃续跑的 Action Gate 挂起与 FocusSpec 持久化
 import { defineDoc, defineSignal } from "@earendil-works/pi-durable";
-import { arr, lit, num, obj, opt, str, union, unknown } from "@earendil-works/pi-schema";
+import { lit, obj, opt, str, union, unknown } from "@earendil-works/pi-schema";
 
 /** Action Gate 人类审批结果信号：工具 park 休眠在此信号上，DO/进程崩溃重启后仍可精确唤醒 */
 export const GateDecisionSignal = defineSignal({
@@ -49,11 +49,4 @@ export const FocusMetaDoc = defineDoc({
     usageBase: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
   }),
   checkpointWhen: () => true,
-});
-
-export const SpawnFocusParams = obj({
-  objective: str({ description: "给子 Worker 的清晰自然语言任务目标与产出要求" }),
-  mount_uris: opt(arr(str(), { description: "初始挂载给子 Worker 的黑板 URI 列表" })),
-  tools: opt(arr(str(), { description: "最小工具白名单，如 ['bb_read','bb_write','bb_search']" })),
-  max_cost_usd: opt(num({ description: "子 Worker 硬成本上限（美元）" })),
 });

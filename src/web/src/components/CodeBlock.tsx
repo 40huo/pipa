@@ -5,7 +5,7 @@ import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { CopyButton } from "./CopyButton.tsx";
 
-export interface CodeBlockProps {
+interface CodeBlockProps {
   code: string;
   language?: string;
   maxLines?: number;

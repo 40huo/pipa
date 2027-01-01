@@ -27,7 +27,7 @@ import { ulid } from "ulid";
 import type { UnifiedBlackboard } from "./blackboard.ts";
 import { sha256Hex } from "./crypto.ts";
 import type { DocCommentService } from "./doc-comments.ts";
-import { formatActiveRulesForPrompt, type ReviewRuleService } from "./review-rules.ts";
+import { type ReviewRuleService } from "./review-rules.ts";
 import { deduplicateTaskOutcomes, type TaskRunService } from "./task-runs.ts";
 
 interface CadenceRow {

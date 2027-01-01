@@ -715,7 +715,7 @@ export type FocusStreamChunk =
   | { kind: "state"; state: "running" | "waiting_gate" | "idle" | "done" | "aborted" };
 
 // ============================================================
-// 9. JSON-RPC & WebSocket 协议帧 + Now 快照
+// 9. JSON-RPC & SSE 协议帧 + Now 快照
 // ============================================================
 
 export interface RpcRequest {
@@ -728,25 +728,6 @@ export interface RpcRequest {
 export type RpcResponse =
   | { id: string; ok: true; result: unknown }
   | { id: string; ok: false; error: { code: string; message: string; detail?: unknown } };
-
-export type ClientFrame =
-  | { type: "chat.stream.subscribe" | "chat.stream.unsubscribe"; threadId: string }
-  | ({ type: "task.stream.subscribe" | "task.stream.unsubscribe" } &
-      ({ taskId: string; runId?: string } | { taskId?: string; runId: string }))
-  | { type: "hello"; lastEventSeq: number; lastBbSeq: number; deviceId: string }
-  | { type: "watch.focus"; projectId: string; focusId?: string }
-  | { type: "unwatch.focus"; projectId: string; focusId?: string }
-  | { type: "steer"; projectId: string; focusId: string; text: string }
-  | {
-      type: "presence.context";
-      activeView: "chat" | "projects" | "now" | "docs" | "tasks" | "studio";
-      activeUri?: string | null;
-      activeTaskId?: string | null;
-      conciergeOpen: boolean;
-      visible: boolean;
-      deviceId?: string;
-    }
-  | { type: "ping"; ts: number };
 
 export interface ActiveChatRef {
   threadId: string;
@@ -790,23 +771,11 @@ export type ServerFrame =
     }
   | { type: "chat.stream"; threadId: string; turnId: string; seq: number; chunk: ExecutionChunk }
   | { type: "task.stream"; taskId: string; runId: string; seq: number; chunk: ExecutionChunk }
-  | { type: "welcome"; headEventSeq: number; headBbSeq: number }
-  | { type: "delta.events"; events: DomainEvent[]; hasMore: boolean }
   | { type: "delta.bb"; entries: BbEntrySummary[]; headBbSeq: number }
   | { type: "gate.created"; gate: ActionGate }
   | { type: "gate.resolved"; gateId: string; status: ActionGateStatus }
   | { type: "notification"; notification: PushNotification }
-  | { type: "focus.stream"; projectId: string; focusId: string; seq: number; chunk: FocusStreamChunk }
-  | {
-      type: "concierge.state";
-      presenceState: PresenceState;
-      holdingUpdatesCount: number;
-      nextWakeHint?: ConciergeNextWakeHint | null;
-      lastSilentReason?: SilentReason | null;
-      lastSilentAt?: number | null;
-      lastSilentUserInitiated?: boolean;
-    }
-  | { type: "pong"; ts: number };
+  | ({ type: "concierge.state" } & SyncConciergeState);
 
 export interface PushNotification {
   title: string;

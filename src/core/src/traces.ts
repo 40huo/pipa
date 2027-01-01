@@ -24,7 +24,7 @@ export class ExecutionTraceService {
     return () => { this.listeners.delete(listener); };
   }
 
-  // 写入成功后才发布，确保 WS 与历史使用相同的分片和序号。
+  // 写入成功后才发布，确保 SSE 与历史使用相同的分片和序号。
   recorder(target: TraceTarget) {
     const calls = new Map<string, { name: string; start: number }>();
     let writes = Promise.resolve();

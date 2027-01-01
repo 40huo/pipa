@@ -1,5 +1,6 @@
 // Studio · 角色与能力配置面板（全 Coss UI 原语，内置角色隐藏删除按钮）
 // 覆盖：Runtime SPI 健康探测、Roles / Skills / MCP CRUD 与无密钥 YAML/SKILL.md 开源包导入导出
+import { api } from "../../lib/query.ts";
 import type {
   AgentPackage,
   AgentRole,
@@ -25,7 +26,7 @@ import {
   Upload,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -35,9 +36,9 @@ import {
   AlertDialogPopup,
   AlertDialogTitle,
   AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+} from "@/components/ui/alert-dialog.tsx";
+import { Badge } from "@/components/ui/badge.tsx";
+import { Button } from "@/components/ui/button.tsx";
 import {
   Card,
   CardDescription,
@@ -45,8 +46,8 @@ import {
   CardHeader,
   CardPanel,
   CardTitle,
-} from "@/components/ui/card";
-import { Checkbox } from "@/components/ui/checkbox";
+} from "@/components/ui/card.tsx";
+import { Checkbox } from "@/components/ui/checkbox.tsx";
 import {
   Dialog,
   DialogClose,
@@ -56,21 +57,21 @@ import {
   DialogPanel,
   DialogPopup,
   DialogTitle,
-} from "@/components/ui/dialog";
+} from "@/components/ui/dialog.tsx";
 import {
   Empty,
   EmptyDescription,
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
-} from "@/components/ui/empty";
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
-import { Frame, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame";
-import { Input } from "@/components/ui/input";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
-import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs";
-import { Textarea } from "@/components/ui/textarea";
+} from "@/components/ui/empty.tsx";
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field.tsx";
+import { Frame, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame.tsx";
+import { Input } from "@/components/ui/input.tsx";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select.tsx";
+import { Switch } from "@/components/ui/switch.tsx";
+import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs.tsx";
+import { Textarea } from "@/components/ui/textarea.tsx";
 import { BUILTIN_TOOL_OPTIONS } from "../../lib/format.ts";
 import { type RuntimeHealthItem, rpcCall } from "../../lib/rpc.ts";
 import { CodeBlock } from "../CodeBlock.tsx";
@@ -205,9 +206,9 @@ export function AgentsStudioPanel({
     setLoadingRt(true);
     try {
       const [sk, mp, rt] = await Promise.all([
-        rpcCall<Skill[]>("skills.list"),
-        rpcCall<McpServer[]>("mcp.list"),
-        rpcCall<RuntimeHealthItem[]>("runtimes.list"),
+        api.skills(),
+        api.mcps(),
+        api.runtimes(),
       ]);
       setSkills(sk);
       setMcps(mp);
@@ -300,7 +301,7 @@ export function AgentsStudioPanel({
           maxCostUsd: Number(editingRole.maxCostUsd) || 5,
         },
       };
-      await rpcCall("roles.upsert", payload as unknown as Record<string, unknown>, {
+      await rpcCall("roles.upsert", payload, {
         mutate: true,
       });
       setEditingRole(null);
@@ -352,7 +353,7 @@ export function AgentsStudioPanel({
         enabled: editingSkill.enabled,
         contentMd: editingSkill.contentMd,
       };
-      await rpcCall("skills.upsert", payload as unknown as Record<string, unknown>, {
+      await rpcCall("skills.upsert", payload, {
         mutate: true,
       });
       setEditingSkill(null);
@@ -395,7 +396,7 @@ export function AgentsStudioPanel({
         requireGateTools: parseCsv(editingMcp.requireGateToolsText),
         enabled: editingMcp.enabled,
       };
-      await rpcCall("mcp.upsert", payload as unknown as Record<string, unknown>, {
+      await rpcCall("mcp.upsert", payload, {
         mutate: true,
       });
       setEditingMcp(null);
@@ -443,7 +444,7 @@ export function AgentsStudioPanel({
           skills: skillsArr,
         };
       }
-      await rpcCall("agents.import", pkg as unknown as Record<string, unknown>, { mutate: true });
+      await rpcCall("agents.import", pkg, { mutate: true });
       setImportJsonText("");
       setImportRoleYaml("");
       setImportSkillsText("");

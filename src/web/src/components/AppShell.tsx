@@ -28,10 +28,10 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { useMediaQuery } from "@/hooks/use-media-query";
-import { cn } from "@/lib/utils";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { useMediaQuery } from "@/hooks/use-media-query.ts";
+import { cn } from "@/lib/utils.ts";
+import { Badge } from "@/components/ui/badge.tsx";
+import { Button } from "@/components/ui/button.tsx";
 import {
   Command,
   CommandDialog,
@@ -45,7 +45,7 @@ import {
   CommandList,
   CommandPanel,
   CommandSeparator,
-} from "@/components/ui/command";
+} from "@/components/ui/command.tsx";
 import {
   Dialog,
   DialogClose,
@@ -55,16 +55,16 @@ import {
   DialogPanel,
   DialogPopup,
   DialogTitle,
-} from "@/components/ui/dialog";
-import { Field, FieldLabel } from "@/components/ui/field";
-import { Kbd, KbdGroup } from "@/components/ui/kbd";
-import { ScrollArea } from "@/components/ui/scroll-area";
-import { Sheet, SheetPopup } from "@/components/ui/sheet";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
+} from "@/components/ui/dialog.tsx";
+import { Field, FieldLabel } from "@/components/ui/field.tsx";
+import { Kbd, KbdGroup } from "@/components/ui/kbd.tsx";
+import { ScrollArea } from "@/components/ui/scroll-area.tsx";
+import { Sheet, SheetPopup } from "@/components/ui/sheet.tsx";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip.tsx";
 import { api, qk } from "../lib/query.ts";
 import { getStoredToken, RpcError, setStoredToken } from "../lib/rpc.ts";
 import { computeInboxBadgeState } from "../lib/workflows-view.ts";
-import { useWs } from "../lib/ws-context.tsx";
+import { useRealtime } from "../lib/realtime-context.tsx";
 import { CreateProjectDialog } from "./CreateProjectDialog.tsx";
 import { CreateTaskDialog } from "./CreateTaskDialog.tsx";
 import { ONBOARDING_STORAGE_KEY, OnboardingDialog } from "./OnboardingDialog.tsx";
@@ -109,14 +109,14 @@ interface CommandEntry {
   icon: ReactNode;
 }
 
-export interface AppShellProps {
+interface AppShellProps {
   children: ReactNode;
 }
 
 export function AppShell({ children }: AppShellProps) {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { connected, chatStreams, updatePresenceContext } = useWs();
+  const { connected, chatStreams, updatePresenceContext } = useRealtime();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
 
   const isWideDesktop = useMediaQuery("(min-width: 1280px)");

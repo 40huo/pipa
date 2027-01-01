@@ -45,7 +45,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { CodeBlock } from "./CodeBlock.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 
-export interface AgentTraceTimelineProps {
+interface AgentTraceTimelineProps {
   steps: TraceStep[];
   isLive?: boolean;
   actorName?: string;

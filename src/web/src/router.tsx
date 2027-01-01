@@ -8,10 +8,10 @@ import {
   redirect,
 } from "@tanstack/react-router";
 import { AppShell } from "./components/AppShell.tsx";
-import { ToastProvider } from "./components/ui/toast";
-import { TooltipProvider } from "./components/ui/tooltip";
+import { ToastProvider } from "./components/ui/toast.tsx";
+import { TooltipProvider } from "./components/ui/tooltip.tsx";
 import { queryClient } from "./lib/query.ts";
-import { WsProvider } from "./lib/ws-context.tsx";
+import { RealtimeProvider } from "./lib/realtime-context.tsx";
 import { ChatPage } from "./pages/ChatPage.tsx";
 import { DocsPage } from "./pages/DocsPage.tsx";
 import { InboxPage } from "./pages/InboxPage.tsx";
@@ -26,11 +26,11 @@ const rootRoute = createRootRoute({
     <QueryClientProvider client={queryClient}>
       <TooltipProvider delay={300}>
         <ToastProvider position="bottom-right">
-          <WsProvider>
+          <RealtimeProvider>
             <AppShell>
               <Outlet />
             </AppShell>
-          </WsProvider>
+          </RealtimeProvider>
         </ToastProvider>
       </TooltipProvider>
     </QueryClientProvider>
@@ -200,10 +200,10 @@ const docsRoute = createRoute({
   ): { uri?: string; mode?: "edit" | "raw"; panel?: "comments" | "history" | "rules" } => ({
     ...(typeof search.uri === "string" ? { uri: search.uri } : {}),
     ...(search.mode === "raw" || search.mode === "edit"
-      ? { mode: search.mode as "edit" | "raw" }
+      ? { mode: search.mode }
       : {}),
     ...(search.panel === "comments" || search.panel === "history" || search.panel === "rules"
-      ? { panel: search.panel as "comments" | "history" | "rules" }
+      ? { panel: search.panel }
       : {}),
   }),
   component: function DocsRoute() {
