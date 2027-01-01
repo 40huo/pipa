@@ -45,6 +45,7 @@ export {
   createModels,
   createProvider,
   type AssistantMessage,
+  type CacheRetention,
   type ImageContent,
   type Model,
   type Models,

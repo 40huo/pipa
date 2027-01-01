@@ -172,7 +172,7 @@ test("v3.4 默认派活按项目带回原意、直派与待办分流，同键重
       dbPath,
       modelsForProject: () => createScriptedTestModels(ctx => {
         if (ctx.messages.findLast(m => m.role !== "system")?.role === "user") {
-          turns.push(ctx.systemText);
+          turns.push(ctx.lastUserText);
           if (ctx.systemText.includes("项目主管 · 研发")) {
             return { toolCalls: [{ id: "dispatch", name: "dispatch_task", arguments: {
               role_id: "researcher", objective: "执行主管委派",
@@ -439,7 +439,7 @@ test("v3.4 项目主管可改未锁定段落并创建监听，拒绝跨项目写
     watchOptions: { dnsLookup: async () => ["93.184.216.34"] },
     fetchImpl: (async () => new Response("ready")) as unknown as typeof fetch,
     modelsForProject: () => createScriptedTestModels((ctx, i) => {
-      if (ctx.systemText.includes("url_watch.triggered")) return { text: "收到外部信号" };
+      if (ctx.lastUserText.includes("url_watch.triggered")) return { text: "收到外部信号" };
       if (i) return { text: "已登记" };
       return { toolCalls: [
         { id: "local", name: "bb_write", arguments: { uri: "bb://projects/scope/charter.md",

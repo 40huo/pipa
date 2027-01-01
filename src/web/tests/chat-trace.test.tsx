@@ -6,6 +6,7 @@ import {
   isTraceThinkingRowOpen,
   toggleTraceThinkingRow,
 } from "../src/components/AgentTraceTimeline.tsx";
+import { formatCacheUsageSummary } from "../src/lib/format.ts";
 import {
   CHAT_BOTTOM_PIN_THRESHOLD_PX,
   createScrollPinState,
@@ -182,4 +183,60 @@ test("贴底滚动状态机：覆盖思考框上滑暂停/回底恢复与主视�
     CHAT_BOTTOM_PIN_THRESHOLD_PX,
   );
   expect(smoothPin.pinned).toBe(false);
+});
+
+test("Prompt Cache 轻量化命中率展示：仅在有缓存命中时展示，兼容历史无缓存字段数据", () => {
+  expect(formatCacheUsageSummary(undefined)).toBeNull();
+  expect(formatCacheUsageSummary({})).toBeNull();
+  expect(formatCacheUsageSummary({ inputTokens: 200, outputTokens: 50 })).toBeNull();
+  expect(formatCacheUsageSummary({ inputTokens: 200, outputTokens: 50, cacheReadTokens: 0 })).toBeNull();
+
+  const warm = formatCacheUsageSummary({
+    inputTokens: 100,
+    outputTokens: 50,
+    cacheReadTokens: 4000,
+    cacheWriteTokens: 0,
+  });
+  expect(warm).not.toBeNull();
+  expect(warm!.label).toBe("缓存 4.0k (98%)");
+  expect(warm!.totalPromptTokens).toBe(4100);
+  expect(warm!.title).toContain("缓存命中");
+
+  const mixed = formatCacheUsageSummary({
+    inputTokens: 200,
+    outputTokens: 50,
+    cacheReadTokens: 600,
+    cacheWriteTokens: 200,
+  });
+  expect(mixed).not.toBeNull();
+  expect(mixed!.label).toBe("缓存 600 (60%)");
+  expect(mixed!.title).toContain("写入");
+
+  // AgentTraceTimeline 有 cacheReadTokens 时在摘要头轻量展示，无该字段时保持原样
+  const withCacheHtml = render(
+    [
+      running,
+      chunkToTraceStep({ kind: "tool_start", callId: "c1", tool: "bb_read", summary: "读文档" }, 2),
+      chunkToTraceStep({ kind: "tool_end", callId: "c1", tool: "bb_read", ok: true, durationMs: 120 }, 3),
+      chunkToTraceStep(
+        { kind: "usage", usage: { inputTokens: 100, outputTokens: 50, cacheReadTokens: 4000, cacheWriteTokens: 0 } },
+        4,
+      ),
+      chunkToTraceStep({ kind: "finished", status: "done", text: "完成" }, 5),
+    ],
+    false,
+  );
+  expect(withCacheHtml).toContain("缓存 4.0k (98%)");
+
+  const legacyHtml = render(
+    [
+      running,
+      chunkToTraceStep({ kind: "tool_start", callId: "c1", tool: "bb_read", summary: "读文档" }, 2),
+      chunkToTraceStep({ kind: "tool_end", callId: "c1", tool: "bb_read", ok: true, durationMs: 120 }, 3),
+      chunkToTraceStep({ kind: "usage", usage: { inputTokens: 100, outputTokens: 50 } }, 4),
+      chunkToTraceStep({ kind: "finished", status: "done", text: "完成" }, 5),
+    ],
+    false,
+  );
+  expect(legacyHtml).not.toContain("缓存 ");
 });

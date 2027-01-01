@@ -283,7 +283,7 @@ describe("PiPa v3.3 Phase 3: 显式沉默、三态在场感知与防打扰唤醒
       now: () => nowMs + 6_000,
       modelsForProject: () =>
         createScriptedTestModels((req) => {
-          wokeHeaders.push(req.systemText);
+          wokeHeaders.push(req.lastUserText);
           if (!digestSent) {
             digestSent = true;
             return {

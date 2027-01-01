@@ -134,7 +134,7 @@ describe("Milestone 0 端到端闭环：跨项目黑板联动 + BTC 夜间定时
           }
 
           // 第 1 次用户对话：建立 03:00–10:00 每小时日程
-          if (sys.includes("[TRIGGER] human.msg")) {
+          if (ctx.lastUserText.includes("[TRIGGER] human.msg")) {
             return {
               toolCalls: [
                 {
@@ -157,7 +157,7 @@ describe("Milestone 0 端到端闭环：跨项目黑板联动 + BTC 夜间定时
 
           // 定时触发唤醒：记录每次 BTC 走势；第 2 次（04:00）模拟急跌强推；第 8 次（10:00 is_final=true）早安复盘
           tickNum++;
-          const isFinal = sys.includes("is_final=true");
+          const isFinal = ctx.lastUserText.includes("is_final=true");
           const calls: Array<{ id: string; name: string; arguments: Record<string, any> }> = [
             {
               id: `btc-log-${tickNum}`,

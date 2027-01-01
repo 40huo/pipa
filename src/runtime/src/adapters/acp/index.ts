@@ -45,15 +45,19 @@ function proxy({ bridge, signal }: RunContext) {
 type Packet = Record<string, unknown>;
 function usage(data: Packet, stream: RunStream) {
   const inputTokens = data.inputTokens,
-    outputTokens = data.outputTokens;
+    outputTokens = data.outputTokens,
+    cacheReadTokens = data.cacheReadTokens,
+    cacheWriteTokens = data.cacheWriteTokens;
   const cost = data.cost ? record(data.cost) : undefined;
   const costUsd = cost && (cost.currency === "USD" || cost.currency === "usd") ? cost.amount : data.costUsd;
-  if ([inputTokens, outputTokens, costUsd].some((v) => typeof v === "number"))
+  if ([inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd].some((v) => typeof v === "number"))
     stream.emit({
       kind: "usage",
       usage: {
         inputTokens: typeof inputTokens === "number" ? inputTokens : undefined,
         outputTokens: typeof outputTokens === "number" ? outputTokens : undefined,
+        cacheReadTokens: typeof cacheReadTokens === "number" ? cacheReadTokens : undefined,
+        cacheWriteTokens: typeof cacheWriteTokens === "number" ? cacheWriteTokens : undefined,
         costUsd: typeof costUsd === "number" ? costUsd : undefined,
       },
     });

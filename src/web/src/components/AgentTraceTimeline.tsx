@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { cn, errorMessage } from "@/lib/utils.ts";
+import { formatCacheUsageSummary } from "../lib/format.ts";
 import { api } from "../lib/query.ts";
 import {
   createScrollPinState,
@@ -435,30 +436,41 @@ export function AgentTraceTimeline({
   const summaryText = isRunning
     ? `正在工作 · ${logicalStepCount} 步`
     : `已工作 ${formatTotalSeconds(vm.totalDurationMs)}s · ${logicalStepCount} 步`;
+  const cacheSummary = useMemo(() => formatCacheUsageSummary(vm.usage), [vm.usage]);
 
   return (
     <div className={cn("min-w-0 pl-0", className)}>
       <Collapsible open={outerOpen} onOpenChange={setOuterOpen}>
         {/* 顶层一键整块折叠摘要头：与正文 Flush-Left 左对齐 */}
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <CollapsibleTrigger
-            className="inline-flex h-7 cursor-pointer items-center gap-2 rounded-md text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            aria-label={outerOpen ? "折叠执行过程" : "展开执行过程"}
-          >
-            <span className="flex size-4 shrink-0 items-center justify-center">
-              {isRunning ? (
-                <Spinner className="size-3.5 text-info" />
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <CollapsibleTrigger
+              className="inline-flex h-7 cursor-pointer items-center gap-2 rounded-md text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              aria-label={outerOpen ? "折叠执行过程" : "展开执行过程"}
+            >
+              <span className="flex size-4 shrink-0 items-center justify-center">
+                {isRunning ? (
+                  <Spinner className="size-3.5 text-info" />
+                ) : (
+                  <LayoutGrid className="size-3.5 opacity-80" />
+                )}
+              </span>
+              <span className="font-mono tabular-nums">{summaryText}</span>
+              {outerOpen ? (
+                <ChevronDown className="size-3.5 opacity-70" />
               ) : (
-                <LayoutGrid className="size-3.5 opacity-80" />
+                <ChevronRight className="size-3.5 opacity-70" />
               )}
-            </span>
-            <span className="font-mono tabular-nums">{summaryText}</span>
-            {outerOpen ? (
-              <ChevronDown className="size-3.5 opacity-70" />
-            ) : (
-              <ChevronRight className="size-3.5 opacity-70" />
-            )}
-          </CollapsibleTrigger>
+            </CollapsibleTrigger>
+            {cacheSummary ? (
+              <span
+                title={cacheSummary.title}
+                className="font-mono text-[11px] tabular-nums text-muted-foreground/85"
+              >
+                {cacheSummary.label}
+              </span>
+            ) : null}
+          </div>
           {trailing ? <div className="flex min-w-0 items-center gap-2">{trailing}</div> : null}
         </div>
 

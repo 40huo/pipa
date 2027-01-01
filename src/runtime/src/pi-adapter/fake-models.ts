@@ -14,6 +14,8 @@ import {
 interface ScriptedContext {
   messages: TranscriptContext["messages"];
   systemText: string;
+  lastUserText: string;
+  cacheRetention?: string;
 }
 
 export type ScriptedModelStep = (
@@ -30,6 +32,14 @@ export type ScriptedModelStep = (
   chunkDelayMs?: number;
   toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
   stopReason?: "stop" | "toolUse";
+  /** 可选用量覆盖（供测试 Prompt Cache 读写统计与差值归账） */
+  usage?: {
+    input?: number;
+    output?: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+    costUsd?: number;
+  };
 };
 
 function extractSystemText(messages: TranscriptContext["messages"]): string {
@@ -58,6 +68,22 @@ function extractSystemText(messages: TranscriptContext["messages"]): string {
   return [...rawContents, ...mergedSections.values()].join("\n");
 }
 
+function extractLastUserText(messages: TranscriptContext["messages"]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m?.role !== "user") continue;
+    if (typeof m.content === "string") return m.content;
+    if (Array.isArray(m.content)) {
+      return m.content
+        .filter((c): c is { type: "text"; text: string } => c.type === "text")
+        .map((c) => c.text)
+        .join("\n");
+    }
+    return "";
+  }
+  return "";
+}
+
 export const FAKE_MODEL_REF: ModelRef = {
   provider: "fake-test",
   modelId: "fake-v2",
@@ -82,17 +108,32 @@ export function createScriptedTestModels(
     maxTokens: 4096,
   };
 
-  const runStream = (_model: Model<"openai-completions">, context: TranscriptContext) => {
+  const runStream = (
+    _model: Model<"openai-completions">,
+    context: TranscriptContext,
+    options?: { cacheRetention?: string },
+  ) => {
     const idx = callIndex++;
     const s = createAssistantMessageEventStream();
     void (async () => {
       await Promise.resolve();
       const plan = handler(
-        { messages: context.messages, systemText: extractSystemText(context.messages) },
+        {
+          messages: context.messages,
+          systemText: extractSystemText(context.messages),
+          lastUserText: extractLastUserText(context.messages),
+          cacheRetention: options?.cacheRetention,
+        },
         idx,
       );
       const stopReason =
         plan.stopReason ?? ((plan.toolCalls?.length ?? 0) > 0 ? "toolUse" : "stop");
+
+      const usageInput = plan.usage?.input ?? 100;
+      const usageOutput = plan.usage?.output ?? 50;
+      const usageCacheRead = plan.usage?.cacheRead ?? 0;
+      const usageCacheWrite = plan.usage?.cacheWrite ?? 0;
+      const usageCostTotal = plan.usage?.costUsd ?? 0;
 
       const makeMsg = (content: AssistantMessage["content"]): AssistantMessage => ({
         role: "assistant",
@@ -101,12 +142,12 @@ export function createScriptedTestModels(
         provider: FAKE_MODEL_REF.provider,
         model: FAKE_MODEL_REF.modelId,
         usage: {
-          input: 100,
-          output: 50,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 150,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          input: usageInput,
+          output: usageOutput,
+          cacheRead: usageCacheRead,
+          cacheWrite: usageCacheWrite,
+          totalTokens: usageInput + usageOutput + usageCacheRead + usageCacheWrite,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: usageCostTotal },
         },
         stopReason,
         timestamp: Date.now(),

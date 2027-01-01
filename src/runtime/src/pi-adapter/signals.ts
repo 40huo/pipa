@@ -45,7 +45,13 @@ export const FocusMetaDoc = defineDoc({
     activeTurnExplicitEnd: false as boolean,
     activeTurnKind: "message" as "message" | "catch_up_digest",
     accountingRun: "",
-    usageBase: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+    usageBase: {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      costUsd: 0,
+    },
   }),
   checkpointWhen: () => true,
 });

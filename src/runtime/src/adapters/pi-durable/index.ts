@@ -5,6 +5,7 @@ import type { McpClientManager } from "../../mcp-client.ts";
 import { allowedBuiltins, projectLeadTools } from "../../role-compiler.ts";
 import type { AgentRunHandle, AgentRuntimeAdapter, CompiledRunSpec, RuntimeEvent } from "../../spi.ts";
 import { openBunPiStorage } from "../../pi-adapter/bun-sqlite.ts";
+import { diffUsage } from "../../pi-adapter/focus-stream.ts";
 import { PipaFocusRuntime, type PipaFocusRuntimeOptions } from "../../pi-adapter/harness.ts";
 import { parseModelRef } from "../../pi-adapter/models.ts";
 
@@ -198,11 +199,7 @@ export class PiDurableAdapter implements AgentRuntimeAdapter {
         const usage = (v: Required<TaskRunUsage>) =>
           emit({
             kind: "usage",
-            usage: {
-              inputTokens: v.inputTokens - base.inputTokens,
-              outputTokens: v.outputTokens - base.outputTokens,
-              costUsd: v.costUsd - base.costUsd,
-            },
+            usage: diffUsage(v, base),
           });
         stopWatch = await runtime.watchFocus(undefined, emit, usage);
         if (ended) {

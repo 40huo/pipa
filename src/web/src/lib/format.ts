@@ -6,6 +6,7 @@ import type {
   SilentReason,
   Task,
   TaskRunStatus,
+  TaskRunUsage,
   TaskStatus,
   UrlWatchStatus,
   WakeKind,
@@ -199,4 +200,56 @@ export function formatDuration(startedAt: number, endedAt: number | null): strin
   const min = Math.floor(sec / 60);
   const rem = sec % 60;
   return rem > 0 ? `${min}m ${rem}s` : `${min}m`;
+}
+
+export function formatCompactTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens < 0) return "0";
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
+  return String(Math.round(tokens));
+}
+
+export interface CacheUsageSummary {
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalPromptTokens: number;
+  hitRate: number;
+  label: string;
+  title: string;
+}
+
+/**
+ * 格式化 Prompt Cache 命中摘要：
+ * 仅在存在正向 cacheReadTokens 时返回轻量化标签（旧数据无该字段时返回 null，不破坏既有展示）。
+ */
+export function formatCacheUsageSummary(usage: TaskRunUsage | null | undefined): CacheUsageSummary | null {
+  const cacheRead = usage?.cacheReadTokens;
+  if (typeof cacheRead !== "number" || !Number.isFinite(cacheRead) || cacheRead <= 0) {
+    return null;
+  }
+  const input =
+    typeof usage?.inputTokens === "number" && Number.isFinite(usage.inputTokens) && usage.inputTokens > 0
+      ? usage.inputTokens
+      : 0;
+  const cacheWrite =
+    typeof usage?.cacheWriteTokens === "number" && Number.isFinite(usage.cacheWriteTokens) && usage.cacheWriteTokens > 0
+      ? usage.cacheWriteTokens
+      : 0;
+  const totalPromptTokens = input + cacheRead + cacheWrite;
+  const hitRate = totalPromptTokens > 0 ? Math.min(1, cacheRead / totalPromptTokens) : 0;
+  const hitPct = Math.round(hitRate * 100);
+  const label = `缓存 ${formatCompactTokens(cacheRead)} (${hitPct}%)`;
+  const detailParts = [
+    `缓存命中 ${cacheRead.toLocaleString()} tok (${hitPct}%)`,
+    ...(cacheWrite > 0 ? [`写入 ${cacheWrite.toLocaleString()} tok`] : []),
+    `总输入 ${totalPromptTokens.toLocaleString()} tok`,
+  ];
+  return {
+    cacheReadTokens: cacheRead,
+    cacheWriteTokens: cacheWrite,
+    totalPromptTokens,
+    hitRate,
+    label,
+    title: detailParts.join(" · "),
+  };
 }

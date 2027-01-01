@@ -8,12 +8,12 @@ import type {
 } from "@pipa/protocol";
 import {
   formatActiveRulesForPrompt,
-  formatLocalWallClock,
   type ExecutionTraceService,
   type ReviewRuleService,
 } from "@pipa/core";
 import {
   BACKGROUND_CONTEXT,
+  type CacheRetention,
   type Models,
   configure,
   createRegistry,
@@ -32,13 +32,22 @@ import {
 } from "../host.ts";
 import { FocusMetaDoc, GateDecisionSignal, type GateDecisionValue } from "./signals.ts";
 import { createPipaTools, defaultToolsForKind, type PipaToolsDeps } from "./tools.ts";
-import { watchConversation, extractAssistantText, usageTotals } from "./focus-stream.ts";
+import {
+  watchConversation,
+  extractAssistantText,
+  usageTotals,
+  diffUsage,
+  normalizeUsageBase,
+} from "./focus-stream.ts";
+import { formatTurnContextHeader, prependTurnContext } from "./turn-context.ts";
 
 export interface PipaFocusRuntimeOptions
   extends Omit<PipaToolsDeps, "getHarness" | "getDefaultModel" | "defaultTimezone"> {
   /** 全局总管家自定义提示词（来自 agent_roles.system_prompt） */
   conciergePrompt?: string;
   thinkingLevel?: "off" | "low" | "medium" | "high";
+  /** Prompt Cache 保留策略（透传至 pi-durable/pi-ai，默认 "short" 启用标准前缀缓存断点） */
+  cacheRetention?: CacheRetention;
   /** 动态读取启用中的 Worker 角色目录，供总管家选角路由 */
   listWorkerRoles?: () => Promise<Array<{ id: string; slug: string; name: string; description: string }>>;
   storage: Storage;
@@ -110,7 +119,7 @@ export class PipaFocusRuntime {
   }
 
   // 同一会话续聊以当前累计值为基线，同一执行崩溃恢复则复用首次记录的基线。
-  async usageBase(runId: string) {
+  async usageBase(runId: string): Promise<Required<TaskRunUsage>> {
     const current = await this.usage();
     const conv = await this.harness.root(BACKGROUND_CONTEXT);
     return conv.commit(async tx => {
@@ -119,12 +128,13 @@ export class PipaFocusRuntime {
         meta.accountingRun = runId;
         meta.usageBase = current;
       }
-      return { ...meta.usageBase };
+      return normalizeUsageBase(meta.usageBase);
     }, BACKGROUND_CONTEXT);
   }
 
   private readonly opts: PipaFocusRuntimeOptions;
   private readonly defaultTimezone: string;
+  private readonly now: () => number;
   private readonly toolsByName: ReturnType<typeof createPipaTools>["byName"];
   private readonly modelBox: { current: ModelRef };
   private readonly conciergeBox: { prompt: string };
@@ -139,6 +149,7 @@ export class PipaFocusRuntime {
     toolsByName: ReturnType<typeof createPipaTools>["byName"],
     modelBox: { current: ModelRef },
     conciergeBox: { prompt: string },
+    now: () => number,
   ) {
     this.opts = opts;
     this.harness = harness;
@@ -146,6 +157,7 @@ export class PipaFocusRuntime {
     this.modelBox = modelBox;
     this.conciergeBox = conciergeBox;
     this.defaultTimezone = opts.defaultTimezone ?? "Asia/Shanghai";
+    this.now = now;
   }
 
   static async open(opts: PipaFocusRuntimeOptions): Promise<PipaFocusRuntime> {
@@ -197,9 +209,9 @@ export class PipaFocusRuntime {
           section(
             "pipa-frame",
             async (input, ctx) => {
+              // Prefix Freeze：仅放入静态引导、角色指令、Focus 元信息及相对稳定的目录/规则/挂载文档。
+              // 每轮必变的 [NOW]/[TRIGGER]/[ORIGIN]/[PRESENCE] 下移至当轮 UserInput 头部，保证跨轮 System Prompt 字节级一致。
               const meta = await input.read.snapshot(FocusMetaDoc, input.conversationId, ctx);
-              const tz = meta?.timezone || defaultTimezone;
-              const nowHeader = formatLocalWallClock(now(), tz);
               const projId = meta?.projectId || opts.projectId;
               const lines = [
                 opts.run
@@ -208,13 +220,7 @@ export class PipaFocusRuntime {
                     ? `${conciergeBox.prompt}\n\n${AI_NATIVE_SYSTEM_GUIDE}`
                     : AI_NATIVE_SYSTEM_GUIDE,
                 "",
-                `[NOW] ${nowHeader}`,
                 `[FOCUS] kind=${opts.projectScope ? "project_lead" : meta?.kind || "project_lead"} project=${projId} max_cost=$${meta?.maxCostUsd ?? 5}`,
-                meta?.lastTrigger ? `[TRIGGER] ${meta.lastTrigger}` : `[TRIGGER] direct`,
-                ...(meta?.activeOriginMessageId ? [`[ORIGIN] ${meta.activeOriginMessageId}`] : []),
-                ...(meta?.kind === "concierge" && opts.conciergeState
-                  ? [await opts.conciergeState.formatPresenceHeader(now())]
-                  : []),
               ];
 
               // 全局总管家动态注入项目列表与可派发 Worker 角色目录（零额外工具调用即可选角与归类）
@@ -287,12 +293,15 @@ export class PipaFocusRuntime {
         onWake: opts.onWake,
         settings: {
           toolExecution: "parallel",
+          stream: {
+            cacheRetention: opts.cacheRetention ?? "short",
+          },
         },
       },
       BACKGROUND_CONTEXT,
     );
     harnessRef = harness;
-    return new PipaFocusRuntime(opts, harness, tools.byName, modelBox, conciergeBox);
+    return new PipaFocusRuntime(opts, harness, tools.byName, modelBox, conciergeBox, now);
   }
 
   async setDefaultModel(model: ModelRef): Promise<void> {
@@ -396,8 +405,21 @@ export class PipaFocusRuntime {
     if (this.opts.run || !this.opts.traces || input.focusId) return this.submitTurn(input);
     if (input.mode === "steer" && this.pendingFinalizers.size) {
       const conv = await this.harness.root(BACKGROUND_CONTEXT);
+      const presenceHeader = this.opts.conciergeState
+        ? await this.opts.conciergeState.formatPresenceHeader(this.now())
+        : undefined;
+      const turnHeader = formatTurnContextHeader({
+        nowMs: this.now(),
+        timezone: this.defaultTimezone,
+        triggerHeader: input.triggerHeader,
+        originMessageId: input.originMessageId,
+        presenceHeader,
+      });
       const sub = await conv.submit({
-        type: "input", content: input.content ?? input.text, requestId: input.idempotencyKey, whenBusy: "steer",
+        type: "input",
+        content: prependTurnContext(input.content ?? input.text, turnHeader),
+        requestId: input.idempotencyKey,
+        whenBusy: "steer",
       }, BACKGROUND_CONTEXT);
       await this.opts.conciergeState?.appendMessage({
         role: "user",
@@ -442,14 +464,18 @@ export class PipaFocusRuntime {
     const userInitiated = input.userInitiated ?? Boolean(input.triggerHeader?.startsWith("human."));
     const turnId = input.idempotencyKey;
     let isConcierge = false;
+    let turnTimezone = this.defaultTimezone;
+    let activeOriginMessageId = "";
 
     await conv.commit(async (tx) => {
       const doc = await tx.doc(FocusMetaDoc, conv.id);
       isConcierge = !this.opts.run && doc.kind === "concierge";
-      if (input.triggerHeader) doc.lastTrigger = input.triggerHeader;
+      turnTimezone = doc.timezone || this.defaultTimezone;
+      doc.lastTrigger = input.triggerHeader ?? "";
       if (isConcierge || input.originMessageId !== undefined) {
         doc.activeOriginMessageId = input.originMessageId ?? "";
       }
+      activeOriginMessageId = doc.activeOriginMessageId;
       if (isConcierge) {
         // 规划轮次面对外部原文，只暴露保存草案的能力。下一轮从角色授权恢复。
         if (input.triggerHeader?.startsWith("inbox.plan") || doc.activeTurnId.startsWith("inbox.plan:")) {
@@ -511,10 +537,23 @@ export class PipaFocusRuntime {
       }
       throw error;
     };
+    const presenceHeader =
+      isConcierge && this.opts.conciergeState
+        ? await this.opts.conciergeState.formatPresenceHeader(this.now())
+        : undefined;
+    const turnHeader = formatTurnContextHeader({
+      nowMs: this.now(),
+      timezone: turnTimezone,
+      triggerHeader: input.triggerHeader,
+      originMessageId: activeOriginMessageId || null,
+      presenceHeader,
+    });
+    const modelContent = prependTurnContext(input.content ?? input.text, turnHeader);
+
     const sub = await conv.submit(
       {
         type: "input",
-        content: input.content ?? input.text,
+        content: modelContent,
         requestId: input.idempotencyKey,
         whenBusy: input.mode === "steer" ? "steer" : "followUp",
       },
@@ -584,10 +623,7 @@ export class PipaFocusRuntime {
       if (trace && base) {
         await detach();
         const usage = await this.usage();
-        trace.record({ kind: "usage", usage: {
-          inputTokens: usage.inputTokens - base.inputTokens, outputTokens: usage.outputTokens - base.outputTokens,
-          costUsd: usage.costUsd - base.costUsd,
-        } });
+        trace.record({ kind: "usage", usage: diffUsage(usage, base) });
         const failed = settled.status !== "done";
         const reason = failed ? String(settled.detail ?? settled.reason ?? "对话未完成") : "";
         if (failed && userInitiated) {
