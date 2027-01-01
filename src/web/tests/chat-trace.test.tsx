@@ -1,7 +1,18 @@
 import { expect, test } from "bun:test";
 import type { TraceStep } from "@pipa/protocol";
 import { renderToStaticMarkup } from "react-dom/server";
-import { AgentTraceTimeline } from "../src/components/AgentTraceTimeline.tsx";
+import {
+  AgentTraceTimeline,
+  isTraceThinkingRowOpen,
+  toggleTraceThinkingRow,
+} from "../src/components/AgentTraceTimeline.tsx";
+import {
+  CHAT_BOTTOM_PIN_THRESHOLD_PX,
+  createScrollPinState,
+  isNearBottom,
+  resolvePinStateOnScroll,
+  THINKING_BOTTOM_PIN_THRESHOLD_PX,
+} from "../src/lib/scroll-pin.ts";
 import { buildTraceDisplayRows, chunkToTraceStep, reduceTraceSteps } from "../src/lib/trace-adapter.ts";
 
 const running = chunkToTraceStep({ kind: "state", state: "running" }, 1);
@@ -39,4 +50,136 @@ test("上游重试原文以纯文本展示，正文到来和历史回放不再�
   expect(replay.activeRetryId).toBeUndefined();
   expect(replay.hasError).toBe(false);
   expect(buildTraceDisplayRows(replay.segments).rows).toMatchObject([retry]);
+});
+
+test("流式思考块默认展开并限制固定高度内部滚动，历史回放默认收起", () => {
+  const longThinking = Array.from({ length: 40 }, (_, i) => `思考第 ${i + 1} 行`).join("\n");
+  const liveHtml = render([
+    running,
+    chunkToTraceStep({ kind: "thinking_delta", text: longThinking }, 2),
+  ]);
+  expect(liveHtml).toContain('aria-expanded="true"');
+  expect(liveHtml).toContain("max-h-48");
+  expect(liveHtml).toContain("overflow-y-auto");
+  expect(liveHtml).toContain("pipa-scroll-thin");
+  expect(liveHtml).toContain("思考第 40 行");
+
+  const finishedHtml = render(
+    [
+      running,
+      chunkToTraceStep({ kind: "thinking_delta", text: longThinking }, 2),
+      chunkToTraceStep({ kind: "finished", status: "done", text: "完成" }, 3),
+    ],
+    false,
+  );
+  // 外层历史 Trace 默认收起，未展开思考块内容
+  expect(finishedHtml).toContain('aria-label="展开执行过程"');
+  expect(finishedHtml).not.toContain("思考第 40 行");
+
+  // 含工具报错的历史回放外层默认展开，但已完成的思考块仍默认收起（aria-expanded="false"）
+  const historyWithErrorHtml = render(
+    [
+      running,
+      chunkToTraceStep({ kind: "thinking_delta", text: longThinking }, 2),
+      chunkToTraceStep({ kind: "tool_start", callId: "t1", tool: "run_cmd", summary: "执行" }, 3),
+      chunkToTraceStep({ kind: "tool_end", callId: "t1", tool: "run_cmd", ok: false, errorText: "boom" }, 4),
+      chunkToTraceStep({ kind: "finished", status: "done", text: "结束" }, 5),
+    ],
+    false,
+  );
+  expect(historyWithErrorHtml).toContain('aria-expanded="false"');
+  expect(historyWithErrorHtml).not.toContain("思考第 40 行");
+});
+
+test("思考块支持流式期间手动折叠与再次展开，且未主动固定时结束后自动收起", () => {
+  const empty = {
+    expandedRowIds: new Set<string>(),
+    collapsedRowIds: new Set<string>(),
+  };
+
+  // 流式思考未操作时默认展开；结束后自动收起
+  expect(isTraceThinkingRowOpen("think-2", true, empty)).toBe(true);
+  expect(isTraceThinkingRowOpen("think-2", false, empty)).toBe(false);
+
+  // 流式思考期间点击折叠，不再被 isLiveThinking 死锁
+  const collapsed = toggleTraceThinkingRow(empty, "think-2", true);
+  expect(isTraceThinkingRowOpen("think-2", true, collapsed)).toBe(false);
+  expect(isTraceThinkingRowOpen("think-2", false, collapsed)).toBe(false);
+  // 不影响其他思考块
+  expect(isTraceThinkingRowOpen("think-9", true, collapsed)).toBe(true);
+
+  // 流式思考期间再次点击展开，结束后保持用户主动固定的展开态
+  const reExpanded = toggleTraceThinkingRow(collapsed, "think-2", true);
+  expect(isTraceThinkingRowOpen("think-2", true, reExpanded)).toBe(true);
+  expect(isTraceThinkingRowOpen("think-2", false, reExpanded)).toBe(true);
+
+  // 历史思考行展开/折叠互逆
+  const historyOpen = toggleTraceThinkingRow(empty, "think-h", false);
+  expect(isTraceThinkingRowOpen("think-h", false, historyOpen)).toBe(true);
+  const historyClosed = toggleTraceThinkingRow(historyOpen, "think-h", false);
+  expect(isTraceThinkingRowOpen("think-h", false, historyClosed)).toBe(false);
+});
+
+test("贴底滚动状态机：覆盖思考框上滑暂停/回底恢复与主视口程序滚动防误判", () => {
+  // 思考块：在底部时保持贴底
+  let thinkPin = createScrollPinState(true, 308);
+  expect(isNearBottom({ scrollHeight: 500, scrollTop: 308, clientHeight: 192 }, THINKING_BOTTOM_PIN_THRESHOLD_PX)).toBe(true);
+
+  // 内容增长尚未触发贴底前（scrollTop 未下降），维持 pinned=true
+  thinkPin = resolvePinStateOnScroll(
+    thinkPin,
+    { scrollHeight: 700, scrollTop: 308, clientHeight: 192 },
+    THINKING_BOTTOM_PIN_THRESHOLD_PX,
+  );
+  expect(thinkPin.pinned).toBe(true);
+
+  // 用户主动上滑阅读前文 → 立即暂停内部自动滚底
+  thinkPin = resolvePinStateOnScroll(
+    thinkPin,
+    { scrollHeight: 700, scrollTop: 180, clientHeight: 192 },
+    THINKING_BOTTOM_PIN_THRESHOLD_PX,
+  );
+  expect(thinkPin.pinned).toBe(false);
+
+  // 仅向下滑到半路（仍远离底部）→ 继续保持暂停
+  thinkPin = resolvePinStateOnScroll(
+    thinkPin,
+    { scrollHeight: 700, scrollTop: 320, clientHeight: 192 },
+    THINKING_BOTTOM_PIN_THRESHOLD_PX,
+  );
+  expect(thinkPin.pinned).toBe(false);
+
+  // 滑回底部阈值以内 → 恢复自动跟随
+  thinkPin = resolvePinStateOnScroll(
+    thinkPin,
+    { scrollHeight: 700, scrollTop: 496, clientHeight: 192 },
+    THINKING_BOTTOM_PIN_THRESHOLD_PX,
+  );
+  expect(thinkPin.pinned).toBe(true);
+
+  // 主视口：亚像素抖动（<= 1px）不误判为上滑
+  let chatPin = createScrollPinState(true, 1000);
+  chatPin = resolvePinStateOnScroll(
+    chatPin,
+    { scrollHeight: 1800, scrollTop: 999.4, clientHeight: 600 },
+    CHAT_BOTTOM_PIN_THRESHOLD_PX,
+  );
+  expect(chatPin.pinned).toBe(true);
+
+  // 主视口：点击「回到底部」触发 smooth 滚动中间帧（scrollTop 单调递增）不误置 false
+  let smoothPin = createScrollPinState(true, 200);
+  smoothPin = resolvePinStateOnScroll(
+    smoothPin,
+    { scrollHeight: 2000, scrollTop: 650, clientHeight: 600 },
+    CHAT_BOTTOM_PIN_THRESHOLD_PX,
+  );
+  expect(smoothPin.pinned).toBe(true);
+
+  // smooth 滚动途中用户主动上滑 → 立即解除贴底
+  smoothPin = resolvePinStateOnScroll(
+    smoothPin,
+    { scrollHeight: 2000, scrollTop: 580, clientHeight: 600 },
+    CHAT_BOTTOM_PIN_THRESHOLD_PX,
+  );
+  expect(smoothPin.pinned).toBe(false);
 });

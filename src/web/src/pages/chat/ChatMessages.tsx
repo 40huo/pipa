@@ -10,9 +10,9 @@ import { MarkdownRenderer } from "../../components/MarkdownRenderer.tsx";
 import type { useChat } from "./useChat.ts";
 
 export function ChatMessages({
-  setDraft, pinnedBottom, setPinnedBottom, scrollViewportRef, textareaRef, currentProject,
+  setDraft, pinnedBottom, scrollViewportRef, scrollContentRef, textareaRef, currentProject,
   actorName, messagesQuery, visibleMessages, liveStream, liveVm, liveInspection, isRunning,
-  scrollToBottom, handleOpenDoc,
+  scrollToBottom, handleViewportScroll, handleOpenDoc,
 }: ReturnType<typeof useChat>["messages"]) {
   const starterSuggestions = currentProject
     ? [
@@ -29,14 +29,10 @@ export function ChatMessages({
   return (
     <div
       ref={scrollViewportRef}
-      onScroll={(e) => {
-        const el = e.currentTarget;
-        const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-        setPinnedBottom(dist < 90);
-      }}
+      onScroll={(e) => handleViewportScroll(e.currentTarget)}
       className="pipa-scroll-thin relative flex-1 overflow-y-auto px-4 py-5"
     >
-      <div className="mx-auto flex w-full max-w-3xl flex-col gap-5">
+      <div ref={scrollContentRef} className="mx-auto flex w-full max-w-3xl flex-col gap-5">
         {messagesQuery.isLoading ? (
           <div className="flex flex-col gap-4">
             <Skeleton className="h-10 w-2/3 self-end" />
