@@ -1,11 +1,13 @@
-import type {
-  ImChannelUpsertInput,
-  LlmApiProtocol,
-  LlmProviderUpsertInput,
-  AgentPackage,
-  RunnerJobInput,
-  RunnerJobKind,
-  RunnerJobStatus,
+import {
+  type ImChannelUpsertInput,
+  type LlmApiProtocol,
+  type LlmProviderUpsertInput,
+  type AgentPackage,
+  PIPA_DISPLAY_VERSION,
+  PIPA_VERSION,
+  type RunnerJobInput,
+  type RunnerJobKind,
+  type RunnerJobStatus,
 } from "@pipa/protocol";
 import { sha256Hex, TeachRecorderService } from "@pipa/core";
 import { sendImPush } from "@pipa/connectors";
@@ -156,7 +158,7 @@ export async function settingsRpc({ c, orch, opts, req, p, ok, fail, mutate }: R
         await sendImPush(
           ch,
           {
-            title: "PiPa v3 推送连通测试",
+            title: `PiPa ${PIPA_DISPLAY_VERSION} 推送连通测试`,
             body: `通道「${ch.name}」配置正常，周期汇报与审批提醒将经此送达。`,
             urgency: "normal",
           },
@@ -223,7 +225,7 @@ export async function settingsRpc({ c, orch, opts, req, p, ok, fail, mutate }: R
       const modelStatus = orch.getModelStatus();
       return ok({
         runtime: "bun-daemon",
-        version: "3.0.0-alpha.0",
+        version: PIPA_VERSION,
         defaultModel: opts.defaultModelLabel ?? modelStatus.defaultModel,
         hasRealModel: opts.hasRealModel ?? modelStatus.hasRealModel,
       });

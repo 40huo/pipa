@@ -1,3 +1,4 @@
+import { PIPA_VERSION } from "@pipa/protocol";
 import { Download, Plus, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button.tsx";
 import {
@@ -127,7 +128,7 @@ export function StudioPage(props: StudioPageProps) {
                   <div>
                     <div className="text-xs text-muted-foreground">版本</div>
                     <div className="font-mono text-xs text-foreground">
-                      {settingsQuery.data?.version ?? "3.4"}
+                      {settingsQuery.data?.version ?? PIPA_VERSION}
                     </div>
                   </div>
                   <div>

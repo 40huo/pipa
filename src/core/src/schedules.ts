@@ -159,6 +159,8 @@ export interface NextFireInput {
   maxRuns: number | null;
   runsCount: number;
   createdAt: number;
+  /** 仅 kind === "idle" 使用：最近一次人工活跃时间戳（epoch ms），缺省时回退 startAt ?? createdAt */
+  lastUserActivityAt?: number | null;
 }
 
 export function computeNextFireAt(
@@ -234,6 +236,35 @@ export function computeNextFireAt(
     return null;
   }
 
+  if (spec.kind === "idle") {
+    const idleMs = parseIntervalMs(spec.expr);
+    const activityBase =
+      spec.lastUserActivityAt !== null && spec.lastUserActivityAt !== undefined
+        ? spec.lastUserActivityAt
+        : (spec.startAt ?? spec.createdAt);
+    // inclusive === false 表示刚触发/跳过后推进下一轮：以当前触发时刻与最近活跃时刻较晚者重新计时，避免热循环连发
+    const base = opts.inclusive === false ? Math.max(activityBase, refMs) : activityBase;
+    let candidate = base + idleMs;
+    if (spec.startAt !== null && candidate < spec.startAt) {
+      candidate = spec.startAt;
+    }
+    if (opts.inclusive !== false && candidate < refMs) {
+      candidate = refMs;
+    }
+    if (spec.activeWindow) {
+      let guard = 0;
+      const stepMs = 60_000;
+      while (!isInActiveWindow(candidate, spec.activeWindow, spec.timezone)) {
+        candidate += stepMs;
+        guard++;
+        if (guard > 2000) return null;
+        if (spec.endAt !== null && candidate > spec.endAt) return null;
+      }
+    }
+    if (spec.endAt !== null && candidate > spec.endAt) return null;
+    return candidate;
+  }
+
   return null;
 }
 
@@ -260,6 +291,8 @@ export interface AlarmMultiplexerOptions {
   now?: () => number;
   sandbox?: SandboxHost;
   readBlackboardScript?: (uri: string) => Promise<string | null>;
+  /** 可选读取最近用户活跃时间（供 kind === "idle" 调度计算；未注入时回退读取 concierge_wake_state） */
+  getLastUserActivityAt?: () => Promise<number | null>;
   /** 若为 true，到点仅将待投递事实同事务写入 outbox，交由外层 drainOutbox() 统一投递 */
   deferDeliveryToOutbox?: boolean;
   onFire?: (meta: ScheduleFireMeta, event: DomainEvent) => Promise<void>;
@@ -279,6 +312,51 @@ export class AlarmMultiplexer {
     this.now = opts.now ?? (() => Date.now());
   }
 
+  private async readLastUserActivityAt(): Promise<number | null> {
+    if (this.opts.getLastUserActivityAt) {
+      return this.opts.getLastUserActivityAt();
+    }
+    const row = await this.opts.db.first<{ last_user_activity_at: number | null }>(
+      `SELECT last_user_activity_at FROM concierge_wake_state WHERE id = 'singleton'`,
+    );
+    return row?.last_user_activity_at ?? null;
+  }
+
+  /** 用户发生真实活跃时，立即将本 target 下所有活跃 idle 日程向后顺延并重设闹钟 */
+  async deferIdleSchedules(activityMs = this.now()): Promise<number> {
+    const rows = await this.opts.db.query<ScheduleRow>(
+      `SELECT * FROM schedules WHERE target = ? AND status = 'active' AND kind = 'idle'`,
+      [this.opts.target],
+    );
+    if (rows.length === 0) return 0;
+    let updated = 0;
+    for (const row of rows) {
+      const sched = rowToSchedule(row);
+      const nextFire = computeNextFireAt(
+        { ...sched, lastUserActivityAt: activityMs },
+        activityMs,
+        { inclusive: true },
+      );
+      if (nextFire === null) {
+        await this.opts.db.run(
+          `UPDATE schedules SET next_fire_at = NULL, status = 'completed', updated_at = ? WHERE id = ?`,
+          [activityMs, sched.id],
+        );
+        updated += 1;
+      } else if (sched.nextFireAt !== nextFire) {
+        await this.opts.db.run(
+          `UPDATE schedules SET next_fire_at = ?, updated_at = ? WHERE id = ?`,
+          [nextFire, activityMs, sched.id],
+        );
+        updated += 1;
+      }
+    }
+    if (updated > 0) {
+      await this.armNext();
+    }
+    return updated;
+  }
+
   async create(spec: ScheduleSpec, createdBy: string, id = ulid()): Promise<ScheduleRecord> {
     assertTimezone(spec.timezone);
     const ts = this.now();
@@ -292,6 +370,8 @@ export class AlarmMultiplexer {
     if (spec.kind === "cron") new Cron(spec.expr, { timezone: spec.timezone });
     if (spec.kind === "at") parseTimestampMs(spec.expr);
 
+    const lastUserActivityAt =
+      spec.kind === "idle" ? await this.readLastUserActivityAt() : null;
     const nextFireAt = computeNextFireAt(
       {
         kind: spec.kind,
@@ -303,13 +383,13 @@ export class AlarmMultiplexer {
         maxRuns: spec.maxRuns ?? null,
         runsCount: 0,
         createdAt: ts,
+        lastUserActivityAt,
       },
       ts,
       { inclusive: true },
     );
 
-    const status: ScheduleStatus =
-      spec.kind !== "idle" && nextFireAt === null ? "completed" : "active";
+    const status: ScheduleStatus = nextFireAt === null ? "completed" : "active";
 
     await this.opts.db.run(
       `INSERT INTO schedules (
@@ -360,7 +440,13 @@ export class AlarmMultiplexer {
 
     let nextFire = row.next_fire_at;
     if (status === "active") {
-      nextFire = computeNextFireAt(rowToSchedule(row), ts, { inclusive: true });
+      const lastUserActivityAt =
+        row.kind === "idle" ? await this.readLastUserActivityAt() : null;
+      nextFire = computeNextFireAt(
+        { ...rowToSchedule(row), lastUserActivityAt },
+        ts,
+        { inclusive: true },
+      );
     }
     await this.opts.db.run(
       `UPDATE schedules SET status = ?, next_fire_at = ?, updated_at = ? WHERE id = ?`,
@@ -414,15 +500,42 @@ export class AlarmMultiplexer {
     for (const row of dueRows) {
       const sched = rowToSchedule(row);
       const scheduledFor = sched.nextFireAt!;
+      let lastUserActivityAt: number | null = null;
+      if (sched.kind === "idle") {
+        lastUserActivityAt = await this.readLastUserActivityAt();
+        const recomputed = computeNextFireAt(
+          { ...sched, lastUserActivityAt },
+          currentMs,
+          { inclusive: true },
+        );
+        if (recomputed === null) {
+          await this.opts.db.run(
+            `UPDATE schedules SET next_fire_at = NULL, status = 'completed', updated_at = ? WHERE id = ?`,
+            [currentMs, sched.id],
+          );
+          continue;
+        }
+        if (recomputed > currentMs) {
+          // 触发前二次核验最近活跃时间：用户尚在活跃期内则推后，不提前触发
+          await this.opts.db.run(
+            `UPDATE schedules SET next_fire_at = ?, updated_at = ? WHERE id = ?`,
+            [recomputed, currentMs, sched.id],
+          );
+          continue;
+        }
+      }
       const lagMs = Math.max(0, currentMs - scheduledFor);
       const beyondGrace = lagMs > sched.graceSec * 1000;
       const shouldSkip = beyondGrace && sched.misfirePolicy === "skip";
 
       const nextRuns = shouldSkip ? sched.runsCount : sched.runsCount + 1;
-      const advanceBase = beyondGrace ? currentMs : scheduledFor;
-      const nextFire = computeNextFireAt({ ...sched, runsCount: nextRuns }, advanceBase, {
-        inclusive: false,
-      });
+      const advanceBase =
+        sched.kind === "idle" ? Math.max(scheduledFor, currentMs) : beyondGrace ? currentMs : scheduledFor;
+      const nextFire = computeNextFireAt(
+        { ...sched, runsCount: nextRuns, lastUserActivityAt },
+        advanceBase,
+        { inclusive: false },
+      );
       const isFinal = nextFire === null;
       const nextStatus: ScheduleStatus = isFinal ? "completed" : "active";
 
