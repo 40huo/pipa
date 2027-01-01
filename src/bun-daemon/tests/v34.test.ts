@@ -141,6 +141,10 @@ test("v3.4 主管按 id/slug 切换，指令、活简报、文档与规则按项
     expect(global.messages.map(m => m.text)).toEqual(["仅全局-1", "回复"]);
     const history = await restored.rpc("chat.messages.list", { threadId: first!.id });
     expect(history.messages.map(m => m.text)).toEqual(["仅项目-2", "回复", "改派总管家", "回复"]);
+    // 旧项目客户端只带 projectId，必须命中该项目的默认线程。
+    expect(await restored.call("projects.messages", { projectId: project.id })).toEqual(history);
+    expect(await restored.call("projects.messages", { projectId: "concierge" })).toEqual(global);
+    expect(await restored.rpc("chat.messages.list", { threadId: "concierge" })).toEqual(global);
     await restored.rpc("chat.send", { threadId: second.id, text: "重启续聊", wait: true });
     expect(seen.at(-1)?.history).toContain("仅子线程-3");
     expect(seen.at(-1)?.history).not.toContain("改派总管家");
@@ -378,6 +382,28 @@ test("v3.4 全局 SSE 全量推送对话与任务执行流（无需 subscribe/un
     await recorder.flush();
     expect(frames.length).toBe(count);
   } finally { await orch.close(); }
+});
+
+test("RPC 未知方法在已知和未知命名空间下都保留请求 ID、状态码和错误体", async () => {
+  const orch = await PipaLocalOrchestrator.open();
+  try {
+    const app = createBunDaemonApp(orch);
+    for (const method of ["chat.missing", "tasks.missing", "docs.missing", "roles.missing", "missing"]) {
+      const response = await app.request("/rpc", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: "request-1", method }),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({
+        id: "request-1",
+        ok: false,
+        error: { code: "UNKNOWN_METHOD", message: `未知 RPC 方法：${method}` },
+      });
+    }
+  } finally {
+    await orch.close();
+  }
 });
 
 test("v3.4 SPA 前端深链回退，API、资源、编码越界与目录符号链接拒绝，写请求仍需鉴权", async () => {
