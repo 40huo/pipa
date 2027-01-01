@@ -1,5 +1,5 @@
 // 项目详情外壳与 4 子页（Coss UI · Breadcrumb + InlineTitleEdit + leadRoleId 切换 + Underline Tabs）
-import type { AgentRole, ProjectRepoConfig, ProjectStatus } from "@pipa/protocol";
+import type { AgentRole, ProjectRepoConfigInput, ProjectStatus } from "@pipa/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
 import {
@@ -24,7 +24,6 @@ import {
 } from "@/components/ui/breadcrumb.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { Frame, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame.tsx";
-import { Input } from "@/components/ui/input.tsx";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select.tsx";
 import { Skeleton } from "@/components/ui/skeleton.tsx";
 import { Textarea } from "@/components/ui/textarea.tsx";
@@ -33,8 +32,10 @@ import { cn } from "@/lib/utils.ts";
 import { CreateTaskDialog } from "../components/CreateTaskDialog.tsx";
 import { InlineTitleEdit } from "../components/InlineTitleEdit.tsx";
 import { MarkdownRenderer } from "../components/MarkdownRenderer.tsx";
+import { ProjectRepoConfigForm } from "../components/ProjectRepoConfigForm.tsx";
 import { WakeupList } from "../components/WakeupList.tsx";
 import { formatRelativeTime } from "../lib/format.ts";
+import { projectRepoDraft, readRepoDraft } from "../lib/project-repo.ts";
 import { api, qk } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
 
@@ -295,13 +296,8 @@ export function ProjectOverviewView({ projectId }: { projectId: string }) {
   const [instructionsDraft, setInstructionsDraft] = useState("");
   const [descDraft, setDescDraft] = useState("");
   const [editingRepo, setEditingRepo] = useState(false);
-  const [repoDraft, setRepoDraft] = useState({
-    repoRef: "",
-    localPath: "",
-    defaultBranch: "",
-    defaultBaseSha: "",
-    trustedRunnersText: "",
-  });
+  const [repoDraft, setRepoDraft] = useState(() => projectRepoDraft());
+  const repo = readRepoDraft(repoDraft, "edit");
 
   const detailQuery = useQuery({
     queryKey: qk.projectDetail(projectId),
@@ -320,15 +316,22 @@ export function ProjectOverviewView({ projectId }: { projectId: string }) {
   });
 
   const saveMutation = useMutation({
-    mutationFn: (fields: {
+    mutationFn: async (fields: {
       description?: string;
       instructionsMd?: string;
-      repoConfig?: ProjectRepoConfig | null;
-    }) => rpcCall("projects.update", { id: projectId, ...fields }, { mutate: true }),
+      repoConfig?: ProjectRepoConfigInput | null;
+    }) => {
+      const updated = await rpcCall("projects.update", { id: projectId, ...fields }, { mutate: true });
+      if (!updated) throw new Error("未找到该项目，请刷新后再试");
+      return updated;
+    },
     onSuccess: (_data, vars) => {
       if (vars.repoConfig !== undefined) {
         setEditingRepo(false);
-        toastManager.add({ title: "项目仓库配置已保存", type: "success" });
+        toastManager.add({
+          title: vars.repoConfig === null ? "已清除仓库绑定" : "项目仓库配置已保存",
+          type: "success",
+        });
       } else {
         setEditingInstructions(false);
         toastManager.add({ title: "项目指令已保存", type: "success" });
@@ -500,20 +503,10 @@ export function ProjectOverviewView({ projectId }: { projectId: string }) {
               <Button
                 variant="ghost"
                 size="xs"
+                disabled={saveMutation.isPending}
                 onClick={() => {
-                  if (!editingRepo) {
-                    const rc = project.repoConfig;
-                    setRepoDraft({
-                      repoRef: rc?.repoRef ?? "",
-                      localPath: rc?.localPath ?? "",
-                      defaultBranch: rc?.defaultBranch ?? "",
-                      defaultBaseSha: rc?.defaultBaseSha ?? "",
-                      trustedRunnersText: rc?.trustedRunners?.join(", ") ?? "",
-                    });
-                    setEditingRepo(true);
-                  } else {
-                    setEditingRepo(false);
-                  }
+                  if (!editingRepo) setRepoDraft(projectRepoDraft(project.repoConfig));
+                  setEditingRepo(!editingRepo);
                 }}
               >
                 {editingRepo ? "取消" : project.repoConfig ? "编辑" : "配置"}
@@ -521,85 +514,30 @@ export function ProjectOverviewView({ projectId }: { projectId: string }) {
             </FrameHeader>
             <FramePanel className="flex flex-col gap-2.5 text-xs">
               {editingRepo ? (
-                <div className="flex flex-col gap-2">
-                  <Input
-                    size="sm"
-                    value={repoDraft.repoRef}
-                    onChange={(e) => setRepoDraft({ ...repoDraft, repoRef: e.target.value })}
-                    placeholder="仓库标识，如 github.com/org/repo"
-                    className="font-mono text-xs"
-                  />
-                  <Input
-                    size="sm"
-                    value={repoDraft.localPath}
-                    onChange={(e) => setRepoDraft({ ...repoDraft, localPath: e.target.value })}
-                    placeholder="本地路径或 workdirs 目录别名"
-                    className="font-mono text-xs"
-                  />
-                  <div className="grid grid-cols-2 gap-2">
-                    <Input
-                      size="sm"
-                      value={repoDraft.defaultBranch}
-                      onChange={(e) => setRepoDraft({ ...repoDraft, defaultBranch: e.target.value })}
-                      placeholder="基线分支，如 feature/v3"
-                      className="font-mono text-xs"
-                    />
-                    <Input
-                      size="sm"
-                      value={repoDraft.defaultBaseSha}
-                      onChange={(e) => setRepoDraft({ ...repoDraft, defaultBaseSha: e.target.value })}
-                      placeholder="可选固定 SHA"
-                      className="font-mono text-xs"
-                    />
-                  </div>
-                  <Input
-                    size="sm"
-                    value={repoDraft.trustedRunnersText}
-                    onChange={(e) =>
-                      setRepoDraft({ ...repoDraft, trustedRunnersText: e.target.value })
-                    }
-                    placeholder="受信 Runner（逗号分隔，如 server, laptop）"
-                    className="font-mono text-xs"
-                  />
-                  <div className="flex items-center justify-between gap-2 pt-1">
+                <form className="flex min-w-0 flex-col gap-4" onSubmit={e => {
+                  e.preventDefault();
+                  if (repo.config && !saveMutation.isPending) saveMutation.mutate({ repoConfig: repo.config });
+                }}>
+                  <ProjectRepoConfigForm draft={repoDraft} setDraft={setRepoDraft}
+                    error={repo.error} disabled={saveMutation.isPending} />
+                  <div className="flex flex-wrap items-center justify-end gap-2">
                     {project.repoConfig ? (
                       <Button
+                        type="button"
                         size="xs"
                         variant="ghost"
+                        className="mr-auto text-destructive-foreground"
                         disabled={saveMutation.isPending}
                         onClick={() => saveMutation.mutate({ repoConfig: null })}
                       >
                         清除绑定
                       </Button>
-                    ) : <span />}
-                    <Button
-                      size="sm"
-                      loading={saveMutation.isPending}
-                      onClick={() => {
-                        const ref = repoDraft.repoRef.trim();
-                        if (!ref) {
-                          saveMutation.mutate({ repoConfig: null });
-                          return;
-                        }
-                        const runners = repoDraft.trustedRunnersText
-                          .split(/[,\s]+/)
-                          .map((s) => s.trim())
-                          .filter(Boolean);
-                        saveMutation.mutate({
-                          repoConfig: {
-                            repoRef: ref,
-                            localPath: repoDraft.localPath.trim() || null,
-                            defaultBranch: repoDraft.defaultBranch.trim() || null,
-                            defaultBaseSha: repoDraft.defaultBaseSha.trim() || null,
-                            ...(runners.length > 0 ? { trustedRunners: runners } : { trustedRunners: [] }),
-                          },
-                        });
-                      }}
-                    >
+                    ) : null}
+                    <Button type="submit" size="sm" loading={saveMutation.isPending} disabled={!repo.config}>
                       保存仓库配置
                     </Button>
                   </div>
-                </div>
+                </form>
               ) : project.repoConfig ? (
                 <div className="flex flex-col gap-1.5 font-mono text-[11px] text-muted-foreground">
                   <div className="truncate text-foreground" title={project.repoConfig.repoRef}>

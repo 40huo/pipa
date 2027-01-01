@@ -264,7 +264,18 @@ export class PipaLocalOrchestrator {
       for (const frame of frames) for (const listener of this.workflowListeners) listener(frame);
       for (const type of deliveries) this.wakeDeliveries(type);
     });
-    this.workspace = new WorkspaceService(this.db, this.bb, this.now, store);
+    const controlDataDir =
+      opts.controlDataDir ??
+      (opts.dbPath && opts.dbPath !== ":memory:" ? dirname(opts.dbPath) : undefined);
+    const sandboxRoot =
+      opts.sandboxRoot ??
+      (controlDataDir ? join(controlDataDir, "sandboxes") : join(tmpdir(), "pipa-worktrees"));
+    this.worktrees = new GitWorktreeManager({
+      sandboxRoot,
+      controlDataDir,
+      workdirAliases: opts.acp?.workdirs,
+    });
+    this.workspace = new WorkspaceService(this.db, this.bb, this.now, store, this.worktrees);
     this.inbox = new InboxService(this.workspace.graph, opts.defaultTimezone);
     this.wakeups = new WakeupService(store, opts.defaultTimezone);
     this.originMessages = new OriginMessageService(this.db, this.now);
@@ -287,17 +298,6 @@ export class PipaLocalOrchestrator {
         this.wakeDeliveries("task.dispatch");
         this.wakeRetries();
       },
-    });
-    const controlDataDir =
-      opts.controlDataDir ??
-      (opts.dbPath && opts.dbPath !== ":memory:" ? dirname(opts.dbPath) : undefined);
-    const sandboxRoot =
-      opts.sandboxRoot ??
-      (controlDataDir ? join(controlDataDir, "sandboxes") : join(tmpdir(), "pipa-worktrees"));
-    this.worktrees = new GitWorktreeManager({
-      sandboxRoot,
-      controlDataDir,
-      workdirAliases: opts.acp?.workdirs,
     });
     this.taskRuns = new TaskRunService(this.db, this.now, store, this.leases);
     this.jobs = new RunnerJobService(this.db, this.now);

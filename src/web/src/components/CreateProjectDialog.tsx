@@ -2,10 +2,11 @@
 import { errorMessage } from "@/lib/utils.ts";
 import type { AgentRole, Project } from "@pipa/protocol";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { AlertCircle } from "lucide-react";
+import { AlertCircle, ChevronDown, GitBranch } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
 import { Button } from "@/components/ui/button.tsx";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible.tsx";
 import {
   Dialog,
   DialogClose,
@@ -21,6 +22,8 @@ import { Input } from "@/components/ui/input.tsx";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select.tsx";
 import { Textarea } from "@/components/ui/textarea.tsx";
 import { toastManager } from "@/components/ui/toast.tsx";
+import { projectRepoDraft, readRepoDraft } from "@/lib/project-repo.ts";
+import { ProjectRepoConfigForm } from "./ProjectRepoConfigForm.tsx";
 import { qk } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
 
@@ -44,6 +47,9 @@ export function CreateProjectDialog({
   const [description, setDescription] = useState("");
   const [instructionsMd, setInstructionsMd] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [repoOpen, setRepoOpen] = useState(false);
+  const [repoDraft, setRepoDraft] = useState(() => projectRepoDraft());
+  const repo = readRepoDraft(repoDraft, "create");
 
   useEffect(() => {
     if (!open) return;
@@ -52,6 +58,8 @@ export function CreateProjectDialog({
     setLeadRoleId("concierge");
     setDescription("");
     setInstructionsMd("");
+    setRepoOpen(false);
+    setRepoDraft(projectRepoDraft());
     setError(null);
   }, [open]);
 
@@ -71,6 +79,7 @@ export function CreateProjectDialog({
   const mutation = useMutation({
     mutationFn: async () => {
       if (!title.trim()) throw new Error("请输入项目名称");
+      if (repo.error) throw new Error(repo.error);
       return rpcCall(
         "projects.create",
         {
@@ -79,6 +88,7 @@ export function CreateProjectDialog({
           leadRoleId: leadRoleId || "concierge",
           description: description.trim() || undefined,
           instructionsMd: instructionsMd.trim() || undefined,
+          repoConfig: repo.config,
         },
         { mutate: true },
       );
@@ -115,14 +125,6 @@ export function CreateProjectDialog({
               mutation.mutate();
             }}
           >
-            {error ? (
-              <Alert variant="error">
-                <AlertCircle />
-                <AlertTitle>创建失败</AlertTitle>
-                <AlertDescription>{error}</AlertDescription>
-              </Alert>
-            ) : null}
-
             <Field>
               <FieldLabel>项目名称 *</FieldLabel>
               <Input
@@ -169,6 +171,25 @@ export function CreateProjectDialog({
               <FieldDescription>负责本项目的独立对话与任务自动派活。</FieldDescription>
             </Field>
 
+            <Collapsible open={repoOpen} onOpenChange={setRepoOpen} className="min-w-0 rounded-xl border">
+              <CollapsibleTrigger type="button" className="flex w-full items-center gap-2 rounded-xl px-3 py-2.5 text-left text-sm font-medium hover:bg-accent/40">
+                <GitBranch className="size-4" />
+                代码仓库 / 本地目录（可选）
+                <ChevronDown className={repoOpen ? "ml-auto size-4 rotate-180" : "ml-auto size-4"} />
+              </CollapsibleTrigger>
+              {!repoOpen && (repo.config || repo.error) ? (
+                <p className="truncate px-3 pb-2 text-xs text-muted-foreground">
+                  {repo.error ?? repo.config?.localPath ?? repo.config?.repoRef}
+                </p>
+              ) : null}
+              <CollapsiblePanel>
+                <div className="border-t p-3">
+                  <ProjectRepoConfigForm draft={repoDraft} setDraft={setRepoDraft}
+                    error={repo.error} disabled={mutation.isPending} />
+                </div>
+              </CollapsiblePanel>
+            </Collapsible>
+
             <Field>
               <FieldLabel>项目简介</FieldLabel>
               <Textarea
@@ -193,6 +214,15 @@ export function CreateProjectDialog({
             </Field>
           </form>
         </DialogPanel>
+        {error ? (
+          <div className="px-6 pb-3">
+            <Alert variant="error">
+              <AlertCircle />
+              <AlertTitle>创建失败</AlertTitle>
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          </div>
+        ) : null}
         <DialogFooter>
           <DialogClose render={<Button variant="outline" disabled={mutation.isPending} />}>
             取消

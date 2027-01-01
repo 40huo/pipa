@@ -12,6 +12,8 @@ import type {
   BbEntry,
 } from "@pipa/protocol";
 import type { UnifiedDB } from "@pipa/platform";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { ulid } from "ulid";
 import type { MutationReceipt } from "./idempotency.ts";
 import type { BunSqliteDB } from "@pipa/platform/bun";
@@ -26,7 +28,7 @@ import {
 } from "./bb-memory.ts";
 import { buildNowSnapshot } from "./now-snapshot.ts";
 import { parseStoredJson } from "./stored-json.ts";
-import { normalizeProjectRepoConfig } from "./worktree.ts";
+import { GitWorktreeManager } from "./worktree.ts";
 
 interface ProjectRow {
   id: string;
@@ -210,14 +212,20 @@ export class WorkspaceService {
   private readonly db: UnifiedDB;
   private readonly bb: UnifiedBlackboard;
   private readonly now: () => number;
+  private readonly worktrees: GitWorktreeManager;
 
   readonly graph: TaskGraph;
   constructor(db: BunSqliteDB, bb: UnifiedBlackboard, now: () => number = () => Date.now(),
-    store = new WorkflowStore(db, now)) {
+    store = new WorkflowStore(db, now), worktrees?: GitWorktreeManager) {
     this.graph = new TaskGraph(store);
     this.db = db;
     this.bb = bb;
     this.now = now;
+    const file = db.raw.filename;
+    this.worktrees = worktrees ?? new GitWorktreeManager({
+      sandboxRoot: join(tmpdir(), "pipa-worktrees"),
+      controlDataDir: file && file !== ":memory:" ? dirname(file) : undefined,
+    });
   }
 
   // 保留既有项目主键、slug 与文档路径，避免旧日程、外部接入和引用失效。
@@ -261,7 +269,7 @@ export class WorkspaceService {
     const id = input.id ?? ulid();
     const slug = input.slug ? slugify(input.slug) : slugify(input.title);
     const charterUri = `bb://projects/${slug}/charter.md`;
-    const repoConfig = input.repoConfig === undefined ? null : normalizeProjectRepoConfig(input.repoConfig);
+    const repoConfig = await this.worktrees.prepareProjectRepoConfig(input.repoConfig);
     const ts = this.now();
 
     await this.db.batch([{
@@ -299,20 +307,20 @@ export class WorkspaceService {
     id: string,
     patch: ProjectFields & { bumpGoalRevision?: boolean },
   ): Promise<Project | null> {
+    // 探测期间可能有其他项目更新，完成 Git I/O 后再读取待合并的字段。
+    this.checkProject(patch);
+    const binding = patch.repoConfig === undefined
+      ? undefined : await this.worktrees.prepareProjectRepoConfig(patch.repoConfig);
     const cur = await this.getProject(id);
     if (!cur) return null;
     const ts = this.now();
-    this.checkProject(patch);
     const lead = patch.leadRoleId === undefined ? cur.leadRoleId : await this.leadId(patch.leadRoleId);
-    const repoConfig =
-      patch.repoConfig === undefined
-        ? cur.repoConfig ?? null
-        : normalizeProjectRepoConfig(patch.repoConfig);
     const nextGoalRev = patch.bumpGoalRevision ? cur.goalRevision + 1 : cur.goalRevision;
     await this.db.run(
       `UPDATE projects
        SET title = ?, status = ?, pulse_text = ?, goal_revision = ?, updated_at = ?,
-           lead_role_id = ?, description = ?, instructions_md = ?, repo_config_json = ?
+           lead_role_id = ?, description = ?, instructions_md = ?,
+           repo_config_json = CASE WHEN ? THEN ? ELSE repo_config_json END
        WHERE id = ?`,
       [
         patch.title ?? cur.title,
@@ -323,7 +331,8 @@ export class WorkspaceService {
         lead,
         patch.description ?? cur.description,
         patch.instructionsMd ?? cur.instructionsMd,
-        repoConfig ? JSON.stringify(repoConfig) : null,
+        binding === undefined ? 0 : 1,
+        binding ? JSON.stringify(binding) : null,
         id,
       ],
     );

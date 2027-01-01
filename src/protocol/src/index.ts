@@ -170,6 +170,21 @@ export interface ProjectRepoConfig {
   worktreeRoot?: string | null;
 }
 
+/** 写入时允许只给目录，持久化后的项目始终有仓库标识。 */
+export type ProjectRepoConfigInput = Omit<ProjectRepoConfig, "repoRef"> & { repoRef?: string | null };
+
+export interface ProjectRepoInspection {
+  resolvedPath: string | null;
+  exists: boolean;
+  isGitRepo: boolean;
+  suggestedRepoRef: string | null;
+  currentBranch: string | null;
+  headSha: string | null;
+  availableWorkdirs: string[];
+  availableRunners: string[];
+  error?: string;
+}
+
 export interface TaskDisconnectSnapshot {
   nodeId: string;
   runId: string;

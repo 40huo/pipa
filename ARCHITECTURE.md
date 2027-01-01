@@ -2,11 +2,17 @@
 
 > **面向个人常驻 VPS 的 AI 管家**
 >
-> 版本 v3.6（隔离执行与按提交验收） · [工作流与交付协议](docs/v3.5-protocol.md) · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
+> 版本 v3.6（本地仓库绑定、隔离执行与按提交验收） · [工作流与交付协议](docs/v3.5-protocol.md) · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
 
 ## 当前实现（v3.6）
 
 单进程 Bun 通过 Hono 提供鉴权 RPC、实时流与 SPA 静态托管。控制面 SQLite WAL 保存项目、原意、会话索引、消息、执行记录与 Outbox。pi 的会话存储只用于模型上下文与运行恢复。前端按 [v3.4 协议](docs/v3.4-protocol.md) 和 [v3.5 工作流契约](docs/v3.5-protocol.md) 读取控制面，协议类型从 `@pipa/protocol` 导出。
+
+### 项目仓库绑定
+
+新建项目和项目概览共用仓库表单。人通过主密钥鉴权后可用 `projects.inspectRepo` 只读探测服务所在机器的 Git 目录，获取本机 `acp.workdirs` 别名和在线 Runner ID。探测只查 Git 元数据，不扫描代码、不拉取远端，不向模型增加工具。
+
+`WorkspaceService` 在创建或更新项目时使用与派工相同的 `GitWorktreeManager`，保存时重新校验真实路径、仓库根目录和 Git 元数据目录。源仓库不能与控制面数据目录重叠，只有任务工作树可以使用托管沙箱。未填标识时优先从 `origin` 提取主机和仓库路径，丢弃凭据、查询和片段，无法提取时回退到 `local:<目录名或别名>`。未在本机登记的远端别名可直接保存。省略 `repoConfig` 的更新保留原绑定，只有显式 `null` 解除绑定。
 
 ### 研发任务与按提交验收
 
