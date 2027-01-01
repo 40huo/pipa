@@ -501,6 +501,7 @@ export class PipaLocalOrchestrator {
       projectId, title: input.title, roleId: input.roleId, priority: input.priority,
       note: input.note, requestText: input.requestText, briefMd: input.briefMd,
       parentTaskId: input.parentTaskId, stage: input.stage, blockedBy: input.blockedBy,
+      requiredChecks: input.requiredChecks, prRef: input.prRef,
       requiresHumanReview: input.requiresHumanReview, outcomeAt: input.outcomeAt, actor, updatedBy: actor,
       status: mode === "backlog_only" && actor === "human" ? "todo" : input.status,
       dispatchMode: actor === "human" ? mode : undefined, receipt,

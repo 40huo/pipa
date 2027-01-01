@@ -46,7 +46,8 @@ export async function workflowsRpc({ c, orch, opts, req, p, ok, fail, mutate }: 
     case "tasks.dependencies.add":
     case "tasks.dependencies.remove":
       return ok(await mutate(async r => orch.workspace.graph.dependency(
-        String(p.taskId), String(p.blockedByTaskId), req.method === "tasks.dependencies.add", r)));
+        String(p.taskId), String(p.blockedByTaskId), req.method === "tasks.dependencies.add", r,
+        p.actor === "agent" ? "agent" : "human")));
 
     case "tasks.list":
       return ok(
@@ -94,6 +95,8 @@ export async function workflowsRpc({ c, orch, opts, req, p, ok, fail, mutate }: 
         { ...p, title: String(p.title ?? "") }, req.clientMutationId?.trim() || req.id, receipt,
       )));
     case "tasks.update":
+      if (p.requiredChecks !== undefined)
+        return fail("CHECK_REQUIRED", "必需检查清单在创建时确定，不能通过更新任务改写");
       return ok(
         await mutate(async receipt => {
           const graph = p as Partial<TaskUpdateParams>;
@@ -123,6 +126,10 @@ export async function workflowsRpc({ c, orch, opts, req, p, ok, fail, mutate }: 
           return task;
         }),
       );
+    case "tasks.deliver":
+      if (!opts.masterSecret || p.actor === "agent") return fail("FORBIDDEN", "仅已鉴权的人可登记集成提交", 403);
+      return ok(await mutate(receipt => orch.workspace.graph.deliver(String(p.id ?? ""),
+        p.headSha as string | undefined, p.prRef as string | undefined, receipt)));
     case "tasks.rerun":
       if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再重跑任务", 403);
       return ok(

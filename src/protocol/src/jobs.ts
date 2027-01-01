@@ -3,6 +3,27 @@ import type { Task, TaskRun, TaskRunStatus } from "./index.ts";
 
 export type RunnerJobKind = "check" | "test" | "build" | "preview";
 export type RunnerJobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
+export type RequiredCheck = Exclude<RunnerJobKind, "preview">;
+
+export interface CommitDelivery {
+  requiredChecks?: RequiredCheck[];
+  /** 产出候选提交的 Run。每次重新交付都独立验收。 */
+  deliveryRunId?: string | null;
+  headSha?: string | null;
+  diffRef?: string | null;
+  prRef?: string | null;
+  rollbackRef?: string | null;
+}
+
+export interface CheckEvidence {
+  kind: RequiredCheck;
+  checkedSha: string | null;
+  deliveryRunId: string;
+  runId: string;
+  logRef: string;
+  exitCode: number | null;
+  status: RunnerJobStatus;
+}
 
 export interface RunnerJobPreviewInfo {
   host: string;
@@ -23,6 +44,9 @@ export interface RunnerJob {
   commandSummary: string;
   cwd: string;
   headSha: string | null;
+  /** 只有绑定候选提交的预设作业可产生验收证据。 */
+  checkedSha?: string | null;
+  deliveryRunId?: string | null;
   timeoutMs: number;
   status: RunnerJobStatus;
   exitCode: number | null;

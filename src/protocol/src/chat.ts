@@ -27,6 +27,8 @@ export interface ProjectDetail {
 
 export type DispatchMode = "auto_lead" | "direct_worker" | "backlog_only";
 export interface TaskCreateParams extends TaskGraphInput {
+  requiredChecks?: import("./jobs.ts").RequiredCheck[];
+  prRef?: string;
   title: string;
   projectId?: string;
   roleId?: string | null;

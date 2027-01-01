@@ -23,6 +23,7 @@ interface RunnerJobRow {
   command_summary: string;
   cwd: string;
   head_sha: string | null;
+  delivery_run_id: string | null;
   timeout_ms: number;
   status: RunnerJobStatus;
   exit_code: number | null;
@@ -56,6 +57,8 @@ function rowToJob(r: RunnerJobRow): RunnerJob {
     commandSummary: r.command_summary,
     cwd: r.cwd,
     headSha: r.head_sha,
+    checkedSha: r.delivery_run_id ? r.head_sha : null,
+    deliveryRunId: r.delivery_run_id,
     timeoutMs: r.timeout_ms,
     status: r.status,
     exitCode: r.exit_code,
@@ -296,6 +299,7 @@ export class RunnerJobService {
       exitCode: number | null;
       artifacts?: string[];
       errorText?: string | null;
+      signal?: AbortSignal;
     },
   ): Promise<RunnerJob | null> {
     const existing = await this.get(runId);
@@ -303,15 +307,17 @@ export class RunnerJobService {
     if (existing.status !== "running" && existing.status !== "queued") return existing;
     const endedAt = this.now();
     const artifacts = [...new Set([...existing.artifacts, ...(input.artifacts ?? [])])];
+    // 命令已退出到回执落盘之间仍可取消。保留真实退出码，只有终态和退出码都成功才可采信。
+    const cancelled = input.signal?.aborted;
     await this.db.run(
       `UPDATE runner_jobs
        SET status = ?, exit_code = ?, artifacts_json = ?, error_text = ?, heartbeat_at = ?, ended_at = ?
        WHERE run_id = ? AND status IN ('running', 'queued')`,
       [
-        input.status,
+        cancelled ? "cancelled" : input.status,
         input.exitCode,
         JSON.stringify(artifacts),
-        input.errorText ?? null,
+        cancelled ? "作业已取消" : input.errorText ?? null,
         endedAt,
         endedAt,
         runId,
@@ -322,7 +328,8 @@ export class RunnerJobService {
 
   async get(runId: string): Promise<RunnerJob | null> {
     const row = await this.db.first<RunnerJobRow>(
-      `SELECT * FROM runner_jobs WHERE run_id = ? OR id = ? LIMIT 1`,
+      `SELECT *, (SELECT delivery_run_id FROM task_runs WHERE id=runner_jobs.run_id) delivery_run_id
+       FROM runner_jobs WHERE run_id = ? OR id = ? LIMIT 1`,
       [runId, runId],
     );
     return row ? rowToJob(row) : null;
@@ -356,7 +363,8 @@ export class RunnerJobService {
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = Math.max(1, Math.min(500, filter.limit ?? 100));
     const rows = await this.db.query<RunnerJobRow>(
-      `SELECT * FROM runner_jobs ${where} ORDER BY started_at DESC LIMIT ?`,
+      `SELECT *, (SELECT delivery_run_id FROM task_runs WHERE id=runner_jobs.run_id) delivery_run_id
+       FROM runner_jobs ${where} ORDER BY started_at DESC LIMIT ?`,
       [...params, limit],
     );
     return rows.map(rowToJob);

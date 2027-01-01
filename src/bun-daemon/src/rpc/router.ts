@@ -62,7 +62,7 @@ function handlerFor(method: string) {
 
 function acceptsRequestId(method: string): boolean {
   return method === "tasks.create" || method === "tasks.update" || method === "tasks.complete" ||
-    method === "tasks.reconcile" || method === "task_runs.cancel" ||
+    method === "tasks.reconcile" || method === "tasks.deliver" || method === "task_runs.cancel" ||
     method === "runner.jobs.run" || method === "runner.jobs.cancel" ||
     method === "cadences.presets.install" ||
     method.startsWith("tasks.dependencies.") || method.startsWith("chat.") ||
@@ -114,7 +114,7 @@ export function createRpcHandler(orch: PipaLocalOrchestrator, opts: BunDaemonApp
       const code = msg.split("：", 1)[0]!;
       if (code === "DEPENDENCY_CYCLE" || code === "TASK_BLOCKED") return fail(code, msg);
       if (code === "UNTRUSTED_RUNNER") return fail(code, msg, 403);
-      if (code === "INBOX_CONFLICT" || code === "WAKEUP_INACTIVE" || code === "LEASE_BUSY" || code === "UNRECONCILED_DISCONNECT")
+      if (code === "INBOX_CONFLICT" || code === "WAKEUP_INACTIVE" || code === "LEASE_BUSY" || code === "UNRECONCILED_DISCONNECT" || code === "CHECK_REQUIRED")
         return fail(code, msg, 409);
       return fail("RPC_ERROR", msg);
     }
