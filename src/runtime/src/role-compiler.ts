@@ -1,5 +1,5 @@
 import {
-  formatActiveRulesForPrompt, workflowTools,
+  formatActiveRulesForPrompt, normalizeRolePolicy, resolveEffectiveRolePermissions, workflowTools,
   type AgentConfigService,
   type ReviewRuleService,
   type UnifiedBlackboard,
@@ -13,30 +13,8 @@ import {
 } from "./mcp-tool-search.ts";
 import type { CompiledRoleProfile, McpToolBinding } from "./spi.ts";
 
-const worker = new Set([
-  "bb_read",
-  "bb_list",
-  "bb_search",
-  "bb_write",
-  "bb_append",
-  "bb_patch",
-  "read_origin_intent",
-  "watch_url",
-  "unwatch_url",
-  "http_request",
-  "notify",
-  "manage_task",
-]);
-const concierge = new Set([...workflowTools, "conversation_search", "dispatch_task", "manage_project", "schedule", "watch_bb", "post_message", "no_reply_needed"]);
-
 export function allowedBuiltins(role: AgentRole): string[] {
-  return role.builtinTools.filter(
-    (t) =>
-      worker.has(t) ||
-      (role.kind === "concierge" && concierge.has(t)) ||
-      (role.policy.allowShell && t === "sandbox_exec") ||
-      (role.policy.allowExternalActions && t === "external_action"),
-  );
+  return resolveEffectiveRolePermissions(role, {}).allowedTools;
 }
 
 // 项目统筹是本轮身份。绝不把主管工具写回 Worker 配置，也不沿用角色的命令和外部操作权限。
@@ -79,7 +57,15 @@ export class RoleCompiler {
     if (!project) throw new Error("项目不存在");
     const charter = await bb.read(project.charterUri);
     const permitted = (name: string) => !toolLimit || toolLimit.includes(name);
-    const builtinTools = allowedBuiltins(role).filter(permitted);
+    const effective = resolveEffectiveRolePermissions(role, project);
+    const builtinTools = effective.allowedTools.filter(permitted);
+    const policy = normalizeRolePolicy({
+      ...role.policy,
+      workspaceAccess: effective.workspaceAccess,
+      shellAccess: effective.shellAccess,
+      externalAccess: effective.externalAccess,
+      blackboardAccess: effective.blackboardAccess,
+    });
     const lines = [
       formatActiveRulesForPrompt(await rules.listEffectiveActive([projectId])),
       `## 项目活简报 · ${project.title}
@@ -120,7 +106,7 @@ ${skill.description}`);
       if (!server?.enabled) continue;
       for (const tool of server.toolAllowlist) {
         const requireGate = server.requireGateTools.includes(tool);
-        if (requireGate && !role.policy.allowExternalActions) continue;
+        if (policy.externalAccess === "none" || (requireGate && !policy.allowExternalActions)) continue;
         const name = `mcp__${server.slug}__${tool}`;
         if (!permitted(name)) continue;
         if (mcpTools.some((t) => t.name === name)) throw new Error("MCP 工具名称冲突");
@@ -151,6 +137,8 @@ ${skill.description}`);
     }
     return {
       ...profile,
+      policy,
+      permissionMode: project.permissionMode,
       builtinTools,
       skills,
       mcpTools,

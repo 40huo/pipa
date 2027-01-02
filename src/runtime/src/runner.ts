@@ -162,6 +162,8 @@ export class RuntimeRunner {
 
     const role = await this.compiler.compile(input.roleId, input.projectId, input.toolLimit);
     if (input.workerOnly && role.kind !== "worker") throw new Error("只能派发 Worker 角色");
+    if (role.permissionMode === "strict" && !input.humanDispatch)
+      throw new Error("FORBIDDEN_AUTONOMY：严格审批项目须经人工确认派发");
     const adapter = registry.resolve(role, !!this.deps.bridge, input.workspaceDir);
     if (role.mcpTools.length && !adapter.capabilities.supportsMcpAttach) {
       throw new Error("运行时不支持挂载 MCP");
@@ -177,6 +179,7 @@ export class RuntimeRunner {
     const nodeId = adapter.kind === "remote-node" ? adapter.id.slice(7) : "server";
     const project = await workspace.getProject(input.projectId);
     if (!project) throw new Error("项目不存在");
+    if (project.permissionMode !== role.permissionMode) throw new Error("项目权限模式已变更，请重新派发");
     assertTrustedRunner(project.repoConfig, nodeId);
 
     if (input.taskId) {
@@ -211,6 +214,7 @@ export class RuntimeRunner {
     const policyHash = await hashPayload({
       kind,
       policy,
+      permissionMode: role.permissionMode,
       runtimeId,
       executionTarget,
       builtinTools,
@@ -433,6 +437,8 @@ export class RuntimeRunner {
     }
     const role = await this.compiler.compile(roleId, projectId, input.toolLimit);
     if (input.workerOnly && role.kind !== "worker") throw new Error("只能派发 Worker 角色");
+    if (role.permissionMode === "strict" && !input.humanDispatch && !recovery)
+      throw new Error("FORBIDDEN_AUTONOMY：严格审批项目须经人工确认派发");
     // 采集授权来自内部调度，不从模型参数、角色包或用户输入推导。
     if (input.collectorId) {
       role.builtinTools = [...role.builtinTools.filter(t => t === "http_request" || t === "skill_read"), "inbox_add_item"];
@@ -441,6 +447,7 @@ export class RuntimeRunner {
     const policyHash = await hashPayload({
       kind,
       policy,
+      permissionMode: role.permissionMode,
       runtimeId,
       executionTarget,
       builtinTools,
@@ -462,6 +469,7 @@ export class RuntimeRunner {
     const nodeId = adapter.kind === "remote-node" ? adapter.id.slice(7) : "server";
     const project = await workspace.getProject(projectId);
     if (!project) throw new Error("项目不存在");
+    if (project.permissionMode !== role.permissionMode) throw new Error("项目权限模式已变更，请重新派发");
     assertTrustedRunner(project.repoConfig, nodeId);
 
     const runWithLease = async (): Promise<TaskRun> => {
@@ -524,10 +532,13 @@ export class RuntimeRunner {
       let worktreePath = existingTask?.worktreePath ?? null;
       let branch = existingTask?.branch ?? null;
       let baseSha = existingTask?.baseSha ?? null;
+      let repoRoot: string | null = null;
+      const repoTools = adapter.kind === "pi-durable" && builtinTools.some(t => t.startsWith("repo_"));
+      const writable = policy.workspaceAccess === "worktree_write";
       if (
         !recovery &&
         project.repoConfig &&
-        role.policy.allowShell &&
+        writable &&
         nodeId === "server" &&
         this.deps.worktrees
       ) {
@@ -535,15 +546,22 @@ export class RuntimeRunner {
           projectId,
           taskId,
           repoConfig: project.repoConfig,
+          repoTools,
           existing: { repoRef, worktreePath, branch, baseSha },
         });
         repoRef = prepared.repoRef;
+        repoRoot = prepared.repoRoot;
         worktreePath = prepared.worktreePath;
         branch = prepared.branch;
         baseSha = prepared.baseSha;
       } else if (!recovery && project.repoConfig) {
         repoRef = repoRef ?? project.repoConfig.repoRef;
         baseSha = baseSha ?? project.repoConfig.defaultBaseSha ?? null;
+      }
+      if (repoTools && project.repoConfig && !repoRoot && this.deps.worktrees) {
+        repoRoot = await this.deps.worktrees.resolveLocalRepoRoot(project.repoConfig, abort.signal);
+        if (recovery && writable && repoRoot && worktreePath)
+          await this.deps.worktrees.assertRepoToolWorktree(repoRoot, worktreePath, taskId, abort.signal);
       }
 
       const effectiveInputText = retry?.approval
@@ -561,7 +579,8 @@ export class RuntimeRunner {
         resumeSessionId,
         workspaceDir,
         repoRef: repoRef ?? undefined,
-        worktreePath: worktreePath ?? undefined,
+        repoRoot: repoTools ? repoRoot ?? undefined : undefined,
+        worktreePath: writable && (!repoTools || repoRoot) ? worktreePath ?? undefined : undefined,
         branch: branch ?? undefined,
         baseSha: baseSha ?? undefined,
         idempotencyKey: input.idempotencyKey,

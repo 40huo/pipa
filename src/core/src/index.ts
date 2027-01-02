@@ -193,7 +193,14 @@ export {
   slugify,
   WorkspaceService,
 } from "./workspace.ts";
-export { AgentConfigService, workflowTools, type StoredMcpServer } from "./agent-config.ts";
+export { AgentConfigService, type StoredMcpServer } from "./agent-config.ts";
+export {
+  repoList, repoRead, repoSearch, repoWrite, repoEdit, RepoError, type RepoAccess, type RepoSearchOptions,
+} from "./repo-fs.ts";
+export {
+  capabilityTools, normalizeRolePolicy, projectPermissionMode, repoReadTools, repoWriteTools,
+  resolveEffectiveRolePermissions, workflowTools, type NormalizedRolePolicy,
+} from "./permissions.ts";
 export { AgentPackageService, portableRole, portableSkill } from "./agent-package.ts";
 export {
   OriginMessageService,

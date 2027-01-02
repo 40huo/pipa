@@ -12,7 +12,7 @@ COPY src/web ./src/web
 
 RUN bun install --frozen-lockfile --ignore-scripts && bun run build:web
 
-VOLUME ["/app/.pipa-v3-data"]
+VOLUME ["/app/.pipa-v3-data", "/app/.pipa-v3-data-worktrees"]
 EXPOSE 7421
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

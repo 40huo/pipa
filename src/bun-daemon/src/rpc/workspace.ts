@@ -4,6 +4,7 @@ import type { RpcContext } from "./router.ts";
 
 function projectFields(p: Record<string, unknown>): ProjectFields {
   return {
+    permissionMode: p.permissionMode as ProjectFields["permissionMode"],
     leadRoleId: p.leadRoleId as ProjectFields["leadRoleId"],
     status: p.status as ProjectFields["status"],
     pulseText: p.pulseText as string | undefined,
@@ -17,11 +18,13 @@ function projectFields(p: Record<string, unknown>): ProjectFields {
 
 export async function workspaceRpc({ c, orch, opts, req, p, ok, fail, mutate }: RpcContext) {
   // 创建和更新也会按目录探测，和只读接口使用相同的控制面鉴权。
-  const path = req.method === "projects.create" || req.method === "projects.update"
+  const writing = req.method === "projects.create" || req.method === "projects.update";
+  const protectedFields = writing && (Object.hasOwn(p, "permissionMode") || Object.hasOwn(p, "repoConfig"));
+  if ((protectedFields || req.method === "projects.inspectRepo") && p.actor !== undefined && p.actor !== "human")
+    return fail("FORBIDDEN", "仅人可以修改项目权限模式、检测或绑定代码目录", 403);
+  const path = writing
     ? (p.repoConfig as ProjectFields["repoConfig"])?.localPath : undefined;
   if (req.method === "projects.inspectRepo" || path) {
-    if (p.actor !== undefined && p.actor !== "human")
-      return fail("FORBIDDEN", "仅人可以检测或绑定代码目录", 403);
     if (!opts.masterSecret && (req.method === "projects.inspectRepo" || orch.worktrees.hasLocalRepoPath(path)))
       return fail("FORBIDDEN", "请先启用主密钥鉴权再检测或绑定本地代码目录", 403);
   }

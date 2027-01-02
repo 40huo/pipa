@@ -3,9 +3,11 @@ import type {
   ActorKind,
   NowSnapshot,
   Project,
+  ProjectCreateParams,
   ProjectFields,
   ProjectRepoConfig,
   ProjectStatus,
+  ProjectUpdateParams,
   Task,
   TaskRollbackReceipt,
   TaskListFilter,
@@ -29,6 +31,7 @@ import {
 } from "./bb-memory.ts";
 import { buildNowSnapshot } from "./now-snapshot.ts";
 import { parseStoredJson } from "./stored-json.ts";
+import { projectPermissionMode } from "./permissions.ts";
 import { assertTrustedRunner, GitWorktreeManager } from "./worktree.ts";
 import { resetCheckFailures } from "./commit-delivery.ts";
 import { retireRetries } from "./task-runs.ts";
@@ -43,6 +46,7 @@ interface ProjectRow {
   description: string;
   instructions_md: string;
   repo_config_json: string | null;
+  permission_mode: string;
   charter_uri: string;
   pulse_text: string;
   goal_revision: number;
@@ -58,6 +62,7 @@ function rowToProject(r: ProjectRow): Project {
     leadRoleId: r.lead_role_id,
     description: r.description,
     instructionsMd: r.instructions_md,
+    permissionMode: projectPermissionMode(r.permission_mode),
     repoConfig: r.repo_config_json
       ? parseStoredJson<ProjectRepoConfig | null>(r.repo_config_json, null)
       : null,
@@ -252,7 +257,11 @@ export class WorkspaceService {
     return role.id;
   }
 
-  private checkProject(input: ProjectFields) {
+  private checkProject(input: ProjectFields & { actor?: ActorKind }, actor?: ActorKind) {
+    if ((actor === "agent" || input.actor === "agent") &&
+        (input.permissionMode !== undefined || input.repoConfig !== undefined))
+      throw new Error("FORBIDDEN_PROJECT_PERMISSION：仅人可以修改项目权限模式或代码仓库绑定");
+    projectPermissionMode(input.permissionMode);
     if (input.title !== undefined && !input.title.trim()) throw new Error("项目名称不能为空");
     if (input.status !== undefined && !["active", "paused", "archived"].includes(input.status))
       throw new Error("项目状态无效");
@@ -261,14 +270,11 @@ export class WorkspaceService {
     }
   }
 
-  async createProject(input: ProjectFields & {
-    id?: string;
-    slug?: string;
-    title: string;
-    charterMd?: string;
-    updatedBy?: string;
-  }): Promise<Project> {
-    this.checkProject(input);
+  async createProject(
+    input: ProjectCreateParams & { id?: string; updatedBy?: string; actor?: ActorKind },
+    actor?: ActorKind,
+  ): Promise<Project> {
+    this.checkProject(input, actor);
     const lead = await this.leadId(input.leadRoleId);
     const id = input.id ?? ulid();
     const slug = input.slug ? slugify(input.slug) : slugify(input.title);
@@ -278,11 +284,11 @@ export class WorkspaceService {
 
     await this.db.batch([{
       sql: `INSERT INTO projects (id, slug, title, status, charter_uri, pulse_text, goal_revision,
-             updated_at, lead_role_id, description, instructions_md, repo_config_json)
-            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+             updated_at, lead_role_id, description, instructions_md, repo_config_json, permission_mode)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
       params: [id, slug, input.title, input.status ?? "active", charterUri, input.pulseText ?? "",
         ts, lead, input.description ?? "", input.instructionsMd ?? "",
-        repoConfig ? JSON.stringify(repoConfig) : null],
+        repoConfig ? JSON.stringify(repoConfig) : null, input.permissionMode ?? "standard"],
     }, {
       sql: `INSERT INTO chat_threads(id,scope,project_id,title,is_default,created_at)
             VALUES (?,?,?,'项目对话',1,?)`,
@@ -309,10 +315,11 @@ export class WorkspaceService {
 
   async updateProject(
     id: string,
-    patch: ProjectFields & { bumpGoalRevision?: boolean },
+    patch: Omit<ProjectUpdateParams, "id"> & { actor?: ActorKind },
+    actor?: ActorKind,
   ): Promise<Project | null> {
     // 探测期间可能有其他项目更新，完成 Git I/O 后再读取待合并的字段。
-    this.checkProject(patch);
+    this.checkProject(patch, actor);
     const binding = patch.repoConfig === undefined
       ? undefined : await this.worktrees.prepareProjectRepoConfig(patch.repoConfig);
     const cur = await this.getProject(id);
@@ -324,7 +331,8 @@ export class WorkspaceService {
       `UPDATE projects
        SET title = ?, status = ?, pulse_text = ?, goal_revision = ?, updated_at = ?,
            lead_role_id = ?, description = ?, instructions_md = ?,
-           repo_config_json = CASE WHEN ? THEN ? ELSE repo_config_json END
+           repo_config_json = CASE WHEN ? THEN ? ELSE repo_config_json END,
+           permission_mode = COALESCE(?, permission_mode)
        WHERE id = ?`,
       [
         patch.title ?? cur.title,
@@ -337,6 +345,7 @@ export class WorkspaceService {
         patch.instructionsMd ?? cur.instructionsMd,
         binding === undefined ? 0 : 1,
         binding ? JSON.stringify(binding) : null,
+        patch.permissionMode ?? null,
         id,
       ],
     );

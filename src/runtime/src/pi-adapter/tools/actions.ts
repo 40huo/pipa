@@ -394,6 +394,8 @@ export function actionTools(context: ToolContext) {
       if (assessment.tier === "deny") {
         return textResult(`命令被安全基线拦截：${assessment.reason}`, true);
       }
+      if (run?.spec.role.policy.shellAccess === "readonly_checks" && assessment.tier !== "readonly")
+        return textResult("角色只允许执行只读检查命令", true);
 
       const executeShell = async (locked: { cmd: string; cwd?: string; timeoutMs: number }) => {
         const safety = checkCommandSafety(locked.cmd);
@@ -425,7 +427,8 @@ export function actionTools(context: ToolContext) {
         return textResult(spilled.text, res.exitCode !== 0);
       };
 
-      if (!assessment.requiresGate) {
+      const strictWrite = run?.spec.role.permissionMode === "strict" && assessment.tier === "worktree_write";
+      if (!assessment.requiresGate && !strictWrite) {
         return executeShell({
           cmd: args.cmd,
           cwd: effectiveCwd,
@@ -463,7 +466,7 @@ export function actionTools(context: ToolContext) {
       const gatePreview = args.preview ?? `[${assessment.reason}] ${args.cmd}`;
 
       // checkCommandSafety 硬拦截已在上方 assessment.tier === "deny" 与 executeShell 双重卡死，不可被范围授权绕过
-      const autoApproved = await deps.gates.tryAutoApproveWithGrant({
+      const autoApproved = strictWrite ? null : await deps.gates.tryAutoApproveWithGrant({
         projectId: deps.projectId,
         focusId,
         taskId: String(api.taskId),

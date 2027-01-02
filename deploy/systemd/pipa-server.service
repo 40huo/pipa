@@ -20,6 +20,8 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
+StateDirectory=pipa-worktrees
+StateDirectoryMode=0700
 ReadWritePaths=/var/lib/pipa
 
 [Install]

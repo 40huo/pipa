@@ -116,7 +116,7 @@ import {
 } from "@pipa/runtime";
 import { RunnerHub } from "./runner-hub.ts";
 import { mkdir } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { backupSqliteOnline, type BackupResult } from "./backup.ts";
 import { createChatSessions, type ChatSessions } from "./chat-sessions.ts";
@@ -185,6 +185,7 @@ interface ProjectUnit {
 
 export class PipaLocalOrchestrator {
   private readonly opts: LocalOrchestratorOptions;
+  private readonly controlDataDir?: string;
   private readonly now: () => number;
   private readonly sessions: ChatSessions;
   private readonly delivery: ReturnType<typeof createOutboxDelivery>;
@@ -369,6 +370,7 @@ export class PipaLocalOrchestrator {
     const controlDataDir =
       opts.controlDataDir ??
       (opts.dbPath && opts.dbPath !== ":memory:" ? dirname(opts.dbPath) : undefined);
+    this.controlDataDir = controlDataDir ? resolve(controlDataDir) : undefined;
     const sandboxRoot =
       opts.sandboxRoot ??
       (controlDataDir ? join(controlDataDir, "sandboxes") : join(tmpdir(), "pipa-worktrees"));
@@ -1689,6 +1691,7 @@ export class PipaLocalOrchestrator {
   private runtimeContext(projectId: string, threadId?: string): RuntimeContext {
     const { schedules } = this.projectAlarms(projectId);
     return {
+      controlDataDir: this.controlDataDir,
       projectId, target: `project:${projectId}`,
       dispatch: request => this.runner.run({ ...request, workerOnly: true }),
       resolveRole: (id) => this.resolveRole(id),

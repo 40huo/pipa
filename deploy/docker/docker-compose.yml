@@ -22,6 +22,7 @@ services:
       PIPA_SHUTDOWN_TIMEOUT_MS: "${PIPA_SHUTDOWN_TIMEOUT_MS:-15000}"
     volumes:
       - pipa_v3_data:/app/.pipa-v3-data
+      - pipa_v3_worktrees:/app/.pipa-v3-data-worktrees
     healthcheck:
       test:
         [
@@ -56,5 +57,6 @@ services:
 
 volumes:
   pipa_v3_data:
+  pipa_v3_worktrees:
   caddy_data:
   caddy_config:
