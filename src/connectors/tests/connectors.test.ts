@@ -4,10 +4,13 @@ import { BunSqliteDB } from "@pipa/platform/bun";
 import { applyCoreMigrations, UnifiedBlackboard, WorkspaceService } from "@pipa/core";
 import {
   ExternalIngressService,
+  normalizeDingtalkEvent,
+  normalizeFeishuEvent,
   normalizeGenericWebhook,
   normalizeTelegramUpdate,
   parseRawEmail,
   resolveEmailProjectSlug,
+  sendImPush,
   signHmacSha256,
   verifyHmacSha256,
 } from "../src/index.ts";
@@ -150,6 +153,166 @@ describe("@pipa/connectors（全渠道接入：Email Workers / Telegram / Signed
     expect(r3.deduplicated).toBe(true);
     expect(delivered).toHaveLength(1);
 
+    db.close();
+  });
+
+  test("IM 引用消息上下文提取、原生 reply_to_message_id 回推与未命中 #slug 标记", async () => {
+    const feishu = normalizeFeishuEvent({
+      header: { event_id: "ev-fs-1", event_type: "im.message.receive_v1" },
+      event: {
+        sender: { sender_id: { open_id: "ou_1" } },
+        message: {
+          message_id: "om_child_1",
+          parent_id: "om_parent_0",
+          chat_id: "oc_group_1",
+          content: JSON.stringify({ text: "#alpha 请跟进这条回复" }),
+        },
+      },
+    });
+    expect(feishu.signal?.projectSlug).toBe("alpha");
+    expect(feishu.signal?.replyTarget?.replyToMessageId).toBe("om_child_1");
+    expect(feishu.signal?.rawMeta?.quotedMessageId).toBe("om_parent_0");
+
+    const ding = normalizeDingtalkEvent({
+      msgId: "dt_msg_2",
+      originalMsgId: "dt_origin_1",
+      conversationId: "cid_1",
+      senderNick: "小明",
+      text: { content: "#alpha 确认进度" },
+    });
+    expect(ding?.replyTarget?.replyToMessageId).toBe("dt_msg_2");
+    expect(ding?.rawMeta?.quotedMessageId).toBe("dt_origin_1");
+
+    const tg = normalizeTelegramUpdate({
+      update_id: 20002,
+      message: {
+        message_id: 42,
+        chat: { id: 999 },
+        from: { username: "dev" },
+        reply_to_message: { message_id: 41 },
+        text: "收到",
+      },
+    });
+    expect(tg?.replyTarget?.replyToMessageId).toBe("42");
+    expect(tg?.rawMeta?.quotedMessageId).toBe("41");
+
+    // 校验三端出站 reply_to_message_id 透传（含飞书 Open API /messages/:id/reply 与自定义机器人）
+    const captured: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      captured.push({
+        url: String(input),
+        body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+      });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const baseMsg = { title: "回复", body: "已收到", urgency: "normal" as const };
+    await sendImPush(
+      {
+        id: "tg-1",
+        name: "TG",
+        kind: "telegram",
+        endpointUrl: "https://api.telegram.org/bottest/sendMessage",
+        chatId: "999",
+        secret: "",
+        hasSecret: false,
+        secretHint: "",
+        enabled: true,
+        updatedAt: 1,
+      },
+      baseMsg,
+      mockFetch,
+      1000,
+      { replyToMessageId: "42" },
+    );
+    await sendImPush(
+      {
+        id: "fs-api",
+        name: "Feishu OpenAPI",
+        kind: "feishu",
+        endpointUrl: "https://open.feishu.cn/open-apis/im/v1/messages",
+        chatId: "oc_1",
+        secret: "",
+        hasSecret: false,
+        secretHint: "",
+        enabled: true,
+        updatedAt: 1,
+      },
+      baseMsg,
+      mockFetch,
+      1000,
+      { replyToMessageId: "om_child_1" },
+    );
+    await sendImPush(
+      {
+        id: "fs-bot",
+        name: "Feishu Bot",
+        kind: "feishu",
+        endpointUrl: "https://open.feishu.cn/open-apis/bot/v2/hook/abc",
+        chatId: "",
+        secret: "fs-sec",
+        hasSecret: true,
+        secretHint: "fs***",
+        enabled: true,
+        updatedAt: 1,
+      },
+      baseMsg,
+      mockFetch,
+      1000,
+      { replyToMessageId: "om_child_2" },
+    );
+    await sendImPush(
+      {
+        id: "dt-bot",
+        name: "DingTalk Bot",
+        kind: "dingtalk",
+        endpointUrl: "https://oapi.dingtalk.com/robot/send?access_token=abc",
+        chatId: "",
+        secret: "dt-sec",
+        hasSecret: true,
+        secretHint: "dt***",
+        enabled: true,
+        updatedAt: 1,
+      },
+      baseMsg,
+      mockFetch,
+      1000,
+      { replyToMessageId: "dt_msg_2" },
+    );
+
+    expect(captured[0]?.body.reply_to_message_id).toBe(42);
+    expect(captured[1]?.url).toBe("https://open.feishu.cn/open-apis/im/v1/messages/om_child_1/reply");
+    expect(captured[2]?.body.reply_to_message_id).toBe("om_child_2");
+    expect(captured[2]?.body.sign).toBeTruthy();
+    expect(captured[3]?.body.reply_to_message_id).toBe("dt_msg_2");
+
+    // 校验未命中 #slug 时标记 projectMatched=false 与 unresolvedProjectSlug
+    const db = new BunSqliteDB(":memory:");
+    await applyCoreMigrations(db);
+    const bb = new UnifiedBlackboard(db);
+    const workspace = new WorkspaceService(db, bb);
+    let capturedUnresolved: unknown = null;
+    const ingress = new ExternalIngressService({
+      db,
+      bb,
+      workspace,
+      onDispatch: async (_projectId, _event, _uri, signal) => {
+        capturedUnresolved = signal.rawMeta?.unresolvedProjectSlug ?? null;
+      },
+    });
+    const missed = await ingress.ingestSignal({
+      source: "telegram",
+      idempotencyKey: "tg-miss-1",
+      sender: "@dev",
+      title: "TG",
+      body: "你好",
+      projectSlug: "ghost-proj",
+      tags: ["inbox", "telegram"],
+    });
+    expect(missed.projectMatched).toBe(false);
+    expect(missed.unresolvedProjectSlug).toBe("ghost-proj");
+    expect(missed.targetProjectId).toBe("personal-ops");
+    expect(capturedUnresolved).toBe("ghost-proj");
     db.close();
   });
 });

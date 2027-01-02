@@ -55,6 +55,11 @@ export function useStudio({ activeTab }: StudioPageProps) {
     enabled: activeTab === "models",
   });
   const imQuery = useQuery({ queryKey: qk.im(), queryFn: api.im });
+  const notificationPolicyQuery = useQuery({
+    queryKey: qk.notificationPolicy(),
+    queryFn: api.notificationPolicy,
+    enabled: activeTab === "integrations",
+  });
   const settingsQuery = useQuery({ queryKey: qk.settings(), queryFn: api.settings });
 
   const showNotice = (tone: "success" | "info" | "danger", msg: string) => {
@@ -175,7 +180,7 @@ export function useStudio({ activeTab }: StudioPageProps) {
       qc, llmQuery, runtimesQuery, usageSummaryQuery, usageDays, setUsageDays, showNotice, setLlmEditor,
     },
     integrations: {
-      qc, imQuery, showNotice, setImDialogOpen,
+      qc, imQuery, notificationPolicyQuery, showNotice, setImDialogOpen,
     },
     schedule: {
       schedDialogOpen, setSchedDialogOpen, schedTitle, setSchedTitle, schedKind, setSchedKind,

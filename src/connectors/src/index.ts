@@ -3,6 +3,7 @@ export {
   broadcastImPush,
   sendImPush,
   type ImPushDeliveryResult,
+  type ImPushSendOptions,
 } from "./im-push.ts";
 export {
   ExternalIngressService,

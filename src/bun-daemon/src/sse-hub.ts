@@ -274,8 +274,9 @@ export class BunDaemonSseHub {
     const activeChats = this.getActiveChats();
     const activeTasks = this.getActiveTasks();
 
-    const [conciergeSnap, bbDelta, evHead, chatReplays, taskReplays] = await Promise.all([
+    const [conciergeSnap, quietHoursActive, bbDelta, evHead, chatReplays, taskReplays] = await Promise.all([
       this.orch.conciergeState.getSnapshot(),
+      this.orch.notificationPolicy.isQuietHoursActive(),
       this.orch.bb.delta(Number.MAX_SAFE_INTEGER, 0),
       this.orch.db.first<{ seq: number | null }>(`SELECT MAX(seq) AS seq FROM events`),
       Promise.all(
@@ -306,6 +307,8 @@ export class BunDaemonSseHub {
         lastSilentReason: conciergeSnap.lastSilentReason,
         lastSilentAt: conciergeSnap.lastSilentAt,
         lastSilentUserInitiated: conciergeSnap.lastSilentUserInitiated,
+        quietHoursActive,
+        typingActive: this.orch.conciergeState.isTypingActive(),
       },
       headBbSeq: bbDelta.headBbSeq,
       headEventSeq: evHead?.seq ?? 0,
@@ -469,6 +472,8 @@ export class BunDaemonSseHub {
     lastSilentReason?: SilentReason | null;
     lastSilentAt?: number | null;
     lastSilentUserInitiated?: boolean;
+    quietHoursActive?: boolean;
+    typingActive?: boolean;
   }): void {
     this.broadcastClient({
       type: "concierge.state",
@@ -480,6 +485,8 @@ export class BunDaemonSseHub {
       ...(state.lastSilentUserInitiated !== undefined
         ? { lastSilentUserInitiated: state.lastSilentUserInitiated }
         : {}),
+      ...(state.quietHoursActive !== undefined ? { quietHoursActive: state.quietHoursActive } : {}),
+      ...(state.typingActive !== undefined ? { typingActive: state.typingActive } : {}),
     });
   }
 

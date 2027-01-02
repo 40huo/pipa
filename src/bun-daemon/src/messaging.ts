@@ -1,5 +1,17 @@
-import type { DomainEvent, PushNotification } from "@pipa/protocol";
-import { type CriticalBypassKind, resolveOriginSource } from "@pipa/core";
+import type {
+  BudgetPeriodStatus,
+  DomainEvent,
+  NotificationPolicy,
+  PushNotification,
+} from "@pipa/protocol";
+import {
+  classifyPushDelivery,
+  type CriticalBypassKind,
+  DEFAULT_NOTIFICATION_POLICY,
+  isInQuietHours,
+  parseImQuickCommand,
+  resolveOriginSource,
+} from "@pipa/core";
 import {
   broadcastImPush,
   sendImPush,
@@ -25,61 +37,133 @@ export function buildDeferredPushSourceRef(
   return `push:${projectKey}:${kindOrUrgency}:${bucket}:${title}`;
 }
 
+function isImChannelSource(source: string): boolean {
+  return source === "feishu" || source === "dingtalk" || source === "telegram";
+}
+
+function formatBudgetUsd(n: number): string {
+  if (n >= 10) return `$${n.toFixed(2)}`;
+  if (n >= 0.01) return `$${n.toFixed(3)}`;
+  return `$${n.toFixed(4)}`;
+}
+
+function formatDailyBudgetLine(daily: BudgetPeriodStatus | null): string {
+  if (!daily) return "未配置";
+  if (daily.limitUsd === null) {
+    return `${formatBudgetUsd(daily.spentUsd)}（未设上限）`;
+  }
+  const pct = Math.round((daily.ratio ?? 0) * 100);
+  return `${formatBudgetUsd(daily.spentUsd)} / ${formatBudgetUsd(daily.limitUsd)}（${pct}%）`;
+}
+
+function formatPresenceLabel(state: "active" | "present" | "away"): string {
+  if (state === "active") return "活跃";
+  if (state === "present") return "在场";
+  return "离开";
+}
+
 export function createMessaging(
-  orch: Pick<PipaLocalOrchestrator,
-    "imChannels" | "db" | "originMessages" | "pushedNotifications" | "conciergeState" |
-    "emitConciergeState" | "getConcierge" | "recordUserActivity" | "replyToIm"> & {
-      budget?: PipaLocalOrchestrator["budget"];
-    },
+  orch: Pick<
+    PipaLocalOrchestrator,
+    | "imChannels"
+    | "db"
+    | "originMessages"
+    | "pushedNotifications"
+    | "conciergeState"
+    | "emitConciergeState"
+    | "getConcierge"
+    | "recordUserActivity"
+    | "replyToIm"
+  > & {
+    budget?: PipaLocalOrchestrator["budget"];
+    notificationPolicy?: PipaLocalOrchestrator["notificationPolicy"];
+    workspace?: PipaLocalOrchestrator["workspace"];
+    ensureProjectThread?: PipaLocalOrchestrator["ensureProjectThread"];
+    getThreadSession?: PipaLocalOrchestrator["getThreadSession"];
+    abortChat?: PipaLocalOrchestrator["abortChat"];
+    compactChat?: PipaLocalOrchestrator["compactChat"];
+    isThreadRunning?: PipaLocalOrchestrator["isThreadRunning"];
+  },
   config: Pick<LocalOrchestratorOptions, "onPush" | "fetchImpl" | "onImPushResults">,
   now: () => number,
   pendingReplies: Set<Promise<void>>,
   pushListeners: Set<(msg: PushNotification) => Promise<void> | void>,
 ) {
+  async function getPolicySafe(): Promise<NotificationPolicy> {
+    if (!orch.notificationPolicy) return DEFAULT_NOTIFICATION_POLICY;
+    return orch.notificationPolicy.getPolicy();
+  }
+
   async function dispatchPush(
     msg: PushNotification,
     channelIds?: readonly string[],
     opts?: { bypassKind?: CriticalBypassKind; isBudgetAlert?: boolean },
   ): Promise<void> {
-    const silent = msg.urgency === "silent";
-    if (!silent) {
-      const nowMs = now();
-      // 全局预算硬熔断：暂停非紧急自动提醒，关键告警（action_gate / unknown_halt / critical）按配置放行
-      if (!opts?.isBudgetAlert && orch.budget) {
-        const budgetState = await orch.budget.getGuardState(nowMs);
-        if (budgetState.hardCircuitOpen) {
-          const isCritical =
-            msg.urgency === "critical" ||
-            Boolean(msg.gateId) ||
-            opts?.bypassKind === "action_gate" ||
-            opts?.bypassKind === "unknown_halt" ||
-            opts?.bypassKind === "budget_limit";
-          if (!isCritical || !budgetState.config.allowCriticalAlertsWhenExceeded) {
-            return;
-          }
+    const nowMs = now();
+    const policy = await getPolicySafe();
+    const quietHoursActive = isInQuietHours(policy, nowMs);
+    const typingActive = orch.conciergeState.isTypingActive(nowMs);
+    const snap = await orch.conciergeState.getSnapshot(nowMs);
+
+    const decision = classifyPushDelivery({
+      msg,
+      presenceState: snap.presenceState,
+      policy,
+      quietHoursActive,
+      typingActive,
+      bypassKind: opts?.bypassKind,
+    });
+
+    // L0 静默：仅落账本/后台脉冲，不进主对话/Web 弹窗也不推外部 IM
+    if (decision.level === "L0") {
+      return;
+    }
+
+    // 全局预算硬熔断：暂停非紧急自动提醒，关键告警（action_gate / unknown_halt / budget_limit / critical）按配置放行
+    if (!opts?.isBudgetAlert && orch.budget) {
+      const budgetState = await orch.budget.getGuardState(nowMs);
+      if (budgetState.hardCircuitOpen) {
+        const isCritical =
+          msg.urgency === "critical" ||
+          msg.level === "L2" ||
+          Boolean(msg.gateId) ||
+          opts?.bypassKind === "action_gate" ||
+          opts?.bypassKind === "unknown_halt" ||
+          opts?.bypassKind === "budget_limit";
+        if (!isCritical || !budgetState.config.allowCriticalAlertsWhenExceeded) {
+          return;
         }
       }
-      const snap = await orch.conciergeState.getSnapshot(nowMs);
-      if (!orch.conciergeState.shouldDeliverPushNow(snap.presenceState, msg, opts?.bypassKind)) {
-        const { inserted } = await orch.conciergeState.enqueueHeldUpdate({
-          sourceKind: "deferred_push",
-          sourceRef: buildDeferredPushSourceRef(msg, nowMs, opts),
-          summary: `${msg.title}：${msg.body}`.slice(0, 500),
-          severity: "info",
-          nowMs,
-        });
-        if (inserted) {
-          await orch.emitConciergeState();
-        }
-        return;
+    }
+
+    // Quiet Hours / 打字礼让 / Away 暂缓：进入 held_updates（沿用 P0-5 窗口去重）
+    if (decision.deferToHeld) {
+      const { inserted } = await orch.conciergeState.enqueueHeldUpdate({
+        sourceKind: "deferred_push",
+        sourceRef: buildDeferredPushSourceRef(msg, nowMs, opts),
+        summary: `${msg.title}：${msg.body}`.slice(0, 500),
+        severity: "info",
+        nowMs,
+      });
+      if (inserted) {
+        await orch.emitConciergeState();
+      }
+      return;
+    }
+
+    if (decision.deliverWeb) {
+      orch.pushedNotifications.push(msg);
+      await config.onPush?.(msg);
+      for (const listener of pushListeners) {
+        await listener(msg);
       }
     }
-    orch.pushedNotifications.push(msg);
-    await config.onPush?.(msg);
-    for (const listener of pushListeners) {
-      await listener(msg);
+
+    // L1（如 Web active 抑制重复 IM）：仅保留站内展示，不发外部 IM 强打扰
+    if (!decision.deliverIm) {
+      return;
     }
-    if (silent) return;
+
     const channels = await orch.imChannels.listStored(true);
     if (channels.length === 0) return;
     const results = await broadcastImPush(channels, msg, {
@@ -92,20 +176,124 @@ export function createMessaging(
     }
   }
 
-  /** 将入站 IM / Webhook 消息统一路由至全局总管家，并在 IM 通道有配置时异步双向回推回复 */
+  /** 解析 IM 入站消息路由目标：#slug 命中真实项目则直达项目独立线程，未命中回退全局总管家并友好提示 */
+  async function resolveImTarget(
+    projectId: string,
+    signal: ExternalSignal,
+  ): Promise<{
+    threadId: string;
+    projectId: string | null;
+    label: string;
+    fallbackHint: string | null;
+  }> {
+    const unresolvedSlug =
+      typeof signal.rawMeta?.unresolvedProjectSlug === "string" &&
+      signal.rawMeta.unresolvedProjectSlug.trim()
+        ? signal.rawMeta.unresolvedProjectSlug.trim()
+        : null;
+
+    if (unresolvedSlug) {
+      return {
+        threadId: "concierge",
+        projectId: null,
+        label: "全局总管家",
+        fallbackHint: `未找到项目 #${unresolvedSlug}，已回退至全局总管家。`,
+      };
+    }
+
+    if (isImChannelSource(signal.source) && signal.projectSlug && projectId) {
+      const proj = orch.workspace ? await orch.workspace.getProject(projectId) : null;
+      if (proj) {
+        if (orch.ensureProjectThread) {
+          await orch.ensureProjectThread(proj.id);
+        }
+        return {
+          threadId: `project:${proj.id}`,
+          projectId: proj.id,
+          label: `项目「${proj.title}」（#${proj.slug}）`,
+          fallbackHint: null,
+        };
+      }
+    }
+
+    return {
+      threadId: "concierge",
+      projectId: null,
+      label: "全局总管家",
+      fallbackHint: null,
+    };
+  }
+
+  /** 构建 0-Token `/status` 确定性状态回复 */
+  async function buildQuickStatusReply(target: {
+    threadId: string;
+    projectId: string | null;
+    label: string;
+    fallbackHint: string | null;
+  }): Promise<string> {
+    const nowMs = now();
+    const [wake, policy, taskRows, gateRow, budgetState] = await Promise.all([
+      orch.conciergeState.getSnapshot(nowMs),
+      getPolicySafe(),
+      target.projectId
+        ? orch.db.query<{ status: string; cnt: number }>(
+            `SELECT status, COUNT(*) AS cnt FROM tasks
+             WHERE project_id = ? AND collector_id IS NULL
+               AND status IN ('todo','doing','waiting','in_review')
+             GROUP BY status`,
+            [target.projectId],
+          )
+        : orch.db.query<{ status: string; cnt: number }>(
+            `SELECT status, COUNT(*) AS cnt FROM tasks
+             WHERE collector_id IS NULL
+               AND status IN ('todo','doing','waiting','in_review')
+             GROUP BY status`,
+          ),
+      target.projectId
+        ? orch.db.first<{ cnt: number }>(
+            `SELECT COUNT(*) AS cnt FROM action_gates WHERE status = 'pending' AND project_id = ?`,
+            [target.projectId],
+          )
+        : orch.db.first<{ cnt: number }>(
+            `SELECT COUNT(*) AS cnt FROM action_gates WHERE status = 'pending'`,
+          ),
+      orch.budget ? orch.budget.getGuardState(nowMs) : Promise.resolve(null),
+    ]);
+
+    const counts = { todo: 0, doing: 0, waiting: 0, in_review: 0 };
+    let activeTotal = 0;
+    for (const r of taskRows) {
+      const n = Number(r.cnt ?? 0);
+      if (r.status in counts) {
+        counts[r.status as keyof typeof counts] = n;
+        activeTotal += n;
+      }
+    }
+    const pendingGates = Number(gateRow?.cnt ?? 0);
+    const running = orch.isThreadRunning ? orch.isThreadRunning(target.threadId) : false;
+    const quietActive = isInQuietHours(policy, nowMs);
+
+    const lines: string[] = [];
+    if (target.fallbackHint) lines.push(target.fallbackHint);
+    lines.push(`【状态】${target.label}`);
+    lines.push(
+      `对话：${running ? "运行中" : "空闲"} · 在场：${formatPresenceLabel(wake.presenceState)}${quietActive ? " · 免打扰中" : ""}${wake.holdingUpdatesCount > 0 ? ` · 暂存 ${wake.holdingUpdatesCount} 项` : ""}`,
+    );
+    lines.push(
+      `活跃任务：${activeTotal} 个（待处理 ${counts.todo} / 进行中 ${counts.doing} / 等待 ${counts.waiting} / 待审 ${counts.in_review}）`,
+    );
+    lines.push(`待审批门控：${pendingGates} 个`);
+    lines.push(`今日预算：${formatDailyBudgetLine(budgetState?.daily ?? null)}`);
+    return lines.join("\n");
+  }
+
+  /** 将入站 IM / Webhook 消息路由至目标线程（支持 #slug 项目线程路由、引用关联与快捷命令） */
   async function handleImInbound(
     projectId: string,
     event: DomainEvent,
     inboxUri: string,
     signal: ExternalSignal,
   ): Promise<void> {
-    const concierge = await orch.getConcierge();
-    const text = [
-      `[外部输入] 来源：${signal.source} · 发送者：${signal.sender} · 归类提示：project=${projectId} · 文档：${inboxUri}`,
-      "",
-      signal.body,
-    ].join("\n");
-    const triggerHeader = `${event.type} source=${signal.source} project=${projectId} uri=${inboxUri}`;
     const idempotencyKey = event.idempotencyKey ?? event.id;
     const { channel, actorKind } = resolveOriginSource(signal.source);
     const origin = await orch.originMessages.record({
@@ -123,19 +311,122 @@ export function createMessaging(
       await orch.recordUserActivity(now());
     }
 
+    const target = await resolveImTarget(projectId, signal);
+
+    // 仅受信人类 IM 入站可执行确定性快捷命令（/status、/abort、/compact [focus]）
+    const quickCmd = actorKind === "human" && isImChannelSource(signal.source)
+      ? parseImQuickCommand(signal.body)
+      : null;
+
+    if (quickCmd) {
+      let replyText = "";
+      if (quickCmd.kind === "status") {
+        replyText = await buildQuickStatusReply(target);
+      } else if (quickCmd.kind === "abort") {
+        if (!orch.abortChat) {
+          replyText = `${target.fallbackHint ? `${target.fallbackHint}\n` : ""}当前运行时不支持中止操作。`;
+        } else {
+          const res = await orch.abortChat(target.threadId);
+          replyText = [
+            target.fallbackHint,
+            res.aborted
+              ? `已中止${target.label}当前正在运行的对话。`
+              : `${target.label}当前没有正在运行的对话。`,
+          ]
+            .filter(Boolean)
+            .join("\n");
+        }
+      } else {
+        if (!orch.compactChat) {
+          replyText = `${target.fallbackHint ? `${target.fallbackHint}\n` : ""}当前运行时不支持上下文压缩。`;
+        } else {
+          try {
+            const res = await orch.compactChat({
+              threadId: target.threadId,
+              focus: quickCmd.focus || undefined,
+            });
+            const cmp = res.compaction;
+            const summary = res.compacted && cmp
+              ? `已压缩${target.label}上下文${quickCmd.focus ? `（焦点：${quickCmd.focus}）` : ""}：${cmp.preTokens} → ${cmp.postTokens} tokens（压缩 ${cmp.compactedMessages} 条，保留 ${cmp.keptMessages} 条）。`
+              : `${target.label}未执行压缩：${res.reason ?? "当前分段尚无可供压缩的对话上下文"}`;
+            replyText = [target.fallbackHint, summary].filter(Boolean).join("\n");
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            replyText = [target.fallbackHint, `压缩失败：${msg}`].filter(Boolean).join("\n");
+          }
+        }
+      }
+
+      if (signal.replyTarget) {
+        await orch.replyToIm(signal, replyText);
+      } else {
+        await orch.db.run(
+          `INSERT INTO events (id, type, target, payload, created_at)
+           VALUES (?, 'focus.done', ?, ?, ?)`,
+          [
+            `im-cmd-${now()}-${Math.random().toString(36).slice(2, 8)}`,
+            target.projectId ? `project:${target.projectId}` : "hub",
+            JSON.stringify({
+              kind: "im.command",
+              command: quickCmd.kind,
+              threadId: target.threadId,
+              replyText,
+            }),
+            now(),
+          ],
+        );
+      }
+      return;
+    }
+
+    const session =
+      target.threadId !== "concierge" && orch.getThreadSession
+        ? await orch.getThreadSession(target.threadId)
+        : await orch.getConcierge();
+
+    const metaParts = [
+      `来源：${signal.source}`,
+      `发送者：${signal.sender}`,
+      `归类提示：project=${projectId}`,
+      `线程：${target.threadId}`,
+      `文档：${inboxUri}`,
+    ];
+    if (signal.replyTarget?.replyToMessageId) {
+      metaParts.push(`消息ID：${signal.replyTarget.replyToMessageId}`);
+    }
+    if (typeof signal.rawMeta?.quotedMessageId === "string" && signal.rawMeta.quotedMessageId) {
+      metaParts.push(`引用消息：${signal.rawMeta.quotedMessageId}`);
+    }
+
+    const textLines = [`[外部输入] ${metaParts.join(" · ")}`];
+    if (target.fallbackHint) {
+      textLines.push(`[提示] ${target.fallbackHint}`);
+    }
+    textLines.push("", signal.body);
+    const text = textLines.join("\n");
+
+    const triggerHeader = `${event.type} source=${signal.source} project=${projectId} thread=${target.threadId} uri=${inboxUri}`;
     const input = {
-      idempotencyKey, text, triggerHeader, originMessageId: origin.id, userInitiated: actorKind === "human",
+      idempotencyKey,
+      text,
+      triggerHeader,
+      originMessageId: origin.id,
+      userInitiated: actorKind === "human",
     };
+
     if (!signal.replyTarget) {
-      await concierge.runtime.enqueue({ ...input, wait: false });
+      await session.runtime.enqueue({ ...input, wait: false });
       return;
     }
 
     const replyTask = (async () => {
       try {
-        const settled = await concierge.runtime.enqueue({ ...input, wait: true });
+        const settled = await session.runtime.enqueue({ ...input, wait: true });
         if (settled.status === "done" && settled.answerText?.trim()) {
-          await orch.replyToIm(signal, settled.answerText.trim());
+          const finalReply = target.fallbackHint
+            ? `${target.fallbackHint}\n\n${settled.answerText.trim()}`
+            : settled.answerText.trim();
+          await orch.replyToIm(signal, finalReply);
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -153,8 +444,11 @@ export function createMessaging(
     });
   }
 
-  /** 仅通过本机已配置的 im_channels 双向回推总管家回复，绝不盲调入站载荷中的未受信 URL */
-  async function replyToIm(signal: ExternalSignal, text: string): Promise<ImPushDeliveryResult | null> {
+  /** 仅通过本机已配置的 im_channels 双向回推回复（携带原生 reply_to_message_id 关联原消息） */
+  async function replyToIm(
+    signal: ExternalSignal,
+    text: string,
+  ): Promise<ImPushDeliveryResult | null> {
     const target = signal.replyTarget;
     if (!target) return null;
     const channels = await orch.imChannels.listStored(true);
@@ -174,6 +468,7 @@ export function createMessaging(
       },
       config.fetchImpl,
       now(),
+      { replyToMessageId: target.replyToMessageId },
     );
     await config.onImPushResults?.([result]);
     await orch.db.run(
@@ -185,6 +480,7 @@ export function createMessaging(
           kind: "im.reply",
           source: signal.source,
           channelId: matched.id,
+          ...(target.replyToMessageId ? { replyToMessageId: target.replyToMessageId } : {}),
           ok: result.ok,
         }),
         now(),

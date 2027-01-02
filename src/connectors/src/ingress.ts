@@ -11,6 +11,8 @@ export interface IngressResult {
   eventId?: string;
   inboxUri?: string;
   targetProjectId: string;
+  projectMatched?: boolean;
+  unresolvedProjectSlug?: string | null;
 }
 
 export interface ExternalIngressOptions {
@@ -71,14 +73,19 @@ export class ExternalIngressService {
     const ts = this.now();
     const eventId = ulid();
 
-    // 定位目标项目：若显式指定了已存在的项目 slug 则直达，否则落入内置常青项目 personal-ops
+    // 定位目标项目：若显式指定了已存在的项目 slug 则直达，否则回退内置常青项目 personal-ops 并透传未命中标记
     let targetProjectId = "personal-ops";
+    let projectMatched = false;
+    let unresolvedProjectSlug: string | null = null;
     if (signal.projectSlug) {
       const proj =
         (await this.opts.workspace.getProjectBySlug(signal.projectSlug)) ??
         (await this.opts.workspace.getProject(signal.projectSlug));
       if (proj) {
         targetProjectId = proj.id;
+        projectMatched = true;
+      } else {
+        unresolvedProjectSlug = signal.projectSlug;
       }
     }
     if (targetProjectId === "personal-ops") {
@@ -96,8 +103,25 @@ export class ExternalIngressService {
       [signal.idempotencyKey],
     );
     if (existingEvent) {
-      return { deduplicated: true, eventId: existingEvent.id, inboxUri, targetProjectId };
+      return {
+        deduplicated: true,
+        eventId: existingEvent.id,
+        inboxUri,
+        targetProjectId,
+        projectMatched,
+        unresolvedProjectSlug,
+      };
     }
+
+    const enrichedMeta: Record<string, unknown> = {
+      ...(signal.rawMeta ?? {}),
+      ...(signal.projectSlug ? { projectMatched } : {}),
+      ...(unresolvedProjectSlug ? { unresolvedProjectSlug } : {}),
+    };
+    const dispatchSignal: ExternalSignal = {
+      ...signal,
+      rawMeta: enrichedMeta,
+    };
 
     const payload = {
       source: signal.source,
@@ -105,7 +129,9 @@ export class ExternalIngressService {
       title: signal.title,
       inboxUri,
       targetProjectId,
-      rawMeta: signal.rawMeta ?? {},
+      projectMatched,
+      ...(unresolvedProjectSlug ? { unresolvedProjectSlug } : {}),
+      rawMeta: enrichedMeta,
     };
 
     // 1. 幂等写入黑板（若前次崩溃已写入 inboxUri 则跳过重复写）
@@ -132,7 +158,7 @@ export class ExternalIngressService {
       payload,
       createdAt: ts,
     };
-    await this.opts.onDispatch(targetProjectId, event, inboxUri, signal);
+    await this.opts.onDispatch(targetProjectId, event, inboxUri, dispatchSignal);
 
     // 3. 全部关键步骤完成后再落盘幂等提交记录
     await this.opts.db.run(
@@ -146,6 +172,8 @@ export class ExternalIngressService {
       eventId,
       inboxUri,
       targetProjectId,
+      projectMatched,
+      unresolvedProjectSlug,
     };
   }
 }

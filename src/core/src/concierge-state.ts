@@ -32,6 +32,26 @@ export function parseCompactCommand(text: string): { focus: string } | null {
   return { focus: rest.trim() };
 }
 
+export type ImQuickCommand =
+  | { kind: "status" }
+  | { kind: "abort" }
+  | { kind: "compact"; focus: string };
+
+/**
+ * 解析 IM 侧确定性快捷命令（严格边界匹配，不误伤普通文本或前缀相似词）：
+ * - `/status`（仅允许精确匹配，可带首尾空白）
+ * - `/abort`（仅允许精确匹配，可带首尾空白）
+ * - `/compact` 或 `/compact <focus>`
+ */
+export function parseImQuickCommand(text: string): ImQuickCommand | null {
+  const trimmed = text.trim();
+  if (trimmed === "/status") return { kind: "status" };
+  if (trimmed === "/abort") return { kind: "abort" };
+  const compact = parseCompactCommand(trimmed);
+  if (compact) return { kind: "compact", focus: compact.focus };
+  return null;
+}
+
 export const SILENT_REASONS: readonly SilentReason[] = [
   "nothing_to_add",
   "not_for_me",
@@ -237,6 +257,8 @@ export class ConciergeStateService {
     activeUri: null,
     activeTaskId: null,
   };
+  /** Web 输入框打字礼让心跳（内存态，按 threadId 映射到期时间戳，默认 15s 自动过期） */
+  private readonly typingExpiries = new Map<string, number>();
 
   readonly threadId: string;
 
@@ -265,6 +287,55 @@ export class ConciergeStateService {
 
   getViewContext(): AggregatedPresenceContext {
     return { ...this.viewContext };
+  }
+
+  private pruneExpiredTyping(nowMs = this.now()): void {
+    for (const [key, expiresAt] of this.typingExpiries) {
+      if (expiresAt <= nowMs) this.typingExpiries.delete(key);
+    }
+  }
+
+  /** 更新 Web 聊天输入态心跳（短 TTL 自动过期，不落库避免每次按键写 SQLite） */
+  setTyping(
+    input: { threadId?: string | null; typing: boolean; ttlMs?: number },
+    nowMs = this.now(),
+  ): { typingActive: boolean; expiresAt: number | null; wasTyping: boolean } {
+    this.pruneExpiredTyping(nowMs);
+    const wasTyping = this.typingExpiries.size > 0;
+    const key = input.threadId?.trim() || "__global__";
+    if (!input.typing) {
+      this.typingExpiries.delete(key);
+      if (key === "__global__") this.typingExpiries.clear();
+    } else {
+      const ttl = Math.max(3_000, Math.min(60_000, Math.round(input.ttlMs ?? 15_000)));
+      this.typingExpiries.set(key, nowMs + ttl);
+    }
+    const maxExpiry =
+      this.typingExpiries.size > 0 ? Math.max(...this.typingExpiries.values()) : null;
+    return {
+      typingActive: maxExpiry !== null,
+      expiresAt: maxExpiry,
+      wasTyping,
+    };
+  }
+
+  isTypingActive(nowMs = this.now(), threadId?: string | null): boolean {
+    this.pruneExpiredTyping(nowMs);
+    if (this.typingExpiries.size === 0) return false;
+    if (threadId && threadId.trim()) {
+      return this.typingExpiries.has(threadId.trim()) || this.typingExpiries.has("__global__");
+    }
+    return true;
+  }
+
+  clearTyping(threadId?: string | null): boolean {
+    const hadAny = this.typingExpiries.size > 0;
+    if (threadId && threadId.trim()) {
+      this.typingExpiries.delete(threadId.trim());
+    } else {
+      this.typingExpiries.clear();
+    }
+    return hadAny;
   }
 
   /** 落实 bypass_critical：Away 时普通进展/完工/一般 needs_human 全暂缓，仅 ActionGate 待批、unknown_halt 与预算硬熔断穿透提醒 */
@@ -740,17 +811,21 @@ export class ConciergeStateService {
   /** tickAlarms 调用：单飞 CAS（wake_seq）检查并入队 Quiet Wake / Time Limit Wake 至 Outbox */
   async checkAndEnqueueDueWake(
     nowMs = this.now(),
+    opts?: { quietHoursActive?: boolean; typingActive?: boolean; forceFlushQuiet?: boolean },
   ): Promise<{ kind: WakeKind; wakeSeq: number; holdingCount: number } | null> {
     const snap = await this.getSnapshot(nowMs);
     if (snap.holdingUpdatesCount === 0) return null;
+    // 免打扰时段内暂停非紧急合批唤醒，等待时段结束后统一吐出
+    if (opts?.quietHoursActive) return null;
+    const typingActive = opts?.typingActive ?? this.isTypingActive(nowMs);
 
     let kind: WakeKind | null = null;
     if (snap.timeLimitDeadlineAt !== null && nowMs >= snap.timeLimitDeadlineAt) {
       kind = "time_limit";
     } else if (
+      !typingActive &&
       snap.presenceState !== "away" &&
-      snap.quietDeadlineAt !== null &&
-      nowMs >= snap.quietDeadlineAt
+      (opts?.forceFlushQuiet || (snap.quietDeadlineAt !== null && nowMs >= snap.quietDeadlineAt))
     ) {
       kind = "quiet";
     }
@@ -841,6 +916,7 @@ export class ConciergeStateService {
     if (ctx.activeUri) parts.push(`active_uri=${ctx.activeUri}`);
     if (ctx.activeTaskId) parts.push(`active_task=${ctx.activeTaskId}`);
     if (ctx.conciergeOpen) parts.push(`concierge_open=true`);
+    if (this.isTypingActive(nowMs)) parts.push(`typing=true`);
     return `[PRESENCE] ${parts.join(" ")}`;
   }
 }

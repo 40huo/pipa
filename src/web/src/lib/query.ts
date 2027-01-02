@@ -88,6 +88,7 @@ export const qk = {
   llm: () => ["llm"] as const,
   llmCatalog: () => ["llm", "catalog"] as const,
   budget: () => ["budget"] as const,
+  notificationPolicy: () => ["notifications", "policy"] as const,
   usageSummary: (days = 30) => ["usage", "summary", days] as const,
   usageSummaryAll: () => ["usage", "summary"] as const,
   im: () => ["im"] as const,
@@ -259,6 +260,7 @@ export const api = {
   llm: () => rpcCall<LlmConfigSnapshot>("llm.list"),
   llmCatalog: () => rpcCall("llm.catalog", {}),
   budget: () => rpcCall("budget.get", {}),
+  notificationPolicy: () => rpcCall("notifications.policy.get", {}),
   usageSummary: (days = 30) => rpcCall("usage.summary", { days }),
   im: () => rpcCall<ImChannelProfile[]>("im.list"),
   settings: () =>

@@ -602,6 +602,8 @@ export interface ConciergeStatus {
   lastUserActivityAt?: number | null;
   holdingUpdatesCount?: number;
   nextWakeHint?: ConciergeNextWakeHint | null;
+  quietHoursActive?: boolean;
+  typingActive?: boolean;
 }
 
 export interface ScheduleSpec {
@@ -783,6 +785,36 @@ export interface Subscription {
 
 export type FocusKind = "concierge" | "project_lead" | "worker";
 export type NotifyUrgency = "silent" | "normal" | "critical";
+/** 三级对人打断门控：L0 静默 / L1 只进主对话或暂缓 / L2 主动打断直达 IM */
+export type NotificationInterruptionLevel = "L0" | "L1" | "L2";
+
+export interface NotificationPolicy {
+  quietHoursEnabled: boolean;
+  /** 本地免打扰开始时间（"HH:mm"，如 "23:00"） */
+  quietHoursStart: string;
+  /** 本地免打扰结束时间（"HH:mm"，如 "08:00"，支持跨午夜） */
+  quietHoursEnd: string;
+  /** 免打扰判定时区（IANA，默认 "Asia/Shanghai"） */
+  quietHoursTimezone: string;
+  /** Web 端 active 在场时是否抑制重复外发到 IM 的普通推送（默认 true） */
+  suppressImWhenWebActive: boolean;
+  /** Web 打字礼让心跳 TTL（毫秒，默认 15000） */
+  typingYieldTtlMs: number;
+  updatedAt: number;
+}
+
+export type NotificationPolicyInput = Partial<Omit<NotificationPolicy, "updatedAt">>;
+
+export interface TypingHeartbeatInput {
+  threadId?: string | null;
+  typing: boolean;
+  ttlMs?: number;
+}
+
+export interface TypingHeartbeatResult {
+  typingActive: boolean;
+  expiresAt: number | null;
+}
 
 export interface FocusSpec {
   id: string;
@@ -850,6 +882,8 @@ export interface SyncConciergeState {
   lastSilentReason?: SilentReason | null;
   lastSilentAt?: number | null;
   lastSilentUserInitiated?: boolean;
+  quietHoursActive?: boolean;
+  typingActive?: boolean;
 }
 
 export type ServerFrame =
@@ -876,6 +910,8 @@ export interface PushNotification {
   title: string;
   body: string;
   urgency: NotifyUrgency;
+  /** 可选显式对人打断级别（L0 静默 / L1 只进主对话 / L2 主动打断直达 IM） */
+  level?: NotificationInterruptionLevel;
   projectId?: string;
   gateId?: string;
   payloadHash?: string;

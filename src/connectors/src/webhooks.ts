@@ -147,6 +147,8 @@ export function normalizeFeishuEvent(payload: unknown): {
         chat_id?: string;
         message_type?: string;
         content?: string;
+        parent_id?: string;
+        root_id?: string;
       };
     };
   };
@@ -179,6 +181,7 @@ export function normalizeFeishuEvent(payload: unknown): {
     p.event?.sender?.sender_id?.user_id ?? p.event?.sender?.sender_id?.open_id ?? "feishu-user";
   const idemId = p.header?.event_id ?? msg.message_id ?? String(Date.now());
 
+  const quotedMessageId = msg.parent_id ?? msg.root_id;
   return {
     signal: {
       source: "feishu",
@@ -188,7 +191,11 @@ export function normalizeFeishuEvent(payload: unknown): {
       body: cleaned,
       projectSlug,
       tags: ["inbox", "feishu"],
-      rawMeta: { chatId: msg.chat_id, messageId: msg.message_id },
+      rawMeta: {
+        chatId: msg.chat_id,
+        messageId: msg.message_id,
+        ...(quotedMessageId ? { quotedMessageId } : {}),
+      },
       replyTarget: {
         channelKind: "feishu",
         chatId: msg.chat_id,
@@ -209,7 +216,9 @@ export function normalizeDingtalkEvent(payload: unknown): ExternalSignal | null 
     senderNick?: string;
     senderStaffId?: string;
     senderId?: string;
-    text?: { content?: string };
+    originalMsgId?: string;
+    quoteMessageId?: string;
+    text?: { content?: string; repliedMsgId?: string };
   };
   const text = (p.text?.content ?? "").trim();
   if (!text) return null;
@@ -217,6 +226,7 @@ export function normalizeDingtalkEvent(payload: unknown): ExternalSignal | null 
   const { projectSlug, cleaned } = extractProjectPrefix(text);
   const sender = p.senderNick ?? p.senderStaffId ?? p.senderId ?? "dingtalk-user";
   const senderId = p.senderStaffId ?? p.senderId;
+  const quotedMessageId = p.originalMsgId ?? p.quoteMessageId ?? p.text?.repliedMsgId;
 
   return {
     source: "dingtalk",
@@ -226,7 +236,11 @@ export function normalizeDingtalkEvent(payload: unknown): ExternalSignal | null 
     body: cleaned,
     projectSlug,
     tags: ["inbox", "dingtalk"],
-    rawMeta: { conversationId: p.conversationId, msgId: p.msgId },
+    rawMeta: {
+      conversationId: p.conversationId,
+      msgId: p.msgId,
+      ...(quotedMessageId ? { quotedMessageId } : {}),
+    },
     replyTarget: {
       channelKind: "dingtalk",
       chatId: p.conversationId,
@@ -247,6 +261,7 @@ export function normalizeTelegramUpdate(payload: unknown): ExternalSignal | null
       caption?: string;
       chat?: { id?: number | string; title?: string };
       from?: { username?: string; first_name?: string; id?: number | string };
+      reply_to_message?: { message_id?: number };
     };
   };
   const msg = u.message;
@@ -260,6 +275,8 @@ export function normalizeTelegramUpdate(payload: unknown): ExternalSignal | null
     ? `@${msg.from.username}`
     : (msg?.from?.first_name ?? `chat:${String(msg?.chat?.id ?? "unknown")}`);
   const chatId = msg?.chat?.id != null ? String(msg.chat.id) : undefined;
+  const quotedMessageId =
+    msg?.reply_to_message?.message_id != null ? String(msg.reply_to_message.message_id) : undefined;
 
   return {
     source: "telegram",
@@ -269,7 +286,11 @@ export function normalizeTelegramUpdate(payload: unknown): ExternalSignal | null
     body: cleaned,
     projectSlug,
     tags: ["inbox", "telegram"],
-    rawMeta: { chatId: msg?.chat?.id, messageId: msg?.message_id },
+    rawMeta: {
+      chatId: msg?.chat?.id,
+      messageId: msg?.message_id,
+      ...(quotedMessageId ? { quotedMessageId } : {}),
+    },
     replyTarget: {
       channelKind: "telegram",
       chatId,
