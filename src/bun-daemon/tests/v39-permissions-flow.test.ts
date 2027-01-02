@@ -186,6 +186,7 @@ test("项目模式和实时矩阵同源，只读不取写租约，严格模式�
       offered = ctx.toolNames;
       capture(ctx, results);
       if (ctx.messages.some(m => m.role === "toolResult")) return { text: "完成" };
+      if (!ctx.toolNames.includes("sandbox_exec")) return { text: "纯非代码完成" };
       return { toolCalls: [call("sandbox_exec", { cmd })] };
     }),
   });
@@ -201,8 +202,40 @@ test("项目模式和实时矩阵同源，只读不取写租约，严格模式�
     const request = () => ({ ...input, idempotencyKey: crypto.randomUUID() });
     await expect(orch.runner.run({ ...request(), roleId: role.id, workspaceDir: repoDir }))
       .rejects.toThrow("角色没有本项目");
-    await expect(orch.runner.run({ ...request(), roleId: role.id })).rejects.toThrow("角色没有本项目");
+    await expect(orch.runner.run({ ...request(), roleId: role.id, workspaceDir: dir }))
+      .rejects.toThrow("跨项目工作目录未授权");
     await expect(orch.runner.start({ ...request(), workspaceDir: dir })).rejects.toThrow("跨项目工作目录未授权");
+    const noCodeRun = await orch.runner.run({ ...request(), roleId: role.id });
+    expect(noCodeRun).toMatchObject({ status: "done", worktreePath: null, summary: "纯非代码完成" });
+    expect(codeTools(offered)).toEqual([]);
+    const remoteOnly = await rpc("projects.create", {
+      title: "仅远端仓库", repoConfig: { repoRef: "org/remote-only" },
+    });
+    const remoteWorkerRun = await orch.runner.run({
+      projectId: remoteOnly.id, roleId: "researcher", inputText: "调研", idempotencyKey: crypto.randomUUID(), maxDurationMs: 6000,
+    });
+    expect(remoteWorkerRun).toMatchObject({ status: "done", worktreePath: null, summary: "纯非代码完成" });
+    expect(codeTools(offered)).toEqual([]);
+    await expect(orch.runner.run({
+      projectId: remoteOnly.id, roleId: "researcher", inputText: "越界", workspaceDir: dir,
+      idempotencyKey: crypto.randomUUID(), maxDurationMs: 6000,
+    })).rejects.toThrow("跨项目工作目录未授权");
+    const remoteAlias = await rpc("projects.create", {
+      title: "远端别名仓库", repoConfig: { repoRef: "org/remote-alias", localPath: "remote-only-alias" },
+    });
+    const remoteAliasRun = await orch.runner.run({
+      projectId: remoteAlias.id, roleId: "researcher", inputText: "调研", idempotencyKey: crypto.randomUUID(), maxDurationMs: 6000,
+    });
+    expect(remoteAliasRun).toMatchObject({ status: "done", worktreePath: null, summary: "纯非代码完成" });
+    expect(codeTools(offered)).toEqual([]);
+    await expect(orch.runner.run({
+      projectId: remoteAlias.id, roleId: "researcher", inputText: "别名", workspaceDir: "remote-only-alias",
+      idempotencyKey: crypto.randomUUID(), maxDurationMs: 6000,
+    })).rejects.toThrow("项目本地仓库未就绪");
+    await expect(orch.runner.run({
+      projectId: remoteAlias.id, roleId: "researcher", inputText: "越界", workspaceDir: dir,
+      idempotencyKey: crypto.randomUUID(), maxDurationMs: 6000,
+    })).rejects.toThrow("跨项目工作目录未授权");
     await orch.agents.upsertRole({ id: role.id, enabled: false });
     const matrix = async () => (await rpc("projects.detail", { id }))!.permissionSummary!;
     const ro = await matrix();
@@ -211,7 +244,7 @@ test("项目模式和实时矩阵同源，只读不取写租约，严格模式�
     expect(dev).toMatchObject({ workspaceAccess: "read_only", shellAccess: "readonly_checks" });
     const run = await (await orch.runner.start({ ...request(), workspaceDir: repoDir })).done;
     expect(run).toMatchObject({ status: "done", worktreePath: null });
-    expect(await orch.db.query("SELECT * FROM write_leases")).toHaveLength(0);
+    expect(await orch.db.query("SELECT * FROM write_leases WHERE task_id=?", [run.taskId])).toHaveLength(0);
     expect((await git(repoDir, ["worktree", "list", "--porcelain"])).match(/^worktree /gm)).toHaveLength(1);
     expect(codeTools(offered)).toEqual(codeTools(dev.allowedTools));
     expect(results.get("sandbox_exec")).toContain("只读检查");

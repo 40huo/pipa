@@ -121,14 +121,20 @@ export class RuntimeRunner {
     const { workspaceAccess, allowShell, allowedWorkdirs } = role.policy;
     if (local && repo) {
       assertTrustedRunner(repo, "server");
-      if (workspaceAccess === "none" && (workspaceDir || (role.kind === "worker" && !input.collectorId))) {
-        if (!worktrees?.hasLocalRepoPath(repo.localPath))
-          throw new Error("项目本地仓库未就绪，请绑定本机 Git 目录或选用已授权目录别名的远端角色");
-        throw new Error("角色没有本项目的代码工作目录访问权限，请选用代码只读或隔离工作树可写的角色");
-      }
-      if (workspaceDir && worktrees) {
-        const root = await worktrees.resolveLocalRepoRoot(repo, input.signal);
-        if (root && await worktrees.matchesProjectDir(workspaceDir, repo, root)) workspaceDir = undefined;
+      if (workspaceDir) {
+        const localReady = !!(worktrees?.hasLocalRepoPath(repo.localPath));
+        const root = localReady && worktrees ? await worktrees.resolveLocalRepoRoot(repo, input.signal) : null;
+        const matchesProject = root && worktrees
+          ? await worktrees.matchesProjectDir(workspaceDir, repo, root)
+          : workspaceDir === repo.localPath;
+        if (matchesProject) {
+          if (workspaceAccess === "none") {
+            if (!localReady)
+              throw new Error("项目本地仓库未就绪，请绑定本机 Git 目录或选用已授权目录别名的远端角色");
+            throw new Error("角色没有本项目的代码工作目录访问权限，请选用代码只读或隔离工作树可写的角色");
+          }
+          workspaceDir = undefined;
+        }
       }
     }
     // 外部 CLI 的目录是执行节点上的别名，不能把本机路径或仓库授权透传过去。
