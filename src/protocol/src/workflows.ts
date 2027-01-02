@@ -1,6 +1,7 @@
 import type {
   BudgetConfigInput, BudgetGuardState, DispatchMode, LlmCatalogEntry, LlmConfigSnapshot,
-  LlmFetchModelsInput, LlmProviderUpsertInput, Task, TaskListFilter, TaskStatus, TaskStatusInput,
+  LlmFetchModelsInput, LlmProviderUpsertInput, NotificationPolicy, NotificationPolicyInput,
+  Task, TaskListFilter, TaskStatus, TaskStatusInput, TypingHeartbeatInput, TypingHeartbeatResult,
   UsageAnalyticsSnapshot, V34RpcMethods,
 } from "./index.ts";
 
@@ -194,6 +195,9 @@ export interface V35RpcMethods extends V34RpcMethods {
   "llm.setDefault": Method<{ providerId: string; model?: string }, LlmConfigSnapshot>;
   "budget.get": Method<Empty, BudgetGuardState>;
   "budget.update": Method<BudgetConfigInput, BudgetGuardState>;
+  "notifications.policy.get": Method<Empty, NotificationPolicy>;
+  "notifications.policy.update": Method<NotificationPolicyInput, NotificationPolicy>;
+  "notifications.typing": Method<TypingHeartbeatInput, TypingHeartbeatResult>;
   "usage.summary": Method<{ days?: number }, UsageAnalyticsSnapshot>;
   "tasks.list": Method<TaskListFilter, Task[]>;
   "tasks.update": Method<TaskUpdateParams, Task | null>;

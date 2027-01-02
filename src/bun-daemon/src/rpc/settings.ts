@@ -3,12 +3,14 @@ import {
   type ImChannelUpsertInput,
   type LlmApiProtocol,
   type LlmProviderUpsertInput,
+  type NotificationPolicyInput,
   type AgentPackage,
   PIPA_DISPLAY_VERSION,
   PIPA_VERSION,
   type RunnerJobInput,
   type RunnerJobKind,
   type RunnerJobStatus,
+  type TypingHeartbeatInput,
 } from "@pipa/protocol";
 import { BUILTIN_MODEL_CATALOG, sha256Hex, TeachRecorderService } from "@pipa/core";
 import { sendImPush } from "@pipa/connectors";
@@ -188,6 +190,23 @@ export async function settingsRpc({ c, orch, opts, req, p, ok, fail, mutate }: R
           return state;
         }),
       );
+    case "notifications.policy.get":
+      return ok(await orch.notificationPolicy.getPolicy());
+    case "notifications.policy.update":
+      return ok(
+        await mutate(async () => {
+          const policy = await orch.notificationPolicy.updatePolicy(
+            p as unknown as NotificationPolicyInput,
+          );
+          await orch.emitConciergeState();
+          return policy;
+        }),
+      );
+    case "notifications.typing":
+      if (orch.isDraining()) {
+        return ok({ typingActive: false, expiresAt: null });
+      }
+      return ok(await orch.setTypingState(p as unknown as TypingHeartbeatInput));
     case "usage.summary":
       return ok(
         await orch.budget.getAnalytics({

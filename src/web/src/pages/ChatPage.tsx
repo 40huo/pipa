@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { Link } from "@tanstack/react-router";
 import {
   FolderKanban,
@@ -24,6 +25,8 @@ import { Sheet, SheetPopup } from "@/components/ui/sheet.tsx";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip.tsx";
 import { WAKE_KIND_LABEL } from "../lib/format.ts";
 import { qk } from "../lib/query.ts";
+import { rpcCall } from "../lib/rpc.ts";
+import { createTypingYieldController, DEFAULT_TYPING_TTL_MS } from "../lib/typing-yield.ts";
 import { StatusDot } from "../components/StatusDot.tsx";
 import { useChat, type ChatPageProps } from "./chat/useChat.ts";
 import { ChatThreads } from "./chat/ChatThreads.tsx";
@@ -38,6 +41,28 @@ export function ChatPage(props: ChatPageProps) {
     actorName, flushMutation, createThreadMutation, compactMutation, contextUsage, isRunning,
     effectivePresence, presenceMeta, effectiveHolding, threads, messages, composer,
   } = useChat(props);
+
+  // 独立打字礼让上报挂载（捕获阶段监听输入/提交/失焦，不入侵 useChat 或 ChatComposer）
+  const typingRef = useRef<ReturnType<typeof createTypingYieldController> | null>(null);
+  useEffect(() => {
+    const controller = createTypingYieldController({
+      ttlMs: DEFAULT_TYPING_TTL_MS,
+      send(typing, ttlMs) {
+        void rpcCall("notifications.typing", {
+          threadId: resolvedThreadId,
+          typing,
+          ttlMs,
+        }).catch(() => {
+          // 轻量心跳失败静默忽略，不影响用户输入
+        });
+      },
+    });
+    typingRef.current = controller;
+    return () => {
+      controller.dispose();
+      typingRef.current = null;
+    };
+  }, [resolvedThreadId]);
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 overflow-hidden">
@@ -213,7 +238,23 @@ export function ChatPage(props: ChatPageProps) {
         </div>
 
         <ChatMessages {...messages} />
-        <ChatComposer {...composer} />
+        <div
+          onInputCapture={(e) => {
+            const target = e.target;
+            if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
+              typingRef.current?.onInput(target.value.trim().length > 0);
+            }
+          }}
+          onKeyDownCapture={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              typingRef.current?.onStop();
+            }
+          }}
+          onSubmitCapture={() => typingRef.current?.onStop()}
+          onBlurCapture={() => typingRef.current?.onStop()}
+        >
+          <ChatComposer {...composer} />
+        </div>
       </div>
 
       {/* 移动端会话抽屉 */}

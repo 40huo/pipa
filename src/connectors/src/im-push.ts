@@ -3,6 +3,11 @@ import type { PushNotification } from "@pipa/protocol";
 import type { StoredImChannel } from "@pipa/core";
 import { signHmacSha256 } from "./webhooks.ts";
 
+export interface ImPushSendOptions {
+  /** 可选原生线程回复关联原消息 ID（飞书 / 钉钉 / Telegram / Webhook） */
+  replyToMessageId?: string;
+}
+
 export interface ImPushDeliveryResult {
   channelId: string;
   kind: StoredImChannel["kind"];
@@ -28,23 +33,51 @@ async function hmacBase64(secret: string, message: string): Promise<string> {
   return btoa(s);
 }
 
-/** 按目标 IM 协议格式向单一通道投递推送通知（支持注入 fetchImpl 离线测试） */
+/** 按目标 IM 协议格式向单一通道投递推送通知（支持注入 fetchImpl 离线测试与线程回复关联） */
 export async function sendImPush(
   channel: StoredImChannel,
   msg: PushNotification,
   fetchImpl: typeof fetch = fetch,
   nowMs = Date.now(),
+  opts?: ImPushSendOptions,
 ): Promise<ImPushDeliveryResult> {
   const urgencyLabel =
     msg.urgency === "critical" ? "🚨 [紧急]" : msg.urgency === "silent" ? "📝" : "🔔";
   const textLine = `${urgencyLabel} ${msg.title}\n\n${msg.body}`;
+  const replyToMessageId = opts?.replyToMessageId?.trim() || undefined;
 
   try {
     if (channel.kind === "feishu") {
+      const isOpenApiMessages =
+        /\/open-apis\/im\/v1\/messages\/?(\?.*)?$/.test(channel.endpointUrl);
+      if (isOpenApiMessages && replyToMessageId) {
+        const [base, query] = channel.endpointUrl.split("?");
+        const replyUrl = `${base!.replace(/\/+$/, "")}/${encodeURIComponent(replyToMessageId)}/reply${query ? `?${query}` : ""}`;
+        const res = await fetchImpl(replyUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            msg_type: "text",
+            content: JSON.stringify({ text: textLine }),
+          }),
+        });
+        const text = await res.text();
+        return {
+          channelId: channel.id,
+          kind: channel.kind,
+          ok: res.ok,
+          status: res.status,
+          externalRef: res.ok ? `feishu:${nowMs}` : undefined,
+          error: res.ok ? undefined : `HTTP ${res.status}: ${text.slice(0, 160)}`,
+        };
+      }
       const payload: Record<string, unknown> = {
         msg_type: "text",
         content: { text: textLine },
       };
+      if (replyToMessageId) {
+        payload.reply_to_message_id = replyToMessageId;
+      }
       if (channel.secret) {
         const timestamp = String(Math.floor(nowMs / 1000));
         // 飞书自定义机器人签名规范：以 `${timestamp}\n${secret}` 为 key，空消息 HMAC-SHA256 Base64
@@ -77,13 +110,17 @@ export async function sendImPush(
         const sep = url.includes("?") ? "&" : "?";
         url = `${url}${sep}timestamp=${timestamp}&sign=${sign}`;
       }
+      const payload: Record<string, unknown> = {
+        msgtype: "markdown",
+        markdown: { title: msg.title, text: `### ${urgencyLabel} ${msg.title}\n\n${msg.body}` },
+      };
+      if (replyToMessageId) {
+        payload.reply_to_message_id = replyToMessageId;
+      }
       const res = await fetchImpl(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          msgtype: "markdown",
-          markdown: { title: msg.title, text: `### ${urgencyLabel} ${msg.title}\n\n${msg.body}` },
-        }),
+        body: JSON.stringify(payload),
       });
       const text = await res.text();
       return {
@@ -97,13 +134,19 @@ export async function sendImPush(
     }
 
     if (channel.kind === "telegram") {
+      const payload: Record<string, unknown> = {
+        chat_id: channel.chatId,
+        text: textLine,
+      };
+      if (replyToMessageId) {
+        payload.reply_to_message_id = /^\d+$/.test(replyToMessageId)
+          ? Number(replyToMessageId)
+          : replyToMessageId;
+      }
       const res = await fetchImpl(channel.endpointUrl, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          chat_id: channel.chatId,
-          text: textLine,
-        }),
+        body: JSON.stringify(payload),
       });
       const text = await res.text();
       return {
@@ -121,6 +164,7 @@ export async function sendImPush(
       event: "pipa.notification",
       sentAt: nowMs,
       notification: msg,
+      ...(replyToMessageId ? { replyToMessageId } : {}),
     });
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (channel.secret) {

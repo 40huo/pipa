@@ -377,6 +377,21 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_budget_alert_period ON budget_alert_log(period_kind, period_key)`,
 
+  // ============================================================
+  // 8c. 全局免打扰时段（Quiet Hours）与在场分流通知策略
+  // ============================================================
+  `CREATE TABLE IF NOT EXISTS notification_settings (
+    id TEXT PRIMARY KEY CHECK(id = 'singleton'),
+    quiet_hours_enabled INTEGER NOT NULL DEFAULT 0,
+    quiet_hours_start TEXT NOT NULL DEFAULT '23:00',
+    quiet_hours_end TEXT NOT NULL DEFAULT '08:00',
+    quiet_hours_timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+    suppress_im_when_web_active INTEGER NOT NULL DEFAULT 1,
+    typing_yield_ttl_ms INTEGER NOT NULL DEFAULT 15000,
+    updated_at INTEGER NOT NULL DEFAULT 0
+  )`,
+  `INSERT OR IGNORE INTO notification_settings (id, updated_at) VALUES ('singleton', 0)`,
+
   // 9. 角色可删除，账本只留标识快照，不做级联删除。
   `CREATE TABLE IF NOT EXISTS agent_roles (
     id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,

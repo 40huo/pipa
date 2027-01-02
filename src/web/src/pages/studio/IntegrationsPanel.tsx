@@ -19,16 +19,23 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty.tsx";
 import { Frame, FramePanel } from "@/components/ui/frame.tsx";
+import { NotificationPolicyPanel } from "../../components/studio/NotificationPolicyPanel.tsx";
 import { qk } from "../../lib/query.ts";
 import { rpcCall } from "../../lib/rpc.ts";
 import type { useStudio } from "./useStudio.ts";
 
 export function IntegrationsPanel({
-  qc, imQuery, showNotice, setImDialogOpen,
+  qc, imQuery, notificationPolicyQuery, showNotice, setImDialogOpen,
 }: ReturnType<typeof useStudio>["integrations"]) {
   return (
-    <div className="flex flex-col gap-4">
-      <h2 className="text-sm font-semibold text-foreground">IM 推送通道</h2>
+    <div className="flex flex-col gap-6">
+      <NotificationPolicyPanel
+        policy={notificationPolicyQuery.data}
+        isLoading={notificationPolicyQuery.isLoading}
+        onNotice={showNotice}
+      />
+      <div className="flex flex-col gap-4">
+        <h2 className="text-sm font-semibold text-foreground">IM 推送通道</h2>
       {(imQuery.data ?? []).length === 0 ? (
         <Empty>
           <EmptyHeader>
@@ -118,6 +125,7 @@ export function IntegrationsPanel({
           </FramePanel>
         </Frame>
       )}
+      </div>
     </div>
   );
 }

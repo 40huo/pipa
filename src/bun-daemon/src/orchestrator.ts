@@ -27,6 +27,8 @@ import {
   type TaskRunCancelResult,
   type TaskRunSteerResult,
   type ThreadContextUsage,
+  type TypingHeartbeatInput,
+  type TypingHeartbeatResult,
   type WorkflowFrame,
 } from "@pipa/protocol";
 import type { BlobStore, SandboxHost, SecretProxy } from "@pipa/platform";
@@ -53,6 +55,7 @@ import {
   LlmConfigService,
   MutationIdempotencyService,
   type MutationReceipt,
+  NotificationPolicyService,
   OriginMessageService,
   OutboxService,
   parseCompactCommand,
@@ -183,11 +186,15 @@ export class PipaLocalOrchestrator {
       lastSilentReason: SilentReason | null;
       lastSilentAt: number | null;
       lastSilentUserInitiated: boolean;
+      quietHoursActive?: boolean;
+      typingActive?: boolean;
     }) => Promise<void> | void
   >();
   private readonly contextUsageListeners = new Set<
     (usage: ThreadContextUsage) => Promise<void> | void
   >();
+  private readonly activeChatTurns = new Map<string, string>();
+  private unsubscribeActiveChatTrace: (() => void) | null = null;
   readonly db: BunSqliteDB;
   readonly blobs: BlobStore;
   readonly attachments: ChatAttachmentService;
@@ -219,6 +226,7 @@ export class PipaLocalOrchestrator {
   readonly receipts: ExecutionReceiptService;
   readonly llmConfig: LlmConfigService;
   readonly budget: BudgetService;
+  readonly notificationPolicy: NotificationPolicyService;
   readonly imChannels: ImChannelService;
   readonly pushedNotifications: PushNotification[] = [];
 
@@ -235,6 +243,10 @@ export class PipaLocalOrchestrator {
       now: this.now,
     });
     this.budget = new BudgetService(this.db, {
+      now: this.now,
+      defaultTimezone: opts.defaultTimezone,
+    });
+    this.notificationPolicy = new NotificationPolicyService(this.db, {
       now: this.now,
       defaultTimezone: opts.defaultTimezone,
     });
@@ -288,6 +300,20 @@ export class PipaLocalOrchestrator {
     this.chat = new ChatService(db, this.now);
     this.attachments = new ChatAttachmentService(db, this.blobs, this.bb, this.now);
     this.traces = new ExecutionTraceService(db, this.now);
+    this.unsubscribeActiveChatTrace = this.traces.subscribe((target, chunk) => {
+      if (!("threadId" in target)) return;
+      const terminal =
+        chunk.kind === "finished" ||
+        (chunk.kind === "state" &&
+          (chunk.state === "idle" || chunk.state === "done" || chunk.state === "aborted"));
+      if (terminal) {
+        if (this.activeChatTurns.get(target.threadId) === target.turnId) {
+          this.activeChatTurns.delete(target.threadId);
+        }
+      } else {
+        this.activeChatTurns.set(target.threadId, target.turnId);
+      }
+    });
     const store = new WorkflowStore(db, this.now, (frames, deliveries) => {
       for (const frame of frames) for (const listener of this.workflowListeners) listener(frame);
       for (const type of deliveries) this.wakeDeliveries(type);
@@ -513,7 +539,11 @@ export class PipaLocalOrchestrator {
 
   async emitConciergeState(): Promise<void> {
     if (this.conciergeStateListeners.size === 0) return;
-    const snap = await this.conciergeState.getSnapshot(this.now());
+    const nowMs = this.now();
+    const [snap, quietHoursActive] = await Promise.all([
+      this.conciergeState.getSnapshot(nowMs),
+      this.notificationPolicy.isQuietHoursActive(nowMs),
+    ]);
     const payload = {
       presenceState: snap.presenceState,
       holdingUpdatesCount: snap.holdingUpdatesCount,
@@ -521,10 +551,64 @@ export class PipaLocalOrchestrator {
       lastSilentReason: snap.lastSilentReason,
       lastSilentAt: snap.lastSilentAt,
       lastSilentUserInitiated: snap.lastSilentUserInitiated,
+      quietHoursActive,
+      typingActive: this.conciergeState.isTypingActive(nowMs),
     };
     for (const listener of this.conciergeStateListeners) {
       await listener(payload);
     }
+  }
+
+  /** 更新 Web 输入框打字礼让心跳；停止输入且不在免打扰时段时触发合批吐出暂存更新 */
+  async setTypingState(
+    input: TypingHeartbeatInput,
+    nowMs = this.now(),
+  ): Promise<TypingHeartbeatResult> {
+    const policy = await this.notificationPolicy.getPolicy();
+    const res = this.conciergeState.setTyping(
+      {
+        threadId: input.threadId,
+        typing: Boolean(input.typing),
+        ttlMs: input.ttlMs ?? policy.typingYieldTtlMs,
+      },
+      nowMs,
+    );
+    if (res.wasTyping && !res.typingActive) {
+      const quietHoursActive = await this.notificationPolicy.isQuietHoursActive(nowMs);
+      if (!quietHoursActive) {
+        const woke = await this.conciergeState.checkAndEnqueueDueWake(nowMs, {
+          quietHoursActive: false,
+          typingActive: false,
+          forceFlushQuiet: true,
+        });
+        if (woke && !this.opts.deferDeliveryToOutbox) {
+          await this.drainOutbox(nowMs);
+        }
+      }
+    }
+    if (res.wasTyping !== res.typingActive) {
+      await this.emitConciergeState();
+    }
+    return { typingActive: res.typingActive, expiresAt: res.expiresAt };
+  }
+
+  isThreadRunning(threadId: string): boolean {
+    return this.activeChatTurns.has(threadId);
+  }
+
+  async ensureProjectThread(projectId: string): Promise<ChatThread> {
+    const id = `project:${projectId}`;
+    await this.db.run(
+      `INSERT OR IGNORE INTO chat_threads(id, scope, project_id, title, is_default, created_at)
+       VALUES (?, ?, ?, '项目对话', 1, ?)`,
+      [id, id, projectId, this.now()],
+    );
+    return this.chat.get(id);
+  }
+
+  async getThreadSession(threadId: string) {
+    const thread = await this.chat.get(threadId);
+    return this.sessions.threadSession(thread);
   }
 
   async emitContextUsage(usage: ThreadContextUsage): Promise<void> {
@@ -539,6 +623,7 @@ export class PipaLocalOrchestrator {
   }
 
   async recordUserActivity(nowMs = this.now(), opts?: { deferDrain?: boolean }) {
+    this.conciergeState.clearTyping();
     const res = await this.conciergeState.recordUserActivity(nowMs);
     const idleTargets = await this.db.query<{ target: string }>(
       `SELECT DISTINCT target FROM schedules WHERE status = 'active' AND kind = 'idle'`,
@@ -603,6 +688,8 @@ export class PipaLocalOrchestrator {
       lastSilentReason: SilentReason | null;
       lastSilentAt: number | null;
       lastSilentUserInitiated: boolean;
+      quietHoursActive?: boolean;
+      typingActive?: boolean;
     }) => Promise<void> | void;
     onContextUsage?: (usage: ThreadContextUsage) => Promise<void> | void;
   }): void {
@@ -917,9 +1004,11 @@ export class PipaLocalOrchestrator {
   async getConciergeStatus(): Promise<ConciergeStatus> {
     const unit = await this.getConcierge();
     const modelStatus = this.getModelStatus();
-    const [workers, wake] = await Promise.all([
+    const nowMs = this.now();
+    const [workers, wake, quietHoursActive] = await Promise.all([
       this.agents.listRoles(),
-      this.conciergeState.getSnapshot(this.now()),
+      this.conciergeState.getSnapshot(nowMs),
+      this.notificationPolicy.isQuietHoursActive(nowMs),
     ]);
     return {
       roleId: unit.roleId,
@@ -934,6 +1023,8 @@ export class PipaLocalOrchestrator {
       lastUserActivityAt: wake.lastUserActivityAt,
       holdingUpdatesCount: wake.holdingUpdatesCount,
       nextWakeHint: wake.nextWakeHint,
+      quietHoursActive,
+      typingActive: this.conciergeState.isTypingActive(nowMs),
     };
   }
 
@@ -1333,8 +1424,12 @@ export class PipaLocalOrchestrator {
     this.inbox.tick(currentMs);
     this.wakeups.tick(currentMs);
 
-    // 检查 Quiet Wake / Time Limit Wake 单飞入队 Outbox
-    const woke = await this.conciergeState.checkAndEnqueueDueWake(currentMs);
+    // 检查 Quiet Wake / Time Limit Wake 单飞入队 Outbox（尊重免打扰时段与打字礼让）
+    const quietHoursActive = await this.notificationPolicy.isQuietHoursActive(currentMs);
+    const woke = await this.conciergeState.checkAndEnqueueDueWake(currentMs, {
+      quietHoursActive,
+      typingActive: this.conciergeState.isTypingActive(currentMs),
+    });
     if (woke) {
       await this.emitConciergeState();
     }
@@ -1461,6 +1556,9 @@ export class PipaLocalOrchestrator {
       await this.runner.close();
       this.nodes.close();
       await this.sessions.close();
+      this.unsubscribeActiveChatTrace?.();
+      this.unsubscribeActiveChatTrace = null;
+      this.activeChatTurns.clear();
       this.alarms.clear();
       if (!this.closed) {
         try {

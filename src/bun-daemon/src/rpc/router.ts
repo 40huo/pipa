@@ -55,6 +55,7 @@ function handlerFor(method: string) {
     case "im":
     case "llm":
     case "budget":
+    case "notifications":
     case "usage":
     case "settings":
     case "teach":
