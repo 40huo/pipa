@@ -328,7 +328,7 @@ interface TaskPermissionDescriptor {
 }
 
 export function describeTaskPermission(
-  task: Pick<Task, "parentTaskId" | "requiresHumanReview">,
+  task: Pick<Task, "parentTaskId" | "requiresHumanReview" | "effectiveAutonomyMode">,
 ): TaskPermissionDescriptor {
   if (!task.parentTaskId) {
     return {
@@ -337,6 +337,12 @@ export function describeTaskPermission(
       shortLabel: "终审归人",
       description: "顶层任务禁止任何 Agent 标 done，必须由人工最终验收",
       variant: "outline",
+    };
+  }
+  if (task.effectiveAutonomyMode === "manual") {
+    return {
+      kind: "human_gate", label: "人工派发与验收", shortLabel: "人工确认", variant: "warning",
+      description: "每个阶段都需人确认派发和验收。前置任务结束后，下一阶段等待人工派发。",
     };
   }
   if (task.requiresHumanReview) {

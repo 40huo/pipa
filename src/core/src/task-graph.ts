@@ -1,12 +1,12 @@
 import type {
-  ActorKind, DispatchMode, RequiredCheck, Task, TaskBlocker, TaskChildren, TaskDisconnectSnapshot,
+  ActorKind, AutonomyMode, DispatchMode, RequiredCheck, Task, TaskBlocker, TaskChildren, TaskDisconnectSnapshot,
   TaskGraphInput, TaskListFilter, TaskStatus, TaskStatusInput, TaskWaitReason,
 } from "@pipa/protocol";
 import { ulid } from "ulid";
 import { normalizeBbUri } from "./blackboard.ts";
 import {
   assertChecksPassed, assertDeliverySource, checkResults, commitRefs, inspectDelivery, recordIntegration, requiredChecks,
-  type InspectedDelivery,
+  assertNotRollingBack, resetCheckFailures, type InspectedDelivery,
 } from "./commit-delivery.ts";
 import { readDeliveryHead } from "./worktree.ts";
 import type { MutationReceipt } from "./idempotency.ts";
@@ -52,24 +52,34 @@ function status(value: TaskStatusInput): TaskStatus {
   return value;
 }
 
+function autonomy(value: AutonomyMode | null | undefined, actor: ActorKind = "human") {
+  if (value === undefined) return null;
+  if (actor !== "human") throw new Error("FORBIDDEN_AUTONOMY：只有人可以设置任务自主度");
+  if (value !== null && value !== "manual" && value !== "supervised") throw new Error("无效的任务自主度");
+  return value;
+}
+
 const projection = `SELECT t.id,t.project_id projectId,t.title,t.status,t.role_id roleId,t.note,
   t.doc_uri docUri,t.request_text requestText,t.origin_message_id originMessageId,t.wait_reason waitReason,
   t.wait_summary waitSummary,t.last_failure_summary lastFailureSummary,t.outcome_at outcomeAt,
   t.created_at createdAt,t.updated_at updatedAt,t.parent_task_id parentTaskId,t.stage,
   t.requires_human_review requiresHumanReview,t.priority,t.dispatch_mode dispatchMode,
+  t.autonomy_mode autonomyMode,t.check_pause_json checkPauseJson,
+  CASE WHEN EXISTS (SELECT 1 FROM manual_tasks m WHERE m.id=t.id) THEN 'manual' ELSE 'supervised' END effectiveAutonomyMode,
   t.node_id nodeId,t.repo_ref repoRef,t.worktree_path worktreePath,t.branch,t.base_sha baseSha,
   t.required_checks_json checksJson,t.pr_ref prRef,t.delivery_run_id deliveryRunId,
   (SELECT head_sha FROM task_runs WHERE id=t.delivery_run_id AND task_id=t.id AND status='done') headSha,
   t.owner_run_id ownerRunId,t.disconnect_snapshot_json disconnectSnapshotJson,
   (SELECT json_group_array(json_object('taskId',taskId,'title',title,'status',status,'stage',stage,'via',via))
    FROM task_blockers b WHERE b.task_id=t.id) blockers`;
-type Row = Task & { blockers: string; disconnectSnapshotJson: string | null; checksJson: string };
-function project({ blockers, disconnectSnapshotJson, checksJson, ...task }: Row): Task {
+type Row = Task & { blockers: string; disconnectSnapshotJson: string | null; checksJson: string; checkPauseJson: string | null };
+function project({ blockers, disconnectSnapshotJson, checksJson, checkPauseJson, ...task }: Row): Task {
   const blockedBy: TaskBlocker[] = JSON.parse(blockers);
   const disconnectSnapshot = disconnectSnapshotJson
     ? parseStoredJson<TaskDisconnectSnapshot | null>(disconnectSnapshotJson, null)
     : null;
   return { ...task, ...commitRefs(task.baseSha, task.headSha), requiredChecks: requiredChecks(JSON.parse(checksJson)),
+    checkPause: checkPauseJson ? JSON.parse(checkPauseJson) : null,
     status: status(task.status), requiresHumanReview: !!task.requiresHumanReview,
     blockedBy, blockedCount: new Set(blockedBy.map(b => b.taskId)).size, disconnectSnapshot };
 }
@@ -92,7 +102,8 @@ export class TaskGraph {
 
   isCurrentDispatch(id: string, key: string) {
     // v3.4 已入队但尚未送达的旧单没有派发键，仍要支持升级补送。
-    return !!this.db.get(`SELECT 1 FROM tasks WHERE id=? AND
+    return !!this.db.get(`SELECT 1 FROM tasks t WHERE id=? AND t.check_pause_json IS NULL AND
+      NOT EXISTS (SELECT 1 FROM manual_tasks m WHERE m.id=t.id) AND
       (dispatch_key=? OR (dispatch_key IS NULL AND dispatch_thread_id IS NULL AND ?='task.dispatch:'||id))`, id, key, key);
   }
 
@@ -190,15 +201,18 @@ export class TaskGraph {
     if (input.origin && originId) this.db.execute(originInsert({ ...input.origin, projectId }, originId, ts));
     this.db.run(`INSERT INTO tasks(id,project_id,title,status,role_id,note,doc_uri,request_text,origin_message_id,
       wait_reason,wait_summary,last_failure_summary,outcome_at,created_at,updated_at,parent_task_id,stage,
-      requires_human_review,priority,dispatch_mode,dispatch_thread_id,dispatch_key,collector_id,required_checks_json,pr_ref)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      requires_human_review,priority,dispatch_mode,dispatch_thread_id,dispatch_key,collector_id,required_checks_json,pr_ref,autonomy_mode)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       id, projectId, required(input.title, "任务标题", 1024), status(input.status ?? "todo"), route.role,
       input.note ?? "", docUri, input.requestText ?? "", originId, input.waitReason ?? null, input.waitSummary ?? null,
       input.lastFailureSummary ?? null, input.outcomeAt ?? null, ts, ts, parent, stage,
       Number(flag(input.requiresHumanReview ?? false)), priority(input.priority), route.mode, route.thread,
-      route.mode === "backlog_only" ? null : `task.dispatch:${id}`, input.collectorId ?? null, JSON.stringify(checks), pr);
+      route.mode === "backlog_only" ? null : `task.dispatch:${id}`, input.collectorId ?? null, JSON.stringify(checks), pr,
+      autonomy(input.autonomyMode, input.actor));
     if (input.blockedBy !== undefined) this.validateEdges(id, projectId, input.blockedBy, ts);
     const task = this.get(id)!;
+    if (task.effectiveAutonomyMode === "manual" && input.actor === "agent" && task.status !== "todo")
+      throw new Error("FORBIDDEN_AUTONOMY：人工模式下只能创建待派发的子任务");
     if (task.status === "done") this.assertRequiredPredecessors(task);
     if (task.blockedCount && task.status === "doing") throw new Error("TASK_BLOCKED：前置任务尚未结束");
     return task;
@@ -219,6 +233,8 @@ export class TaskGraph {
   private reviewable(id: string, scope?: string) {
     const task = this.get(id);
     if (!task || (scope && scope !== task.projectId)) throw new Error("FORBIDDEN_PROJECT_SCOPE：只能验收本项目子任务");
+    if (task.effectiveAutonomyMode === "manual")
+      throw new Error("FORBIDDEN_AUTONOMY：人工模式的子任务须由人验收后才能推进阶段");
     if (!task.parentTaskId || task.requiresHumanReview || task.status !== "in_review" || task.blockedCount)
       throw new Error("FORBIDDEN_AGENT_DONE：仅可验收已交付且无阻塞的普通子任务，顶层和高风险任务须由人确认");
     return task;
@@ -240,6 +256,17 @@ export class TaskGraph {
       if (!task || before.ownerRunId !== task.ownerRunId || before.deliveryRunId !== task.deliveryRunId)
         throw new Error("CHECK_REQUIRED：工作树归属或交付已变化，请刷新后重试");
       recordIntegration(this.db, task, sha, prRef);
+      return this.get(id)!;
+    }, receipt);
+  }
+
+  confirmRetry(id: string, failedRunId: string, receipt?: MutationReceipt) {
+    return this.db.write(() => {
+      const task = this.get(id);
+      if (!task?.checkPause || task.checkPause.attempts[1].runId !== failedRunId)
+        throw new Error("CHECK_REQUIRED：暂停记录已变化，请刷新任务后重新确认");
+      assertNotRollingBack(this.db, id);
+      resetCheckFailures(this.db, id, "confirmed");
       return this.get(id)!;
     }, receipt);
   }
@@ -292,7 +319,12 @@ export class TaskGraph {
 
   private patch(cur: Task, patch: TaskPatch, actor: ActorKind, approved = false, inspected?: InspectedDelivery) {
     const { id, projectId } = cur;
+    assertNotRollingBack(this.db, id);
     const next = status(patch.status ?? cur.status);
+    const policy = patch.autonomyMode === undefined ? cur.autonomyMode : autonomy(patch.autonomyMode, actor);
+    if (cur.checkPause && !(actor === "human" && next === "cancelled") &&
+        (next !== "waiting" || patch.waitReason !== undefined || patch.waitSummary !== undefined))
+      throw new Error("CHECK_PAUSED：请先由人确认检查前提，或补充指令重新派发");
     if (next === "done" && actor !== "human" && !approved)
       throw new Error("FORBIDDEN_AGENT_DONE：普通更新最多推进到 in_review，done 需要人工确认");
     if (next === "done" && cur.status !== "done") assertChecksPassed(this.db, cur, inspected);
@@ -300,6 +332,11 @@ export class TaskGraph {
     const stage = patch.stage === undefined ? parent ? cur.stage ?? null : null : patch.stage;
     const review = patch.requiresHumanReview === undefined ? !!cur.requiresHumanReview : flag(patch.requiresHumanReview);
     if (actor !== "human") {
+      if (cur.effectiveAutonomyMode === "manual" &&
+          (stage !== cur.stage || patch.blockedBy !== undefined || patch.dispatchMode !== undefined ||
+            (patch.roleId !== undefined && patch.roleId !== cur.roleId) ||
+            (next !== cur.status && !(cur.status === "doing" && (next === "in_review" || next === "waiting")))))
+        throw new Error("FORBIDDEN_AUTONOMY：人工模式的派发、阶段调整和验收须由人确认");
       if (cur.requiredChecks?.length && stage !== cur.stage)
         throw new Error("FORBIDDEN_AGENT_DONE：仅人可调整必需检查任务的阶段");
       if (parent !== cur.parentTaskId || (cur.requiresHumanReview && (!review || next === "cancelled")))
@@ -318,7 +355,7 @@ export class TaskGraph {
     const key = (route?.mode ?? mode) === "backlog_only" ? null : `task.dispatch:${id}:${ulid()}`;
     this.db.run(`UPDATE tasks SET title=?,status=?,role_id=?,note=?,doc_uri=?,request_text=?,origin_message_id=?,
       wait_reason=?,wait_summary=?,last_failure_summary=?,outcome_at=?,updated_at=?,parent_task_id=?,stage=?,
-      requires_human_review=?,priority=?,dispatch_mode=?,dispatch_thread_id=coalesce(?,dispatch_thread_id),
+      requires_human_review=?,priority=?,autonomy_mode=?,dispatch_mode=?,dispatch_thread_id=coalesce(?,dispatch_thread_id),
       dispatch_key=CASE WHEN ? THEN ? ELSE dispatch_key END,
       delivery_run_id=CASE WHEN ? THEN NULL ELSE delivery_run_id END WHERE id=?`,
       patch.title === undefined ? cur.title : required(patch.title, "任务标题", 1024), next, route?.role ?? role,
@@ -328,12 +365,14 @@ export class TaskGraph {
       patch.waitSummary !== undefined ? patch.waitSummary : closed ? null : cur.waitSummary ?? null,
       patch.lastFailureSummary !== undefined ? patch.lastFailureSummary : cur.lastFailureSummary ?? null,
       patch.outcomeAt !== undefined ? patch.outcomeAt : cur.outcomeAt ?? (next === "done" ? ts : null),
-      ts, parent, stage, Number(review), priority(patch.priority ?? cur.priority), route?.mode ?? mode,
+      ts, parent, stage, Number(review), priority(patch.priority ?? cur.priority), policy ?? null, route?.mode ?? mode,
       route?.thread ?? null, Number(reroute), key, Number(next === "cancelled" || (cur.status === "done" && next !== "done")), id);
     if (patch.blockedBy !== undefined || parent !== cur.parentTaskId || stage !== cur.stage)
       this.validateEdges(id, projectId, patch.blockedBy, ts);
     if (closed || role !== cur.roleId) for (const sql of retireRetries(id, ts)) this.db.execute(sql);
     if (closed) {
+      if (actor === "human" && next === "cancelled" && cur.status !== "cancelled")
+        resetCheckFailures(this.db, id, "cancelled");
       this.db.run("UPDATE schedules SET status='completed',next_fire_at=NULL,updated_at=? WHERE task_id=? AND status='active'", ts, id);
       this.db.run(`UPDATE url_watches SET status='cancelled',next_check_at=NULL,last_check_outcome='task_closed',updated_at=?
         WHERE task_id=? AND status='active'`, ts, id);

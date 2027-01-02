@@ -2,7 +2,7 @@
 // - 从固定 baseSha 为每个可写研发任务创建独立 worktree 与分支，绝不直接写入主检出
 // - 断连时探测未提交改动并留存定位信息；严格隔离控制面数据目录（SQLite / 主密钥）
 import { realpathSync } from "node:fs";
-import { mkdir, realpath, stat } from "node:fs/promises";
+import { lstat, mkdir, realpath, stat } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ProjectRepoConfig, ProjectRepoConfigInput, ProjectRepoInspection } from "@pipa/protocol";
 
@@ -28,7 +28,7 @@ function gitEnv(): Record<string, string> {
 }
 
 async function runGit(
-  cwd: string, args: string[], { readOnly, signal }: { readOnly?: boolean; signal?: AbortSignal } = {},
+  cwd: string, args: string[], { readOnly, localOnly, signal }: { readOnly?: boolean; localOnly?: boolean; signal?: AbortSignal } = {},
 ): Promise<GitCommandResult> {
   const timeoutMs = readOnly ? 5000 : 30_000;
   signal?.throwIfAborted();
@@ -38,7 +38,7 @@ async function runGit(
     stdout: "pipe",
     stderr: "pipe",
     // 即使是部分克隆，探测也不能触发隐式拉取或刷新索引。
-    env: readOnly ? { ...gitEnv(), GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" } : gitEnv(),
+    env: readOnly || localOnly ? { ...gitEnv(), GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" } : gitEnv(),
   });
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -218,12 +218,14 @@ export async function inspectWorktreeState(worktreePath: string): Promise<Worktr
 }
 
 /** 取证必须能确认目录、分支、提交和干净状态，不能沿用断连快照的容错默认值。 */
-export async function readDeliveryHead(worktreePath: string, branch: string, expected?: string): Promise<string> {
+export async function readDeliveryHead(worktreePath: string, branch: string, expected?: string, signal?: AbortSignal): Promise<string> {
+  const options = { localOnly: true, signal };
   const [top, ref, status] = await Promise.all([
-    runGit(worktreePath, ["rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"]),
-    runGit(worktreePath, ["symbolic-ref", "--quiet", "HEAD"]),
-    runGit(worktreePath, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"]),
+    runGit(worktreePath, ["rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"], options),
+    runGit(worktreePath, ["symbolic-ref", "--quiet", "HEAD"], options),
+    runGit(worktreePath, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"], options),
   ]).catch(() => {
+    signal?.throwIfAborted();
     throw new Error("CHECK_REQUIRED：无法访问任务工作树或启动 Git，请检查目录和执行权限");
   });
   const [root, sha] = top.stdout.trim().split(/\r?\n/);
@@ -373,13 +375,76 @@ export class GitWorktreeManager {
   }
 
   /** 远端 Runner 的别名在本机没有对应路径。 */
-  async resolveLocalRepoRoot(repoConfig: ProjectRepoConfig): Promise<string | null> {
+  async resolveLocalRepoRoot(repoConfig: ProjectRepoConfig, signal?: AbortSignal): Promise<string | null> {
     const candidate = repoPath(repoConfig.localPath);
     const path = candidate && this.localPath(candidate);
     if (!path) return null;
-    const repo = await this.locateRepo(path);
+    const repo = await this.locateRepo(path, signal);
     if (repo.error) throw new Error(repo.error);
     return repo.resolvedPath;
+  }
+
+  async rollbackTaskWorktree(input: {
+    projectId: string; taskId: string; repoConfig: ProjectRepoConfig; worktreePath: string;
+    branch: string; rollbackRef: string; backupRef: string; signal?: AbortSignal;
+    beforeReset: (fromSha: string) => void;
+  }) {
+    const { projectId, taskId, repoConfig, worktreePath, branch, rollbackRef, backupRef, signal } = input;
+    const unsafe = () => new Error("ROLLBACK_UNSAFE：无法核实任务分支、固定基线或隔离工作树的归属，请检查现场");
+    const task = sanitizeSegment(taskId);
+    const root = await this.resolveLocalRepoRoot(repoConfig, signal);
+    if (!root || branch !== `pipa/task-${task}` || repoConfig.defaultBranch === branch ||
+        repoConfig.defaultBranch === `refs/heads/${branch}` || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(rollbackRef) ||
+        !/^refs\/pipa\/rollbacks\/[A-Z0-9]+$/.test(backupRef)) throw unsafe();
+    const expectedRoot = repoConfig.worktreeRoot ?? join(this.sandboxRoot, sanitizeSegment(projectId), "worktrees");
+    const dir = await realpath(worktreePath).catch(() => null);
+    if (!dir || dir !== worktreePath || dir !== join(resolveRealOrAbs(expectedRoot), task) ||
+        isInsideOrEqual(dir, root) || isInsideOrEqual(root, dir) ||
+        !(await lstat(join(dir, ".git")).catch(() => null))?.isFile()) throw unsafe();
+    this.assertIsolatedPath(dir, true);
+
+    const git = async (cwd: string, args: string[], write = false) => {
+      const result = await runGit(cwd, ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", ...args],
+        { readOnly: !write, localOnly: true, signal });
+      if (result.exitCode) {
+        if (!write) throw unsafe();
+        throw new Error("ROLLBACK_UNSAFE：Git 操作失败，请核实任务分支和未提交改动后再试");
+      }
+      return result.stdout.trimEnd();
+    };
+    const ref = `refs/heads/${branch}`;
+    const [common, identity, registered, actualRef, fromSha, base] = await Promise.all([
+      git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+      git(dir, ["rev-parse", "--show-toplevel", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir"]),
+      git(root, ["worktree", "list", "--porcelain", "-z"]),
+      git(dir, ["symbolic-ref", "--quiet", "HEAD"]),
+      git(dir, ["rev-parse", "--verify", "HEAD^{commit}"]),
+      git(dir, ["rev-parse", "--verify", `${rollbackRef}^{commit}`]),
+    ]);
+    const [top, admin, parent] = identity.split(/\r?\n/);
+    const owners = registered.split("\0\0").map(line => line.split("\0")).filter(fields => fields.includes(`branch ${ref}`));
+    // 仅属主仓库登记的唯一附属检出可写。主检出、切分支、伪造 .git 或跨库挂接都拒绝。
+    if (actualRef !== ref || top !== dir || parent !== common || !admin || dirname(admin) !== join(common, "worktrees") ||
+        await realpath(admin).catch(() => null) !== admin || base !== rollbackRef || owners.length !== 1 ||
+        owners[0]?.[0] !== `worktree ${dir}` || !owners[0].includes(`HEAD ${fromSha}`)) throw unsafe();
+    // read-tree 只重置索引和文件，不能残留合并或变基状态影响下次提交。
+    for (const name of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"]) {
+      const active = await lstat(join(admin, name)).catch((err: NodeJS.ErrnoException) => {
+        if (err.code !== "ENOENT") throw unsafe();
+        return null;
+      });
+      if (active) throw new Error("ROLLBACK_UNSAFE：请先在任务工作树结束或中止当前 Git 操作");
+    }
+    const target = [`--git-dir=${admin}`, `--work-tree=${dir}`];
+    await git(dir, [...target, "update-ref", "--no-deref", backupRef, fromSha, ""], true);
+    signal?.throwIfAborted();
+    input.beforeReset(fromSha);
+    // 显式 CAS 任务引用，绝不通过可切换的 HEAD 移动其他分支。清理保留忽略项和嵌套仓库。
+    await git(dir, [...target, "update-ref", "--no-deref", ref, rollbackRef, fromSha], true);
+    await git(dir, [...target, "read-tree", "--reset", "-u", "--no-recurse-submodules", rollbackRef], true);
+    await git(dir, [...target, "clean", "-fd", "--", "."], true);
+    await readDeliveryHead(dir, branch, rollbackRef, signal);
+    return fromSha;
   }
 
   /**

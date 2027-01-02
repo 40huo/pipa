@@ -311,6 +311,8 @@ export class WriteLeaseService {
       while (true) {
         const active = this.getActiveByKey(key);
         if (!active || active.ownerRunId === ownerRunId) break;
+        if (active.ownerRunId.startsWith("rollback:"))
+          throw new Error("LEASE_BUSY：回退期间不接受新的派发，请核实现场后再试");
         const remaining = deadline !== undefined ? deadline - Date.now() : undefined;
         if (remaining !== undefined && remaining <= 0) {
           throw new Error("LEASE_TIMEOUT：等待写租约超时");

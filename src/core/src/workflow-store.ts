@@ -68,6 +68,7 @@ export class WorkflowStore {
       if (frames.some(f => f.type === "task.updated") && !deliveries.some(d => d.type === "task.dispatch") &&
         this.get(`SELECT 1 FROM outbox o JOIN tasks t ON t.dispatch_key=o.idempotency_key
           WHERE o.status='pending' AND o.event_type='task.dispatch' AND o.next_attempt_at<=? AND t.status='todo'
+          AND NOT EXISTS (SELECT 1 FROM manual_tasks m WHERE m.id=t.id)
           AND NOT EXISTS (SELECT 1 FROM task_blockers WHERE task_id=t.id) LIMIT 1`, ts))
         deliveries.push({ type: "task.dispatch" });
       return { value, frames, deliveries };
@@ -83,6 +84,7 @@ export class WorkflowStore {
         CASE WHEN dispatch_mode='direct_worker' THEN 'worker:'||role_id ELSE dispatch_thread_id END,
         json_object('taskId',id,'mode',dispatch_mode,'threadId',dispatch_thread_id,'roleId',role_id),?,?
       FROM tasks t WHERE t.status='todo' AND t.dispatch_key IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM manual_tasks m WHERE m.id=t.id)
         AND NOT EXISTS (SELECT 1 FROM outbox WHERE idempotency_key=t.dispatch_key)
         AND NOT EXISTS (SELECT 1 FROM task_blockers WHERE task_id=t.id)`, ts, ts);
   }

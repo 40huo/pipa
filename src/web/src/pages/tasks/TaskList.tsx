@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { Fragment } from "react";
 import { Badge } from "@/components/ui/badge.tsx";
+import { AutonomyBadge } from "@/components/task/TaskAutonomy.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { Frame, FramePanel } from "@/components/ui/frame.tsx";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/ui/menu.tsx";
@@ -138,7 +139,8 @@ export function TaskList({
                                     <span>{cBlock.manualLabel}</span>
                                   </Badge>
                                 ) : null}
-                                {child.requiresHumanReview ? (
+                                <AutonomyBadge task={child} />
+                                {child.requiresHumanReview && child.effectiveAutonomyMode !== "manual" ? (
                                   <Badge size="sm" variant="outline" className="shrink-0">
                                     <ShieldCheck className="size-3" />
                                     <span>人工卡点</span>

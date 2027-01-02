@@ -2,6 +2,7 @@
 // 默认选中 auto_lead 主管/总管家自动派活，直派模式包含总管家与全部已启用 Worker
 import type { AgentRole, DispatchMode, Project, RequiredCheck, Task, TaskPriority } from "@pipa/protocol";
 import { CheckPicker } from "./task/TaskChecks.tsx";
+import { AutonomyPicker } from "./task/TaskAutonomy.tsx";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, GitBranch, Inbox, UserCheck } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
@@ -78,6 +79,8 @@ export function CreateTaskDialog({
   const [priority, setPriority] = useState<TaskPriority>("none");
   const [stageInput, setStageInput] = useState("");
   const [requiresHumanReview, setRequiresHumanReview] = useState(false);
+  const [autonomyMode, setAutonomyMode] = useState<Task["autonomyMode"]>(null);
+  const manual = autonomyMode === "manual";
   const [checks, setChecks] = useState<RequiredCheck[]>([]);
   const [error, setError] = useState<string | null>(null);
 
@@ -95,6 +98,7 @@ export function CreateTaskDialog({
     setPriority(initialPriority ?? "none");
     setStageInput(typeof initialStage === "number" && initialStage > 0 ? String(initialStage) : "");
     setRequiresHumanReview(Boolean(initialRequiresHumanReview));
+    setAutonomyMode(null);
     setChecks([]);
     setError(null);
   }, [
@@ -142,7 +146,7 @@ export function CreateTaskDialog({
   const mutation = useMutation({
     mutationFn: async () => {
       if (!title.trim()) throw new Error("请输入任务标题");
-      if (dispatchMode === "direct_worker" && !roleId) {
+      if (!manual && dispatchMode === "direct_worker" && !roleId) {
         throw new Error("直派执行时请选择目标角色");
       }
       const parsedStage = stageInput.trim() ? Number.parseInt(stageInput.trim(), 10) : null;
@@ -154,8 +158,9 @@ export function CreateTaskDialog({
         {
           title: title.trim(),
           projectId: projectId || undefined,
-          dispatchMode,
-          roleId: dispatchMode === "direct_worker" ? roleId : undefined,
+          autonomyMode: autonomyMode ?? undefined,
+          dispatchMode: manual ? "backlog_only" : dispatchMode,
+          roleId: !manual && dispatchMode === "direct_worker" ? roleId : undefined,
           requestText: requestText.trim() || undefined,
           priority,
           requiredChecks: selectedProject?.repoConfig && checks.length ? checks : undefined,
@@ -338,7 +343,8 @@ export function CreateTaskDialog({
             </Field>
 
             {selectedProject?.repoConfig ? <CheckPicker value={checks} onChange={setChecks} /> : null}
-            <Fieldset className="gap-2">
+            <AutonomyPicker value={autonomyMode} onChange={setAutonomyMode} />
+            {!manual ? <Fieldset className="gap-2">
               <FieldsetLegend>派发方式</FieldsetLegend>
               <RadioGroup
                 aria-label="派发方式"
@@ -378,9 +384,9 @@ export function CreateTaskDialog({
                   );
                 })}
               </RadioGroup>
-            </Fieldset>
+            </Fieldset> : null}
 
-            {dispatchMode === "direct_worker" ? (
+            {!manual && dispatchMode === "direct_worker" ? (
               <Field>
                 <FieldLabel>目标执行角色 *</FieldLabel>
                 <Select

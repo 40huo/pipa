@@ -39,6 +39,7 @@ import { api, qk } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
 import { clearsStage, getStageGroupMeta, summarizeTaskBlockers } from "../lib/workflows-view.ts";
 import { CheckPicker } from "./task/TaskChecks.tsx";
+import { AutonomyPicker } from "./task/TaskAutonomy.tsx";
 
 interface TaskStagePipelineProps {
   parentTask: Task;
@@ -66,6 +67,8 @@ export function TaskStagePipeline({
   const [draftDispatch, setDraftDispatch] = useState<DispatchMode>("auto_lead");
   const [draftRoleId, setDraftRoleId] = useState<string>("");
   const [draftHumanReview, setDraftHumanReview] = useState(false);
+  const [autonomyMode, setAutonomyMode] = useState<Task["autonomyMode"]>(null);
+  const manual = parentTask.effectiveAutonomyMode === "manual" || autonomyMode === "manual";
   const [checks, setChecks] = useState<RequiredCheck[]>([]);
   const [draftRequestText, setDraftRequestText] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
@@ -139,7 +142,7 @@ export function TaskStagePipeline({
   const createSubtaskMutation = useMutation({
     mutationFn: async () => {
       if (!draftTitle.trim()) throw new Error("请输入子任务标题");
-      if (draftDispatch === "direct_worker" && !draftRoleId) {
+      if (!manual && draftDispatch === "direct_worker" && !draftRoleId) {
         throw new Error("直派角色时请选择目标角色");
       }
       const parsedStage = draftStage === "__unstaged__" ? null : Number.parseInt(draftStage, 10);
@@ -150,8 +153,9 @@ export function TaskStagePipeline({
           projectId: parentTask.projectId,
           parentTaskId: parentTask.id,
           stage: parsedStage,
-          dispatchMode: draftDispatch,
-          roleId: draftDispatch === "direct_worker" ? draftRoleId : undefined,
+          autonomyMode: autonomyMode ?? undefined,
+          dispatchMode: manual ? "backlog_only" : draftDispatch,
+          roleId: !manual && draftDispatch === "direct_worker" ? draftRoleId : undefined,
           requiresHumanReview: draftHumanReview,
           requiredChecks: hasRepo && checks.length ? checks : undefined,
           requestText: draftRequestText.trim() || undefined,
@@ -163,6 +167,7 @@ export function TaskStagePipeline({
       setDraftTitle("");
       setDraftRequestText("");
       setDraftHumanReview(false);
+      setAutonomyMode(null);
       setChecks([]);
       setFormError(null);
       setQuickAddOpen(false);
@@ -290,10 +295,10 @@ export function TaskStagePipeline({
             </div>
             <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
               <span>{role?.name ?? "待派"}</span>
-              {t.requiresHumanReview ? (
+              {t.requiresHumanReview || t.effectiveAutonomyMode === "manual" ? (
                 <Badge size="sm" variant="warning">
                   <ShieldCheck className="size-3" />
-                  <span>需人工终审卡点</span>
+                  <span>{t.effectiveAutonomyMode === "manual" ? "人工派发与验收" : "需人工终审卡点"}</span>
                 </Badge>
               ) : (
                 <span className="inline-flex items-center gap-1 text-info-foreground">
@@ -535,7 +540,7 @@ export function TaskStagePipeline({
               </Select>
             </div>
 
-            <div className="w-32 shrink-0">
+            {!manual ? <div className="w-32 shrink-0">
               <Select
                 items={DISPATCH_ITEMS}
                 value={draftDispatch}
@@ -554,9 +559,9 @@ export function TaskStagePipeline({
                   ))}
                 </SelectPopup>
               </Select>
-            </div>
+            </div> : null}
 
-            {draftDispatch === "direct_worker" ? (
+            {!manual && draftDispatch === "direct_worker" ? (
               <div className="w-36 shrink-0">
                 <Select
                   items={roleItems}
@@ -590,9 +595,11 @@ export function TaskStagePipeline({
           </div>
 
           {hasRepo ? <CheckPicker value={checks} onChange={setChecks} /> : null}
+          <AutonomyPicker value={autonomyMode} onChange={setAutonomyMode}
+            inherited={parentTask.effectiveAutonomyMode === "manual"} />
           {selectedStageBlockedHint ? (
             <p className="text-[11px] text-warning-foreground">
-              提示：当前所选阶段晚于未终结的 Stage {earliestUnfinishedStage}，创建后自动停靠等待前置阶段完成，解锁后立即启动。
+              请等待阶段 {earliestUnfinishedStage} 完成。{manual ? "解锁后仍需人工派发。" : "解锁后按所选策略派发。"}
             </p>
           ) : null}
 

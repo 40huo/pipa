@@ -30,6 +30,7 @@ export async function settingsRpc({ c, orch, opts, req, p, ok, fail, mutate }: R
     case "runner.nodes.revoke":
       return ok(await mutate(() => orch.nodes.revoke(String(p.id ?? ""))));
     case "runner.jobs.run":
+      if (p.actor !== undefined && p.actor !== "human") return fail("FORBIDDEN", "仅人可发起受限作业", 403);
       if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再发起受限作业", 403);
       return ok(
         await mutate(async () => {
@@ -82,6 +83,7 @@ export async function settingsRpc({ c, orch, opts, req, p, ok, fail, mutate }: R
     case "runtimes.list":
       return ok(await orch.registry.healthCheck());
     case "roles.run":
+      if (p.actor !== undefined && p.actor !== "human") return fail("FORBIDDEN", "仅人可手动运行角色", 403);
       if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再运行角色", 403);
       return ok(await mutate(async () => {
         const budgetState = await orch.budget.getGuardState();
@@ -92,6 +94,7 @@ export async function settingsRpc({ c, orch, opts, req, p, ok, fail, mutate }: R
         }
         // 关键：绝不将 HTTP 请求 AbortSignal 传入后台 Run，确保关闭页面或断连不中止执行
         const launched = await orch.runner.start({
+          humanDispatch: true,
           roleId: String(p.roleId ?? ""), projectId: String(p.projectId ?? "personal-ops"),
           taskId: typeof p.taskId === "string" ? p.taskId : undefined,
           workspaceDir: typeof p.workspaceDir === "string" ? p.workspaceDir : undefined,

@@ -1,6 +1,6 @@
 import { parseStoredJson } from "./stored-json.ts";
 import { WorkflowStore } from "./workflow-store.ts";
-import { commitRefs, requiredChecks } from "./commit-delivery.ts";
+import { assertNotRollingBack, commitRefs, pauseRepeatedCheck, requiredChecks, resetCheckFailures } from "./commit-delivery.ts";
 import { readDeliveryHead } from "./worktree.ts";
 import type { BunSqliteDB } from "@pipa/platform/bun";
 // L1 强制不可变执行留档账本（task_runs）：记录全部执行，成果汇总按 task_id 去重且按实际发生日 outcome_at 归期
@@ -12,7 +12,7 @@ import type {
   TaskRunStatus,
   TaskRunUsage,
 } from "@pipa/protocol";
-import type { UnifiedDB } from "@pipa/platform";
+import type { SqlStatement, UnifiedDB } from "@pipa/platform";
 import { buildOutboxInsertStatement } from "./outbox.ts";
 import {
   buildLeaseResourceKeys,
@@ -38,7 +38,17 @@ export interface RunIntent {
 // 队列初筛和真正插入都检查同一条件，覆盖编译角色期间发生的人工取消、改派或新一轮执行。
 const retryable = `SELECT 1 FROM task_runs r JOIN tasks t ON t.id=r.task_id
   WHERE r.id=? AND r.status='retried' AND t.status='waiting' AND t.role_id=r.role_id
+  AND t.check_pause_json IS NULL AND NOT EXISTS (SELECT 1 FROM manual_tasks WHERE id=t.id)
   AND NOT EXISTS (SELECT 1 FROM task_runs n WHERE n.task_id=t.id AND n.rowid>r.rowid)`;
+
+// 调用方可能先编译角色或等待租约，入队、真正取租约时都要按当前任务状态复核。
+function assertRunAllowed(db: WorkflowStore, id: string, path?: string | null, humanDispatch = false) {
+  assertNotRollingBack(db, id, path);
+  if (db.get("SELECT 1 FROM tasks WHERE id=? AND check_pause_json IS NOT NULL", id))
+    throw new Error("CHECK_PAUSED：重复检查失败，请先由人确认前提或补充指令重新派发");
+  if (!humanDispatch && db.get("SELECT 1 FROM manual_tasks WHERE id=?", id))
+    throw new Error("FORBIDDEN_AUTONOMY：人工模式下须由人确认派发任务");
+}
 
 // 人工撤单、改派或手动开启新一轮时，旧的续跑通知与待决审批一起收尾，避免随后重新打开任务误触发。
 export function retireRetries(taskId: string, ts: number) {
@@ -173,6 +183,8 @@ export class TaskRunService {
   /** 预先落库排队态 TaskRun（不占用写租约），用于异步返回 runId 与 UI 排队展示 */
   async enqueueRun(input: {
     id?: string;
+    humanDispatch?: boolean;
+    revisedInstruction?: boolean;
     delivery?: { runId: string; headSha: string };
     intent?: RunIntent;
     taskId: string;
@@ -200,6 +212,9 @@ export class TaskRunService {
     if (task?.project_id !== input.projectId) throw new Error("任务不存在或不属于当前项目");
 
     this.workflow.write(() => {
+      if (input.humanDispatch && input.revisedInstruction)
+        resetCheckFailures(this.workflow, input.taskId, "rerun");
+      assertRunAllowed(this.workflow, input.taskId, input.worktreePath, input.humanDispatch);
       if (input.delivery && !this.workflow.get(`SELECT 1 FROM tasks t JOIN task_runs d ON t.delivery_run_id=d.id
           WHERE t.id=? AND d.id=? AND d.head_sha=? AND t.worktree_path=? AND t.status NOT IN ('done','cancelled')`,
           input.taskId, input.delivery.runId, input.delivery.headSha, input.worktreePath ?? null))
@@ -253,6 +268,7 @@ export class TaskRunService {
   async promoteQueuedRun(
     runId: string,
     patch: {
+      humanDispatch?: boolean;
       roleId?: string;
       runtimeId?: string;
       nodeId?: string;
@@ -281,6 +297,7 @@ export class TaskRunService {
     const requestText = patch.requestText ?? existing.requestText;
 
     const updated = this.workflow.write(() => {
+      assertRunAllowed(this.workflow, existing.taskId, worktreePath, patch.humanDispatch);
       const leaseKeys = buildLeaseResourceKeys(existing.taskId, worktreePath);
       for (const key of leaseKeys) {
         const holder = this.workflow.get<{ owner_run_id: string; node_id: string; resource_key: string }>(
@@ -393,6 +410,7 @@ export class TaskRunService {
     if (existing.status !== "queued") return existing;
     const ts = this.now();
     this.workflow.write(() => {
+      assertRunAllowed(this.workflow, existing.taskId, existing.worktreePath, true);
       const res = this.workflow.execute({
         sql: `UPDATE task_runs SET status = 'running', started_at = ?, outcome_at = ?
               WHERE id = ? AND status = 'queued'`,
@@ -478,6 +496,7 @@ export class TaskRunService {
     if (task?.project_id !== input.projectId) throw new Error("任务不存在或不属于当前项目");
 
     const inserted = this.workflow.write(() => {
+      assertRunAllowed(this.workflow, input.taskId, input.worktreePath);
       // 在同一 IMMEDIATE 事务内检查任务与工作树的活跃写租约，物理杜绝并发双写
       const leaseKeys = buildLeaseResourceKeys(input.taskId, input.worktreePath);
       for (const key of leaseKeys) {
@@ -654,7 +673,7 @@ export class TaskRunService {
     const eventId = ulid();
     const retry = input.status === "retried" ? input.retry : undefined;
 
-    this.workflow.batch([
+    const statements: SqlStatement[] = [
       {
         sql: `UPDATE task_runs
               SET status = ?, summary = ?, artifact_uris_json = ?, evidence_refs_json = ?,
@@ -776,7 +795,13 @@ export class TaskRunService {
           }]
         : []),
       leaseReleaseStatement(existing.ownerRunId ?? runId, endedAt),
-    ]);
+    ];
+    this.workflow.write(() => {
+      for (const stmt of statements) this.workflow.execute(stmt);
+      if (input.status === "failed" && existing.deliveryRunId &&
+          this.workflow.get("SELECT 1 FROM events WHERE id=?", eventId))
+        pauseRepeatedCheck(this.workflow, existing.taskId, runId);
+    });
 
     this.leases.notifyTaskReleased([existing.taskId]);
     return (await this.getRun(runId))!;

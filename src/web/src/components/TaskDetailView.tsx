@@ -47,6 +47,8 @@ import { useTaskDetail, type TaskDetailViewProps } from "./task/useTaskDetail.ts
 import { TaskDependencies } from "./task/TaskDependencies.tsx";
 import { TaskRunHistory } from "./task/TaskRunHistory.tsx";
 import { TaskChecks } from "./task/TaskChecks.tsx";
+import { TaskAutonomy } from "./task/TaskAutonomy.tsx";
+import { TaskRollback } from "./task/TaskRollback.tsx";
 
 export function TaskDetailView(props: TaskDetailViewProps) {
   const {
@@ -231,7 +233,7 @@ export function TaskDetailView(props: TaskDetailViewProps) {
             >
               <CheckCircle2 />
               <span>
-                {permissionMeta.kind === "human_gate"
+                {task.effectiveAutonomyMode === "manual" ? "人工确认完成" : permissionMeta.kind === "human_gate"
                   ? "确认完成并放行下一阶段"
                   : permissionMeta.kind === "lead_approvable"
                     ? "人工确认完成"
@@ -242,6 +244,7 @@ export function TaskDetailView(props: TaskDetailViewProps) {
         </div>
       </div>
 
+      <TaskAutonomy key={task.id} task={task} />
       {actionError ? (
         <Alert variant="error">
           <AlertCircle />
@@ -309,11 +312,13 @@ export function TaskDetailView(props: TaskDetailViewProps) {
             {task.baseSha ? <div>基线 SHA：{task.baseSha}</div> : null}
             {task.worktreePath ? <div className="break-all">目录：{task.worktreePath}</div> : null}
             {task.ownerRunId ? <div>写者 Run：{task.ownerRunId}</div> : null}
+            <TaskRollback key={task.id} task={task} busy={detail.runs.some(run =>
+              run.status === "running" || run.status === "queued")} />
           </FramePanel>
         </Frame>
       ) : null}
 
-      {task.requiredChecks?.length ? <TaskChecks key={task.id} task={task} /> : null}
+      {task.requiredChecks?.length || task.checkPause ? <TaskChecks key={task.id} task={task} /> : null}
       <TaskDependencies {...dependencies} detail={detail} />
       <TaskRunHistory {...history} detail={detail} />
 
@@ -415,8 +420,10 @@ export function TaskDetailView(props: TaskDetailViewProps) {
             </Button>
           </div>
 
-          <div className="flex flex-col gap-2.5 border-t border-border pt-3">
-            <div className="text-xs font-medium text-foreground">重新派发执行</div>
+          {task.status !== "done" && task.status !== "cancelled" ? <div className="flex flex-col gap-2.5 border-t border-border pt-3">
+            <div className="text-xs font-medium text-foreground">
+              {task.effectiveAutonomyMode === "manual" ? "人工派发执行" : "重新派发执行"}
+            </div>
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <Field>
                 <FieldLabel>目标角色</FieldLabel>
@@ -428,7 +435,7 @@ export function TaskDetailView(props: TaskDetailViewProps) {
                   }}
                 >
                   <SelectTrigger size="sm" aria-label="目标角色">
-                    <SelectValue placeholder="默认沿用当前角色" />
+                    <SelectValue placeholder="选择执行角色" />
                   </SelectTrigger>
                   <SelectPopup>
                     {roleOptions.map((opt) => (
@@ -455,13 +462,15 @@ export function TaskDetailView(props: TaskDetailViewProps) {
                 variant="outline"
                 size="sm"
                 loading={rerunMutation.isPending}
+                disabled={!!task.blockedCount || !rerunRoleId ||
+                  (!!task.checkPause && !rerunInstruction.trim() && rerunRoleId === task.roleId)}
                 onClick={() => rerunMutation.mutate()}
               >
                 <Play />
-                <span>重新派发</span>
+                <span>{task.effectiveAutonomyMode === "manual" ? "确认派发" : "重新派发"}</span>
               </Button>
             </div>
-          </div>
+          </div> : null}
         </FramePanel>
       </Frame>
     </div>

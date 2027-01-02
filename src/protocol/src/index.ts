@@ -371,6 +371,9 @@ export interface ConciergeMessageItem {
 }
 
 export interface Task extends CommitDelivery {
+  autonomyMode?: import("./workflows.ts").AutonomyMode | null;
+  effectiveAutonomyMode?: import("./workflows.ts").AutonomyMode;
+  checkPause?: import("./jobs.ts").CheckPause | null;
   checkResults?: CheckEvidence[];
   parentTaskId?: string | null;
   stage?: number | null;

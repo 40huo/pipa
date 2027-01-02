@@ -125,11 +125,19 @@ export class DaemonJobExecutor {
         throw new Error("任务不存在或不属于指定项目");
       }
       taskWorktree = task.worktreePath ?? null;
+      const preset = nodeId === "server" && input.command === undefined && input.env === undefined &&
+        input.cwd === undefined && input.authorizedRoot === undefined && input.outDir === undefined;
       if (input.kind !== "preview" && task.requiredChecks?.includes(input.kind)) {
-        if (nodeId !== "server" || input.command !== undefined || input.env !== undefined ||
-            input.cwd !== undefined || input.authorizedRoot !== undefined || input.outDir !== undefined)
+        if (!preset)
           throw new Error("CHECK_REQUIRED：必需检查只能在任务工作树执行本机预设命令，不可覆盖节点、命令、目录或环境");
         candidate = await inspectDelivery(this.deps.workspace.graph.db, task);
+      } else if (preset && input.kind !== "preview" && task.deliveryRunId && task.headSha) {
+        // 非必需的预设检查也可识别重复失败。未提交的调试现场沿用普通作业，不作为提交证据。
+        try {
+          candidate = await inspectDelivery(this.deps.workspace.graph.db, task, "optional");
+        } catch (err) {
+          if (!(err instanceof Error && err.message.startsWith("CHECK_REQUIRED："))) throw err;
+        }
       }
     } else {
       taskId = `task-${runId}`;
@@ -171,6 +179,7 @@ export class DaemonJobExecutor {
     // 先直接落库独立的 task_runs + runner_jobs 记录，并立即返回 runId。
     const run = await this.deps.taskRuns.enqueueRun({
       id: runId,
+      humanDispatch: true,
       taskId,
       projectId,
       focusId: `job:${input.kind}`,

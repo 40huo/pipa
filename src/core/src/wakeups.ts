@@ -165,51 +165,54 @@ export class WakeupService {
   }
 
   create(input: WakeupInput, receipt?: MutationReceipt, creator = "human", scope?: string) {
+    return this.db.write(() => this.insert(input, creator, scope), receipt);
+  }
+
+  // 供检查终态等已有事务的调用方复用，不能在外层提交前触发 Outbox 投递。
+  insert(input: WakeupInput, creator: string, scope?: string) {
     const db = this.db;
-    return db.write(() => {
-      const ts = db.now();
-      const id = ulid();
-      const { kind, targetKind } = input;
-      let target = required(input.targetId ?? (targetKind === "global_chat" ? "concierge" : ""), "唤醒目标");
-      if (scope && targetKind !== "project_chat" && targetKind !== "task_lead")
-        throw new Error("FORBIDDEN_PROJECT_SCOPE：主管只能唤醒本项目对话或任务");
-      if (targetKind === "global_chat") {
-        if (!db.get("SELECT 1 FROM chat_threads WHERE id=? AND scope='global'", target)) throw new Error("全局对话不存在");
-      } else if (targetKind === "project_chat") checkProject(db, "projects", target, scope);
-      else if (targetKind === "task_lead") checkProject(db, "tasks", target, scope);
-      else if (targetKind === "role") target = roleRef(db, target).id;
-      else throw new Error("无效唤醒目标");
-      const expires = positive(input.expiresAt ?? ts + 48 * hour, "过期时间");
-      if (expires <= ts || expires > ts + 168 * hour) throw new Error("唤醒有效期必须大于零且不超过 168 小时");
-      const timezone = required(input.timezone ?? this.timezone, "时区");
-      assertTimezone(timezone);
-      const cron = input.cronExpr ?? null;
-      const interval = input.intervalSec ?? null;
-      const max = input.maxFires == null ? null : positive(input.maxFires, "最多触发次数");
-      let fireAt: number | null = null;
-      if (kind !== "recurring" && (cron !== null || interval !== null || (max && max !== 1)))
-        throw new Error("只有周期唤醒可以指定周期及多次触发");
-      if (kind !== "one_shot" && (input.afterSec != null || input.fireAt != null))
-        throw new Error("只有单次唤醒可以指定绝对时间或延迟");
-      if (kind === "one_shot") {
-        if ((input.afterSec != null) === (input.fireAt != null)) throw new Error("单次唤醒需指定一种时间");
-        fireAt = input.fireAt != null ? positive(input.fireAt, "唤醒时间") : ts + positive(input.afterSec, "延迟秒数") * 1000;
-      } else if (kind === "recurring") {
-        if ((cron !== null) === (interval !== null)) throw new Error("需指定一种周期");
-        if (interval !== null && positive(interval, "周期秒数") < 60) throw new Error("周期不得短于 60 秒");
-        fireAt = cron !== null ? nextCron(cron, timezone, ts) : ts + interval! * 1000;
-      } else if (kind !== "condition") throw new Error("无效唤醒种类");
-      if (fireAt !== null && fireAt >= expires) throw new Error("首次唤醒必须早于过期时间");
-      db.run(`INSERT INTO wakeups(id,title,kind,target_kind,target_id,condition_type,condition_config_json,
-        fire_at,cron_expr,interval_sec,timezone,instruction_md,status,expires_at,max_fires,created_by,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'active',?,?,?,?,?)`,
-        id, required(input.title, "唤醒标题"), kind, targetKind, target, input.conditionType ?? null,
-        JSON.stringify(config(db, input, scope)), fireAt, cron, interval, timezone,
-        required(input.instructionMd, "唤醒指令", 32000), expires, kind === "recurring" ? max : 1,
-        scope ? `project:${scope}` : creator, ts, ts);
-      evaluate(db, this.get(id)!, ts);
-      return this.get(id)!;
-    }, receipt);
+    const ts = db.now();
+    const id = ulid();
+    const { kind, targetKind } = input;
+    let target = required(input.targetId ?? (targetKind === "global_chat" ? "concierge" : ""), "唤醒目标");
+    if (scope && targetKind !== "project_chat" && targetKind !== "task_lead")
+      throw new Error("FORBIDDEN_PROJECT_SCOPE：主管只能唤醒本项目对话或任务");
+    if (targetKind === "global_chat") {
+      if (!db.get("SELECT 1 FROM chat_threads WHERE id=? AND scope='global'", target)) throw new Error("全局对话不存在");
+    } else if (targetKind === "project_chat") checkProject(db, "projects", target, scope);
+    else if (targetKind === "task_lead") checkProject(db, "tasks", target, scope);
+    else if (targetKind === "role") target = roleRef(db, target).id;
+    else throw new Error("无效唤醒目标");
+    const expires = positive(input.expiresAt ?? ts + 48 * hour, "过期时间");
+    if (expires <= ts || expires > ts + 168 * hour) throw new Error("唤醒有效期必须大于零且不超过 168 小时");
+    const timezone = required(input.timezone ?? this.timezone, "时区");
+    assertTimezone(timezone);
+    const cron = input.cronExpr ?? null;
+    const interval = input.intervalSec ?? null;
+    const max = input.maxFires == null ? null : positive(input.maxFires, "最多触发次数");
+    let fireAt: number | null = null;
+    if (kind !== "recurring" && (cron !== null || interval !== null || (max && max !== 1)))
+      throw new Error("只有周期唤醒可以指定周期及多次触发");
+    if (kind !== "one_shot" && (input.afterSec != null || input.fireAt != null))
+      throw new Error("只有单次唤醒可以指定绝对时间或延迟");
+    if (kind === "one_shot") {
+      if ((input.afterSec != null) === (input.fireAt != null)) throw new Error("单次唤醒需指定一种时间");
+      fireAt = input.fireAt != null ? positive(input.fireAt, "唤醒时间") : ts + positive(input.afterSec, "延迟秒数") * 1000;
+    } else if (kind === "recurring") {
+      if ((cron !== null) === (interval !== null)) throw new Error("需指定一种周期");
+      if (interval !== null && positive(interval, "周期秒数") < 60) throw new Error("周期不得短于 60 秒");
+      fireAt = cron !== null ? nextCron(cron, timezone, ts) : ts + interval! * 1000;
+    } else if (kind !== "condition") throw new Error("无效唤醒种类");
+    if (fireAt !== null && fireAt >= expires) throw new Error("首次唤醒必须早于过期时间");
+    db.run(`INSERT INTO wakeups(id,title,kind,target_kind,target_id,condition_type,condition_config_json,
+      fire_at,cron_expr,interval_sec,timezone,instruction_md,status,expires_at,max_fires,created_by,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'active',?,?,?,?,?)`,
+      id, required(input.title, "唤醒标题"), kind, targetKind, target, input.conditionType ?? null,
+      JSON.stringify(config(db, input, scope)), fireAt, cron, interval, timezone,
+      required(input.instructionMd, "唤醒指令", 32000), expires, kind === "recurring" ? max : 1,
+      scope ? `project:${scope}` : creator, ts, ts);
+    evaluate(db, this.get(id)!, ts);
+    return this.get(id)!;
   }
 
   change(id: string, action: "cancel" | "triggerNow", receipt?: MutationReceipt, scope?: string) {

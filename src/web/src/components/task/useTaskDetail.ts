@@ -60,9 +60,8 @@ export function useTaskDetail({
   useEffect(() => {
     if (detail?.task) {
       setNoteDraft(detail.task.note ?? "");
-      setRerunRoleId(detail.task.roleId ?? "");
     }
-  }, [detail?.task?.id, detail?.task?.note, detail?.task?.roleId]);
+  }, [detail?.task?.id, detail?.task?.note]);
 
   const liveTaskRuns = useMemo(
     () => inspectLiveTaskRuns(taskStreams, taskId, detail?.runs ?? []),
@@ -90,18 +89,19 @@ export function useTaskDetail({
   const roleOptions = useMemo(
     () =>
       roles
-        .filter((r) => r.enabled)
-        .map((r) => ({
-          value: r.id,
-          label: r.kind === "concierge" ? `${r.name}（总管家）` : r.name,
-        })),
+        .filter((r) => r.enabled && r.kind === "worker")
+        .map((r) => ({ value: r.id, label: r.name })),
     [roles],
   );
+  const defaultWorker = roleOptions.find(option => option.value === detail?.task.roleId)?.value ??
+    roleOptions.find(option => option.value === "researcher")?.value ?? "";
+  useEffect(() => setRerunRoleId(defaultWorker), [detail?.task.id, defaultWorker]);
 
   const invalidateTask = () => {
     void qc.invalidateQueries({ queryKey: qk.taskDetail(taskId) });
     void qc.invalidateQueries({ queryKey: qk.runnerJobs(taskId) });
     void qc.invalidateQueries({ queryKey: qk.tasksAll() });
+    void qc.invalidateQueries({ queryKey: qk.now() });
   };
   const onError = (err: unknown) => setActionError(errorMessage(err));
 
