@@ -283,9 +283,14 @@ export function createOutboxDelivery(
     if (item.eventType === "concierge.wake") {
       const payload = item.payload as { kind: WakeKind; wakeSeq: number; holdingCount?: number };
       if (payload.kind !== "catch_up" && (await isBackgroundBudgetPaused(false))) return;
+      const concierge = await orch.getConcierge();
+      // 同会话串行 + 不丢待审回报红线：会话忙（含运行中或中途 Steer）时暂缓合批，
+      // 绝不提前标记 flushed，待当前轮次稳定收敛为空闲后自动补送并一次性汇总全部待审进展。
+      if (concierge.runtime.isBusy()) {
+        return "defer" as const;
+      }
       const updates = await orch.conciergeState.listUnflushedUpdates(50);
       if (updates.length === 0) return;
-      const concierge = await orch.getConcierge();
       const lines = [
         payload.kind === "catch_up"
           ? `[回归汇总唤醒] 用户已回归，请合并汇报以下 ${updates.length} 条暂存进展：`

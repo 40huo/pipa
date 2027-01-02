@@ -4,6 +4,7 @@ import type { AgentRole, ChatThread, TaskRunUsage } from "@pipa/protocol";
 import type { McpClientManager } from "../../mcp-client.ts";
 import { allowedBuiltins, projectLeadTools } from "../../role-compiler.ts";
 import type { AgentRunHandle, AgentRuntimeAdapter, CompiledRunSpec, RuntimeEvent } from "../../spi.ts";
+import { ConversationIdle } from "../../host.ts";
 import { openBunPiStorage } from "../../pi-adapter/bun-sqlite.ts";
 import { diffUsage } from "../../pi-adapter/focus-stream.ts";
 import { PipaFocusRuntime, type PipaFocusRuntimeOptions } from "../../pi-adapter/harness.ts";
@@ -23,6 +24,7 @@ export type ConciergeSession = Pick<
   | "getContextUsage"
   | "compactNow"
   | "updateConciergeConfig"
+  | "isBusy"
   | "waitForIdle"
   | "close"
 >;
@@ -251,7 +253,23 @@ export class PiDurableAdapter implements AgentRuntimeAdapter {
         }
       },
       async steer(text) {
-        await runtime.enqueue({ idempotencyKey: crypto.randomUUID(), text, mode: "steer" });
+        if (ended || !started) {
+          throw new Error("RUN_NOT_RUNNING：当前执行已结束或尚未进入运行态，无法中途纠偏");
+        }
+        try {
+          await runtime.enqueue({
+            idempotencyKey: crypto.randomUUID(),
+            text,
+            triggerHeader: "human.steer",
+            mode: "steer",
+            whenIdle: "reject",
+          });
+        } catch (err) {
+          if (err instanceof ConversationIdle || (err instanceof Error && err.name === "ConversationIdle")) {
+            throw new Error("RUN_NOT_RUNNING：当前执行已结束，无法中途纠偏");
+          }
+          throw err;
+        }
       },
       async resumeGate(gateId, decision) {
         const gate = await context.gates.get(gateId);

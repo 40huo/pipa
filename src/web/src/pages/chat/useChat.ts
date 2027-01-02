@@ -37,6 +37,43 @@ export interface ChatPageProps {
   initialDraft?: string;
 }
 
+/** 构造全线程统一的 chat.send RPC 载荷，确保默认全局、自定义全局与项目线程的中途 Steer 完全拉齐 */
+export function buildChatSendRpcRequest(opts: {
+  threadId: string;
+  text: string;
+  attachmentIds: string[];
+  mode?: "queue" | "steer";
+  contextProjectId?: string;
+}): {
+  method: "chat.send";
+  params: {
+    threadId: string;
+    text: string;
+    mode: "queue" | "steer";
+    attachmentIds?: string[];
+    contextProjectId?: string;
+  };
+} | null {
+  const text = opts.text.trim();
+  const attachmentIds = opts.attachmentIds;
+  if (!text && attachmentIds.length === 0) return null;
+  const mode: "queue" | "steer" = opts.mode === "steer" ? "steer" : "queue";
+  const contextProjectId =
+    opts.threadId === "concierge" && opts.contextProjectId?.trim()
+      ? opts.contextProjectId.trim()
+      : undefined;
+  return {
+    method: "chat.send",
+    params: {
+      threadId: opts.threadId,
+      text,
+      mode,
+      ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+      ...(contextProjectId ? { contextProjectId } : {}),
+    },
+  };
+}
+
 /** 聚合全局与各项目独立线程列表，按 id 去重并保持最新活跃排序 */
 function mergeChatThreads(lists: ChatThread[][]): ChatThread[] {
   const byId = new Map<string, ChatThread>();
@@ -439,33 +476,16 @@ export function useChat({
       text: string;
       attachmentIds: string[];
       mode?: "queue" | "steer";
-    }) => {
-      const text = opts.text.trim();
-      const attachmentIds = opts.attachmentIds;
-      if (!text && attachmentIds.length === 0) return;
-      const attachPayload = attachmentIds.length > 0 ? { attachmentIds } : {};
-      if (resolvedThreadId === "concierge" && (opts.mode === "steer" || contextProjectId)) {
-        return rpcCall<ChatReceipt>(
-          "concierge.send",
-          {
-            text,
-            ...attachPayload,
-            mode: opts.mode ?? "queue",
-            ...(contextProjectId ? { projectId: contextProjectId } : {}),
-          },
-          { mutate: true },
-        );
-      }
-      return rpcCall(
-        "chat.send",
-        {
-          threadId: resolvedThreadId,
-          text,
-          ...attachPayload,
-          ...(opts.mode === "steer" ? { mode: "steer" } : {}),
-        },
-        { mutate: true },
-      );
+    }): Promise<ChatReceipt | undefined> => {
+      const request = buildChatSendRpcRequest({
+        threadId: resolvedThreadId,
+        text: opts.text,
+        attachmentIds: opts.attachmentIds,
+        mode: opts.mode,
+        contextProjectId,
+      });
+      if (!request) return undefined;
+      return rpcCall(request.method, request.params, { mutate: true });
     },
     onSuccess: (receipt) => {
       setSendError(null);

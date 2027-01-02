@@ -65,6 +65,7 @@ function handlerFor(method: string) {
 function acceptsRequestId(method: string): boolean {
   return method === "tasks.create" || method === "tasks.update" || method === "tasks.complete" ||
     method === "tasks.reconcile" || method === "tasks.deliver" || method === "task_runs.cancel" ||
+    method === "task_runs.steer" ||
     method === "runner.jobs.run" || method === "runner.jobs.cancel" ||
     method === "cadences.presets.install" ||
     method.startsWith("tasks.dependencies.") || method.startsWith("chat.") ||
@@ -121,7 +122,9 @@ export function createRpcHandler(orch: PipaLocalOrchestrator, opts: BunDaemonApp
         code === "ATTACHMENT_NOT_FOUND" ||
         code === "MODEL_IMAGE_UNSUPPORTED" ||
         code === "IMAGE_TOO_LARGE_FOR_MODEL" ||
-        code === "INVALID_ATTACHMENT"
+        code === "INVALID_ATTACHMENT" ||
+        code === "INVALID_STEER" ||
+        code === "RUN_NOT_FOUND"
       ) {
         return fail(code, msg);
       }
@@ -134,7 +137,11 @@ export function createRpcHandler(orch: PipaLocalOrchestrator, opts: BunDaemonApp
         code === "CHECK_REQUIRED" ||
         code === "ATTACHMENT_BOUND" ||
         code === "BUDGET_EXCEEDED" ||
-        code === "CONVERSATION_BUSY"
+        code === "CONVERSATION_BUSY" ||
+        code === "RUN_NOT_RUNNING" ||
+        code === "RUN_QUEUED" ||
+        code === "RUN_NOT_READY" ||
+        code === "STEER_UNSUPPORTED"
       ) {
         return fail(code, msg, 409);
       }

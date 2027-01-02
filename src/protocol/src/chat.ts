@@ -122,6 +122,7 @@ export interface CadencePreset {
 
 export type ExecutionChunk =
   | FocusStreamChunk
+  | { kind: "steer"; text: string; actor?: "human" }
   | { kind: "usage"; usage: TaskRunUsage }
   | { kind: "artifact"; uri: string }
   | { kind: "error"; errorText: string }
@@ -160,6 +161,7 @@ export interface ChatReceipt {
   threadId: string;
   turnId: string;
   submissionId: string;
+  steered?: boolean;
   status?: "done" | "unanswered";
   answerText?: string;
   budgetWarning?: string | null;
@@ -180,7 +182,7 @@ export interface V34RpcMethods {
   "chat.messages.list": Method<{ threadId: string; limit?: number }, { messages: ConciergeMessageItem[]; contextUsage?: ThreadContextUsage }>;
   "chat.context.get": Method<{ threadId: string }, ThreadContextUsage>;
   "chat.compact": Method<{ threadId: string; focus?: string }, ChatCompactResult>;
-  "chat.send": Method<{ threadId: string; text?: string; attachmentIds?: string[]; mode?: "queue" | "steer"; wait?: boolean }, ChatReceipt>;
+  "chat.send": Method<{ threadId: string; text?: string; attachmentIds?: string[]; mode?: "queue" | "steer"; contextProjectId?: string; wait?: boolean }, ChatReceipt>;
   "chat.abort": Method<{ threadId: string }, { aborted: boolean }>;
   "tasks.create": Method<TaskCreateParams, Task>;
   "tasks.get": Method<{ id: string }, TaskDetail | null>;

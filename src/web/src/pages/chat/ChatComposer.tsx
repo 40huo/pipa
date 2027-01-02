@@ -170,7 +170,7 @@ export function ChatComposer({
                 variant="outline"
                 size="xs"
                 disabled={!sendState.canSend}
-                onClick={() => handleSubmit("queue")}
+                onClick={() => handleSubmit(isRunning ? "steer" : "queue")}
               >
                 重试
               </Button>
@@ -271,9 +271,11 @@ export function ChatComposer({
             }}
             rows={1}
             placeholder={
-              currentProject
-                ? `给「${currentProject.title}」主管 ${actorName} 发消息，支持 /compact [关注焦点]、粘贴截图或拖拽文件…`
-                : "给总管家发消息，Enter 发送，支持 /compact [关注焦点]、粘贴截图或拖拽文件…"
+              isRunning
+                ? "回复进行中，输入纠偏或补充说明按 Enter 立即插话（Esc 中止）…"
+                : currentProject
+                  ? `给「${currentProject.title}」主管 ${actorName} 发消息，支持 /compact [关注焦点]、粘贴截图或拖拽文件…`
+                  : "给总管家发消息，Enter 发送，支持 /compact [关注焦点]、粘贴截图或拖拽文件…"
             }
             className="min-h-16 max-h-[200px] w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1.5 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none sm:min-h-[44px]"
           />
@@ -398,6 +400,7 @@ export function ChatComposer({
                     variant="default"
                     size="sm"
                     disabled={!sendState.canSend}
+                    loading={sendMutation.isPending}
                     onClick={() => handleSubmit("steer")}
                   >
                     追加纠偏

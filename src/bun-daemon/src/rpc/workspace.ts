@@ -126,6 +126,12 @@ export async function workspaceRpc({ c, orch, opts, req, p, ok, fail, mutate }: 
         const attachmentIds = Array.isArray(p.attachmentIds)
           ? p.attachmentIds.filter((x): x is string => typeof x === "string")
           : undefined;
+        const rawContextProjectId =
+          req.method === "concierge.send"
+            ? p.projectId
+            : req.method === "chat.send" && threadId === "concierge"
+              ? (p.contextProjectId ?? p.projectId)
+              : undefined;
         return ok(await mutate(() => orch.sendChat({
           threadId,
           turnId: req.clientMutationId?.trim() || req.id,
@@ -133,8 +139,12 @@ export async function workspaceRpc({ c, orch, opts, req, p, ok, fail, mutate }: 
           attachmentIds,
           wait: Boolean(p.wait),
           mode: p.mode === "steer" ? "steer" : "queue",
-          contextProjectId: req.method === "concierge.send" && typeof p.projectId === "string" &&
-            p.projectId !== "concierge" ? p.projectId : undefined,
+          contextProjectId:
+            typeof rawContextProjectId === "string" &&
+            rawContextProjectId.trim().length > 0 &&
+            rawContextProjectId !== "concierge"
+              ? rawContextProjectId
+              : undefined,
         })));
       }
       const [messages, contextUsage] = await Promise.all([

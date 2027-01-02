@@ -34,6 +34,7 @@ export function useTaskDetail({
   const [rerunInstruction, setRerunInstruction] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
+  const [steeringRunId, setSteeringRunId] = useState<string | null>(null);
   const [depPopoverOpen, setDepPopoverOpen] = useState(false);
   const [inboxContextOpen, setInboxContextOpen] = useState(false);
 
@@ -50,6 +51,10 @@ export function useTaskDetail({
   const allTasksQuery = useQuery({
     queryKey: qk.tasks(),
     queryFn: () => api.tasks(),
+  });
+  const runtimesQuery = useQuery({
+    queryKey: qk.runtimes(),
+    queryFn: api.runtimes,
   });
 
   useEffect(() => {
@@ -194,6 +199,25 @@ export function useTaskDetail({
     onSettled: () => setCancellingRunId(null),
   });
 
+  const steerRunMutation = useMutation({
+    mutationFn: ({ runId, text }: { runId: string; text: string }) => {
+      setSteeringRunId(runId);
+      return rpcCall("task_runs.steer", { runId, text: text.trim() }, { mutate: true });
+    },
+    onSuccess: (res) => {
+      setActionError(null);
+      invalidateTask();
+      void qc.invalidateQueries({ queryKey: qk.traceByRun(res.runId) });
+      toastManager.add({
+        title: "已向运行中的 Worker 发送纠偏指令",
+        description: res.text.length > 60 ? `${res.text.slice(0, 60)}…` : res.text,
+        type: "success",
+      });
+    },
+    onError,
+    onSettled: () => setSteeringRunId(null),
+  });
+
   return {
     taskId, inDrawer, onOpenDoc, qc, noteDraft, setNoteDraft, rerunRoleId, setRerunRoleId,
     rerunInstruction, setRerunInstruction, actionError, inboxContextOpen, setInboxContextOpen,
@@ -210,8 +234,11 @@ export function useTaskDetail({
       liveTaskRuns,
       roleMap,
       jobMap,
+      runtimes: runtimesQuery.data,
       cancellingRunId,
+      steeringRunId,
       onCancelRun: (runId: string) => cancelRunMutation.mutate(runId),
+      onSteerRun: (runId: string, text: string) => steerRunMutation.mutateAsync({ runId, text }),
     },
   };
 }

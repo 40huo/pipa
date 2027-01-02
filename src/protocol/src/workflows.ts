@@ -205,6 +205,7 @@ export interface V35RpcMethods extends V34RpcMethods {
   "tasks.dependencies.remove": Method<Dependency, Task>;
   "task_runs.get": Method<{ id?: string; runId?: string }, import("./index.ts").TaskRun | null>;
   "task_runs.cancel": Method<{ id?: string; runId?: string; reason?: string }, import("./jobs.ts").TaskRunCancelResult>;
+  "task_runs.steer": Method<{ id?: string; runId?: string; text: string; actor?: "human" }, import("./jobs.ts").TaskRunSteerResult>;
   "runner.jobs.run": Method<import("./jobs.ts").RunnerJobInput, import("./jobs.ts").RunnerJobLaunchResult>;
   "runner.jobs.list": Method<{ taskId?: string; projectId?: string; kind?: import("./jobs.ts").RunnerJobKind; status?: import("./jobs.ts").RunnerJobStatus; limit?: number }, import("./jobs.ts").RunnerJob[]>;
   "runner.jobs.get": Method<{ id?: string; runId?: string }, import("./jobs.ts").RunnerJob | null>;

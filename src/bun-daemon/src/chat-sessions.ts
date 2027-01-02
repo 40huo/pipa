@@ -26,6 +26,7 @@ export function createChatSessions(
   let concierge: ConciergeUnit | null = null;
   let conciergeOpening: Promise<ConciergeUnit> | null = null;
   const threads = new Map<string, Promise<ConciergeUnit>>();
+  const appliedConfigSig = new WeakMap<ConciergeUnit, string>();
 
   function configFor(role: AgentRole, projectScope = false) {
     return {
@@ -48,18 +49,28 @@ export function createChatSessions(
     const project = thread.projectId ? await orch.workspace.getProject(thread.projectId) : null;
     const role = await lead(project?.leadRoleId);
     if (!role?.enabled) throw new Error("对话主管已停用或不存在，请重新指定主管");
+    const nextConfig = configFor(role, Boolean(project));
+    const nextSig = JSON.stringify([role.id, nextConfig]);
     let opening = threads.get(thread.id);
     if (!opening) {
-      opening = openConciergeSession(thread, role).catch(err => {
-        threads.delete(thread.id);
-        throw err;
-      });
+      opening = openConciergeSession(thread, role)
+        .then((opened) => {
+          appliedConfigSig.set(opened, nextSig);
+          return opened;
+        })
+        .catch(err => {
+          threads.delete(thread.id);
+          throw err;
+        });
       threads.set(thread.id, opening);
       return opening;
     }
     const unit = await opening;
-    // 同一线程切换主管后保留历史，重新应用角色及模型权限。
-    await unit.runtime.updateConciergeConfig(configFor(role, Boolean(project)));
+    // 仅在角色、模型或权限配置发生实际变化时热更新，避免中途 Steer 时对活跃会话发起无意义的 configure 事务。
+    if (appliedConfigSig.get(unit) !== nextSig) {
+      await unit.runtime.updateConciergeConfig(nextConfig);
+      appliedConfigSig.set(unit, nextSig);
+    }
     unit.roleId = role.id;
     unit.roleName = role.name;
     return unit;
@@ -128,7 +139,10 @@ export function createChatSessions(
     await Promise.all(sessions.map(async opening => {
       const unit = await opening;
       const role = roles.get(unit.roleId);
-      if (role?.enabled && !role.modelRef) await unit.runtime.setDefaultModel(activeRef);
+      if (role?.enabled && !role.modelRef) {
+        await unit.runtime.setDefaultModel(activeRef);
+        appliedConfigSig.delete(unit);
+      }
     }));
   }
 
