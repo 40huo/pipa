@@ -154,6 +154,9 @@ export function ChatComposer({
 }: ReturnType<typeof useChat>["composer"]) {
   const [dragging, setDragging] = useState(false);
   const dragDepthRef = useRef(0);
+  const trimmedDraft = draft.trimStart();
+  const isCompactDraft =
+    trimmedDraft === "/compact" || /^\/compact\s/.test(trimmedDraft);
 
   return (
     <div className="shrink-0 bg-background px-4 pt-1 pb-3">
@@ -269,8 +272,8 @@ export function ChatComposer({
             rows={1}
             placeholder={
               currentProject
-                ? `给「${currentProject.title}」主管 ${actorName} 发消息，可粘贴截图或拖拽文件…`
-                : "给总管家发消息，Enter 发送，Shift+Enter 换行，支持粘贴截图或拖拽文件…"
+                ? `给「${currentProject.title}」主管 ${actorName} 发消息，支持 /compact [关注焦点]、粘贴截图或拖拽文件…`
+                : "给总管家发消息，Enter 发送，支持 /compact [关注焦点]、粘贴截图或拖拽文件…"
             }
             className="min-h-16 max-h-[200px] w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1.5 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none sm:min-h-[44px]"
           />
@@ -371,6 +374,11 @@ export function ChatComposer({
             </div>
 
             <div className="ms-auto flex shrink-0 items-center gap-1.5">
+              {isCompactDraft ? (
+                <span className="hidden text-xs text-muted-foreground sm:inline">
+                  定向压缩早期上下文并保留完整原始记录
+                </span>
+              ) : null}
               {sendState.isUploading ? (
                 <span className="text-xs text-muted-foreground">附件上传中…</span>
               ) : sendState.hasFailed ? (
@@ -405,7 +413,7 @@ export function ChatComposer({
                     loading={sendMutation.isPending}
                     onClick={() => handleSubmit("queue")}
                   >
-                    发送
+                    {isCompactDraft ? "执行压缩" : "发送"}
                   </Button>
                 </>
               )}

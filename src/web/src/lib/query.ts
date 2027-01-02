@@ -38,7 +38,7 @@ export const queryClient = new QueryClient({
 
 export function refreshLlmQueries(qc: QueryClient, snapshot?: LlmConfigSnapshot) {
   if (snapshot) qc.setQueryData(qk.llm(), snapshot);
-  for (const queryKey of [qk.llm(), qk.settings(), qk.conciergeStatus()]) {
+  for (const queryKey of [qk.llm(), qk.settings(), qk.conciergeStatus(), qk.chatContextAll()]) {
     void qc.invalidateQueries({ queryKey });
   }
 }
@@ -98,6 +98,8 @@ export const qk = {
   conciergeStatus: () => ["concierge", "status"] as const,
   chatThreads: (scope?: ChatScope | "all") => ["chat", "threads", scope ?? "all"] as const,
   chatMessages: (threadId: string) => ["chat", "messages", threadId] as const,
+  chatContext: (threadId: string) => ["chat", "context", threadId] as const,
+  chatContextAll: () => ["chat", "context"] as const,
   tasks: (filters?: { projectId?: string; roleId?: string; status?: string }) =>
     ["tasks", filters?.projectId ?? "", filters?.roleId ?? "", filters?.status ?? ""] as const,
   tasksAll: () => ["tasks"] as const,
@@ -162,9 +164,17 @@ export function invalidateQueriesForFrame(qc: QueryClient, frame: ServerFrame): 
       }
       return;
     }
+    case "chat.context": {
+      qc.setQueryData(qk.chatContext(frame.contextUsage.threadId), frame.contextUsage);
+      if (frame.contextUsage.hasCompaction) {
+        void qc.invalidateQueries({ queryKey: qk.chatMessages(frame.contextUsage.threadId) });
+      }
+      return;
+    }
     case "chat.stream": {
       if (frame.chunk.kind === "finished") {
         void qc.invalidateQueries({ queryKey: qk.chatMessages(frame.threadId) });
+        void qc.invalidateQueries({ queryKey: qk.chatContext(frame.threadId) });
         void qc.invalidateQueries({ queryKey: ["chat", "threads"] });
         void qc.invalidateQueries({ queryKey: qk.tasksAll() });
         void qc.invalidateQueries({ queryKey: qk.now() });
@@ -264,6 +274,8 @@ export const api = {
     scope ? rpcCall("chat.threads.list", { scope }) : rpcCall("chat.threads.list", {}),
   chatMessages: (threadId: string, limit = 120) =>
     rpcCall("chat.messages.list", { threadId, limit }),
+  chatContext: (threadId: string) =>
+    rpcCall("chat.context.get", { threadId }),
   tasks: (filters?: { projectId?: string; roleId?: string; status?: string }) =>
     rpcCall<Task[]>("tasks.list", {
       ...(filters?.projectId ? { projectId: filters.projectId } : {}),

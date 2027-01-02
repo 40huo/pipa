@@ -422,6 +422,9 @@ export function createBunDaemonServer(
     onConciergeState: (state) => {
       hub.broadcastConciergeState(state);
     },
+    onContextUsage: (usage) => {
+      hub.broadcastContextUsage(usage);
+    },
   });
 
   const app = createBunDaemonApp(orch, { ...opts, sseHub: hub });

@@ -3,10 +3,24 @@ import { lazyApi, type ProviderStreams } from "@earendil-works/pi-ai";
 
 // 工具和会话只通过这里接触 pi 的注册、类型与运行时 API。
 export {
+  CompactionEntry,
+  CompactionTask,
   defineTool,
+  hook,
+  LiveDoc,
+  ResetEntry,
   SubmissionSettled,
+  type CompactionHooks,
+  type CompactionPolicy,
+  type CompactionReason,
+  type CompactionResult,
+  type ContextView,
   type ConversationId,
+  type EntryId,
+  type EntryRecord,
   Harness,
+  type HarnessSettings,
+  type HookApi,
   type ModelRef,
   type ToolExecutionApi,
   type ToolRegistration,
@@ -47,6 +61,7 @@ export {
   type AssistantMessage,
   type CacheRetention,
   type ImageContent,
+  type Message,
   type Model,
   type Models,
   type MutableModels,
@@ -54,6 +69,11 @@ export {
   type TextContent,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
+export {
+  calculateContextTokens,
+  estimateMessageTokens,
+  estimateTextTokens,
+} from "@earendil-works/pi-ai/utils/estimate";
 export { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 export { cloudflareAIGatewayProvider } from "@earendil-works/pi-ai/providers/cloudflare-ai-gateway";
 export { deepseekProvider } from "@earendil-works/pi-ai/providers/deepseek";

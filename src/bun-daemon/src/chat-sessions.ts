@@ -65,6 +65,16 @@ export function createChatSessions(
     return unit;
   }
 
+  async function getOpenSession(threadId: string): Promise<ConciergeUnit | null> {
+    if (threadId === "concierge") {
+      if (concierge) return concierge;
+      if (conciergeOpening) return conciergeOpening;
+      return null;
+    }
+    const opening = threads.get(threadId);
+    return opening ? opening : null;
+  }
+
   async function abortChat(threadId: string) {
     await orch.chat.get(threadId);
     const session = threadId === "concierge" ? concierge : await threads.get(threadId);
@@ -138,7 +148,7 @@ export function createChatSessions(
     }
   }
 
-  return { lead, threadSession, abortChat, getConcierge, reloadConciergeConfig, reloadLlmProviders, waitForIdle, close };
+  return { lead, threadSession, getOpenSession, abortChat, getConcierge, reloadConciergeConfig, reloadLlmProviders, waitForIdle, close };
 }
 
 export type ChatSessions = ReturnType<typeof createChatSessions>;

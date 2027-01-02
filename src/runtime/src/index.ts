@@ -26,6 +26,30 @@ export {
   type RuntimeModelEnv,
 } from "./pi-adapter/models.ts";
 export { PipaFocusRuntime, type PipaFocusRuntimeOptions } from "./pi-adapter/harness.ts";
+export {
+  buildFallbackHandoff,
+  buildHandoffSummarizationMessages,
+  buildPiCompactionPolicy,
+  classifyContextLevel,
+  DEFAULT_HARD_THRESHOLD_RATIO,
+  DEFAULT_KEEP_RECENT_RATIO,
+  DEFAULT_SOFT_THRESHOLD_RATIO,
+  ensureStructuredHandoff,
+  extractReferencedBbUris,
+  MAX_KEEP_RECENT_TOKENS,
+  measureContextView,
+  resolveCompactionConfig,
+  selectSegmentCut,
+  serializeMessagesForHandoff,
+  summarizeForHandoff,
+  wrapSegmentOpeningHandoff,
+  type ActiveTaskBrief,
+  type CompactionThresholds,
+  type ContextViewMeasurement,
+  type HandoffFacts,
+  type ResolvedCompactionConfig,
+  type SegmentCutPlan,
+} from "./pi-adapter/compaction.ts";
 export { diffUsage, normalizeUsageBase, usageTotals } from "./pi-adapter/focus-stream.ts";
 export {
   formatTurnContextHeader,

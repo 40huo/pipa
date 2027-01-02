@@ -151,6 +151,7 @@ export {
   ConciergeStateService,
   MAX_POST_MESSAGE_BYTES,
   MESSAGE_CATEGORIES,
+  parseCompactCommand,
   QUIET_WINDOW_MS,
   SILENT_REASONS,
   TIME_LIMIT_HOLD_MS,

@@ -102,6 +102,17 @@ export async function workspaceRpc({ c, orch, opts, req, p, ok, fail, mutate }: 
       return ok(await mutate(() => orch.chat.create(chatScope(p), String(p.title ?? ""))));
     case "chat.abort":
       return ok(await mutate(() => orch.abortChat(String(p.threadId ?? ""))));
+    case "chat.context.get":
+      return ok(await orch.getChatContextUsage(String(p.threadId ?? "")));
+    case "chat.compact":
+      return ok(
+        await mutate(() =>
+          orch.compactChat({
+            threadId: String(p.threadId ?? ""),
+            focus: typeof p.focus === "string" ? p.focus : undefined,
+          }),
+        ),
+      );
     case "concierge.send":
     case "projects.send":
     case "chat.send":
@@ -126,7 +137,11 @@ export async function workspaceRpc({ c, orch, opts, req, p, ok, fail, mutate }: 
             p.projectId !== "concierge" ? p.projectId : undefined,
         })));
       }
-      return ok({ messages: await orch.listChatMessages(threadId, Number(p.limit ?? 50)) });
+      const [messages, contextUsage] = await Promise.all([
+        orch.listChatMessages(threadId, Number(p.limit ?? 50)),
+        orch.getChatContextUsage(threadId).catch(() => undefined),
+      ]);
+      return ok(contextUsage ? { messages, contextUsage } : { messages });
     }
     case "traces.byMessage":
       return ok(await orch.traces.byMessage(String(p.messageId ?? "")));

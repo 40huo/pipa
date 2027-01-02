@@ -157,7 +157,13 @@ export type * from "./chat.ts";
 export type * from "./jobs.ts";
 export type * from "./workflows.ts";
 import type { TaskBlocker, TaskPriority, WorkflowFrame } from "./workflows.ts";
-import type { TraceStep, ExecutionChunk, ChatAttachmentSummary } from "./chat.ts";
+import type {
+  TraceStep,
+  ExecutionChunk,
+  ChatAttachmentSummary,
+  ChatCompactionSummary,
+  ThreadContextUsage,
+} from "./chat.ts";
 import type { CheckEvidence, CommitDelivery } from "./jobs.ts";
 
 export interface ProjectRepoConfig {
@@ -299,7 +305,7 @@ export interface UrlWatchSummary {
 
 export type PresenceState = "active" | "present" | "away";
 export type WakeKind = "quiet" | "time_limit" | "catch_up";
-export type ConciergeMessageKind = "message" | "silent_ack" | "catch_up_digest";
+export type ConciergeMessageKind = "message" | "silent_ack" | "catch_up_digest" | "compaction_boundary";
 export type ConciergeMessageCategory = "needs_you" | "finished" | "failed" | "general";
 export type SilentReason =
   | "nothing_to_add"
@@ -320,6 +326,7 @@ export interface ConciergeMessageItem {
   silentReason?: SilentReason;
   attachedOutputs?: string[];
   attachments?: ChatAttachmentSummary[];
+  compaction?: ChatCompactionSummary;
   notify?: boolean;
   originMessageId?: string | null;
   isUserInitiated?: boolean;
@@ -857,6 +864,7 @@ export type ServerFrame =
       headEventSeq: number;
     }
   | { type: "chat.stream"; threadId: string; turnId: string; seq: number; chunk: ExecutionChunk }
+  | { type: "chat.context"; contextUsage: ThreadContextUsage }
   | { type: "task.stream"; taskId: string; runId: string; seq: number; chunk: ExecutionChunk }
   | { type: "delta.bb"; entries: BbEntrySummary[]; headBbSeq: number }
   | { type: "gate.created"; gate: ActionGate }

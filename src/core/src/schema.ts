@@ -460,6 +460,23 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_concierge_messages_created ON concierge_messages(created_at DESC)`,
   // ============================================================
+  // 11a. v3.7 长会话阶段压缩与 Segment-Opening Handoff 不可变分段账本
+  // ============================================================
+  `CREATE TABLE IF NOT EXISTS chat_compactions (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES chat_threads(id),
+    trigger TEXT NOT NULL CHECK(trigger IN ('manual','soft_threshold','hard_threshold','overflow')),
+    focus TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL,
+    pre_tokens INTEGER NOT NULL DEFAULT 0,
+    post_tokens INTEGER NOT NULL DEFAULT 0,
+    context_window INTEGER NOT NULL DEFAULT 0,
+    compacted_messages INTEGER NOT NULL DEFAULT 0,
+    kept_messages INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_chat_compactions_thread ON chat_compactions(thread_id, created_at DESC)`,
+  // ============================================================
   // 11b. 对话附件账本（草稿可清理，绑定消息后受触发器保护不可物理删除或改绑）
   // ============================================================
   `CREATE TABLE IF NOT EXISTS chat_attachments (
@@ -621,7 +638,7 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
   `CREATE TRIGGER IF NOT EXISTS chat_attachments_no_rebind BEFORE UPDATE OF message_id ON chat_attachments
     WHEN OLD.message_id IS NOT NULL AND NEW.message_id IS NOT OLD.message_id
     BEGIN SELECT RAISE(ABORT,'IMMUTABLE_ARCHIVE'); END`,
-  ...["execution_traces", "chat_threads", "concierge_messages", "origin_messages", "task_runs", "url_watches", "write_leases", "runner_jobs", "runner_job_logs"]
+  ...["execution_traces", "chat_threads", "concierge_messages", "chat_compactions", "origin_messages", "task_runs", "url_watches", "write_leases", "runner_jobs", "runner_job_logs"]
     .map(table => `CREATE TRIGGER IF NOT EXISTS ${table}_no_delete BEFORE DELETE ON ${table}
       BEGIN SELECT RAISE(ABORT,'IMMUTABLE_ARCHIVE'); END`),
 ];

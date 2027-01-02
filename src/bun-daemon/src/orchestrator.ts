@@ -7,6 +7,7 @@ import {
   type AgentRole,
   type BbEntrySummary,
   type BudgetGuardState,
+  type ChatCompactResult,
   type ConciergeNextWakeHint,
   type ChatThread,
   type ChatReceipt,
@@ -24,6 +25,7 @@ import {
   type TaskRerunLaunchResult,
   type TaskRun,
   type TaskRunCancelResult,
+  type ThreadContextUsage,
   type WorkflowFrame,
 } from "@pipa/protocol";
 import type { BlobStore, SandboxHost, SecretProxy } from "@pipa/platform";
@@ -38,6 +40,7 @@ import {
   ChatAttachmentService,
   ConciergeStateService,
   ChatService,
+  DEFAULT_FALLBACK_MODEL_METADATA,
   ExecutionTraceService,
   type AggregatedPresenceContext,
   type ConciergeStateOptions,
@@ -51,6 +54,7 @@ import {
   type MutationReceipt,
   OriginMessageService,
   OutboxService,
+  parseCompactCommand,
   ReportCadenceService,
   ReviewRuleService,
   RunnerJobService,
@@ -68,12 +72,18 @@ import {
 import type { ExternalSignal, ImPushDeliveryResult } from "@pipa/connectors";
 import {
   AcpRuntimeAdapter,
+  classifyContextLevel,
+  DEFAULT_HARD_THRESHOLD_RATIO,
+  DEFAULT_SOFT_THRESHOLD_RATIO,
   McpBridge,
   type AcpConfig,
+  type CompactionThresholds,
   DynamicModelsRegistry,
   FAKE_MODEL_REF,
   createRuntimeHost,
   McpClientManager,
+  parseModelRef,
+  resolveCompactionConfig,
   RuntimeRunner,
   type ConciergeSession,
   type RuntimeContext,
@@ -123,6 +133,7 @@ export interface LocalOrchestratorOptions {
   onGateCreated?: (gate: ActionGate) => Promise<void> | void;
   onGateResolved?: (gate: ActionGate) => Promise<void> | void;
   conciergeStateOptions?: Omit<ConciergeStateOptions, "now">;
+  compaction?: CompactionThresholds;
   watchOptions?: Omit<UrlWatchServiceOptions, "now" | "encryptionSecret" | "fetchImpl" | "secrets">;
   /** runner_offline 任务在 Now 浮出前的静默等待阈值（默认 30min） */
   runnerOfflineAlertMs?: number;
@@ -172,6 +183,9 @@ export class PipaLocalOrchestrator {
       lastSilentAt: number | null;
       lastSilentUserInitiated: boolean;
     }) => Promise<void> | void
+  >();
+  private readonly contextUsageListeners = new Set<
+    (usage: ThreadContextUsage) => Promise<void> | void
   >();
   readonly db: BunSqliteDB;
   readonly blobs: BlobStore;
@@ -507,6 +521,13 @@ export class PipaLocalOrchestrator {
     }
   }
 
+  async emitContextUsage(usage: ThreadContextUsage): Promise<void> {
+    if (this.contextUsageListeners.size === 0) return;
+    for (const listener of this.contextUsageListeners) {
+      await listener(usage);
+    }
+  }
+
   setPresenceContext(ctx: AggregatedPresenceContext): void {
     this.conciergeState.setViewContext(ctx);
   }
@@ -573,6 +594,7 @@ export class PipaLocalOrchestrator {
       lastSilentAt: number | null;
       lastSilentUserInitiated: boolean;
     }) => Promise<void> | void;
+    onContextUsage?: (usage: ThreadContextUsage) => Promise<void> | void;
   }): void {
     if (listeners.onWorkflow) this.workflowListeners.add(listeners.onWorkflow);
     if (listeners.onBbWritten) this.bbListeners.add(listeners.onBbWritten);
@@ -580,6 +602,7 @@ export class PipaLocalOrchestrator {
     if (listeners.onGateResolved) this.gateResolvedListeners.add(listeners.onGateResolved);
     if (listeners.onPush) this.pushListeners.add(listeners.onPush);
     if (listeners.onConciergeState) this.conciergeStateListeners.add(listeners.onConciergeState);
+    if (listeners.onContextUsage) this.contextUsageListeners.add(listeners.onContextUsage);
   }
 
   static async open(opts: LocalOrchestratorOptions = {}): Promise<PipaLocalOrchestrator> {
@@ -650,13 +673,97 @@ export class PipaLocalOrchestrator {
   async listChatMessages(threadId: string, limit = 50) {
     await this.chat.get(threadId);
     limit = Number.isFinite(limit) ? Math.max(1, Math.min(500, Math.trunc(limit))) : 50;
-    const messages = await this.threadState(threadId).listMessages(limit);
+    const messages = await this.threadState(threadId).listMessagesWithCompactions(limit);
     if (threadId === "concierge" && !messages.length) {
       // v3.2 尚无结构化消息时仍可从原本的持久会话读取。
       const role = await this.sessions.lead();
       if (role?.enabled) return (await this.getConcierge()).runtime.listMessages(undefined, limit);
     }
     return this.traces.withMessages(messages);
+  }
+
+  /** 读取线程实时上下文占用率（已打开会话直接实测，未打开空线程零副作用返回 0%） */
+  async getChatContextUsage(threadId: string): Promise<ThreadContextUsage> {
+    const thread = await this.chat.get(threadId);
+    const open = await this.sessions.getOpenSession(thread.id);
+    if (open) {
+      return open.runtime.getContextUsage();
+    }
+
+    const state = this.threadState(thread.id);
+    const [stats, recentMsgs] = await Promise.all([
+      state.getCompactionStats(),
+      state.listMessages(50),
+    ]);
+    if (recentMsgs.length > 0 || stats.count > 0) {
+      try {
+        const unit = await this.threadSession(thread);
+        return await unit.runtime.getContextUsage();
+      } catch {
+        // 角色停用或会话不可打开时安全降级为基于 SQLite 历史的估算视图
+      }
+    }
+
+    const project = thread.projectId ? await this.workspace.getProject(thread.projectId) : null;
+    const role = await this.sessions.lead(project?.leadRoleId);
+    const modelRef = role?.modelRef
+      ? parseModelRef(role.modelRef)
+      : this.opts.modelsForProject
+        ? (this.opts.defaultModel ?? FAKE_MODEL_REF)
+        : this.dynamicModels.getActiveModelRef();
+    const models = this.opts.modelsForProject
+      ? this.opts.modelsForProject(thread.projectId ?? "personal-ops")
+      : this.dynamicModels.models;
+    const resolvedModel = models.getModel(modelRef.provider, modelRef.modelId);
+    const contextWindow =
+      resolvedModel?.contextWindow && resolvedModel.contextWindow > 0
+        ? Math.floor(resolvedModel.contextWindow)
+        : DEFAULT_FALLBACK_MODEL_METADATA.contextWindow;
+    const cfg = resolveCompactionConfig(this.opts.compaction);
+    const cutoffTs = stats.latest?.createdAt ?? Number.NEGATIVE_INFINITY;
+    const activeMsgs = recentMsgs.filter((m) => m.createdAt > cutoffTs);
+    const baseTokens = stats.latest ? stats.latest.postTokens : 0;
+    const tailChars = activeMsgs.reduce((acc, m) => acc + m.text.length, 0);
+    const contextTokens = Math.round(baseTokens + Math.ceil(tailChars / 3.5));
+    const ratio = contextWindow > 0 ? contextTokens / contextWindow : 0;
+
+    return {
+      threadId: thread.id,
+      modelRef: `${modelRef.provider}/${modelRef.modelId}`,
+      contextTokens,
+      contextWindow,
+      ratio,
+      source: "estimated",
+      softThresholdRatio: cfg.softThresholdRatio ?? DEFAULT_SOFT_THRESHOLD_RATIO,
+      hardThresholdRatio: cfg.hardThresholdRatio ?? DEFAULT_HARD_THRESHOLD_RATIO,
+      level: classifyContextLevel(ratio, cfg.softThresholdRatio, cfg.hardThresholdRatio),
+      activeMessageCount: activeMsgs.length + (stats.latest ? 1 : 0),
+      hasCompaction: stats.count > 0,
+      compactionCount: stats.count,
+      lastCompaction: stats.latest,
+      updatedAt: Math.max(
+        recentMsgs.at(-1)?.createdAt ?? 0,
+        stats.latest?.createdAt ?? 0,
+        thread.updatedAt ?? 0,
+      ),
+    };
+  }
+
+  /** 手动触发 `/compact [focus]` 或一键阶段交接 */
+  async compactChat(input: { threadId: string; focus?: string }): Promise<ChatCompactResult> {
+    const budgetState = await this.budget.getGuardState(this.now());
+    if (budgetState.hardCircuitOpen && !budgetState.config.allowManualWhenExceeded) {
+      throw new Error(
+        `BUDGET_EXCEEDED：${budgetState.warningMessage ?? "已达到全局预算上限，当前配置禁止继续执行"}`,
+      );
+    }
+    const thread = await this.chat.get(input.threadId);
+    const unit = await this.threadSession(thread);
+    await this.recordUserActivity();
+    return unit.runtime.compactNow({
+      focus: input.focus?.trim() || undefined,
+      trigger: "manual",
+    });
   }
 
   async sendChat(input: {
@@ -680,6 +787,25 @@ export class PipaLocalOrchestrator {
       : [];
     if (!rawText.trim() && attachmentIds.length === 0) {
       throw new Error("对话消息与附件不能同时为空");
+    }
+    // 手动 `/compact [focus]` 命令拦截：立即落盘阶段交接分段边界，不写入普通模型对话回合
+    const compactCmd = attachmentIds.length === 0 ? parseCompactCommand(rawText) : null;
+    if (compactCmd) {
+      const compactRes = await this.compactChat({
+        threadId: input.threadId,
+        focus: compactCmd.focus || undefined,
+      });
+      return {
+        threadId: compactRes.threadId,
+        turnId: input.turnId,
+        submissionId: compactRes.compaction?.id ?? `compact-noop-${input.turnId}`,
+        status: "done",
+        answerText: compactRes.compacted
+          ? `已压缩早期上下文并落盘分段边界${compactCmd.focus ? `（关注焦点：${compactCmd.focus}）` : ""}`
+          : (compactRes.reason ?? "当前分段尚无可供压缩的对话上下文"),
+        compaction: compactRes.compaction ?? null,
+        contextUsage: compactRes.contextUsage,
+      };
     }
     const budgetState = await this.budget.getGuardState(this.now());
     if (budgetState.hardCircuitOpen && !budgetState.config.allowManualWhenExceeded) {
@@ -1097,6 +1223,10 @@ export class PipaLocalOrchestrator {
       onUsageRecorded: async () => {
         await this.checkBudgetAlerts();
       },
+      onContextUsageChanged: async (usage) => {
+        await this.emitContextUsage(usage);
+      },
+      compaction: this.opts.compaction,
       onImplicitReply: async ({ turnId, text }) => {
         await this.db.run(
           `INSERT INTO events (id, type, target, payload, created_at)
