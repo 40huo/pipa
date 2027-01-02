@@ -13,13 +13,19 @@ import type {
   DocDiffLine,
   DocKind,
   DomainEvent,
+  MemoryLayer,
   Subscription,
 } from "@pipa/protocol";
 import type { SqlStatement, UnifiedDB } from "@pipa/platform";
 import { ulid } from "ulid";
 import { sha256Hex } from "./crypto.ts";
 import { buildOutboxInsertStatement } from "./outbox.ts";
-import { formatVersionToken, parseVersionToken } from "./bb-memory.ts";
+import {
+  formatVersionToken,
+  isMemoryLayer,
+  parseVersionToken,
+  resolveMemoryLayer,
+} from "./bb-memory.ts";
 import {
   type BbRow,
   type RevisionRow,
@@ -111,6 +117,7 @@ export class UnifiedBlackboard {
     projectId?: string | null;
     docKind?: DocKind;
     prefix?: string;
+    memoryLayer?: MemoryLayer;
     includePreview?: boolean;
     limit?: number;
   }): Promise<BbEntrySummary[]> {
@@ -128,17 +135,26 @@ export class UnifiedBlackboard {
       clauses.push(`doc_kind = ?`);
       params.push(filter.docKind);
     }
-    if (filter?.prefix) {
+    const effectivePrefix =
+      filter?.prefix ?? (filter?.memoryLayer ? "bb://memory/" : undefined);
+    if (effectivePrefix) {
       clauses.push(`uri LIKE ? ESCAPE '\\'`);
-      params.push(`${escapeLikePattern(filter.prefix)}%`);
+      params.push(`${escapeLikePattern(effectivePrefix)}%`);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = Math.min(500, Math.max(1, filter?.limit ?? 200));
+    const queryLimit = filter?.memoryLayer ? 500 : limit;
     const rows = await this.db.query<BbRow>(
       `SELECT * FROM bb_entries ${where} ORDER BY updated_at DESC LIMIT ?`,
-      [...params, limit],
+      [...params, queryLimit],
     );
-    return rows.map((r) => rowToSummary(r, Boolean(filter?.includePreview)));
+    const summaries = rows.map((r) => rowToSummary(r, Boolean(filter?.includePreview)));
+    if (filter?.memoryLayer && isMemoryLayer(filter.memoryLayer)) {
+      return summaries
+        .filter((s) => resolveMemoryLayer(s.uri, s.frontmatter) === filter.memoryLayer)
+        .slice(0, limit);
+    }
+    return summaries;
   }
 
   async listRevisions(uri: string): Promise<BbRevision[]> {

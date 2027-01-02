@@ -392,6 +392,26 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
   )`,
   `INSERT OR IGNORE INTO notification_settings (id, updated_at) VALUES ('singleton', 0)`,
 
+  // ============================================================
+  // 8d. v3.8 闲时记忆自动提炼状态与冷却水位（只记录时间窗与触发元数据，不存储语义打分）
+  // ============================================================
+  `CREATE TABLE IF NOT EXISTS memory_distill_state (
+    id TEXT PRIMARY KEY CHECK(id = 'singleton'),
+    enabled INTEGER NOT NULL DEFAULT 1,
+    idle_threshold_ms INTEGER NOT NULL DEFAULT 1800000,
+    cooldown_ms INTEGER NOT NULL DEFAULT 21600000,
+    last_run_at INTEGER,
+    last_window_end_at INTEGER NOT NULL DEFAULT 0,
+    pending_compaction_id TEXT,
+    pending_compaction_at INTEGER,
+    last_compaction_id TEXT,
+    last_trigger_kind TEXT,
+    last_status TEXT,
+    last_error TEXT,
+    updated_at INTEGER NOT NULL DEFAULT 0
+  )`,
+  `INSERT OR IGNORE INTO memory_distill_state (id, updated_at) VALUES ('singleton', 0)`,
+
   // 9. 角色可删除，账本只留标识快照，不做级联删除。
   `CREATE TABLE IF NOT EXISTS agent_roles (
     id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,

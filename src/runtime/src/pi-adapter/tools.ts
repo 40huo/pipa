@@ -107,6 +107,7 @@ export function defaultToolsForKind(kind: FocusKind): string[] {
   if (kind === "concierge") {
     return [
       ...DEFAULT_WORKER_TOOLS, ...workflowTools,
+      "conversation_search",
       "dispatch_task",
       "manage_project",
       "manage_task",
@@ -120,6 +121,7 @@ export function defaultToolsForKind(kind: FocusKind): string[] {
   }
   return [
     ...DEFAULT_WORKER_TOOLS,
+    "conversation_search",
     "spawn_focus",
     "cancel_focus",
     "manage_project",

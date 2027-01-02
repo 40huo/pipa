@@ -1,18 +1,21 @@
 import type {
   DomainEvent,
+  MemoryDistillTriggerKind,
   OutboxRecord,
   ScheduleFireMeta,
   Subscription,
   WakeKind,
 } from "@pipa/protocol";
+import { isMemoryDistillSchedulePrompt } from "@pipa/core";
 import type { LocalOrchestratorOptions, PipaLocalOrchestrator } from "./orchestrator.ts";
 import type { ChatSessions } from "./chat-sessions.ts";
 
 // 直接唤醒与重启补送共用相同的目标解析、权限校验及幂等键。
 export function createOutboxDelivery(
   orch: Pick<PipaLocalOrchestrator,
-    "db" | "budget" | "inbox" | "wakeups" | "chat" | "workspace" | "originMessages" | "conciergeState" |
-    "runner" | "taskRuns" | "resolveRole" | "getConcierge" | "emitConciergeState">,
+    "db" | "budget" | "inbox" | "memoryDistill" | "wakeups" | "chat" | "workspace" | "originMessages" | "conciergeState" |
+    "runner" | "taskRuns" | "resolveRole" | "getConcierge" | "emitConciergeState" |
+    "executeMemoryDistillJob" | "isSystemBusyForDistill">,
   sessions: Pick<ChatSessions, "threadSession" | "lead">,
   now: () => number,
   opts: Pick<LocalOrchestratorOptions, "onScheduleFired">,
@@ -50,6 +53,29 @@ export function createOutboxDelivery(
   ): Promise<void> {
     if (await isBackgroundBudgetPaused(false)) return;
     await opts.onScheduleFired?.(projectId, meta);
+    if (isMemoryDistillSchedulePrompt(meta.wakePrompt)) {
+      const queued = await orch.memoryDistill.evaluateAndEnqueueDue(now(), {
+        triggerKind: "idle_schedule",
+        skipIdleCheck: true,
+        busy: orch.isSystemBusyForDistill(),
+      });
+      if (queued.queued && queued.windowStartMs !== undefined && queued.windowEndMs !== undefined) {
+        await orch.executeMemoryDistillJob({
+          windowStartMs: queued.windowStartMs,
+          windowEndMs: queued.windowEndMs,
+          triggerKind: queued.triggerKind ?? "idle_schedule",
+          manual: false,
+        });
+        if (queued.jobId) {
+          await orch.db.run(
+            `UPDATE outbox SET status = 'delivered', attempts = attempts + 1, delivered_at = ?
+             WHERE idempotency_key = ? AND status != 'delivered'`,
+            [now(), queued.jobId],
+          );
+        }
+      }
+      return;
+    }
     const totalTag = meta.estimatedTotal
       ? `${meta.runIndex}/${meta.estimatedTotal}`
       : `${meta.runIndex}`;
@@ -188,6 +214,25 @@ export function createOutboxDelivery(
   }
 
   async function deliverOutboxItem(item: OutboxRecord): Promise<void | "defer"> {
+    if (item.eventType === "memory.distill") {
+      const manual = Boolean(item.payload.manual);
+      if (await isBackgroundBudgetPaused(manual)) {
+        await orch.memoryDistill.markFailed("已触发全局预算硬熔断，暂停非关键闲时记忆提炼", now());
+        return;
+      }
+      if (!manual && orch.isSystemBusyForDistill()) {
+        return "defer" as const;
+      }
+      await orch.executeMemoryDistillJob({
+        windowStartMs: Number(item.payload.windowStartMs ?? 0),
+        windowEndMs: Number(item.payload.windowEndMs ?? now()),
+        triggerKind: (item.payload.triggerKind as MemoryDistillTriggerKind) ?? "idle_schedule",
+        compactionId:
+          typeof item.payload.compactionId === "string" ? item.payload.compactionId : null,
+        manual,
+      });
+      return;
+    }
     if (item.eventType === "task.dispatch") return deliverTask(item);
     if (item.eventType === "inbox.collect" || item.eventType === "inbox.plan" || item.eventType === "wakeup.fired") {
       try {

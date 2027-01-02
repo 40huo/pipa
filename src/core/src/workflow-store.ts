@@ -7,7 +7,7 @@ import type { MutationReceipt } from "./idempotency.ts";
 import { buildOutboxInsertStatement } from "./outbox.ts";
 import { evaluateWakeups } from "./wakeups.ts";
 
-export type DeliveryType = "task.dispatch" | "inbox.collect" | "inbox.plan" | "wakeup.fired";
+export type DeliveryType = "task.dispatch" | "inbox.collect" | "inbox.plan" | "wakeup.fired" | "memory.distill";
 type AfterCommit = (frames: WorkflowFrame[], deliveries: DeliveryType[]) => void;
 
 // Bun 的 SQLite 事务回调必须同步。读、校验、写、派发和回执在同一 IMMEDIATE 事务内，
@@ -63,7 +63,7 @@ export class WorkflowStore {
          ORDER BY seq`, seq).map(row => ({ ...JSON.parse(row.payload), type: row.type, seq: row.seq } as WorkflowFrame));
       const deliveries = this.all<{ type: DeliveryType }>(
         `SELECT DISTINCT event_type AS type FROM outbox WHERE rowid>?
-         AND event_type IN ('task.dispatch','inbox.collect','inbox.plan','wakeup.fired')`, cursor);
+         AND event_type IN ('task.dispatch','inbox.collect','inbox.plan','wakeup.fired','memory.distill')`, cursor);
       // 已排队的任务也可能在实际投递前被追加依赖。解除屏障时唤醒原记录，沿用同一个键。
       if (frames.some(f => f.type === "task.updated") && !deliveries.some(d => d.type === "task.dispatch") &&
         this.get(`SELECT 1 FROM outbox o JOIN tasks t ON t.dispatch_key=o.idempotency_key

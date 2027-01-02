@@ -1,5 +1,6 @@
 // 长会话上下文占用率测量、软/硬双阈值 Auto-Compaction 与结构化 Segment-Opening Handoff 引擎（PiPa v3.7 P0-4）
-import type { ContextUsageLevel, TaskRunUsage } from "@pipa/protocol";
+import type { ContextUsageLevel, TaskRunUsage, WorkingStateData } from "@pipa/protocol";
+import { formatWorkingStateIndex, hasWorkingStateContent } from "@pipa/core";
 import {
   calculateContextTokens,
   estimateMessageTokens,
@@ -58,9 +59,16 @@ export interface ActiveTaskBrief {
   docUri?: string;
 }
 
+export interface WorkingStateHandoffRef {
+  uri: string;
+  rev?: number;
+  data: WorkingStateData;
+}
+
 export interface HandoffFacts {
   referencedUris: string[];
   activeTasks: ActiveTaskBrief[];
+  workingState?: WorkingStateHandoffRef | null;
   focus?: string;
 }
 
@@ -457,6 +465,15 @@ export function buildHandoffSummarizationMessages(input: {
           .join("\n"),
     );
   }
+  if (input.facts.workingState && hasWorkingStateContent(input.facts.workingState.data)) {
+    const wsIndex = formatWorkingStateIndex(
+      input.facts.workingState.uri,
+      input.facts.workingState.data,
+    );
+    if (wsIndex) {
+      hintLines.push(`当前工作状态账本（Working State，换段必须保留关键索引）：\n${wsIndex}`);
+    }
+  }
   const focusBlock = input.facts.focus?.trim()
     ? `\n\n定向压缩关注焦点：${input.facts.focus.trim()}（请优先保留与该焦点直接相关的决策、约束、证据与下一步）。`
     : "";
@@ -485,6 +502,9 @@ export function buildHandoffSummarizationMessages(input: {
     "",
     "## 关键上下文与约束",
     "- ...",
+    "",
+    "## 工作状态索引（Working State）",
+    "- ...",
     focusBlock,
   ].join("\n");
 
@@ -506,6 +526,11 @@ export function ensureStructuredHandoff(rawSummary: string, facts: HandoffFacts)
   const hasDecisions = /##\s*已拍板决策/.test(text);
   const hasRefs = /##\s*已引用文档/.test(text);
   const hasTasks = /##\s*活跃任务与未决事项/.test(text);
+  const hasWorkingState = /##\s*工作状态索引/.test(text);
+  const wsIndexText =
+    facts.workingState && hasWorkingStateContent(facts.workingState.data)
+      ? formatWorkingStateIndex(facts.workingState.uri, facts.workingState.data)
+      : "";
 
   if (!hasHeader && !hasGoal && !hasDecisions) {
     const blocks = ["[Segment-Opening Handoff]"];
@@ -529,6 +554,9 @@ export function ensureStructuredHandoff(rawSummary: string, facts: HandoffFacts)
             .join("\n")
         : "- （无）",
     );
+    if (wsIndexText) {
+      blocks.push("## 工作状态索引（Working State）", wsIndexText);
+    }
     return blocks.join("\n\n");
   }
 
@@ -581,6 +609,22 @@ export function ensureStructuredHandoff(rawSummary: string, facts: HandoffFacts)
         ),
       ].join("\n"),
     );
+  }
+
+  if (wsIndexText) {
+    const ws = facts.workingState!;
+    const keyEntries = [
+      ...ws.data.userCorrections,
+      ...ws.data.longTermConstraints,
+      ...ws.data.openQuestions,
+      ...ws.data.knownGaps,
+    ];
+    const missingWsItems = keyEntries.filter((entry) => !text.includes(entry));
+    if (!hasWorkingState) {
+      parts.push(`## 工作状态索引（Working State）\n${wsIndexText}`);
+    } else if (!text.includes(ws.uri) || missingWsItems.length > 0) {
+      parts.push(`### 补充保留的工作状态索引\n${wsIndexText}`);
+    }
   }
 
   if (!hasDecisions) {
@@ -652,6 +696,12 @@ export function buildFallbackHandoff(messages: readonly Message[], facts: Handof
         : ["- （无）"]),
     ].join("\n"),
   );
+  if (facts.workingState && hasWorkingStateContent(facts.workingState.data)) {
+    const wsIndex = formatWorkingStateIndex(facts.workingState.uri, facts.workingState.data);
+    if (wsIndex) {
+      sections.push(`## 工作状态索引（Working State）\n${wsIndex}`);
+    }
+  }
   return sections.join("\n\n");
 }
 

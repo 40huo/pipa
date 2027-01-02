@@ -1,4 +1,4 @@
-import type { AgentRole, TaskRun } from "@pipa/protocol";
+import type { AgentRole, ConversationSearchHit, TaskRun } from "@pipa/protocol";
 import type { BlobStore, MessagingHost, SandboxHost, SecretProxy } from "@pipa/platform";
 import {
   normalizeBbUri,
@@ -6,6 +6,7 @@ import {
   type AgentConfigService,
   type AlarmMultiplexer,
   type ConciergeStateService,
+  type ConversationSearchOptions,
   type ExecutionReceiptService,
   type OriginMessageService,
   type InboxService,
@@ -50,6 +51,7 @@ export interface PipaToolsDeps {
   workspace: WorkspaceService;
   originMessages?: OriginMessageService;
   conciergeState?: ConciergeStateService;
+  searchConversations?: (opts: ConversationSearchOptions) => Promise<ConversationSearchHit[]>;
   urlWatches?: UrlWatchService;
   onConciergeStateChanged?: () => void;
   schedules: AlarmMultiplexer;

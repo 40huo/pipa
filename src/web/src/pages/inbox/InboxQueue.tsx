@@ -37,6 +37,7 @@ import { Skeleton } from "@/components/ui/skeleton.tsx";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip.tsx";
 import { cn } from "@/lib/utils.ts";
 import { CodeBlock } from "../../components/CodeBlock.tsx";
+import { MemoryProposalCard } from "../../components/MemoryProposalCard.tsx";
 import { formatDateTime, formatRelativeTime } from "../../lib/format.ts";
 import {
   buildSnoozePresetTs,
@@ -56,6 +57,7 @@ const STATUS_ITEMS: Array<{ value: InboxStatus | "__all__"; label: string }> = [
 
 const SOURCE_ITEMS: Array<{ value: InboxSource | "__all__"; label: string }> = [
   { value: "__all__", label: "全部来源" },
+  { value: "memory_proposal", label: "记忆提案" },
   { value: "scheduled_agent", label: "定时采集" },
   { value: "webhook", label: "Webhook" },
   { value: "im_channel", label: "IM 通道" },
@@ -71,10 +73,11 @@ const SNOOZE_PRESETS: Array<{ key: SnoozePreset; label: string }> = [
 ];
 
 export function InboxQueue({
-  setMobilePane, setCollectorsOpen, statusFilter, setStatusFilter, sourceFilter, setSourceFilter,
+  navigate, setMobilePane, setCollectorsOpen, statusFilter, setStatusFilter, sourceFilter, setSourceFilter,
   quickInput, setQuickInput, expandedItemId, setExpandedItemId, hoveredItemIds,
   setHighlightedActionId, setConvertingItem, itemsAllQuery, projectMap, itemToActionMeta,
   filteredItems, quickCreateMutation, snoozeMutation, dismissMutation, restoreMutation,
+  memoryConflicts, adoptMemoryMutation, dismissMemoryMutation,
 }: ReturnType<typeof useInbox>["queue"]) {
   return (
     <section className="flex min-h-0 flex-1 flex-col bg-background lg:w-[400px] lg:flex-none lg:shrink-0 lg:border-r lg:border-border xl:w-[448px]">
@@ -185,6 +188,29 @@ export function InboxQueue({
         ) : (
           <div className="divide-y divide-border">
             {filteredItems.map((item) => {
+              if (item.sourceKind === "memory_proposal") {
+                return (
+                  <div key={item.id} id={`inbox-item-${item.id}`} className="transition-colors hover:bg-accent/30">
+                    <MemoryProposalCard
+                      item={item}
+                      compact
+                      defaultExpanded={expandedItemId === item.id}
+                      conflict={memoryConflicts[item.id] ?? null}
+                      adopting={
+                        adoptMemoryMutation.isPending &&
+                        adoptMemoryMutation.variables?.id === item.id
+                      }
+                      dismissing={
+                        dismissMemoryMutation.isPending &&
+                        dismissMemoryMutation.variables?.id === item.id
+                      }
+                      onAdopt={(it) => adoptMemoryMutation.mutate(it)}
+                      onDismiss={(it) => dismissMemoryMutation.mutate(it)}
+                      onOpenDoc={(uri) => void navigate({ to: "/docs", search: { uri } })}
+                    />
+                  </div>
+                );
+              }
               const isExpanded = expandedItemId === item.id;
               const isHovered = hoveredItemIds.has(item.id);
               const linkedAction = itemToActionMeta.get(item.id);

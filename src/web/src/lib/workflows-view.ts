@@ -2,10 +2,13 @@
 // 仅做无副作用的纯数据投影与格式化，便于单测全覆盖
 import type {
   DispatchMode,
+  DocDiffLine,
   InboxCollector,
   InboxItem,
   InboxPlan,
   InboxSource,
+  MemoryLayer,
+  MemoryProposalPayload,
   NowSnapshot,
   PlanAction,
   PlanPromotion,
@@ -34,6 +37,7 @@ export function computeDecisionCount(snap: NowSnapshot | null | undefined): numb
     needsHumanTasks +
     snap.pendingReports.length +
     snap.proposedRules.length +
+    (snap.memoryProposals?.length ?? 0) +
     snap.unknownReceipts.length +
     snap.auditAlerts.length
   );
@@ -93,7 +97,35 @@ export const INBOX_SOURCE_LABEL: Record<InboxSource, string> = {
   im_channel: "IM 通道",
   email: "邮件",
   manual: "手动",
+  memory_proposal: "记忆提案",
 };
+
+export const MEMORY_LAYER_META: Record<MemoryLayer, { label: string; variant: StatusBadgeVariant }> = {
+  profile: { label: "偏好档案", variant: "info" },
+  semantic: { label: "领域知识", variant: "secondary" },
+  episodic: { label: "阶段复盘", variant: "outline" },
+};
+
+export function parseMemoryProposal(item: Pick<InboxItem, "sourceKind" | "rawPayload">): MemoryProposalPayload | null {
+  if (item.sourceKind !== "memory_proposal") return null;
+  const raw = item.rawPayload;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (rec.kind !== "memory_proposal" || typeof rec.targetUri !== "string" || typeof rec.proposedBody !== "string") {
+    return null;
+  }
+  return rec as unknown as MemoryProposalPayload;
+}
+
+export function summarizeDiffLines(lines: readonly DocDiffLine[]): { added: number; removed: number } {
+  let added = 0;
+  let removed = 0;
+  for (const line of lines) {
+    if (line.kind === "added") added += 1;
+    else if (line.kind === "removed") removed += 1;
+  }
+  return { added, removed };
+}
 
 export const TASK_PRIORITY_META: Record<TaskPriority, { label: string; variant: StatusBadgeVariant }> = {
   urgent: { label: "紧急", variant: "error" },

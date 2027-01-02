@@ -27,6 +27,10 @@ export {
 } from "./pi-adapter/models.ts";
 export { PipaFocusRuntime, type PipaFocusRuntimeOptions } from "./pi-adapter/harness.ts";
 export {
+  runMemoryDistillAnalysis,
+  type MemoryDistillModelOutcome,
+} from "./pi-adapter/memory-distill.ts";
+export {
   buildFallbackHandoff,
   buildHandoffSummarizationMessages,
   buildPiCompactionPolicy,
