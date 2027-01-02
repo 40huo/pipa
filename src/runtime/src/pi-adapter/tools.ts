@@ -6,9 +6,14 @@
 // - external_action 走 Action Gate + ExecutionReceipt 三段式外部回执（未知结果自动重发 0 次）
 import type { FocusKind } from "@pipa/protocol";
 import { workflowTools } from "@pipa/core";
-import { defineTool, type ToolRegistration, obj, opt, str, unknown } from "../host.ts";
+import { defineTool, type ToolRegistration, num, obj, opt, str, unknown } from "../host.ts";
 import { GateDecisionSignal } from "./signals.ts";
-import { mcpPayload } from "../mcp-client.ts";
+import {
+  formatMcpSearchResults,
+  mcpPayload,
+  searchMcpTools,
+  shouldEnableMcpToolSearch,
+} from "../mcp-client.ts";
 import {
   createToolContext,
   DEFAULT_WORKER_TOOLS,
@@ -45,6 +50,9 @@ export function createPipaTools(deps: PipaToolsDeps) {
 
   if (run) {
     const { spec, agents, mcp } = run;
+    const useMcpToolSearch =
+      spec.role.mcpToolSearchEnabled ??
+      shouldEnableMcpToolSearch(spec.role.mcpTools.length, spec.role.mcpToolSearchThreshold);
     const skillRead = defineTool({
       name: "skill_read",
       description: "按目录中的 slug 读取当前角色绑定的按需技能。",
@@ -58,13 +66,41 @@ export function createPipaTools(deps: PipaToolsDeps) {
       },
     });
     all.push(skillRead);
+    if (useMcpToolSearch) {
+      all.push(defineTool({
+        name: "tool_search",
+        description:
+          "按 BM25 / 关键词检索当前角色已绑定的外部 MCP 工具（支持工具名、Server 名与描述），返回最相关的 Top-K 工具并动态激活供本会话后续调用。",
+        replay: "safe",
+        parameters: obj({
+          query: str({ description: "检索关键词（工具名、Server 名或功能描述）" }),
+          limit: opt(num({ description: "最多返回并激活的工具数量（默认 5，最大 10）" })),
+        }),
+        async execute(args) {
+          const query = args.query.trim();
+          if (!query) return textResult("检索关键词 query 不能为空", true);
+          if (args.limit !== undefined && (!Number.isInteger(args.limit) || args.limit <= 0)) {
+            return textResult("limit 必须是正整数", true);
+          }
+          const matches = searchMcpTools(spec.role.mcpTools, query, args.limit);
+          const activated = matches.map((m) => m.binding.name);
+          return {
+            output: [{ type: "text" as const, text: formatMcpSearchResults(matches, spec.role.mcpTools.length) }],
+            ...(activated.length > 0 ? { control: { addTools: activated } } : {}),
+          };
+        },
+      }));
+    }
     if (spec.role.kind === "concierge" && dispatchTaskTool) {
       all.push(dispatchTaskTool);
     }
     for (const binding of spec.role.mcpTools) {
       all.push(defineTool({
         name: binding.name,
-        description: `MCP 工具 ${binding.tool}，把参数对象放入 args。${binding.requireGate ? "调用需要人工审批。" : ""}`,
+        description: binding.description
+          ? `${binding.description}，把参数对象放入 args。${binding.requireGate ? "调用需要人工审批。" : ""}`
+          : `MCP 工具 ${binding.tool}，把参数对象放入 args。${binding.requireGate ? "调用需要人工审批。" : ""}`,
+        ...(useMcpToolSearch ? { deferred: true } : {}),
         parameters: obj({ args: opt(unknown()) }),
         async execute(args, api, ctx) {
           if (args.args != null && (typeof args.args !== "object" || Array.isArray(args.args))) {
@@ -72,21 +108,46 @@ export function createPipaTools(deps: PipaToolsDeps) {
           }
           const call = { binding, runId: spec.runId, args: (args.args ?? {}) as Record<string, unknown> };
           const checkpoint = api.checkpoint as { gateId: string } | undefined;
+          let resolvedGateId = checkpoint?.gateId;
           if (binding.requireGate) {
             if (!spec.role.policy.allowExternalActions) return textResult("角色未获外部写入授权", true);
             if (!checkpoint) {
-              const gate = await deps.gates.create({
-                projectId: deps.projectId, focusId: gateFocus(String(api.conversationId)),
-                taskId: String(api.taskId), kind: "approve", title: binding.name,
-                preview: JSON.stringify(call.args), payload: mcpPayload(call),
+              const payload = mcpPayload(call);
+              const focusId = gateFocus(String(api.conversationId));
+              const preview = JSON.stringify(call.args);
+              const autoApproved = await deps.gates.tryAutoApproveWithGrant({
+                projectId: deps.projectId,
+                focusId,
+                taskId: String(api.taskId),
+                businessTaskId: spec.taskId ?? null,
+                toolName: "mcp",
+                title: binding.name,
+                preview,
+                payload,
               });
-              return { kind: "sleep" as const, checkpoint: { gateId: gate.id }, signals: [GateDecisionSignal.key(gate.id)] };
+              if (autoApproved) {
+                resolvedGateId = autoApproved.gate.id;
+              } else {
+                const gate = await deps.gates.create({
+                  projectId: deps.projectId,
+                  focusId,
+                  taskId: String(api.taskId),
+                  businessTaskId: spec.taskId ?? null,
+                  toolName: "mcp",
+                  kind: "approve",
+                  title: binding.name,
+                  preview,
+                  payload,
+                });
+                return { kind: "sleep" as const, checkpoint: { gateId: gate.id }, signals: [GateDecisionSignal.key(gate.id)] };
+              }
+            } else {
+              const sig = await api.readSignal(GateDecisionSignal, checkpoint.gateId, ctx);
+              if (sig?.kind !== "value" || sig.value.decision !== "approved") return textResult("MCP 请求未通过审批", true);
             }
-            const sig = await api.readSignal(GateDecisionSignal, checkpoint.gateId, ctx);
-            if (sig?.kind !== "value" || sig.value.decision !== "approved") return textResult("MCP 请求未通过审批", true);
           }
           try {
-            const result = await mcp.callTool({ ...call, gateId: checkpoint?.gateId, signal: ctx.abortSignal });
+            const result = await mcp.callTool({ ...call, gateId: resolvedGateId, signal: ctx.abortSignal });
             if (result.spillUri) run.onArtifact(result.spillUri);
             return textResult(result.text, result.isError);
           } catch (err) {
@@ -96,7 +157,13 @@ export function createPipaTools(deps: PipaToolsDeps) {
       }));
     }
   }
-  const enabled = run ? new Set([...run.spec.role.builtinTools, ...run.spec.role.mcpTools.map(t => t.name)]) : null;
+  const enabled = run
+    ? new Set([
+        ...run.spec.role.builtinTools,
+        ...run.spec.role.mcpTools.map((t) => t.name),
+        ...(run.spec.role.mcpToolSearchEnabled ? ["tool_search"] : []),
+      ])
+    : null;
   const selected = enabled ? all.filter(t => enabled.has(t.name)) : all;
   for (const tool of selected) registryToolsMap.set(tool.name, tool);
   return { all: selected, byName: registryToolsMap };

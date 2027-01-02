@@ -6,6 +6,11 @@ import {
   type WorkspaceService,
 } from "@pipa/core";
 import type { AgentRole } from "@pipa/protocol";
+import {
+  formatMcpCatalogSummary,
+  resolveMcpToolSearchThreshold,
+  shouldEnableMcpToolSearch,
+} from "./mcp-tool-search.ts";
 import type { CompiledRoleProfile, McpToolBinding } from "./spi.ts";
 
 const worker = new Set([
@@ -52,6 +57,8 @@ export interface RoleCompilerDeps {
   workspace: WorkspaceService;
   rules: ReviewRuleService;
   bb: UnifiedBlackboard;
+  /** 外部 MCP 工具启用按需 tool_search 的数量阈值（默认 10；<= 阈值保持全量直出） */
+  mcpToolSearchThreshold?: number;
 }
 
 export class RoleCompiler {
@@ -117,11 +124,27 @@ ${skill.description}`);
         const name = `mcp__${server.slug}__${tool}`;
         if (!permitted(name)) continue;
         if (mcpTools.some((t) => t.name === name)) throw new Error("MCP 工具名称冲突");
-        mcpTools.push({ serverId, tool, name, revision: server.revision, requireGate });
+        mcpTools.push({
+          serverId,
+          serverSlug: server.slug,
+          serverName: server.name,
+          tool,
+          name,
+          description: `来自 ${server.name} (${server.slug}) 的外部 MCP 工具 ${tool}`,
+          revision: server.revision,
+          requireGate,
+        });
       }
     }
-    if (mcpTools.length)
+    const mcpToolSearchThreshold = resolveMcpToolSearchThreshold(this.deps.mcpToolSearchThreshold);
+    const mcpToolSearchEnabled =
+      shouldEnableMcpToolSearch(mcpTools.length, mcpToolSearchThreshold) && permitted("tool_search");
+    if (mcpToolSearchEnabled) {
+      if (!builtinTools.includes("tool_search")) builtinTools.push("tool_search");
+      lines.push(formatMcpCatalogSummary(mcpTools));
+    } else if (mcpTools.length) {
       lines.push(`可用 MCP 工具（参数放入 args） ${mcpTools.map((t) => t.name).join(", ")}`);
+    }
     if (builtinTools.includes("dispatch_task")) {
       const roles = (await agents.listRoles()).filter((r) => r.enabled && r.kind === "worker");
       lines.push("可派发的角色", ...roles.map((r) => `${r.id} · ${r.name} · ${r.description}`));
@@ -131,6 +154,7 @@ ${skill.description}`);
       builtinTools,
       skills,
       mcpTools,
+      ...(mcpToolSearchEnabled ? { mcpToolSearchEnabled: true, mcpToolSearchThreshold } : {}),
       systemPrompt: lines.filter(Boolean).join("\n\n"),
       readonlyPrefixes: ["bb://profile/policies.yaml", "bb://scratch/uploads/", ...(role.kind === "worker" ? ["bb://plans/"] : [])],
     };

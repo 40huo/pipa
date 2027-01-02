@@ -378,14 +378,27 @@ export async function workflowsRpc({ c, orch, opts, req, p, ok, fail, mutate }: 
 
     case "gates.list":
       return ok(await orch.gates.listPending());
+    case "gates.grants.list":
+      return ok(
+        await orch.gates.listGrantsForTask(String(p.taskId ?? ""), Boolean(p.includeInactive)),
+      );
     case "gates.resolve":
       return ok(
         await mutate(async () => {
           await orch.recordUserActivity();
+          const grantScope =
+            p.grantScope === undefined || p.grantScope === "once"
+              ? "once"
+              : p.grantScope === "task_similar"
+                ? "task_similar"
+                : (() => {
+                    throw new Error(`INVALID_GRANT_SCOPE：不支持的授权范围 "${String(p.grantScope)}"`);
+                  })();
           return orch.gates.resolve({
             gateId: String(p.gateId ?? ""),
             payloadHash: String(p.payloadHash ?? ""),
             decision: p.decision === "approved" ? "approved" : "rejected",
+            grantScope,
             resolution: p.resolution ? String(p.resolution) : undefined,
             expectedGoalRevision:
               typeof p.expectedGoalRevision === "number"

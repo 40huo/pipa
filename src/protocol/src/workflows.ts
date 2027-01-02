@@ -1,7 +1,7 @@
 import type {
-  BudgetConfigInput, BudgetGuardState, DispatchMode, LlmCatalogEntry, LlmConfigSnapshot,
+  ActionGate, ActionGateGrantScope, BudgetConfigInput, BudgetGuardState, DispatchMode, LlmCatalogEntry, LlmConfigSnapshot,
   LlmFetchModelsInput, LlmProviderUpsertInput, NotificationPolicy, NotificationPolicyInput,
-  Task, TaskListFilter, TaskStatus, TaskStatusInput, TypingHeartbeatInput, TypingHeartbeatResult,
+  Task, TaskGateGrant, TaskListFilter, TaskStatus, TaskStatusInput, TypingHeartbeatInput, TypingHeartbeatResult,
   UsageAnalyticsSnapshot, V34RpcMethods,
 } from "./index.ts";
 
@@ -335,5 +335,17 @@ export interface V35RpcMethods extends V34RpcMethods {
   "wakeups.cancel": Method<Id, Wakeup>;
   "wakeups.triggerNow": Method<Id, Wakeup>;
   "wakeups.events": Method<{ wakeupId?: string }, WakeupEvent[]>;
+  "gates.resolve": Method<
+    {
+      gateId: string;
+      payloadHash: string;
+      decision: "approved" | "rejected";
+      grantScope?: ActionGateGrantScope;
+      resolution?: string;
+      expectedGoalRevision?: number;
+    },
+    { gate: ActionGate; verifiedPayload: unknown; grant?: TaskGateGrant | null }
+  >;
+  "gates.grants.list": Method<{ taskId: string; includeInactive?: boolean }, TaskGateGrant[]>;
   "now.snapshot": Method<Empty, import("./index.ts").NowSnapshot>;
 }

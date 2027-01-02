@@ -8,6 +8,18 @@ import type { BlobStore } from "@pipa/platform";
 import { McpConnection } from "./mcp-transport.ts";
 import { maybeSpillOutput } from "./pi-adapter/spill.ts";
 import type { McpToolBinding } from "./spi.ts";
+export {
+  DEFAULT_MCP_TOOL_SEARCH_LIMIT,
+  DEFAULT_MCP_TOOL_SEARCH_THRESHOLD,
+  formatMcpCatalogSummary,
+  formatMcpSearchResults,
+  MAX_MCP_TOOL_SEARCH_LIMIT,
+  resolveMcpToolSearchThreshold,
+  searchMcpTools,
+  shouldEnableMcpToolSearch,
+  tokenizeSearchText,
+  type McpToolSearchMatch,
+} from "./mcp-tool-search.ts";
 
 interface ManagerOptions {
   agents: AgentConfigService;

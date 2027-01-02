@@ -127,6 +127,8 @@ export function createRpcHandler(orch: PipaLocalOrchestrator, opts: BunDaemonApp
         code === "INVALID_ATTACHMENT" ||
         code === "INVALID_STEER" ||
         code === "RUN_NOT_FOUND" ||
+        code === "INVALID_GRANT_SCOPE" ||
+        code === "GATE_SCOPE_UNAVAILABLE" ||
         code === "MEMORY_FRONTMATTER_INVALID" ||
         code === "MEMORY_SIZE_EXCEEDED" ||
         code === "MEMORY_PROPOSAL_INVALID" ||

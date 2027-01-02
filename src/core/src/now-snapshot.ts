@@ -9,6 +9,7 @@ import type {
   ScheduleRecord,
 } from "@pipa/protocol";
 import type { UnifiedDB } from "@pipa/platform";
+import { deriveGateScope } from "./gates.ts";
 import { parseStoredJson } from "./stored-json.ts";
 import type { WorkspaceService } from "./workspace.ts";
 
@@ -38,10 +39,12 @@ export async function buildNowSnapshot(
     workspace.listProjects("active"),
     workspace.listTasks({ status: ["waiting", "in_review"], limit: 100 }),
     db.query<Record<string, unknown>>(
-      `SELECT g.*, tr.task_id AS linked_task_id, t.title AS linked_task_title
+      `SELECT g.*,
+              COALESCE(g.business_task_id, tr.task_id) AS linked_task_id,
+              t.title AS linked_task_title
        FROM action_gates g
        LEFT JOIN task_runs tr ON g.focus_id = 'run:' || tr.id
-       LEFT JOIN tasks t ON t.id = tr.task_id
+       LEFT JOIN tasks t ON t.id = COALESCE(g.business_task_id, tr.task_id)
        WHERE g.status = 'pending'
        ORDER BY g.created_at DESC`,
     ),
@@ -198,24 +201,42 @@ export async function buildNowSnapshot(
     headBbSeq: bbHead?.value ?? 0,
     projects,
     pendingTasks,
-    gates: gateRows.map((r) => ({
-      id: String(r.id),
-      projectId: String(r.project_id),
-      focusId: String(r.focus_id),
-      taskId: r.task_id ? String(r.task_id) : undefined,
-      kind: r.kind as ActionGate["kind"],
-      title: String(r.title),
-      preview: String(r.preview),
-      payloadJson: String(r.payload_json),
-      payloadHash: String(r.payload_hash),
-      goalRevision: Number(r.goal_revision ?? 1),
-      snapshotHash: r.snapshot_hash ? String(r.snapshot_hash) : null,
-      status: r.status as ActionGate["status"],
-      resolution: r.resolution ? String(r.resolution) : null,
-      createdAt: Number(r.created_at),
-      resolvedAt: r.resolved_at != null ? Number(r.resolved_at) : null,
-      ...(r.linked_task_title ? { taskTitle: String(r.linked_task_title) } : {}),
-    })),
+    gates: gateRows.map((r) => {
+      const payloadJson = String(r.payload_json);
+      const fallbackScope =
+        !r.scope_summary && !r.scope_fingerprint
+          ? deriveGateScope({
+              toolName: r.tool_name ? String(r.tool_name) : null,
+              title: String(r.title),
+              payload: parseStoredJson(payloadJson, null),
+            })
+          : null;
+      return {
+        id: String(r.id),
+        projectId: String(r.project_id),
+        focusId: String(r.focus_id),
+        taskId: r.task_id ? String(r.task_id) : undefined,
+        businessTaskId: r.linked_task_id ? String(r.linked_task_id) : null,
+        toolName: r.tool_name ? String(r.tool_name) : (fallbackScope?.toolName ?? null),
+        scopeFingerprint: r.scope_fingerprint
+          ? String(r.scope_fingerprint)
+          : (fallbackScope?.fingerprint ?? null),
+        scopeSummary: r.scope_summary ? String(r.scope_summary) : (fallbackScope?.summary ?? null),
+        grantScope: r.grant_scope ? (String(r.grant_scope) as ActionGate["grantScope"]) : null,
+        kind: r.kind as ActionGate["kind"],
+        title: String(r.title),
+        preview: String(r.preview),
+        payloadJson,
+        payloadHash: String(r.payload_hash),
+        goalRevision: Number(r.goal_revision ?? 1),
+        snapshotHash: r.snapshot_hash ? String(r.snapshot_hash) : null,
+        status: r.status as ActionGate["status"],
+        resolution: r.resolution ? String(r.resolution) : null,
+        createdAt: Number(r.created_at),
+        resolvedAt: r.resolved_at != null ? Number(r.resolved_at) : null,
+        ...(r.linked_task_title ? { taskTitle: String(r.linked_task_title) } : {}),
+      };
+    }),
     activeSchedules: schedRows.map((r) => ({
       id: String(r.id),
       target: String(r.target),

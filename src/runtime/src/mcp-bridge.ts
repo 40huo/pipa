@@ -16,7 +16,13 @@ import {
 import type { BlobStore } from "@pipa/platform";
 import { maybeSpillOutput } from "./pi-adapter/spill.ts";
 import type { ActionGate, FocusStreamChunk } from "@pipa/protocol";
-import { mcpPayload, type McpClientManager } from "./mcp-client.ts";
+import {
+  formatMcpSearchResults,
+  mcpPayload,
+  searchMcpTools,
+  shouldEnableMcpToolSearch,
+  type McpClientManager,
+} from "./mcp-client.ts";
 import type { RoleCompilerDeps } from "./role-compiler.ts";
 import type { CompiledRunSpec, RunBridge } from "./spi.ts";
 
@@ -69,6 +75,7 @@ const schemas: Record<string, Record<string, string>> = {
   submit_artifact: { uri: "string" },
   request_gate: { title: "string", payload: "object" },
   skill_read: { slug: "string" },
+  tool_search: { query: "string", limit: "integer?" },
 };
 
 function describe(name: string) {
@@ -128,11 +135,18 @@ export class McpBridge {
     if (names.has("bb_write")) names.add("submit_artifact");
     if (role.policy.allowExternalActions && role.builtinTools.includes("external_action"))
       names.add("request_gate");
-    for (const binding of role.mcpTools) names.add(binding.name);
+    const useMcpToolSearch =
+      role.mcpToolSearchEnabled ??
+      shouldEnableMcpToolSearch(role.mcpTools.length, role.mcpToolSearchThreshold);
+    if (useMcpToolSearch) {
+      names.add("tool_search");
+    } else {
+      for (const binding of role.mcpTools) names.add(binding.name);
+    }
     const pending = new Map<string, { hash: string; result: Promise<unknown> }>();
     let gateOpen = false;
 
-    const confirm = async (title: string, payload: unknown) => {
+    const confirm = async (title: string, payload: unknown, toolName?: string) => {
       if (gateOpen) throw new Error("已有待决审批，请等待处理");
       gateOpen = true;
       const id = crypto.randomUUID();
@@ -146,6 +160,8 @@ export class McpBridge {
           id,
           projectId,
           focusId: `run:${runId}`,
+          businessTaskId: spec.taskId ?? null,
+          toolName: toolName ?? null,
           kind: "approve",
           title,
           preview: JSON.stringify(payload),
@@ -437,6 +453,18 @@ export class McpBridge {
           if (!skill?.enabled) throw new Error("技能未授权");
           return skill.contentMd;
         }
+        case "tool_search": {
+          const query = string(a.query);
+          if (a.limit !== undefined && (!Number.isSafeInteger(a.limit) || Number(a.limit) <= 0)) {
+            throw new Error("limit 必须是正整数");
+          }
+          const matches = searchMcpTools(role.mcpTools, query, a.limit as number | undefined);
+          for (const m of matches) names.add(m.binding.name);
+          return {
+            activated: matches.map((m) => m.binding.name),
+            summary: formatMcpSearchResults(matches, role.mcpTools.length),
+          };
+        }
         case "request_gate":
           return confirm(string(a.title), { runId, payload: object(a.payload) });
       }
@@ -450,7 +478,20 @@ export class McpBridge {
         if (approval.payloadHash === (await hashPayload(mcpPayload(original))))
           return mcp.callTool({ ...original, gateId: approval.id });
       }
-      const decision = await confirm(name, mcpPayload(request));
+      const payload = mcpPayload(request);
+      const autoApproved = await gates.tryAutoApproveWithGrant({
+        projectId,
+        focusId: `run:${runId}`,
+        businessTaskId: spec.taskId ?? null,
+        toolName: "mcp",
+        title: name,
+        preview: JSON.stringify(request.args),
+        payload,
+      });
+      if (autoApproved) {
+        return mcp.callTool({ ...request, gateId: autoApproved.gate.id });
+      }
+      const decision = await confirm(name, payload, "mcp");
       if (decision.decision !== "approved") return decision;
       return mcp.callTool({ ...request, gateId: decision.gateId });
     };

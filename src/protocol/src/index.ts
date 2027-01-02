@@ -737,6 +737,22 @@ export interface OutboxRecord {
 
 export type ActionGateKind = "approve" | "takeover";
 export type ActionGateStatus = "pending" | "approved" | "rejected" | "expired";
+export type ActionGateGrantScope = "once" | "task_similar";
+
+export interface TaskGateGrant {
+  id: string;
+  taskId: string;
+  projectId: string;
+  toolName: string;
+  scopeFingerprint: string;
+  scopeSummary: string;
+  sourceGateId: string;
+  goalRevision: number;
+  status: "active" | "revoked" | "expired";
+  grantedBy: string;
+  createdAt: number;
+  revokedAt: number | null;
+}
 
 export interface ActionGate {
   id: string;
@@ -744,6 +760,16 @@ export interface ActionGate {
   focusId: string;
   /** pi-durable 挂起工具任务 ID，供批准后精确 signal 唤醒 */
   taskId?: string;
+  /** 关联业务任务 ID（tasks.id；用于本任务内同类操作范围授权，严禁跨任务复用） */
+  businessTaskId?: string | null;
+  /** 触发审批的工具类别（http_request / sandbox_exec / mcp / external_action） */
+  toolName?: string | null;
+  /** 确定性安全范围指纹（用于任务内同类操作匹配） */
+  scopeFingerprint?: string | null;
+  /** 面向人类的明文范围摘要（如 "HTTP POST https://api.example.com"） */
+  scopeSummary?: string | null;
+  /** 批准时选择的授权范围（once / task_similar） */
+  grantScope?: ActionGateGrantScope | null;
   kind: ActionGateKind;
   title: string;
   preview: string;
