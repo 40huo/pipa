@@ -349,6 +349,34 @@ describe("P0-3 安全边界修复与沙箱加固", () => {
     }
   });
 
+  test("研发脚本和本地写入仅在隔离工作树免审，命令组合不能掩盖高风险段", () => {
+    const tier = (cmd: string) => classifySandboxCommand(cmd, { inIsolatedWorktree: true }).tier;
+    for (const manager of ["bun", "npm", "pnpm", "yarn"]) {
+      for (const script of ["check", "test", "build", "lint", "typecheck", "format", "check:web", "test:unit"]) {
+        expect(tier(`${manager} run ${script}`)).toBe("worktree_write");
+      }
+      for (const risky of ["add foo", "install", "remove foo", "publish", "run build:deploy", "run test:publish",
+        "run format --prefix=../", "run test --script-shell=./cmd"]) {
+        expect(tier(`${manager} ${risky}`)).toBe("require_gate");
+      }
+    }
+    for (const cmd of ["mkdir -p build/tmp && touch build/log", "cp src/a src/b && mv src/b build/",
+      "echo ok | tee -a logs/check", "CI=1 bun test ./src", "git add . && git commit -m '本地改动'"]) {
+      expect(tier(cmd)).toBe("worktree_write");
+    }
+    expect(tier("sed -n '1,5p' example.txt")).toBe("readonly");
+    for (const cmd of ["git push", "git fetch", "git pull", "git reset", "git clean", "git rebase",
+      "curl example.invalid", "ssh host", "gh pr list", "docker ps", "rm -rf dist", "PATH=bin npm run build",
+      "NODE_OPTIONS=x bun test", "bun test --preload=./main", "bun run build && git push", "echo $(pwd)",
+      "bun run test && git add .", "git add . && echo x > refs",
+      "echo \`pwd\`", "env git push", "command curl host", "cp ../outside .", "mv file /tmp/file", "tee .git/config",
+      "touch -r /tmp/file x", "mkdir -p $HOME", "git add ../file", "git commit --amend", "./bun run test",
+      "sed -n '1w output' file", "git diff --output=../other", "echo x > ../outside", "echo x >&out"]) {
+      expect(tier(cmd)).toBe("require_gate");
+    }
+    expect(tier("bun run test && rm -rf /")).toBe("deny");
+  });
+
   test("safeFetchWithRedirects 拦截私网/回环/元数据/DNS 重绑定/302 跳内网与超跳数，跨源重定向剥离敏感头", async () => {
     const called: Array<{ url: string; auth: string | null }> = [];
     const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {

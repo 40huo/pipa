@@ -1,10 +1,12 @@
 // 单机 Bun 弹性沙箱执行驱动：项目级隔离工作目录 + 可选 OS 级沙箱 + 超时强杀 + 隔离短生命周期子进程 0-Token 预检脚本执行器
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { mkdir, realpath } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { buildProjectSandbox } from "./project-sandbox.ts";
 import type {
   SandboxBackendKind,
+  SandboxExecOptions,
   SandboxExecResult,
   SandboxExecStreamOptions,
   SandboxHost,
@@ -460,6 +462,8 @@ function buildControlledPath(): string {
     dirname(process.execPath),
     "/opt/homebrew/bin",
     "/usr/local/bin",
+    // macOS 的 /usr/bin/git 包装器会尝试在沙箱外写 xcrun 缓存。
+    ...(process.platform === "darwin" ? ["/Library/Developer/CommandLineTools/usr/bin"] : []),
     "/usr/bin",
     "/bin",
   ];
@@ -538,7 +542,7 @@ export class BunSandboxHost implements SandboxHost {
     }
   }
 
-  private async ensureAuthorizedDir(rootDir: string, subCwd?: string): Promise<string> {
+  private async ensureAuthorizedDir(rootDir: string, subCwd?: string, existingOnly = false): Promise<string> {
     if (!isAbsolute(rootDir)) {
       throw new Error(`工作目录根路径必须是绝对路径：${rootDir}`);
     }
@@ -546,6 +550,14 @@ export class BunSandboxHost implements SandboxHost {
       throw new Error(`授权工作目录不存在或不可访问：${rootDir}`);
     });
     this.assertNotControlPlaneDir(realRoot);
+    if (existingOnly) {
+      // 只读检查不能由宿主代建目录，写命令也要在创建任何目录前拒绝中间软链。
+      const path = resolve(realRoot, subCwd || ".");
+      if (realRoot !== rootDir || !isInsideOrEqual(path, realRoot) ||
+          await realpath(path).catch(() => null) !== path)
+        throw new Error("工作目录越界、包含符号链接或不存在，请使用授权根内已有的目录");
+      return path;
+    }
     if (!subCwd || subCwd === "." || subCwd === rootDir || subCwd === realRoot) {
       return realRoot;
     }
@@ -575,9 +587,10 @@ export class BunSandboxHost implements SandboxHost {
     projectId: string,
     subCwd?: string,
     authorizedRoot?: string,
+    existingOnly = false,
   ): Promise<string> {
     if (authorizedRoot) {
-      return this.ensureAuthorizedDir(authorizedRoot, subCwd);
+      return this.ensureAuthorizedDir(authorizedRoot, subCwd, existingOnly);
     }
     if (subCwd && Object.hasOwn(this.workdirAliases, subCwd)) {
       return this.ensureAuthorizedDir(this.workdirAliases[subCwd]!);
@@ -708,7 +721,7 @@ export class BunSandboxHost implements SandboxHost {
   async execContainer(
     projectId: string,
     cmd: string,
-    opts?: { cwd?: string; timeoutMs?: number; authorizedRoot?: string; sandboxMode?: SandboxMode },
+    opts?: SandboxExecOptions,
   ): Promise<{
     exitCode: number;
     stdout: string;
@@ -737,6 +750,17 @@ export class BunSandboxHost implements SandboxHost {
     cmd: string,
     opts?: SandboxExecStreamOptions,
   ): Promise<SandboxExecResult> {
+    if (!opts?.repoRoot && !opts?.readOnly) return this.execute(projectId, cmd, opts);
+    if (opts.repoRoot && !opts.authorizedRoot) throw new Error("项目命令缺少授权根");
+    const homeDir = await realpath(await mkdtemp(join(tmpdir(), "pipa-shell-")));
+    try {
+      return await this.execute(projectId, cmd, { ...opts, homeDir });
+    } finally {
+      await rm(homeDir, { recursive: true, force: true });
+    }
+  }
+
+  private async execute(projectId: string, cmd: string, opts?: SandboxExecStreamOptions): Promise<SandboxExecResult> {
     if (!this.allowShell) {
       return {
         exitCode: 1,
@@ -747,7 +771,8 @@ export class BunSandboxHost implements SandboxHost {
         stderrBytes: 0,
       };
     }
-    const cwd = await this.ensureProjectDir(projectId, opts?.cwd, opts?.authorizedRoot);
+    const protectedWorkspace = !!(opts?.repoRoot || opts?.readOnly);
+    const cwd = await this.ensureProjectDir(projectId, opts?.cwd, opts?.authorizedRoot, protectedWorkspace);
     const maxCap = Math.max(1_000, opts?.maxTimeoutMs ?? this.maxJobTimeoutMs);
     const requestedTimeout = opts?.timeoutMs ?? 30_000;
     if (!Number.isFinite(requestedTimeout) || requestedTimeout <= 0) {
@@ -786,17 +811,22 @@ export class BunSandboxHost implements SandboxHost {
       }
       return found;
     };
-    const sandboxSpec = buildOsSandboxCommand({
+    const sandboxInput = {
       cmd,
       cwd,
       homeDir: effectiveHome,
       tmpDir: resolveRealOrAbs(tmpdir()),
       controlDataDir: this.controlDataDir,
-      extraWritableDirs: resolveGitWorktreeWritableDirs(cwd, this.controlDataDir),
       platform: this.platform,
       sandboxMode: effectiveMode,
       whichBin: effectiveWhich,
-    });
+    };
+    const sandboxSpec = protectedWorkspace
+      ? buildProjectSandbox({
+          ...sandboxInput, root: opts?.authorizedRoot ?? cwd, repoRoot: opts?.repoRoot,
+          readOnly: opts?.readOnly, allowNetwork: opts?.allowNetwork, allowGitWrite: opts?.allowGitWrite,
+        })
+      : buildOsSandboxCommand({ ...sandboxInput, extraWritableDirs: resolveGitWorktreeWritableDirs(cwd, this.controlDataDir) });
 
     const proc = Bun.spawn(sandboxSpec.argv, {
       cwd,
@@ -809,6 +839,11 @@ export class BunSandboxHost implements SandboxHost {
         HOME: effectiveHome,
         LANG: "en_US.UTF-8",
         GIT_TERMINAL_PROMPT: "0",
+        ...(protectedWorkspace ? {
+          TMPDIR: effectiveHome, GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1",
+          GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: "/dev/null",
+          ...(opts?.allowNetwork ? {} : { GIT_ALLOW_PROTOCOL: "" }),
+        } : {}),
         ...sanitizeExtraEnv(opts?.env, opts?.allowEnvKeys),
       },
     });

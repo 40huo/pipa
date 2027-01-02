@@ -77,7 +77,7 @@ export function capabilityTools(caps: Partial<RoleCapabilities>): string[] {
 }
 
 type Role = Pick<AgentRole, "id" | "slug" | "name" | "kind" | "policy" | "builtinTools">;
-type Scope = Partial<Pick<Project, "repoConfig" | "permissionMode">>;
+type Scope = Partial<Pick<Project, "repoConfig" | "permissionMode">> & { localRepoReady?: boolean };
 
 export function resolveEffectiveRolePermissions(role: Role, project: Scope): EffectiveRolePermission {
   const mode = projectPermissionMode(project.permissionMode);
@@ -85,9 +85,9 @@ export function resolveEffectiveRolePermissions(role: Role, project: Scope): Eff
   const { externalAccess, blackboardAccess } = policy;
   let { workspaceAccess, shellAccess } = policy;
   const reasons: string[] = [];
-  if (!project.repoConfig) {
+  if (!project.repoConfig || project.localRepoReady === false) {
     workspaceAccess = "none";
-    reasons.push("项目未绑定代码仓库");
+    reasons.push(project.repoConfig ? "本机仓库未就绪或本机不在受信 Runner 列表内" : "项目未绑定代码仓库");
     // 单独授权的旧沙箱及 ACP 目录别名不依赖项目仓库，不能据此挂载 repo_*。
     const standalone = policy.allowedWorkdirs.length > 0 ||
       (role.builtinTools.includes("sandbox_exec") && !role.builtinTools.some(t => t.startsWith("repo_")));

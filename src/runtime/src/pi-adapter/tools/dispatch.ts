@@ -197,13 +197,13 @@ export function dispatchTools(context: ToolContext, registryToolsMap: ReadonlyMa
   const dispatchTaskTool = deps.dispatch
     ? defineTool({
         name: "dispatch_task",
-        description: "选用目录中的 Worker 角色执行任务，返回执行留档和摘要。",
+        description: "按能力标签选用 Worker，返回执行留档和摘要。项目已绑定仓库时省略 workspace_dir，自动使用项目工作区，写代码请选隔离工作树可写的角色。",
         parameters: obj({
           role_id: str({ description: "目标启用的 Worker 角色 ID 或 slug" }),
           objective: str({ description: "明确任务目标、验收要求与交付说明" }),
           project_id: opt(str({ description: "归属项目 ID（省略默认当前上下文或 personal-ops）" })),
           task_id: opt(str({ description: "可选复用已有 task_id" })),
-          workspace_dir: opt(str({ description: "可选已授权工作目录别名（与角色 allowedWorkdirs 对齐）" })),
+          workspace_dir: opt(str({ description: "已绑定仓库时无需填写。跨项目、ACP 或远端 Runner 才需指定角色已授权的目录别名。" })),
           origin_message_id: opt(
             str({ description: "可选绑定触发本任务的原始消息 ID；省略时自动绑定当前轮次原话" }),
           ),

@@ -7,6 +7,7 @@ import type {
   ConciergeMessageItem,
   FocusSpec,
   FocusStreamChunk,
+  Project,
   TaskRunUsage,
   ThreadContextUsage,
 } from "@pipa/protocol";
@@ -46,6 +47,7 @@ import {
   MemoryStorage,
 } from "../host.ts";
 import { FocusMetaDoc, GateDecisionSignal, type GateDecisionValue } from "./signals.ts";
+import { projectLeadRepoRoot } from "../role-compiler.ts";
 import { createPipaTools, defaultToolsForKind, type PipaToolsDeps } from "./tools.ts";
 import {
   watchConversation,
@@ -80,7 +82,8 @@ export interface PipaFocusRuntimeOptions
   /** 长会话软/硬双阈值 Auto-Compaction 配置（默认软 70% / 硬 85%） */
   compaction?: CompactionThresholds;
   /** 动态读取启用中的 Worker 角色目录，供总管家选角路由 */
-  listWorkerRoles?: () => Promise<Array<{ id: string; slug: string; name: string; description: string }>>;
+  listWorkerRoles?: (project?: Project | null, repoReady?: boolean) =>
+    Promise<Array<{ id: string; slug: string; name: string; description: string; label?: string }>>;
   storage: Storage;
   models: Models;
   defaultTimezone?: string;
@@ -291,6 +294,7 @@ export class PipaFocusRuntime {
       controlDataDir: opts.controlDataDir,
       run: opts.run, inbox: opts.inbox, wakeups: opts.wakeups,
       projectScope: opts.projectScope,
+      worktrees: opts.worktrees,
       dispatch: opts.dispatch,
       resolveRole: opts.resolveRole,
       getSchedulesForProject: opts.getSchedulesForProject,
@@ -349,13 +353,20 @@ export class PipaFocusRuntime {
               let activeProjectIds: string[] = [projId];
               if (!opts.run && meta?.kind === "concierge") {
                 const project = opts.projectScope ? await opts.workspace.getProject(projId) : null;
+                const repoReady = !!(project && await projectLeadRepoRoot(project, opts.worktrees, ctx.abortSignal));
                 if (project) {
                   const lead = await opts.resolveRole?.(project.leadRoleId || "concierge");
                   const docs = await opts.bb.list({ projectId: projId, limit: 500 });
+                  const repo = project.repoConfig;
                   lines.push("", `## 项目主管 · ${project.title} (${projId} · ${project.status})`,
                     lead ? `主管角色 ${lead.name} (${lead.id})` : "主管角色 总管家",
                     project.description, project.pulseText, "## 项目指令", project.instructionsMd,
                     "仅统筹本项目。通过 manage_task 建任务或推进到 in_review，通过 dispatch_task 派发一层 Worker。",
+                    "## 项目仓库与权限",
+                    `repoRef=${repo?.repoRef ?? "未绑定"} 本地目录=${repoReady ? "就绪" : "未就绪"} permissionMode=${project.permissionMode}`,
+                    `defaultBranch=${repo?.defaultBranch ?? "HEAD"} defaultBaseSha=${repo?.defaultBaseSha ?? "跟随分支"} trustedRunners=${repo?.trustedRunners?.join(",") || "不限"}`,
+                    "主管只能读代码，修改和构建请按能力标签选 Worker。本机项目仓库自动授权，省略 workspace_dir。",
+                    ...(project.permissionMode === "strict" ? ["严格模式仅可建待办，由人确认派发。"] : []),
                     "## 关联文档索引（仅作参考）", ...docs.map(d => `- ${d.uri} · ${d.title} · r${d.rev}`));
                 }
                 const projects = opts.projectScope ? [] : await opts.workspace.listProjects("active");
@@ -368,12 +379,12 @@ export class PipaFocusRuntime {
                   );
                 }
                 if (opts.listWorkerRoles) {
-                  const workers = await opts.listWorkerRoles();
+                  const workers = await opts.listWorkerRoles(project, repoReady);
                   if (workers.length > 0) {
                     lines.push(
                       "",
                       "## 可派发的 Worker 角色",
-                      ...workers.map((w) => `- ${w.id} (${w.slug}) · ${w.name}：${w.description}`),
+                      ...workers.map(w => `- ${w.label ? `${w.label} · id=${w.id}` : `${w.id} (${w.slug}) · ${w.name}`}：${w.description}`),
                     );
                   }
                 }
