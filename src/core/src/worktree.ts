@@ -1,7 +1,7 @@
 // 确定性 Git Worktree 与任务分支隔离管理器（零新增依赖，直接调用宿主 git）
 // - 从固定 baseSha 为每个可写研发任务创建独立 worktree 与分支，绝不直接写入主检出
 // - 断连时探测未提交改动并留存定位信息；严格隔离控制面数据目录（SQLite / 主密钥）
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { lstat, mkdir, realpath, stat } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ProjectRepoConfig, ProjectRepoConfigInput, ProjectRepoInspection } from "@pipa/protocol";
@@ -265,6 +265,23 @@ function resolveRealOrAbs(p: string): string {
   }
 }
 
+// 末级目录尚不存在时也必须展开已有祖先的软链，再检查与控制面和主仓库的边界。
+export function canonicalRepoPath(path: string): string {
+  const missing: string[] = [];
+  let current = resolve(path);
+  while (!lstatSync(current, { throwIfNoEntry: false })) {
+    missing.unshift(basename(current));
+    current = dirname(current);
+  }
+  return join(realpathSync.native(current), ...missing);
+}
+
+// 兼顾大小写不敏感、忽略尾点或不可见字符的文件系统。
+export function isGitMetadata(part: string) {
+  return part.normalize("NFKC").replace(/\p{Default_Ignorable_Code_Point}/gu, "")
+    .replace(/[. ]+$/g, "").toLowerCase() === ".git";
+}
+
 export class GitWorktreeManager {
   private readonly sandboxRoot: string;
   private readonly controlDataDir?: string;
@@ -289,6 +306,15 @@ export class GitWorktreeManager {
     if (isInsideOrEqual(target, this.controlDataDir) || isInsideOrEqual(this.controlDataDir, target)) {
       throw new Error("FORBIDDEN_WORKTREE_PATH：仓库或工作树不得与控制面数据目录重叠，请将 PIPA_DATA_DIR 与代码仓库分开放置");
     }
+  }
+
+  private taskRoot(config: ProjectRepoConfig, projectId: string, repoTools: boolean) {
+    if (config.worktreeRoot) return config.worktreeRoot;
+    const project = sanitizeSegment(projectId);
+    // 旧命令沙箱允许托管在 data/sandboxes。文件工具没有此例外，独立使用数据目录的同级目录。
+    if (repoTools && this.controlDataDir && isInsideOrEqual(canonicalRepoPath(this.sandboxRoot), this.controlDataDir))
+      return join(this.controlDataDir + "-worktrees", project);
+    return join(this.sandboxRoot, project, "worktrees");
   }
 
   private localPath(candidate: string): string | null {
@@ -384,6 +410,22 @@ export class GitWorktreeManager {
     return repo.resolvedPath;
   }
 
+  /** 重派与恢复都要向当前登记的主仓库核实归属，单看目录中的 .git 文件无法区分同名分支。 */
+  async assertRepoToolWorktree(repoRoot: string, path: string, taskId: string, signal?: AbortSignal) {
+    const unsafe = () => new Error("FORBIDDEN_WORKTREE_PATH：无法核实项目仓库与隔离工作树的任务归属");
+    const real = canonicalRepoPath(path);
+    this.assertIsolatedPath(real);
+    if (real !== path || real.split(sep).some(isGitMetadata) ||
+        isInsideOrEqual(real, repoRoot) || isInsideOrEqual(repoRoot, real) ||
+        !lstatSync(join(real, ".git"), { throwIfNoEntry: false })?.isFile()) throw unsafe();
+    const registered = await runGit(repoRoot, ["worktree", "list", "--porcelain", "-z"], { readOnly: true, signal });
+    const branch = `branch refs/heads/pipa/task-${sanitizeSegment(taskId)}`;
+    if (registered.exitCode || !registered.stdout.split("\0\0").some(row => {
+      const fields = row.split("\0");
+      return fields[0] === `worktree ${real}` && fields.includes(branch);
+    })) throw unsafe();
+  }
+
   async rollbackTaskWorktree(input: {
     projectId: string; taskId: string; repoConfig: ProjectRepoConfig; worktreePath: string;
     branch: string; rollbackRef: string; backupRef: string; signal?: AbortSignal;
@@ -396,9 +438,9 @@ export class GitWorktreeManager {
     if (!root || branch !== `pipa/task-${task}` || repoConfig.defaultBranch === branch ||
         repoConfig.defaultBranch === `refs/heads/${branch}` || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(rollbackRef) ||
         !/^refs\/pipa\/rollbacks\/[A-Z0-9]+$/.test(backupRef)) throw unsafe();
-    const expectedRoot = repoConfig.worktreeRoot ?? join(this.sandboxRoot, sanitizeSegment(projectId), "worktrees");
+    const expectedRoots = [false, true].map(native => this.taskRoot(repoConfig, projectId, native));
     const dir = await realpath(worktreePath).catch(() => null);
-    if (!dir || dir !== worktreePath || dir !== join(resolveRealOrAbs(expectedRoot), task) ||
+    if (!dir || dir !== worktreePath || !expectedRoots.some(parent => dir === join(resolveRealOrAbs(parent), task)) ||
         isInsideOrEqual(dir, root) || isInsideOrEqual(root, dir) ||
         !(await lstat(join(dir, ".git")).catch(() => null))?.isFile()) throw unsafe();
     this.assertIsolatedPath(dir, true);
@@ -456,6 +498,7 @@ export class GitWorktreeManager {
     projectId: string;
     taskId: string;
     repoConfig: ProjectRepoConfig;
+    repoTools?: boolean;
     existing?: {
       repoRef?: string | null;
       worktreePath?: string | null;
@@ -488,19 +531,26 @@ export class GitWorktreeManager {
     const baseSha = revRes.stdout.trim();
 
     // 2. 计算隔离 worktree 目录并检查不重叠控制面
-    const safeProject = sanitizeSegment(projectId);
     const safeTask = sanitizeSegment(taskId);
-    const rootDir = resolve(repoConfig.worktreeRoot || join(this.sandboxRoot, safeProject, "worktrees"));
-    this.assertIsolatedPath(rootDir, true);
+    const rootDir = canonicalRepoPath(this.taskRoot(repoConfig, projectId, !!input.repoTools));
+    this.assertIsolatedPath(rootDir, !input.repoTools);
     const worktreePath = existing?.worktreePath ? resolve(existing.worktreePath) : join(rootDir, safeTask);
-    this.assertIsolatedPath(worktreePath, true);
-    if (isInsideOrEqual(worktreePath, repoRoot)) {
+    const actual = canonicalRepoPath(worktreePath);
+    this.assertIsolatedPath(actual, !input.repoTools);
+    if (input.repoTools && (actual.split(sep).some(isGitMetadata) || actual !== worktreePath ||
+        actual !== join(rootDir, safeTask) || branch !== `pipa/task-${safeTask}`))
+      throw new Error("FORBIDDEN_WORKTREE_PATH：无法核实隔离工作树的任务归属");
+    if (isInsideOrEqual(actual, repoRoot) || isInsideOrEqual(repoRoot, actual)) {
       throw new Error("FORBIDDEN_WORKTREE_PATH：独立 worktree 不得创建在主仓库工作目录内部");
     }
 
     // 3. 若既有 worktree 已存在且有效，直接复用（保留未提交现场供重跑或续写）
+    if (input.repoTools && lstatSync(worktreePath, { throwIfNoEntry: false }))
+      await this.assertRepoToolWorktree(repoRoot, worktreePath, taskId);
     const existingState = await inspectWorktreeState(worktreePath);
     if (existingState.exists && existingState.isGitWorktree) {
+      if (input.repoTools && existingState.branch !== branch)
+        throw new Error("FORBIDDEN_WORKTREE_PATH：已有目录不是该任务的独立工作树");
       return { repoRef, repoRoot, worktreePath, branch: existingState.branch ?? branch, baseSha, reused: true };
     }
 

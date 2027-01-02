@@ -1,4 +1,4 @@
-import type { AgentRole, FocusStreamChunk, TaskRunUsage } from "@pipa/protocol";
+import type { AgentRole, FocusStreamChunk, ProjectPermissionMode, TaskRunUsage } from "@pipa/protocol";
 
 export interface RuntimeCapabilities {
   durablePause: boolean;
@@ -27,6 +27,7 @@ export interface CompiledRoleProfile extends Omit<AgentRole, "skillIds" | "mcpSe
   mcpToolSearchEnabled?: boolean;
   mcpToolSearchThreshold?: number;
   readonlyPrefixes: string[];
+  permissionMode?: ProjectPermissionMode;
 }
 
 export interface CompiledRunSpec {
@@ -43,6 +44,8 @@ export interface CompiledRunSpec {
   recovering?: boolean;
   workspaceDir?: string;
   repoRef?: string;
+  /** 仅来自宿主解析的仓库根，禁止用模型传入的 workspaceDir 替代。 */
+  repoRoot?: string;
   worktreePath?: string;
   branch?: string;
   baseSha?: string;

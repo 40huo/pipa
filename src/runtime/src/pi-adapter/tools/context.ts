@@ -39,6 +39,7 @@ interface RoleRunContext {
 
 export interface PipaToolsDeps {
   run?: RoleRunContext;
+  controlDataDir?: string;
   inbox?: InboxService;
   wakeups?: WakeupService;
   projectScope?: boolean;

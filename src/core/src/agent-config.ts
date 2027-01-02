@@ -4,11 +4,12 @@ import type {
   McpServer,
   McpServerInput,
   RoleInput,
-  RolePolicy,
+  RoleCapabilities,
   Skill,
   SkillInput,
 } from "@pipa/protocol";
 import { ulid } from "ulid";
+import { capabilityTools, normalizeRolePolicy, repoReadTools, repoWriteTools, workflowTools } from "./permissions.ts";
 import { decryptSecret, encryptSecret } from "./secret-store.ts";
 
 interface ConfigRow {
@@ -53,8 +54,8 @@ interface McpRow extends ConfigRow {
 }
 
 const docs = ["bb_read", "bb_write", "bb_append", "bb_patch", "bb_list", "bb_search"];
-export const workflowTools = ["inbox_add_item", "inbox_save_plan", "create_wakeup", "list_wakeups", "cancel_wakeup"];
-const builtins: RoleInput[] = [
+// v3.8 的完整默认定义也是增量升级的匹配条件，不能只比较工具清单。
+const priorBuiltins: RoleInput[] = [
   {
     slug: "concierge",
     name: "总管家",
@@ -86,6 +87,32 @@ const builtins: RoleInput[] = [
   },
 ];
 
+const developer: RoleInput = {
+  slug: "developer",
+  name: "研发工程师",
+  description: "在隔离工作树中阅读与修改项目代码、运行检查测试并提交改动。",
+  systemPrompt: "在任务独立工作树中核对需求和代码，完成最小改动、检查与提交，交付变更摘要和验证证据。",
+  policy: {
+    workspaceAccess: "worktree_write", shellAccess: "worktree_dev",
+    externalAccess: "readonly_http", blackboardAccess: "write",
+  },
+  builtinTools: [...docs, ...repoReadTools, ...repoWriteTools, "sandbox_exec", "http_request", "read_origin_intent", "manage_task"],
+};
+
+function builtin(input: RoleInput): AgentRole {
+  const slug = input.slug!;
+  const policy: RoleCapabilities = {
+    workspaceAccess: "read_only",
+    shellAccess: slug === "monitor" ? "readonly_checks" : "none",
+    externalAccess: slug === "writer" ? "none" : "readonly_http",
+    blackboardAccess: "write",
+  };
+  const role = input.kind === "concierge" || slug === "developer" ? input : {
+    ...input, policy, builtinTools: [...input.builtinTools!, ...repoReadTools, ...(slug === "monitor" ? ["sandbox_exec"] : [])],
+  };
+  return { ...buildRole(role), id: slug, isBuiltin: true };
+}
+
 function string(value: unknown, required = false): string {
   if (typeof value !== "string" || (required && !value.trim()) || value.includes("\0")) {
     throw new Error("配置文本格式错误或缺少必填项");
@@ -109,30 +136,13 @@ function slug(value: unknown): string {
   return text;
 }
 
-function policy(p: Partial<RolePolicy> = {}): RolePolicy {
-  const maxRunMinutes = p.maxRunMinutes ?? 30;
-  // setTimeout 接收有符号 32 位毫秒数，溢出会被当作极短的超时。
-  const timerLimit = 2 ** 31 - 1;
-  const maxCostUsd = p.maxCostUsd ?? 5;
-  if (
-    !Number.isFinite(maxRunMinutes) ||
-    maxRunMinutes <= 0 ||
-    maxRunMinutes * 60_000 > timerLimit ||
-    !Number.isFinite(maxCostUsd) ||
-    maxCostUsd <= 0
-  )
-    throw new Error("执行时限或费用上限无效");
-  return {
-    allowShell: flag(p.allowShell ?? false),
-    allowedWorkdirs: strings(p.allowedWorkdirs ?? []),
-    allowExternalActions: flag(p.allowExternalActions ?? false),
-    maxRunMinutes,
-    maxCostUsd,
-  };
-}
-
 function buildRole(input: RoleInput, old?: AgentRole): AgentRole {
   const r = { ...old, ...input };
+  const policy = normalizeRolePolicy(input.policy, old?.policy);
+  // 预算修改或回传未变档位不能把精细白名单删掉的工具加回来。
+  const prior = new Set(capabilityTools(old?.policy ?? {}));
+  const added = capabilityTools(input.policy ?? {}).filter(t => !prior.has(t));
+  const tools = input.builtinTools ?? [...(old?.builtinTools ?? []), ...added];
   const kind = r.kind ?? "worker";
   const runtimeId = r.runtimeId ?? "pi-durable";
   const executionTarget = r.executionTarget ?? "server";
@@ -159,10 +169,10 @@ function buildRole(input: RoleInput, old?: AgentRole): AgentRole {
     executionTarget,
     modelRef: r.modelRef ?? null,
     thinkingLevel,
-    builtinTools: [...new Set(strings(r.builtinTools ?? []))],
+    builtinTools: [...new Set(strings(tools))],
     skillIds: [...new Set(strings(r.skillIds ?? []))],
     mcpServerIds: [...new Set(strings(r.mcpServerIds ?? []))],
-    policy: policy({ ...old?.policy, ...input.policy }),
+    policy,
   };
 }
 
@@ -183,11 +193,11 @@ function roleRow(r: RoleRow): AgentRole {
     builtinTools: JSON.parse(r.builtin_tools_json),
     skillIds: JSON.parse(r.skill_ids_json),
     mcpServerIds: JSON.parse(r.mcp_server_ids_json),
-    policy: policy(JSON.parse(r.policy_json)),
+    policy: normalizeRolePolicy(JSON.parse(r.policy_json)),
   };
 }
 
-function roleStatement(r: AgentRole, mode: "seed" | "insert" | "update"): SqlStatement {
+function roleStatement(r: AgentRole, mode: "seed" | "seedDeveloper" | "insert" | "update"): SqlStatement {
   const params = [
     r.slug,
     r.name,
@@ -214,17 +224,33 @@ function roleStatement(r: AgentRole, mode: "seed" | "insert" | "update"): SqlSta
       params,
     };
   }
+  const marker = mode === "seedDeveloper" ? "roles_v39_seeded" : "roles_seeded";
   return {
-    sql: `INSERT ${mode === "seed" ? "OR IGNORE" : ""} INTO agent_roles (${columns},id)
+    sql: `INSERT ${mode === "insert" ? "" : "OR IGNORE"} INTO agent_roles (${columns},id)
           SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
-          ${mode === "seed" ? "WHERE NOT EXISTS (SELECT 1 FROM meta_counters WHERE key='roles_seeded')" : ""}`,
-    params,
+          ${mode === "insert" ? "" : "WHERE NOT EXISTS (SELECT 1 FROM meta_counters WHERE key=?)"}`,
+    params: mode === "insert" ? params : [...params, marker],
   };
 }
 
-// 标志和四个角色同事务提交，用户删改后重启不会复原。
+function upgradeDefaultWorker(input: RoleInput): SqlStatement {
+  const next = builtin(input);
+  const priorPolicy = { allowShell: false, allowedWorkdirs: [], allowExternalActions: false, maxRunMinutes: 30, maxCostUsd: 5 };
+  return {
+    sql: `UPDATE agent_roles SET builtin_tools_json=?, policy_json=?
+          WHERE id=? AND slug=? AND is_builtin=1 AND kind='worker' AND enabled=1
+            AND name=? AND description=? AND system_prompt=? AND runtime_id='pi-durable'
+            AND execution_target='server' AND model_ref IS NULL AND thinking_level='off'
+            AND builtin_tools_json=? AND skill_ids_json='[]' AND mcp_server_ids_json='[]' AND policy_json=?
+            AND NOT EXISTS (SELECT 1 FROM meta_counters WHERE key='roles_v39_seeded')`,
+    params: [JSON.stringify(next.builtinTools), JSON.stringify(next.policy), input.slug, input.slug,
+      input.name, input.description, input.systemPrompt, JSON.stringify(input.builtinTools), JSON.stringify(priorPolicy)],
+  };
+}
+
+// 两代标志与对应变更同事务提交，已删除的角色重启不会复原。
 export function seedRoles(): SqlStatement[] {
-  const conciergeTools = builtins[0]!.builtinTools!;
+  const conciergeTools = priorBuiltins[0]!.builtinTools!;
   const prevV35Tools = conciergeTools.filter((t) => t !== "conversation_search");
   const prevPreV35Tools = prevV35Tools.filter((t) => !workflowTools.includes(t));
   return [
@@ -237,7 +263,10 @@ export function seedRoles(): SqlStatement[] {
         JSON.stringify(prevPreV35Tools),
       ],
     },
-    ...builtins.map((r) => roleStatement({ ...buildRole(r), id: r.slug!, isBuiltin: true }, "seed")),
+    ...priorBuiltins.map(r => roleStatement(builtin(r), "seed")),
+    ...priorBuiltins.filter(r => r.kind !== "concierge").map(upgradeDefaultWorker),
+    roleStatement(builtin(developer), "seedDeveloper"),
+    { sql: "INSERT OR IGNORE INTO meta_counters (key,value) VALUES ('roles_v39_seeded',1)" },
     { sql: "INSERT OR IGNORE INTO meta_counters (key,value) VALUES ('roles_seeded',1)" },
   ];
 }

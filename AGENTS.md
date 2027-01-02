@@ -28,7 +28,7 @@
 
 1. **模型判断，代码胶水。** `src/` 里不允许出现需要理解内容的逻辑（排序、筛选、验收、值不值得做、问什么）；代码只做不看内容也能做的事：计时、读写文件、起会话、计数、校验取值合法、原子写入。判断规则写进 runbook，不写进代码。
 2. **pi 只从 `src/host.ts` 单文件接触。** `@earendil-works/pi-*` 锁精确版本（当前 1.6.1），import 与 `import.meta.resolve` 只许出现在 `src/host.ts`（`SessionManager`、`AgentSession`、`ToolDefinition`、`piVersion` 均经 `host.ts` 转出）。升级 pi 时只允许 `host.ts` 坏。
-3. **v3.5 工作流工具清单（SQLite 分支）**。总管家和项目主管经 `createPipaTools()` 增加 `inbox_add_item`、`inbox_save_plan`、`create_wakeup`、`list_wakeups`、`cancel_wakeup`。仅主 Agent 可用 `manage_task.approve_subtask` / `complete_subtask` 验收已交付、无阻塞且无需人工终审的子任务。顶层任务仍由人确认。定时采集轮次额外允许绑定本源的 `inbox_add_item`，普通 Worker 无新增能力。工具校验必须覆盖真实调用路径。
+3. **v3.9 工作流与代码工具清单（SQLite 分支）**。总管家和项目主管经 `createPipaTools()` 增加 `inbox_add_item`、`inbox_save_plan`、`create_wakeup`、`list_wakeups`、`cancel_wakeup`。仅主 Agent 可用 `manage_task.approve_subtask` / `complete_subtask` 验收已交付、无阻塞且无需人工终审的子任务。顶层任务仍由人确认。定时采集轮次额外允许绑定本源的 `inbox_add_item`，普通 Worker 无新增工作流能力。Worker 依项目与角色生效权限可用 `repo_list`、`repo_read`、`repo_search`，仅隔离工作树可写时可用 `repo_write`、`repo_edit`。代码工具不得接触 Git 元数据和控制面数据。工具校验必须覆盖真实调用路径。
    **旧版 Vault 分支**。**模型的全部自定义能力是七个工具，唯一出口是 `makeTools()`。** Router 恒带七个（`create_task`、`set_task`、`dispatch`、`schedule`、`status`、`ask`、`notify`）；Worker 只有 `set_task` / `ask` / `notify`，且 `set_task` 钉死在自己的任务上（`opts.taskId`）并收窄为 `status` / `tags`。给模型加任何新能力，必须先改这份清单并补用例。
 4. **任务 frontmatter 只能经 `create_task` / `set_task` 改；日程变更只能经 `schedule` 校验落盘；守卫必须在真实工具路径生效。** Router 无命令、MCP、skills；默认 Worker 同样无命令，只读自己的任务、产物和本机授权目录。Worker 只能通过文件工具写自己的任务正文和产物，且默认禁止写 `done`（除非本任务、父任务或角色由人显式授权）。能力文件、runbook、memory 只有人能应用更改。显式授权的宿主命令仍受 `DENY` 约束，但这只是纵深防御，绝不是沙箱。
 5. **vault 是事实。** 任务状态每次从文件读，不另存任务账本；派工与筛选仅保存预期修订用于冲突判断。`state.json` 只放内核运行事实；`<VAULT>/.pipa/outbox/` 保存未确认的 Worker 终态，Router 成功处理后才删。

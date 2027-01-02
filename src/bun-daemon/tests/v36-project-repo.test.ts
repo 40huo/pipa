@@ -168,7 +168,13 @@ test("只读探测限已鉴权的人工控制面，创建和更新不可绕过�
     expect(remote.repoConfig?.repoRef).toBe("local:remote");
     for (const method of ["projects.create", "projects.update"]) {
       expect((await request(method, { actor: "agent", repoConfig: { localPath: "remote" } })).status).toBe(403);
+      expect((await request(method, { actor: "agent", permissionMode: "standard" })).status).toBe(403);
+      expect((await request(method, { actor: "agent", repoConfig: null })).status).toBe(403);
     }
+    const project = await client(orch).rpc("projects.create", { title: "权限模式", permissionMode: "strict" });
+    expect(project.permissionMode).toBe("strict");
+    expect((await client(orch).rpc("projects.update", { id: project.id, permissionMode: "read_only" }))?.permissionMode)
+      .toBe("read_only");
   } finally {
     await orch.close();
   }

@@ -288,6 +288,7 @@ export class PipaFocusRuntime {
     let harnessRef: Harness | null = null;
 
     const tools = createPipaTools({
+      controlDataDir: opts.controlDataDir,
       run: opts.run, inbox: opts.inbox, wakeups: opts.wakeups,
       projectScope: opts.projectScope,
       dispatch: opts.dispatch,

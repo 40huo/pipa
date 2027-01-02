@@ -1,5 +1,17 @@
-// 配置读模型不包含凭证，密钥只能通过写入参数传入。
-export interface RolePolicy {
+export type WorkspaceAccess = "none" | "read_only" | "worktree_write";
+export type ShellAccess = "none" | "readonly_checks" | "worktree_dev";
+export type ExternalAccess = "none" | "readonly_http" | "gated_write";
+export type BlackboardAccess = "read" | "write";
+
+export interface RoleCapabilities {
+  workspaceAccess: WorkspaceAccess;
+  shellAccess: ShellAccess;
+  externalAccess: ExternalAccess;
+  blackboardAccess: BlackboardAccess;
+}
+
+// 旧库与旧客户端可只传布尔开关，规范化后的读模型同时提供四维档位。
+export interface RolePolicy extends Partial<RoleCapabilities> {
   allowShell: boolean;
   allowedWorkdirs: string[];
   allowExternalActions: boolean;

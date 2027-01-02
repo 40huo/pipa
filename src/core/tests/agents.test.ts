@@ -23,6 +23,7 @@ test("3.0 原库增量迁移保留任务和留档，播种只执行一次，旧�
     const agents = new AgentConfigService(db);
     expect((await agents.listRoles()).map((r) => r.id)).toEqual([
       "concierge",
+      "developer",
       "monitor",
       "researcher",
       "writer",
