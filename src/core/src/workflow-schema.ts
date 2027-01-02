@@ -71,10 +71,12 @@ export const workflowTables = [
 ];
 
 export const graphSchema = [
-  // 子任务不能放宽父任务的人工要求。按当前父子关系求值，也覆盖切换模式前的待派发记录。
-  `CREATE VIEW IF NOT EXISTS manual_tasks AS
+  // 项目切换严格模式时，已有任务、待投递派工和重试也要立即服从人工门禁。
+  `DROP VIEW IF EXISTS manual_tasks`,
+  `CREATE VIEW manual_tasks AS
     SELECT t.id FROM tasks t LEFT JOIN tasks p ON p.id=t.parent_task_id
-    WHERE t.autonomy_mode='manual' OR p.autonomy_mode='manual'`,
+    JOIN projects pr ON pr.id=t.project_id
+    WHERE pr.permission_mode='strict' OR t.autonomy_mode='manual' OR p.autonomy_mode='manual'`,
   `CREATE INDEX IF NOT EXISTS idx_task_stage ON tasks(parent_task_id,stage,status)`,
   `CREATE INDEX IF NOT EXISTS idx_task_dispatch ON tasks(dispatch_key) WHERE dispatch_key IS NOT NULL AND status='todo'`,
   // 保留终态边参与环检测，避免重开任务时形成死锁。

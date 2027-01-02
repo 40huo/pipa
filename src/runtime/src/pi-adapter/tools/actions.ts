@@ -13,7 +13,7 @@ import {
 import { defineTool, lit, num, obj, opt, str, union, unknown } from "../../host.ts";
 import { GateDecisionSignal } from "../signals.ts";
 import { maybeSpillOutput } from "../spill.ts";
-import { type ToolContext, textResult, readFocusMeta } from "./context.ts";
+import { type ToolContext, textResult, readFocusMeta, workspaceChanged } from "./context.ts";
 
 export function actionTools(context: ToolContext) {
   const { deps, run, gateFocus } = context;
@@ -358,43 +358,37 @@ export function actionTools(context: ToolContext) {
   const sandboxExec = defineTool({
     name: "sandbox_exec",
     description:
-      "在项目隔离沙箱或任务独立工作树中执行 shell 命令，输出自动防爆窗。高风险写/网络命令将触发 Action Gate 审批。",
+      "在本轮授权目录中执行命令。只读检查禁止写入，研发命令限任务工作树，严格模式的本地写命令及高风险操作需要人工审批。",
     parameters: obj({
       cmd: str({ description: "要执行的 shell 命令" }),
-      cwd: opt(str({ description: "可选工作目录（省略时默认使用本轮隔离工作树或已授权目录）" })),
+      cwd: opt(str({ description: "默认使用任务工作树或只读仓库，子目录须为根目录内已存在的相对路径。" })),
       timeout_ms: opt(num({ description: "可选超时毫秒（默认 30000）" })),
       preview: opt(str({ description: "高风险命令给人类展示的审批摘要" })),
     }),
     async execute(args, api, ctx) {
-      const worktreePath = run?.spec.worktreePath;
-      const runWorkspaceDir = run?.spec.workspaceDir;
-      const effectiveCwd = args.cwd ?? (worktreePath ? undefined : runWorkspaceDir);
-      if (run) {
-        if (!run.spec.role.policy.allowShell) {
-          return textResult("角色未获命令执行权限", true);
-        }
-        if (args.cwd) {
-          const allowedAlias =
-            run.spec.role.policy.allowedWorkdirs.includes(args.cwd) ||
-            args.cwd === runWorkspaceDir;
-          const safeRelativeInWorktree =
-            Boolean(worktreePath) &&
-            !args.cwd.startsWith("/") &&
-            !args.cwd.split(/[\\/]+/).includes("..");
-          const sameWorktree = Boolean(worktreePath) && args.cwd === worktreePath;
-          if (!allowedAlias && !safeRelativeInWorktree && !sameWorktree) {
-            return textResult("角色未获此工作目录的命令执行权限", true);
-          }
-        }
+      const { worktreePath, repoRoot, workspaceDir, role } = run?.spec ?? {};
+      const policy = role?.policy;
+      if (deps.projectScope || (policy && (!policy.allowShell || policy.shellAccess === "none")))
+        return textResult("角色未获命令执行权限", true);
+      const authorizedRoot = worktreePath ?? repoRoot;
+      const checksOnly = policy?.shellAccess === "readonly_checks" || role?.permissionMode === "read_only" ||
+        policy?.workspaceAccess === "read_only" || (!!repoRoot && !worktreePath);
+      const effectiveCwd = args.cwd ?? (authorizedRoot ? undefined : workspaceDir);
+      if (args.cwd && policy) {
+        const valid = authorizedRoot
+          ? args.cwd === authorizedRoot || (!/^([/\\~]|[a-z]:)/i.test(args.cwd) &&
+              !args.cwd.split(/[\\/]+/).some(part => part === ".." || part.toLowerCase() === ".git"))
+          : policy.allowedWorkdirs.includes(args.cwd) || args.cwd === workspaceDir;
+        if (!valid) return textResult("工作目录越界，请使用本轮授权根内的相对目录或省略 cwd", true);
       }
 
       const assessment = classifySandboxCommand(args.cmd, {
-        inIsolatedWorktree: Boolean(worktreePath),
+        inIsolatedWorktree: !!worktreePath && policy?.shellAccess === "worktree_dev" && !checksOnly,
       });
       if (assessment.tier === "deny") {
         return textResult(`命令被安全基线拦截：${assessment.reason}`, true);
       }
-      if (run?.spec.role.policy.shellAccess === "readonly_checks" && assessment.tier !== "readonly")
+      if (checksOnly && assessment.tier !== "readonly")
         return textResult("角色只允许执行只读检查命令", true);
 
       const executeShell = async (locked: { cmd: string; cwd?: string; timeoutMs: number }) => {
@@ -402,29 +396,40 @@ export function actionTools(context: ToolContext) {
         if (!safety.ok) {
           return textResult(`命令被安全基线拦截：${safety.reason}`, true);
         }
-        const res = await deps.sandbox.execContainer(deps.projectId, locked.cmd, {
-          cwd: locked.cwd,
-          authorizedRoot: worktreePath,
-          timeoutMs: locked.timeoutMs,
-        });
-        const combined = [
-          `exit_code: ${res.exitCode}`,
-          res.sandboxDegraded
-            ? `sandbox_degraded: true (${res.sandboxDegradeReason ?? "os_sandbox_unavailable"})`
-            : "",
-          res.stdout ? `--- stdout ---\n${res.stdout}` : "",
-          res.stderr ? `--- stderr ---\n${res.stderr}` : "",
-        ]
-          .filter(Boolean)
-          .join("\n");
-        const meta = await readFocusMeta(api, ctx);
-        const spilled = await maybeSpillOutput(combined, {
-          blobs: deps.blobs,
-          bb: deps.bb,
-          updatedBy: `focus:${meta?.focusId || api.conversationId}`,
-        });
-        if (spilled.spillUri) run?.onArtifact(spilled.spillUri);
-        return textResult(spilled.text, res.exitCode !== 0);
+        if (locked.cmd !== args.cmd || locked.cwd !== effectiveCwd || locked.timeoutMs !== (args.timeout_ms ?? 30_000))
+          return textResult("审批命令或执行目录与本轮不一致，请重新提交", true);
+        try {
+          ctx.abortSignal?.throwIfAborted();
+          if (await workspaceChanged(deps)) return textResult("项目仓库或权限模式已变更，请重新派发", true);
+          const res = await deps.sandbox.execContainer(deps.projectId, locked.cmd, {
+            cwd: locked.cwd, authorizedRoot, repoRoot, signal: ctx.abortSignal,
+            timeoutMs: locked.timeoutMs,
+            readOnly: checksOnly || (!!repoRoot && assessment.tier === "readonly"),
+            allowNetwork: assessment.requiresGate,
+            allowGitWrite: assessment.gitWrite,
+          });
+          const combined = [
+            `exit_code: ${res.exitCode}`,
+            res.sandboxDegraded
+              ? `sandbox_degraded: true (${res.sandboxDegradeReason ?? "os_sandbox_unavailable"})`
+              : "",
+            res.stdout ? `--- stdout ---\n${res.stdout}` : "",
+            res.stderr ? `--- stderr ---\n${res.stderr}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n");
+          const meta = await readFocusMeta(api, ctx);
+          const spilled = await maybeSpillOutput(combined, {
+            blobs: deps.blobs,
+            bb: deps.bb,
+            updatedBy: `focus:${meta?.focusId || api.conversationId}`,
+          });
+          if (spilled.spillUri) run?.onArtifact(spilled.spillUri);
+          return textResult(spilled.text, res.exitCode !== 0);
+        } catch (error) {
+          if (ctx.abortSignal?.aborted) return textResult("沙箱命令已中止", true);
+          return textResult(error instanceof Error ? error.message : "沙箱命令执行失败", true);
+        }
       };
 
       const strictWrite = run?.spec.role.permissionMode === "strict" && assessment.tier === "worktree_write";
@@ -466,7 +471,7 @@ export function actionTools(context: ToolContext) {
       const gatePreview = args.preview ?? `[${assessment.reason}] ${args.cmd}`;
 
       // checkCommandSafety 硬拦截已在上方 assessment.tier === "deny" 与 executeShell 双重卡死，不可被范围授权绕过
-      const autoApproved = strictWrite ? null : await deps.gates.tryAutoApproveWithGrant({
+      const autoApproved = role?.permissionMode === "strict" ? null : await deps.gates.tryAutoApproveWithGrant({
         projectId: deps.projectId,
         focusId,
         taskId: String(api.taskId),
@@ -499,5 +504,5 @@ export function actionTools(context: ToolContext) {
     },
   });
 
-  return [externalAction, httpRequest, sandboxExec];
+  return deps.projectScope ? [externalAction, httpRequest] : [externalAction, httpRequest, sandboxExec];
 }

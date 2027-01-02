@@ -2,9 +2,9 @@
 
 > **面向个人常驻 VPS 的 AI 管家**
 >
-> 版本 v3.9-1（角色权限与代码文件工具） · [工作流与交付协议](docs/v3.5-protocol.md) · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
+> 版本 v3.9-2（项目工作区授权与命令分级） · [工作流与交付协议](docs/v3.5-protocol.md) · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
 
-## 当前实现（v3.9-1）
+## 当前实现（v3.9-2）
 
 单进程 Bun 通过 Hono 提供鉴权 RPC、实时流与 SPA 静态托管。控制面 SQLite WAL 保存项目、原意、会话索引、消息、执行记录与 Outbox。pi 的会话存储只用于模型上下文与运行恢复。前端按 [v3.4 协议](docs/v3.4-protocol.md) 和 [v3.5 工作流契约](docs/v3.5-protocol.md) 读取控制面，协议类型从 `@pipa/protocol` 导出。
 
@@ -27,15 +27,19 @@
 
 `roles_v39_seeded` 与升级同事务提交。只更新与旧默认行完整匹配的三个 Worker，跳过已删除或定制的角色。研发工程师的 ID 或 slug 已占用时保留原角色。全局总管家的默认工具不包含代码工具。
 
-`projects.permission_mode` 默认 `standard`，Agent 无权更改模式和仓库绑定。`resolveEffectiveRolePermissions(role, project)` 合并角色、模式和仓库绑定，输出共享协议 `EffectiveRolePermission`。`RoleCompiler` 再应用当轮工具限制。`ProjectPermissionSummary` 为项目主管和各 Worker 共用的矩阵契约。
+`projects.permission_mode` 默认 `standard`。只有经主密钥鉴权的人能在 `projects.create` 或 `projects.update` 中指定 `permissionMode`。`projects.detail` 实时返回 `permissionSummary`，包含主管和所有启用中的 Worker 的四维档位、工具、审批要求、摘要和原因。矩阵、角色目录和运行编译均经 `resolveEffectiveRolePermissions` 计算 Worker 权限，`RoleCompiler` 再应用当轮工具限制。
 
 - 未绑定仓库时关闭代码工具。独立授权的旧沙箱、ACP 和远端目录别名保留原有用途。
 - `read_only` 将项目代码和命令分别限制在 `read_only` 和 `readonly_checks` 以内，拒绝写命令。黑板和外部访问仍由各自档位控制。
-- `strict` 保留角色的隔离写能力，Runner 要求人工派工。沙箱中归类为 `worktree_write` 的命令逐次等待 ActionGate 审批。权限模式参与运行恢复校验。
+- `strict` 保留隔离写能力，项目下的任务生效自主度均为 `manual`，包括已有任务。自动派工、重试和阶段解锁遵守同一限制。只有人能派发，沙箱写命令逐次等待 ActionGate 审批。排队启动、恢复和本机代码工具执行前均复核项目模式与仓库绑定，待审批期间变更后须重新派发。
+
+项目主管仅在本机受信且 Git 仓库可用时获得 `repo_list`、`repo_read`、`repo_search`。即使选用研发工程师担任主管，主管会话也没有代码写入工具和 Shell。每轮同步工具清单，读取时重新核对绑定。静态 `pipa-frame` 展示仓库标识、目录就绪状态、分支与基线配置、受信节点、安全模式及各 Worker 的能力标签，不注入本机目录和随提交变动的 HEAD。
 
 ### 代码文件工具与隔离目录
 
-本机 pi-durable Worker 的文件工具只接受仓库相对路径。Runner 提供真实的 `repoRoot` 或任务 `worktreePath`，模型参数不能指定授权根。可写任务的读写都指向同一工作树。只读任务读主检出，不因只读检查创建工作树。仓库标识没有对应的本机目录时不挂载代码工具。
+本机 pi-durable Worker 派工默认继承项目仓库。`workspace_dir` 匹配已登记路径、真实路径或同目录别名时，Runner 使用项目授权。角色无代码权限和外部目录未授权分别报错。ACP 与远端节点继续凭 `allowedWorkdirs` 执行，只接收显式授权的别名。
+
+文件工具只接受仓库相对路径，模型参数不能指定授权根。只读执行通过 `resolveLocalRepoRoot` 读取主检出，不创建工作树、不占写租约。隔离写执行复用或创建固定基线的任务工作树和 `pipa/task-<id>` 分支，文件与命令共用同一授权根。仓库标识没有对应的本机目录时不挂载代码工具。
 
 | 工具 | 参数与边界 |
 |---|---|
@@ -48,6 +52,12 @@
 文件操作不经 Shell。文本上限 1 MiB，超过 8192 字节的工具结果经 `maybeSpillOutput` 归档。拒绝绝对路径、`..`、符号链接、硬链接文件、`.git` 元数据和与控制面数据目录双向重叠的根。写入只接受独立工作树。通过 Bun FFI 调用系统 libc，基于目录描述符逐层打开父目录，用同目录临时文件和 `renameat` 原子替换。
 
 项目设置的 `worktreeRoot` 优先。默认沙箱位于控制面数据目录内时，使用代码工具的新写任务放在同级的 `<PIPA_DATA_DIR>-worktrees/<项目>/<任务>`。部署时需保证该同级目录可写并持久化，也可指定独立的 `worktreeRoot`。旧命令沙箱和已有任务路径不会自动迁移。重派和恢复要向主仓库核对工作树及任务分支的归属，路径不符时拒绝续写。
+
+### 项目命令沙箱
+
+`sandbox_exec` 按生效的 `shellAccess` 执行。禁用档位不挂载命令工具。只读检查仅允许 `readonly`，写命令直接拒绝。隔离工作树内的研发档位允许常规本地检查、测试、构建、格式化脚本，受限的相对路径文件操作和本地 Git 暂存与提交。Git 写入和仓库脚本混用需审批。任一高风险命令段都能触发整条命令审批，`checkCommandSafety` 硬拦截优先于任何审批和范围授权。
+
+本机项目命令须有可用的 macOS `sandbox-exec` 或 Linux `bwrap`。命令使用临时 HOME，默认禁止网络访问。主检出始终只读，写入限已核验工作树。只有 Git 写命令能额外写入任务管理目录、对象和任务分支引用目录。缺少可用 OS 沙箱时拒绝启动，独立旧沙箱的降级策略保持不变。
 
 ### 研发任务与按提交验收
 

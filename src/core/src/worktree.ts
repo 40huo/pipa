@@ -326,6 +326,18 @@ export class GitWorktreeManager {
     return !!candidate && !!this.localPath(candidate);
   }
 
+  /** 只比较登记的目录和解析后的仓库根，不能对模型给出的任意路径做 Git 探测或自动授权子目录。 */
+  async matchesProjectDir(input: string, config: ProjectRepoConfig, repoRoot: string): Promise<boolean> {
+    if (input === config.localPath || input === repoRoot) return true;
+    const requested = this.localPath(input);
+    if (!requested) return false;
+    const target = await realpath(requested).catch(() => null);
+    if (!target) return false;
+    if (target === repoRoot) return true;
+    const registered = config.localPath && this.localPath(config.localPath);
+    return !!registered && target === await realpath(registered).catch(() => null);
+  }
+
   /** 探测、保存和派工都重新核对真实目录，防止软链接或仓库根目录跨越控制面边界。 */
   private async locateRepo(rawPath: string, signal?: AbortSignal) {
     const real = await realpath(rawPath).catch(() => null);

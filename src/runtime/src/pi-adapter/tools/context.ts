@@ -8,6 +8,7 @@ import {
   type ConciergeStateService,
   type ConversationSearchOptions,
   type ExecutionReceiptService,
+  type GitWorktreeManager,
   type OriginMessageService,
   type InboxService,
   type WakeupService,
@@ -26,6 +27,7 @@ import {
   union,
 } from "../../host.ts";
 import { FocusMetaDoc } from "../signals.ts";
+import { workspaceRevision } from "../../role-compiler.ts";
 import type { CompiledRunSpec } from "../../spi.ts";
 import type { McpClientManager } from "../../mcp-client.ts";
 import type { RunRequest } from "../../runner.ts";
@@ -43,6 +45,7 @@ export interface PipaToolsDeps {
   inbox?: InboxService;
   wakeups?: WakeupService;
   projectScope?: boolean;
+  worktrees?: GitWorktreeManager;
   dispatch?: (request: RunRequest) => Promise<TaskRun>;
   resolveRole?: (roleIdOrSlug: string) => Promise<AgentRole | null>;
   getSchedulesForProject?: (projectId: string) => AlarmMultiplexer;
@@ -77,6 +80,12 @@ export interface PipaToolsDeps {
 }
 
 export const DEFAULT_WORKER_TOOLS = ["bb_read", "bb_list", "bb_write", "bb_append", "bb_patch", "bb_search"];
+
+export async function workspaceChanged({ workspace, run }: PipaToolsDeps) {
+  if (!run?.spec.workspaceRevision) return false;
+  const project = await workspace.getProject(run.spec.projectId);
+  return !project || await workspaceRevision(project) !== run.spec.workspaceRevision;
+}
 
 export function textResult(text: string, isError = false) {
   return {
