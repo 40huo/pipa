@@ -17,6 +17,7 @@ import type {
   PushNotification,
   ServerFrame,
   SilentReason,
+  ThreadContextUsage,
   TraceStep,
 } from "@pipa/protocol";
 import type { TraceTarget } from "@pipa/core";
@@ -479,6 +480,13 @@ export class BunDaemonSseHub {
       ...(state.lastSilentUserInitiated !== undefined
         ? { lastSilentUserInitiated: state.lastSilentUserInitiated }
         : {}),
+    });
+  }
+
+  broadcastContextUsage(contextUsage: ThreadContextUsage): void {
+    this.broadcastClient({
+      type: "chat.context",
+      contextUsage,
     });
   }
 

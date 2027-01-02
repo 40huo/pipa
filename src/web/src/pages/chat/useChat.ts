@@ -2,6 +2,7 @@ import { errorMessage } from "@/lib/utils.ts";
 import type {
   AgentRole,
   BbEntrySummary,
+  ChatReceipt,
   ChatScope,
   ChatThread,
   ConciergeMessageItem,
@@ -174,6 +175,14 @@ export function useChat({
     queryFn: () => api.chatMessages(resolvedThreadId, 120),
     enabled: Boolean(resolvedThreadId),
   });
+
+  const contextUsageQuery = useQuery({
+    queryKey: qk.chatContext(resolvedThreadId),
+    queryFn: () => api.chatContext(resolvedThreadId),
+    enabled: Boolean(resolvedThreadId),
+  });
+
+  const contextUsage = contextUsageQuery.data ?? messagesQuery.data?.contextUsage ?? null;
 
   const visibleMessages: ConciergeMessageItem[] = useMemo(() => {
     const raw = messagesQuery.data?.messages ?? [];
@@ -436,7 +445,7 @@ export function useChat({
       if (!text && attachmentIds.length === 0) return;
       const attachPayload = attachmentIds.length > 0 ? { attachmentIds } : {};
       if (resolvedThreadId === "concierge" && (opts.mode === "steer" || contextProjectId)) {
-        return rpcCall(
+        return rpcCall<ChatReceipt>(
           "concierge.send",
           {
             text,
@@ -458,7 +467,7 @@ export function useChat({
         { mutate: true },
       );
     },
-    onSuccess: () => {
+    onSuccess: (receipt) => {
       setSendError(null);
       setDraft("");
       setDraftAttachments((prev) => {
@@ -468,6 +477,24 @@ export function useChat({
       if (textareaRef.current) {
         textareaRef.current.style.height = "auto";
       }
+      if (receipt?.contextUsage) {
+        qc.setQueryData(qk.chatContext(resolvedThreadId), receipt.contextUsage);
+      } else {
+        void qc.invalidateQueries({ queryKey: qk.chatContext(resolvedThreadId) });
+      }
+      if (receipt?.compaction) {
+        toastManager.add({
+          title: "已压缩早期上下文",
+          description: receipt.answerText || "已生成结构化阶段交接摘要并落盘分段边界",
+          type: "success",
+        });
+      } else if (receipt?.submissionId?.startsWith("compact-noop-")) {
+        toastManager.add({
+          title: "无需压缩",
+          description: receipt.answerText || "当前分段尚无可供压缩的对话上下文",
+          type: "info",
+        });
+      }
       void qc.invalidateQueries({ queryKey: qk.chatMessages(resolvedThreadId) });
       void qc.invalidateQueries({ queryKey: ["chat", "threads"] });
       pinStateRef.current = createScrollPinState(true, scrollViewportRef.current?.scrollTop ?? 0);
@@ -475,6 +502,48 @@ export function useChat({
     },
     onError: (err) => {
       setSendError(errorMessage(err));
+    },
+  });
+
+  const compactMutation = useMutation({
+    mutationFn: (focus?: string) =>
+      rpcCall(
+        "chat.compact",
+        {
+          threadId: resolvedThreadId,
+          ...(focus?.trim() ? { focus: focus.trim() } : {}),
+        },
+        { mutate: true },
+      ),
+    onSuccess: (res) => {
+      setSendError(null);
+      qc.setQueryData(qk.chatContext(resolvedThreadId), res.contextUsage);
+      void qc.invalidateQueries({ queryKey: qk.chatMessages(resolvedThreadId) });
+      void qc.invalidateQueries({ queryKey: ["chat", "threads"] });
+      if (res.compacted) {
+        toastManager.add({
+          title: "阶段交接已完成",
+          description: res.compaction?.focus
+            ? `已按焦点「${res.compaction.focus}」压缩早期上下文`
+            : "已将早期上下文压缩为结构化 Handoff 摘要",
+          type: "success",
+        });
+      } else {
+        toastManager.add({
+          title: "无需压缩",
+          description: res.reason ?? "当前分段尚无可供压缩的对话上下文",
+          type: "info",
+        });
+      }
+    },
+    onError: (err) => {
+      const msg = errorMessage(err);
+      setSendError(msg);
+      toastManager.add({
+        title: "压缩上下文失败",
+        description: msg,
+        type: "error",
+      });
     },
   });
 
@@ -608,8 +677,8 @@ export function useChat({
   return {
     navigate, qc, threadListOpen, setThreadListOpen, mobileThreadsOpen, setMobileThreadsOpen,
     statusQuery, scopeFilter, resolvedThreadId, activeThread, currentProjectId, currentProject,
-    actorName, flushMutation, createThreadMutation, effectivePresence, presenceMeta,
-    effectiveHolding,
+    actorName, flushMutation, createThreadMutation, compactMutation, contextUsage, isRunning,
+    effectivePresence, presenceMeta, effectiveHolding,
     threads: {
       lockedProjectId, chatStreams, threadSearch, setThreadSearch, projects, scopeFilter,
       threadsLoading, resolvedThreadId, createThreadMutation, filteredThreads, globalThreads,

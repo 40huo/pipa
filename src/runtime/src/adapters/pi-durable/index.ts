@@ -20,6 +20,8 @@ export type ConciergeSession = Pick<
   | "setDefaultModel"
   | "supportsImageInput"
   | "activeModelLabel"
+  | "getContextUsage"
+  | "compactNow"
   | "updateConciergeConfig"
   | "waitForIdle"
   | "close"

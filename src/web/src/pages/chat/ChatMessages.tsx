@@ -1,10 +1,13 @@
-import type { ChatAttachmentSummary } from "@pipa/protocol";
+import type { ChatAttachmentSummary, ChatCompactionSummary } from "@pipa/protocol";
 import { useState } from "react";
 import {
   ArrowDown,
   BookOpen,
+  ChevronDown,
+  ChevronRight,
   Download,
   FileText,
+  Minimize2,
   Paperclip,
   Sparkles,
   VolumeX,
@@ -23,7 +26,13 @@ import {
 import { Skeleton } from "@/components/ui/skeleton.tsx";
 import { Spinner } from "@/components/ui/spinner.tsx";
 import { formatFileSize } from "../../lib/chat-attachments.ts";
-import { CONCIERGE_CATEGORY_META, formatDateTime, SILENT_REASON_TEXT } from "../../lib/format.ts";
+import {
+  COMPACTION_TRIGGER_LABEL,
+  CONCIERGE_CATEGORY_META,
+  formatCompactTokens,
+  formatDateTime,
+  SILENT_REASON_TEXT,
+} from "../../lib/format.ts";
 import { buildAttachmentUrl } from "../../lib/rpc.ts";
 import { AgentTraceTimeline } from "../../components/AgentTraceTimeline.tsx";
 import { CopyButton } from "../../components/CopyButton.tsx";
@@ -129,6 +138,72 @@ export function UserMessageAttachments({
   );
 }
 
+export function CompactionBoundaryDivider({
+  compaction,
+  summaryText,
+  createdAt,
+  onOpenDoc,
+}: {
+  compaction?: ChatCompactionSummary;
+  summaryText: string;
+  createdAt: number;
+  onOpenDoc: (uri: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const triggerLabel = compaction
+    ? COMPACTION_TRIGGER_LABEL[compaction.trigger]
+    : "阶段交接压缩";
+
+  return (
+    <div
+      role="separator"
+      aria-label="已压缩早期上下文"
+      className="my-1 flex flex-col gap-2"
+    >
+      <div className="flex items-center gap-2.5">
+        <div className="h-px flex-1 bg-border/80" />
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="inline-flex cursor-pointer flex-wrap items-center gap-1.5 rounded-full border border-border bg-muted/50 px-3 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        >
+          <Minimize2 className="size-3 shrink-0 text-primary" />
+          <span className="font-medium text-foreground">已压缩早期上下文</span>
+          <Badge size="sm" variant="secondary">
+            {triggerLabel}
+          </Badge>
+          {compaction && compaction.preTokens > 0 ? (
+            <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+              {formatCompactTokens(compaction.preTokens)} → {formatCompactTokens(compaction.postTokens)}
+            </span>
+          ) : null}
+          {compaction?.focus ? (
+            <span className="max-w-[180px] truncate text-[11px] text-muted-foreground" title={compaction.focus}>
+              · 焦点：{compaction.focus}
+            </span>
+          ) : null}
+          {expanded ? (
+            <ChevronDown className="size-3 shrink-0" />
+          ) : (
+            <ChevronRight className="size-3 shrink-0" />
+          )}
+        </button>
+        <div className="h-px flex-1 bg-border/80" />
+      </div>
+
+      {expanded ? (
+        <div className="rounded-xl border border-border/80 bg-muted/30 px-3.5 py-2.5 text-xs">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+            <span>Segment-Opening Handoff 摘要（原始对话与轨迹完整保留未删除）</span>
+            <span className="font-mono tabular-nums">{formatDateTime(createdAt)}</span>
+          </div>
+          <MarkdownRenderer content={summaryText} onOpenDoc={onOpenDoc} />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function ChatMessages({
   setDraft, pinnedBottom, scrollViewportRef, scrollContentRef, textareaRef, currentProject,
   actorName, messagesQuery, visibleMessages, liveStream, liveVm, liveInspection, isRunning,
@@ -194,6 +269,18 @@ export function ChatMessages({
           </div>
         ) : (
           visibleMessages.map((msg) => {
+            if (msg.kind === "compaction_boundary") {
+              return (
+                <CompactionBoundaryDivider
+                  key={msg.id}
+                  compaction={msg.compaction}
+                  summaryText={msg.text}
+                  createdAt={msg.createdAt}
+                  onOpenDoc={handleOpenDoc}
+                />
+              );
+            }
+
             if (msg.kind === "silent_ack") {
               return (
                 <div

@@ -133,7 +133,8 @@ export function createRpcHandler(orch: PipaLocalOrchestrator, opts: BunDaemonApp
         code === "UNRECONCILED_DISCONNECT" ||
         code === "CHECK_REQUIRED" ||
         code === "ATTACHMENT_BOUND" ||
-        code === "BUDGET_EXCEEDED"
+        code === "BUDGET_EXCEEDED" ||
+        code === "CONVERSATION_BUSY"
       ) {
         return fail(code, msg, 409);
       }

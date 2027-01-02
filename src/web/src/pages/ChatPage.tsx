@@ -2,6 +2,7 @@ import { Link } from "@tanstack/react-router";
 import {
   FolderKanban,
   MessageSquare,
+  Minimize2,
   MoreHorizontal,
   PanelLeft,
   Plus,
@@ -28,13 +29,14 @@ import { useChat, type ChatPageProps } from "./chat/useChat.ts";
 import { ChatThreads } from "./chat/ChatThreads.tsx";
 import { ChatMessages } from "./chat/ChatMessages.tsx";
 import { ChatComposer } from "./chat/ChatComposer.tsx";
+import { ContextUsageIndicator } from "./chat/ContextUsageIndicator.tsx";
 
 export function ChatPage(props: ChatPageProps) {
   const {
     navigate, qc, threadListOpen, setThreadListOpen, mobileThreadsOpen, setMobileThreadsOpen,
     statusQuery, scopeFilter, resolvedThreadId, activeThread, currentProjectId, currentProject,
-    actorName, flushMutation, createThreadMutation, effectivePresence, presenceMeta,
-    effectiveHolding, threads, messages, composer,
+    actorName, flushMutation, createThreadMutation, compactMutation, contextUsage, isRunning,
+    effectivePresence, presenceMeta, effectiveHolding, threads, messages, composer,
   } = useChat(props);
 
   return (
@@ -106,6 +108,13 @@ export function ChatPage(props: ChatPageProps) {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            <ContextUsageIndicator
+              usage={contextUsage}
+              isRunning={isRunning}
+              compacting={compactMutation.isPending}
+              onCompact={(focus) => compactMutation.mutate(focus)}
+            />
+
             {!currentProject && effectiveHolding > 0 ? (
               <Button
                 variant="outline"
@@ -155,8 +164,16 @@ export function ChatPage(props: ChatPageProps) {
               </MenuTrigger>
               <MenuPopup align="end">
                 <MenuItem
+                  disabled={isRunning || compactMutation.isPending}
+                  onClick={() => compactMutation.mutate(undefined)}
+                >
+                  <Minimize2 />
+                  <span>阶段交接 / 压缩上下文</span>
+                </MenuItem>
+                <MenuItem
                   onClick={() => {
                     void qc.invalidateQueries({ queryKey: qk.chatMessages(resolvedThreadId) });
+                    void qc.invalidateQueries({ queryKey: qk.chatContext(resolvedThreadId) });
                     void qc.invalidateQueries({ queryKey: ["chat", "threads"] });
                   }}
                 >

@@ -2,6 +2,8 @@
 import type {
   ActorKind,
   ChatAttachmentSummary,
+  ChatCompactionSummary,
+  CompactionTrigger,
   ConciergeMessageCategory,
   ConciergeMessageItem,
   ConciergeMessageKind,
@@ -20,6 +22,15 @@ export const AWAY_THRESHOLD_MS = 30 * 60_000;
 export const QUIET_WINDOW_MS = 2 * 60_000;
 export const TIME_LIMIT_HOLD_MS = 10 * 60_000;
 export const MAX_POST_MESSAGE_BYTES = 8192;
+
+/** 解析聊天输入框中的手动 `/compact` 或 `/compact <focus>` 命令（严格边界匹配，不误伤 `/compaction`） */
+export function parseCompactCommand(text: string): { focus: string } | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("/compact")) return null;
+  const rest = trimmed.slice("/compact".length);
+  if (rest.length > 0 && !/^\s/.test(rest)) return null;
+  return { focus: rest.trim() };
+}
 
 export const SILENT_REASONS: readonly SilentReason[] = [
   "nothing_to_add",
@@ -119,6 +130,36 @@ interface HeldUpdateRow {
   severity: "info" | "needs_you" | "finished" | "failed";
   created_at: number;
   flushed_at: number | null;
+}
+
+interface ChatCompactionRow {
+  id: string;
+  thread_id: string;
+  trigger: CompactionTrigger;
+  focus: string;
+  summary: string;
+  pre_tokens: number;
+  post_tokens: number;
+  context_window: number;
+  compacted_messages: number;
+  kept_messages: number;
+  created_at: number;
+}
+
+function rowToCompaction(r: ChatCompactionRow): ChatCompactionSummary {
+  return {
+    id: r.id,
+    threadId: r.thread_id,
+    trigger: r.trigger,
+    focus: r.focus.trim() ? r.focus : null,
+    summary: r.summary,
+    preTokens: Number(r.pre_tokens ?? 0),
+    postTokens: Number(r.post_tokens ?? 0),
+    contextWindow: Number(r.context_window ?? 0),
+    compactedMessages: Number(r.compacted_messages ?? 0),
+    keptMessages: Number(r.kept_messages ?? 0),
+    createdAt: r.created_at,
+  };
 }
 
 function safeStringArray(raw: string): string[] {
@@ -441,6 +482,110 @@ export class ConciergeStateService {
       [this.threadId, capped],
     );
     return rows.map(rowToMessage);
+  }
+
+  /** 追加不可变阶段压缩分段记录（幂等 ID，绝不修改或删除 concierge_messages） */
+  async recordCompaction(input: {
+    id?: string;
+    trigger: CompactionTrigger;
+    focus?: string | null;
+    summary: string;
+    preTokens: number;
+    postTokens: number;
+    contextWindow: number;
+    compactedMessages: number;
+    keptMessages: number;
+    createdAt?: number;
+  }): Promise<ChatCompactionSummary> {
+    const id = input.id ?? `cmp_${ulid()}`;
+    const createdAt = input.createdAt ?? this.now();
+    await this.db.run(
+      `INSERT OR IGNORE INTO chat_compactions (
+         id, thread_id, trigger, focus, summary, pre_tokens, post_tokens,
+         context_window, compacted_messages, kept_messages, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        this.threadId,
+        input.trigger,
+        (input.focus ?? "").trim(),
+        input.summary,
+        Math.max(0, Math.round(input.preTokens)),
+        Math.max(0, Math.round(input.postTokens)),
+        Math.max(0, Math.round(input.contextWindow)),
+        Math.max(0, Math.round(input.compactedMessages)),
+        Math.max(0, Math.round(input.keptMessages)),
+        createdAt,
+      ],
+    );
+    const row = (await this.db.first<ChatCompactionRow>(
+      `SELECT * FROM chat_compactions WHERE id = ?`,
+      [id],
+    ))!;
+    return rowToCompaction(row);
+  }
+
+  async listCompactions(limit = 50): Promise<ChatCompactionSummary[]> {
+    const capped = Math.max(1, Math.min(200, Math.trunc(limit)));
+    const rows = await this.db.query<ChatCompactionRow>(
+      `SELECT * FROM (
+         SELECT *, rowid AS _rid FROM chat_compactions WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+       ) ORDER BY created_at ASC, _rid ASC`,
+      [this.threadId, capped],
+    );
+    return rows.map(rowToCompaction);
+  }
+
+  async getCompactionStats(): Promise<{ count: number; latest: ChatCompactionSummary | null }> {
+    const [countRow, latestRow] = await Promise.all([
+      this.db.first<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM chat_compactions WHERE thread_id = ?`,
+        [this.threadId],
+      ),
+      this.db.first<ChatCompactionRow>(
+        `SELECT * FROM chat_compactions WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+        [this.threadId],
+      ),
+    ]);
+    return {
+      count: Number(countRow?.cnt ?? 0),
+      latest: latestRow ? rowToCompaction(latestRow) : null,
+    };
+  }
+
+  /** 按时间序合并不可变原始消息与阶段压缩边界标记（无压缩记录时与 listMessages 完全一致） */
+  async listMessagesWithCompactions(limit = 50): Promise<ConciergeMessageItem[]> {
+    const [messages, compactions] = await Promise.all([
+      this.listMessages(limit),
+      this.listCompactions(50),
+    ]);
+    if (compactions.length === 0) return messages;
+    const minTs = messages.length > 0 ? messages[0]!.createdAt : Number.NEGATIVE_INFINITY;
+    const timeline: Array<{ ts: number; order: number; item: ConciergeMessageItem }> = [];
+    for (let i = 0; i < messages.length; i++) {
+      timeline.push({ ts: messages[i]!.createdAt, order: i * 2, item: messages[i]! });
+    }
+    for (let i = 0; i < compactions.length; i++) {
+      const c = compactions[i]!;
+      // 若压缩边界晚于窗口内首条消息或当前线程仅保留最新压缩边界，则一并展示
+      if (messages.length > 0 && c.createdAt < minTs && i < compactions.length - 1) continue;
+      timeline.push({
+        ts: c.createdAt,
+        order: messages.length * 2 + i * 2 + 1,
+        item: {
+          id: c.id,
+          role: "system",
+          text: c.summary,
+          threadId: c.threadId,
+          turnId: null,
+          createdAt: c.createdAt,
+          kind: "compaction_boundary",
+          compaction: c,
+        },
+      });
+    }
+    timeline.sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.order - b.order));
+    return timeline.map((entry) => entry.item);
   }
 
   async deleteMessage(id: string, actor: ActorKind): Promise<never> {

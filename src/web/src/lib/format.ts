@@ -1,5 +1,6 @@
 // Web 工作台共享格式化、状态标签与工具常量（纯展示映射，无业务逻辑）
 import type {
+  CompactionTrigger,
   ConciergeMessageCategory,
   OriginChannel,
   PresenceState,
@@ -99,6 +100,19 @@ export const WAKE_KIND_LABEL: Record<WakeKind, string> = {
   time_limit: "10 分钟兜底汇报",
   catch_up: "回归集中汇报",
 };
+
+export const COMPACTION_TRIGGER_LABEL: Record<CompactionTrigger, string> = {
+  manual: "手动 /compact",
+  soft_threshold: "软阈值自动压缩",
+  hard_threshold: "硬阈值自动压缩",
+  overflow: "超窗兜底压缩",
+};
+
+export function formatContextUsagePercent(ratio: number): string {
+  if (!Number.isFinite(ratio) || ratio <= 0) return "0%";
+  const pct = Math.round(ratio * 100);
+  return `${pct}%`;
+}
 
 export const CONCIERGE_CATEGORY_META: Record<ConciergeMessageCategory, StatusMeta | null> = {
   needs_you: { label: "需你拍板", variant: "warning" },

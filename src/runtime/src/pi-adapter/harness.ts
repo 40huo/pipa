@@ -1,18 +1,29 @@
 // @pipa/runtime 核心封装：围绕 pi-durable 的单点防腐层 PipaFocusRuntime（PiPa v3）
 import type {
   ChatAttachmentSummary,
+  ChatCompactResult,
+  ChatCompactionSummary,
+  CompactionTrigger,
   ConciergeMessageItem,
   FocusSpec,
   FocusStreamChunk,
   TaskRunUsage,
+  ThreadContextUsage,
 } from "@pipa/protocol";
 import {
+  DEFAULT_FALLBACK_MODEL_METADATA,
   formatActiveRulesForPrompt,
   type ExecutionTraceService,
   type ReviewRuleService,
 } from "@pipa/core";
 import {
   BACKGROUND_CONTEXT,
+  CompactionEntry,
+  CompactionTask,
+  LiveDoc,
+  ResetEntry,
+  estimateMessageTokens,
+  hook,
   type CacheRetention,
   type Models,
   configure,
@@ -40,6 +51,19 @@ import {
   normalizeUsageBase,
 } from "./focus-stream.ts";
 import { formatTurnContextHeader, prependTurnContext } from "./turn-context.ts";
+import {
+  buildPiCompactionPolicy,
+  classifyContextLevel,
+  extractReferencedBbUris,
+  measureContextView,
+  resolveCompactionConfig,
+  selectSegmentCut,
+  summarizeForHandoff,
+  wrapSegmentOpeningHandoff,
+  type ActiveTaskBrief,
+  type CompactionThresholds,
+  type ResolvedCompactionConfig,
+} from "./compaction.ts";
 
 export interface PipaFocusRuntimeOptions
   extends Omit<PipaToolsDeps, "getHarness" | "getDefaultModel" | "defaultTimezone"> {
@@ -48,6 +72,8 @@ export interface PipaFocusRuntimeOptions
   thinkingLevel?: "off" | "low" | "medium" | "high";
   /** Prompt Cache 保留策略（透传至 pi-durable/pi-ai，默认 "short" 启用标准前缀缓存断点） */
   cacheRetention?: CacheRetention;
+  /** 长会话软/硬双阈值 Auto-Compaction 配置（默认软 70% / 硬 85%） */
+  compaction?: CompactionThresholds;
   /** 动态读取启用中的 Worker 角色目录，供总管家选角路由 */
   listWorkerRoles?: () => Promise<Array<{ id: string; slug: string; name: string; description: string }>>;
   storage: Storage;
@@ -56,6 +82,7 @@ export interface PipaFocusRuntimeOptions
   traces?: ExecutionTraceService;
   onImplicitReply?: (info: { turnId: string; text: string }) => Promise<void> | void;
   onUsageRecorded?: (usage: Required<TaskRunUsage>) => Promise<void> | void;
+  onContextUsageChanged?: (usage: ThreadContextUsage) => Promise<void> | void;
   reviewRules?: ReviewRuleService;
   now?: () => number;
   onWake?: (wake: Wake) => void;
@@ -84,6 +111,36 @@ async function resolveConversation(harness: Harness, focusId?: string): Promise<
     if (conversation) return conversation;
   }
   return harness.root(BACKGROUND_CONTEXT);
+}
+
+function resolveModelContextWindow(models: Models, ref: ModelRef): number {
+  const model = models.getModel(ref.provider, ref.modelId);
+  const cw = model?.contextWindow;
+  if (typeof cw === "number" && Number.isFinite(cw) && cw > 0) return Math.floor(cw);
+  return DEFAULT_FALLBACK_MODEL_METADATA.contextWindow;
+}
+
+async function loadActiveTasksForHandoff(
+  workspace: PipaFocusRuntimeOptions["workspace"],
+  projectId: string,
+  projectScope?: boolean,
+): Promise<ActiveTaskBrief[]> {
+  try {
+    const tasks = await workspace.listTasks({
+      ...(projectScope ? { projectId } : {}),
+      status: ["todo", "doing", "waiting", "in_review"],
+      limit: 20,
+    });
+    return tasks.map((t) => ({
+      id: t.id,
+      title: t.title,
+      status: t.status,
+      waitReason: t.waitReason ?? null,
+      docUri: t.docUri,
+    }));
+  } catch {
+    return [];
+  }
 }
 
 interface TurnInput {
@@ -136,6 +193,7 @@ export class PipaFocusRuntime {
   private readonly opts: PipaFocusRuntimeOptions;
   private readonly defaultTimezone: string;
   private readonly now: () => number;
+  private readonly compactionConfig: ResolvedCompactionConfig;
   private readonly toolsByName: ReturnType<typeof createPipaTools>["byName"];
   private readonly modelBox: { current: ModelRef };
   private readonly conciergeBox: { prompt: string };
@@ -150,6 +208,7 @@ export class PipaFocusRuntime {
     toolsByName: ReturnType<typeof createPipaTools>["byName"],
     modelBox: { current: ModelRef },
     conciergeBox: { prompt: string },
+    compactionConfig: ResolvedCompactionConfig,
     now: () => number,
   ) {
     this.opts = opts;
@@ -157,6 +216,7 @@ export class PipaFocusRuntime {
     this.toolsByName = toolsByName;
     this.modelBox = modelBox;
     this.conciergeBox = conciergeBox;
+    this.compactionConfig = compactionConfig;
     this.defaultTimezone = opts.defaultTimezone ?? "Asia/Shanghai";
     this.now = now;
   }
@@ -164,6 +224,7 @@ export class PipaFocusRuntime {
   static async open(opts: PipaFocusRuntimeOptions): Promise<PipaFocusRuntime> {
     const now = opts.now ?? (() => Date.now());
     const defaultTimezone = opts.defaultTimezone ?? "Asia/Shanghai";
+    const compactionConfig = resolveCompactionConfig(opts.compaction);
     const modelBox = { current: opts.defaultModel };
     const conciergeBox = { prompt: opts.conciergePrompt ?? "" };
     let harnessRef: Harness | null = null;
@@ -282,6 +343,126 @@ export class PipaFocusRuntime {
             { tag: false },
           ),
         ],
+        hooks: [
+          hook(CompactionTask, {
+            beforeCompact: async (compaction, api, context) => {
+              const ref = modelBox.current;
+              const contextWindow = resolveModelContextWindow(opts.models, ref);
+              const live = await api.snapshot(LiveDoc, api.conversationId, context);
+              const statusSlot = live?.compactions?.find((c) => c.taskId === api.taskId);
+              const trigger: CompactionTrigger =
+                compaction.reason === "manual"
+                  ? "manual"
+                  : compaction.reason === "overflow"
+                    ? "overflow"
+                    : statusSlot?.blocking
+                      ? "hard_threshold"
+                      : "soft_threshold";
+
+              const meta = await api.snapshot(FocusMetaDoc, api.conversationId, context);
+              const projId = meta?.projectId || opts.projectId;
+              const referencedUris = extractReferencedBbUris(compaction.messages);
+              const activeTasks = await loadActiveTasksForHandoff(
+                opts.workspace,
+                projId,
+                opts.projectScope,
+              );
+              const focus = compaction.instructions?.trim() || undefined;
+              const { summary, usage } = await summarizeForHandoff({
+                models: opts.models,
+                modelRef: ref,
+                thinkingLevel: opts.run?.spec.role.thinkingLevel ?? opts.thinkingLevel,
+                messages: compaction.messages,
+                facts: { referencedUris, activeTasks, focus },
+                nowMs: now(),
+                signal: context.abortSignal,
+              });
+              if (usage) {
+                try {
+                  await opts.onUsageRecorded?.(usage);
+                } catch {
+                  // 预算告警检查异常不阻断压缩落盘
+                }
+              }
+
+              if (!opts.run && opts.conciergeState) {
+                let preTokens = compaction.messages.reduce(
+                  (acc, m) => acc + estimateMessageTokens(m),
+                  0,
+                );
+                let keptMessagesCount = 0;
+                let keptTokens = 0;
+                if (harnessRef) {
+                  try {
+                    const conv = await harnessRef.conversation(api.conversationId, context);
+                    if (conv) {
+                      const fullView = await conv.context(context);
+                      preTokens = measureContextView(fullView).tokens;
+                      const cutIdx = fullView.entries.findIndex((e) => e.id === compaction.firstKept);
+                      if (cutIdx >= 0) {
+                        const keptMsgs = fullView.contributions
+                          .slice(cutIdx)
+                          .flat()
+                          .filter((m) => m.role !== "system");
+                        keptMessagesCount = keptMsgs.length;
+                        keptTokens = keptMsgs.reduce((acc, m) => acc + estimateMessageTokens(m), 0);
+                      }
+                    }
+                  } catch {
+                    // 回退使用压缩消息估算
+                  }
+                }
+                const handoffMsgTokens = estimateMessageTokens({
+                  role: "user",
+                  content: [{ type: "text", text: wrapSegmentOpeningHandoff(summary) }],
+                  timestamp: now(),
+                });
+                const postTokens = handoffMsgTokens + keptTokens;
+                const compactedCount = compaction.messages.filter((m) => m.role !== "system").length;
+                const recorded = await opts.conciergeState.recordCompaction({
+                  id: `cmp_task_${String(api.taskId)}`,
+                  trigger,
+                  focus: focus ?? null,
+                  summary,
+                  preTokens,
+                  postTokens,
+                  contextWindow,
+                  compactedMessages: compactedCount,
+                  keptMessages: keptMessagesCount,
+                  createdAt: now(),
+                });
+                try {
+                  const stats = await opts.conciergeState.getCompactionStats();
+                  const ratio = contextWindow > 0 ? postTokens / contextWindow : 0;
+                  await opts.onContextUsageChanged?.({
+                    threadId: opts.conciergeState.threadId,
+                    modelRef: `${ref.provider}/${ref.modelId}`,
+                    contextTokens: postTokens,
+                    contextWindow,
+                    ratio,
+                    source: "estimated",
+                    softThresholdRatio: compactionConfig.softThresholdRatio,
+                    hardThresholdRatio: compactionConfig.hardThresholdRatio,
+                    level: classifyContextLevel(
+                      ratio,
+                      compactionConfig.softThresholdRatio,
+                      compactionConfig.hardThresholdRatio,
+                    ),
+                    activeMessageCount: 1 + keptMessagesCount,
+                    hasCompaction: true,
+                    compactionCount: stats.count,
+                    lastCompaction: recorded,
+                    updatedAt: now(),
+                  });
+                } catch {
+                  // SSE 广播失败不阻断压缩落盘
+                }
+              }
+
+              return { kind: "summary" as const, summary };
+            },
+          }),
+        ],
       }),
     );
 
@@ -292,17 +473,29 @@ export class PipaFocusRuntime {
         registry,
         now,
         onWake: opts.onWake,
-        settings: {
+        settings: () => ({
           toolExecution: "parallel",
           stream: {
             cacheRetention: opts.cacheRetention ?? "short",
           },
-        },
+          compaction: buildPiCompactionPolicy(
+            resolveModelContextWindow(opts.models, modelBox.current),
+            compactionConfig,
+          ),
+        }),
       },
       BACKGROUND_CONTEXT,
     );
     harnessRef = harness;
-    return new PipaFocusRuntime(opts, harness, tools.byName, modelBox, conciergeBox, now);
+    return new PipaFocusRuntime(
+      opts,
+      harness,
+      tools.byName,
+      modelBox,
+      conciergeBox,
+      compactionConfig,
+      now,
+    );
   }
 
   async setDefaultModel(model: ModelRef): Promise<void> {
@@ -323,6 +516,190 @@ export class PipaFocusRuntime {
   activeModelLabel(): string {
     const ref = this.modelBox.current;
     return `${ref.provider}/${ref.modelId}`;
+  }
+
+  /** 读取当前会话实时上下文占用率（基于当前活跃模型的真实 contextWindow） */
+  async getContextUsage(focusId?: string): Promise<ThreadContextUsage> {
+    const conv = await resolveConversation(this.harness, focusId);
+    const view = await conv.context(BACKGROUND_CONTEXT);
+    const measured = measureContextView(view);
+    const contextWindow = resolveModelContextWindow(this.opts.models, this.modelBox.current);
+    const ratio = contextWindow > 0 ? measured.tokens / contextWindow : 0;
+    const stats =
+      !focusId && !this.opts.run && this.opts.conciergeState
+        ? await this.opts.conciergeState.getCompactionStats()
+        : { count: 0, latest: null };
+    return {
+      threadId: this.opts.conciergeState?.threadId ?? focusId ?? "concierge",
+      modelRef: this.activeModelLabel(),
+      contextTokens: measured.tokens,
+      contextWindow,
+      ratio,
+      source: measured.source,
+      softThresholdRatio: this.compactionConfig.softThresholdRatio,
+      hardThresholdRatio: this.compactionConfig.hardThresholdRatio,
+      level: classifyContextLevel(
+        ratio,
+        this.compactionConfig.softThresholdRatio,
+        this.compactionConfig.hardThresholdRatio,
+      ),
+      activeMessageCount: measured.activeMessageCount,
+      hasCompaction: measured.hasCompaction || stats.count > 0,
+      compactionCount: stats.count,
+      lastCompaction: stats.latest,
+      updatedAt: Math.max(measured.lastTimestamp, stats.latest?.createdAt ?? 0),
+    };
+  }
+
+  /** 执行一次分段交接压缩并落盘至 pi-durable 与 chat_compactions（不删除 concierge_messages） */
+  private async runSegmentCompaction(
+    conv: Conversation,
+    opts: {
+      trigger: CompactionTrigger;
+      focus?: string;
+      compactAll: boolean;
+      allowSingleTurnReset: boolean;
+    },
+  ): Promise<{ compacted: boolean; reason?: string; compaction: ChatCompactionSummary | null }> {
+    const preView = await conv.context(BACKGROUND_CONTEXT);
+    const contextWindow = resolveModelContextWindow(this.opts.models, this.modelBox.current);
+    const policy = buildPiCompactionPolicy(contextWindow, this.compactionConfig);
+    const cut = selectSegmentCut(preView, policy.keepRecentTokens, {
+      compactAll: opts.compactAll,
+      allowSingleTurnReset: opts.allowSingleTurnReset,
+    });
+    if (cut.kind === "none") {
+      return {
+        compacted: false,
+        reason: "当前分段尚无可供压缩的对话上下文",
+        compaction: null,
+      };
+    }
+
+    const preMeasured = measureContextView(preView);
+    const referencedUris = extractReferencedBbUris(cut.compactedMessages);
+    const activeTasks = await loadActiveTasksForHandoff(
+      this.opts.workspace,
+      this.opts.projectId,
+      this.opts.projectScope,
+    );
+    const focus = opts.focus?.trim() || undefined;
+    const nowMs = this.now();
+    const { summary, usage } = await summarizeForHandoff({
+      models: this.opts.models,
+      modelRef: this.modelBox.current,
+      thinkingLevel: this.opts.thinkingLevel,
+      messages: cut.compactedMessages,
+      facts: { referencedUris, activeTasks, focus },
+      nowMs,
+    });
+    if (usage) {
+      try {
+        await this.opts.onUsageRecorded?.(usage);
+      } catch {
+        // 预算告警检查异常不阻断压缩
+      }
+    }
+
+    const wrapped = wrapSegmentOpeningHandoff(summary);
+    const entryIdempotency = `compact:${opts.trigger}:${nowMs}:${Math.random().toString(36).slice(2, 8)}`;
+    const entryDraft =
+      cut.kind === "slice"
+        ? {
+            kind: CompactionEntry.kind,
+            head: cut.firstKept,
+            model: [
+              {
+                role: "user" as const,
+                content: [{ type: "text" as const, text: wrapped }],
+                timestamp: nowMs,
+              },
+            ],
+            data: { reason: opts.trigger === "manual" ? "manual" : "threshold", ...(focus ? { focus } : {}) },
+          }
+        : {
+            kind: ResetEntry.kind,
+            head: "self" as const,
+            model: [
+              {
+                role: "user" as const,
+                content: [{ type: "text" as const, text: wrapped }],
+                timestamp: nowMs,
+              },
+            ],
+            data: { reason: opts.trigger === "manual" ? "manual" : "threshold", ...(focus ? { focus } : {}) },
+          };
+
+    await conv.submit(
+      {
+        type: "write",
+        requestId: entryIdempotency,
+        entry: entryDraft,
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    const postView = await conv.context(BACKGROUND_CONTEXT);
+    const postMeasured = measureContextView(postView);
+
+    const compaction =
+      !this.opts.run && this.opts.conciergeState
+        ? await this.opts.conciergeState.recordCompaction({
+            trigger: opts.trigger,
+            focus: focus ?? null,
+            summary,
+            preTokens: preMeasured.tokens,
+            postTokens: postMeasured.tokens,
+            contextWindow,
+            compactedMessages: cut.compactedCount,
+            keptMessages: cut.keptCount,
+            createdAt: nowMs,
+          })
+        : null;
+
+    const latestUsage = await this.getContextUsage();
+    try {
+      await this.opts.onContextUsageChanged?.(latestUsage);
+    } catch {
+      // SSE 广播失败不阻断压缩返回
+    }
+    return { compacted: true, compaction };
+  }
+
+  /** 手动触发 `/compact [focus]` 或一键阶段交接 */
+  async compactNow(input?: {
+    focus?: string;
+    trigger?: CompactionTrigger;
+  }): Promise<ChatCompactResult> {
+    if (this.pendingFinalizers.size > 0) {
+      throw new Error("CONVERSATION_BUSY：当前对话正在回复中，请稍候或中止后再执行压缩");
+    }
+    const result = Promise.withResolvers<ChatCompactResult>();
+    const queued = this.turnQueue
+      .then(async () => {
+        const conv = await this.harness.root(BACKGROUND_CONTEXT);
+        const outcome = await this.runSegmentCompaction(conv, {
+          trigger: input?.trigger ?? "manual",
+          focus: input?.focus,
+          compactAll: true,
+          allowSingleTurnReset: true,
+        });
+        const contextUsage = await this.getContextUsage();
+        result.resolve({
+          threadId: contextUsage.threadId,
+          compacted: outcome.compacted,
+          ...(outcome.reason ? { reason: outcome.reason } : {}),
+          compaction: outcome.compaction,
+          contextUsage,
+        });
+      })
+      .catch((err) => {
+        result.reject(err);
+      })
+      .finally(() => this.pendingFinalizers.delete(queued));
+    this.turnQueue = queued;
+    this.pendingFinalizers.add(queued);
+    return result.promise;
   }
 
   async updateConciergeConfig(patch: {
@@ -567,6 +944,22 @@ export class PipaFocusRuntime {
     });
     const modelContent = prependTurnContext(input.content ?? input.text, turnHeader);
 
+    // 硬阈值 Auto-Compaction（默认 >= 85%）：在将本轮输入送入模型前阻塞压缩早期已完成回合，
+    // 产出结构化 Segment-Opening Handoff 并保留 Recent Complete Turns，防止爆窗与 Context Rot。
+    if (!this.opts.run && isConcierge && this.compactionConfig.enabled) {
+      const preView = await conv.context(BACKGROUND_CONTEXT);
+      const preMeasured = measureContextView(preView);
+      const contextWindow = resolveModelContextWindow(this.opts.models, this.modelBox.current);
+      const ratio = contextWindow > 0 ? preMeasured.tokens / contextWindow : 0;
+      if (ratio >= this.compactionConfig.hardThresholdRatio) {
+        await this.runSegmentCompaction(conv, {
+          trigger: "hard_threshold",
+          compactAll: false,
+          allowSingleTurnReset: true,
+        });
+      }
+    }
+
     const sub = await conv.submit(
       {
         type: "input",
@@ -675,6 +1068,13 @@ export class PipaFocusRuntime {
           await this.opts.onUsageRecorded?.(delta);
         } catch {
           // 预算告警检查异常不阻断已完成对话的留档返回
+        }
+        try {
+          if (this.opts.onContextUsageChanged) {
+            await this.opts.onContextUsageChanged(await this.getContextUsage());
+          }
+        } catch {
+          // 上下文占用推送异常不阻断已完成对话的留档返回
         }
         if (costExceeded) {
           return { status: "unanswered", answerText };
