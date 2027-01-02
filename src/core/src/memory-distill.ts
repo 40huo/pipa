@@ -13,8 +13,9 @@ import type {
 import type { UnifiedDB } from "@pipa/platform";
 import { ulid } from "ulid";
 import { isMemoryDocUri, MEMORY_LAYERS } from "./bb-memory.ts";
-import { parseMemoryProposalPayload } from "./inbox.ts";
+import { parseMemoryProposalPayload, parseSkillProposalPayload } from "./inbox.ts";
 import { buildOutboxInsertStatement } from "./outbox.ts";
+import { parseTeachTraceMeta } from "./teach.ts";
 
 export const DEFAULT_MEMORY_DISTILL_IDLE_MS = 30 * 60_000; // 默认空闲 30 分钟
 export const DEFAULT_MEMORY_DISTILL_COOLDOWN_MS = 6 * 60 * 60_000; // 默认冷却 6 小时
@@ -83,6 +84,14 @@ export interface MemoryDistillEvidenceBundle {
     summary: string;
     artifactUris: string[];
     endedAt: number;
+  }>;
+  teachTraces: Array<{
+    uri: string;
+    title: string;
+    skillSlug: string;
+    projectId: string;
+    body: string;
+    updatedAt: number;
   }>;
 }
 
@@ -342,7 +351,7 @@ export class MemoryDistillService {
 
   /** 纯确定性收集时间窗 (sinceMs, untilMs] 内的新增事实，绝不做语义打分 */
   async collectEvidence(sinceMs: number, untilMs: number): Promise<MemoryDistillEvidenceBundle> {
-    const [messages, compactions, docComments, reviewRules, taskRuns] = await Promise.all([
+    const [messages, compactions, docComments, reviewRules, taskRuns, teachTraceRows] = await Promise.all([
       this.db.query<{
         id: string;
         thread_id: string;
@@ -420,6 +429,20 @@ export class MemoryDistillService {
          LIMIT 30`,
         [sinceMs, untilMs],
       ),
+      this.db.query<{
+        uri: string;
+        title: string;
+        body: string;
+        rev: number;
+        updated_at: number;
+      }>(
+        `SELECT uri, title, body, rev, updated_at
+         FROM bb_entries
+         WHERE uri LIKE 'bb://scratch/demo-%' AND updated_at > ? AND updated_at <= ?
+         ORDER BY updated_at ASC
+         LIMIT 20`,
+        [sinceMs, untilMs],
+      ),
     ]);
 
     const mappedRuns = taskRuns.map((r) => {
@@ -443,12 +466,25 @@ export class MemoryDistillService {
       };
     });
 
+    const mappedTraces = teachTraceRows.map((row) => {
+      const meta = parseTeachTraceMeta(row.uri, row.title, row.body, row.rev, row.updated_at);
+      return {
+        uri: row.uri,
+        title: meta.title,
+        skillSlug: meta.skillSlug,
+        projectId: meta.projectId,
+        body: row.body.slice(0, 4096),
+        updatedAt: row.updated_at,
+      };
+    });
+
     const totalItems =
       messages.length +
       compactions.length +
       docComments.length +
       reviewRules.length +
-      mappedRuns.length;
+      mappedRuns.length +
+      mappedTraces.length;
 
     return {
       windowStartMs: sinceMs,
@@ -488,6 +524,7 @@ export class MemoryDistillService {
         updatedAt: r.updated_at,
       })),
       taskRuns: mappedRuns,
+      teachTraces: mappedTraces,
     };
   }
 
@@ -519,6 +556,119 @@ export class MemoryDistillService {
       }
     }
     return out;
+  }
+
+  /** 读取已忽略的历史技能沉淀提案指纹与来源，供模型与代码双层避免重复打扰 */
+  async listDismissedSkillHints(
+    limit = 30,
+  ): Promise<
+    Array<{ slug: string; targetUri: string; title: string; sourceRefs: string[]; fingerprint: string }>
+  > {
+    const rows = await this.db.query<{ title: string; raw_payload_json: string | null }>(
+      `SELECT title, raw_payload_json
+       FROM inbox_items
+       WHERE source_kind = 'skill_proposal' AND status = 'dismissed'
+       ORDER BY updated_at DESC
+       LIMIT ?`,
+      [limit],
+    );
+    const out: Array<{
+      slug: string;
+      targetUri: string;
+      title: string;
+      sourceRefs: string[];
+      fingerprint: string;
+    }> = [];
+    for (const r of rows) {
+      if (!r.raw_payload_json) continue;
+      try {
+        const payload = parseSkillProposalPayload(JSON.parse(r.raw_payload_json));
+        if (!payload) continue;
+        out.push({
+          slug: payload.slug,
+          targetUri: payload.targetUri,
+          title: r.title,
+          sourceRefs: payload.sourceRefs,
+          fingerprint: payload.dismissalFingerprint,
+        });
+      } catch {
+        // 忽略损坏 JSON
+      }
+    }
+    return out;
+  }
+
+  /** 扫描近 7 天成功任务与示教轨迹（含当前窗口增量），供闲时技能沉淀模型分析 */
+  async collectRecentSkillContext(windowStartMs: number, windowEndMs: number, lookbackMs = 7 * 24 * 60 * 60_000) {
+    const sinceMs = Math.max(0, Math.min(windowStartMs, windowEndMs - lookbackMs));
+    const [taskRuns, teachTraceRows] = await Promise.all([
+      this.db.query<{
+        id: string;
+        task_id: string;
+        task_title: string;
+        project_id: string;
+        summary: string;
+        artifact_uris_json: string;
+        ended_at: number;
+      }>(
+        `SELECT r.id, r.task_id, t.title AS task_title, r.project_id, r.summary, r.artifact_uris_json, r.ended_at
+         FROM task_runs r
+         JOIN tasks t ON t.id = r.task_id
+         WHERE r.status = 'done' AND r.ended_at IS NOT NULL AND r.ended_at > ? AND r.ended_at <= ?
+         ORDER BY r.ended_at DESC
+         LIMIT 40`,
+        [sinceMs, windowEndMs],
+      ),
+      this.db.query<{
+        uri: string;
+        title: string;
+        body: string;
+        rev: number;
+        updated_at: number;
+      }>(
+        `SELECT uri, title, body, rev, updated_at
+         FROM bb_entries
+         WHERE uri LIKE 'bb://scratch/demo-%' AND updated_at > ? AND updated_at <= ?
+         ORDER BY updated_at DESC
+         LIMIT 20`,
+        [sinceMs, windowEndMs],
+      ),
+    ]);
+    return {
+      windowStartMs,
+      windowEndMs,
+      taskRuns: taskRuns.map((r) => {
+        let artifactUris: string[] = [];
+        try {
+          const parsed = JSON.parse(r.artifact_uris_json);
+          if (Array.isArray(parsed)) {
+            artifactUris = parsed.filter((x): x is string => typeof x === "string");
+          }
+        } catch {
+          artifactUris = [];
+        }
+        return {
+          id: r.id,
+          taskId: r.task_id,
+          taskTitle: r.task_title,
+          projectId: r.project_id,
+          summary: r.summary.slice(0, 800),
+          artifactUris,
+          endedAt: r.ended_at,
+        };
+      }),
+      teachTraces: teachTraceRows.map((row) => {
+        const meta = parseTeachTraceMeta(row.uri, row.title, row.body, row.rev, row.updated_at);
+        return {
+          uri: row.uri,
+          title: meta.title,
+          skillSlug: meta.skillSlug,
+          projectId: meta.projectId,
+          body: row.body.slice(0, 4096),
+          updatedAt: row.updated_at,
+        };
+      }),
+    };
   }
 
   /**

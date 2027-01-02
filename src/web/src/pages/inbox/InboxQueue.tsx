@@ -38,6 +38,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip.t
 import { cn } from "@/lib/utils.ts";
 import { CodeBlock } from "../../components/CodeBlock.tsx";
 import { MemoryProposalCard } from "../../components/MemoryProposalCard.tsx";
+import { SkillProposalCard } from "../../components/SkillProposalCard.tsx";
 import { formatDateTime, formatRelativeTime } from "../../lib/format.ts";
 import {
   buildSnoozePresetTs,
@@ -58,6 +59,7 @@ const STATUS_ITEMS: Array<{ value: InboxStatus | "__all__"; label: string }> = [
 const SOURCE_ITEMS: Array<{ value: InboxSource | "__all__"; label: string }> = [
   { value: "__all__", label: "全部来源" },
   { value: "memory_proposal", label: "记忆提案" },
+  { value: "skill_proposal", label: "技能提案" },
   { value: "scheduled_agent", label: "定时采集" },
   { value: "webhook", label: "Webhook" },
   { value: "im_channel", label: "IM 通道" },
@@ -78,6 +80,7 @@ export function InboxQueue({
   setHighlightedActionId, setConvertingItem, itemsAllQuery, projectMap, itemToActionMeta,
   filteredItems, quickCreateMutation, snoozeMutation, dismissMutation, restoreMutation,
   memoryConflicts, adoptMemoryMutation, dismissMemoryMutation,
+  roles, skillConflicts, adoptSkillMutation, dismissSkillMutation,
 }: ReturnType<typeof useInbox>["queue"]) {
   return (
     <section className="flex min-h-0 flex-1 flex-col bg-background lg:w-[400px] lg:flex-none lg:shrink-0 lg:border-r lg:border-border xl:w-[448px]">
@@ -188,6 +191,32 @@ export function InboxQueue({
         ) : (
           <div className="divide-y divide-border">
             {filteredItems.map((item) => {
+              if (item.sourceKind === "skill_proposal") {
+                return (
+                  <div key={item.id} id={`inbox-item-${item.id}`} className="transition-colors hover:bg-accent/30">
+                    <SkillProposalCard
+                      item={item}
+                      roles={roles}
+                      compact
+                      defaultExpanded={expandedItemId === item.id}
+                      conflict={skillConflicts[item.id] ?? null}
+                      adopting={
+                        adoptSkillMutation.isPending &&
+                        adoptSkillMutation.variables?.item.id === item.id
+                      }
+                      dismissing={
+                        dismissSkillMutation.isPending &&
+                        dismissSkillMutation.variables?.id === item.id
+                      }
+                      onAdopt={(it, opts) =>
+                        adoptSkillMutation.mutate({ item: it, bindRoleIds: opts?.bindRoleIds })
+                      }
+                      onDismiss={(it) => dismissSkillMutation.mutate(it)}
+                      onOpenDoc={(uri) => void navigate({ to: "/docs", search: { uri } })}
+                    />
+                  </div>
+                );
+              }
               if (item.sourceKind === "memory_proposal") {
                 return (
                   <div key={item.id} id={`inbox-item-${item.id}`} className="transition-colors hover:bg-accent/30">

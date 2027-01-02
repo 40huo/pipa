@@ -1006,6 +1006,8 @@ export interface NowSnapshot {
   proposedRules: ReviewRule[];
   /** v3.8 闲时自动提炼生成的待审记忆更新提案（来自 inbox_items source_kind='memory_proposal'） */
   memoryProposals?: import("./workflows.ts").InboxItem[];
+  /** v3.8 闲时自动沉淀生成的待审技能草稿提案（来自 inbox_items source_kind='skill_proposal'） */
+  skillProposals?: import("./workflows.ts").InboxItem[];
   unknownReceipts: ExecutionReceipt[];
   auditAlerts: Array<{ reportId: string; periodKey: string; docUri: string; gaps: ReportAuditGap[] }>;
   /** v3.3 后台静默推进中脉冲摘要 */

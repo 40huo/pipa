@@ -13,6 +13,7 @@ import type {
   PlanAction,
   PlanPromotion,
   PlanStage,
+  SkillProposalPayload,
   Task,
   TaskBlocker,
   TaskPriority,
@@ -38,6 +39,7 @@ export function computeDecisionCount(snap: NowSnapshot | null | undefined): numb
     snap.pendingReports.length +
     snap.proposedRules.length +
     (snap.memoryProposals?.length ?? 0) +
+    (snap.skillProposals?.length ?? 0) +
     snap.unknownReceipts.length +
     snap.auditAlerts.length
   );
@@ -98,7 +100,19 @@ export const INBOX_SOURCE_LABEL: Record<InboxSource, string> = {
   email: "邮件",
   manual: "手动",
   memory_proposal: "记忆提案",
+  skill_proposal: "技能提案",
 };
+
+export function parseSkillProposal(item: Pick<InboxItem, "sourceKind" | "rawPayload">): SkillProposalPayload | null {
+  if (item.sourceKind !== "skill_proposal") return null;
+  const raw = item.rawPayload;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (rec.kind !== "skill_proposal" || typeof rec.slug !== "string" || typeof rec.targetUri !== "string" || typeof rec.contentMd !== "string") {
+    return null;
+  }
+  return rec as unknown as SkillProposalPayload;
+}
 
 export const MEMORY_LAYER_META: Record<MemoryLayer, { label: string; variant: StatusBadgeVariant }> = {
   profile: { label: "偏好档案", variant: "info" },

@@ -32,6 +32,10 @@ import {
   MemoryProposalCard,
   type MemoryProposalConflict,
 } from "../components/MemoryProposalCard.tsx";
+import {
+  SkillProposalCard,
+  type SkillProposalConflict,
+} from "../components/SkillProposalCard.tsx";
 import { StatusDot } from "../components/StatusDot.tsx";
 import { formatDateTime } from "../lib/format.ts";
 import { api, qk } from "../lib/query.ts";
@@ -139,6 +143,7 @@ export function NowDecisionsPanel({ onOpenInboxPlan }: NowDecisionsPanelProps) {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [memoryConflicts, setMemoryConflicts] = useState<Record<string, MemoryProposalConflict>>({});
+  const [skillConflicts, setSkillConflicts] = useState<Record<string, SkillProposalConflict>>({});
 
   const snapQuery = useQuery({ queryKey: qk.now(), queryFn: api.now });
   const rolesQuery = useQuery({ queryKey: qk.roles(), queryFn: api.roles });
@@ -245,6 +250,58 @@ export function NowDecisionsPanel({ onOpenInboxPlan }: NowDecisionsPanelProps) {
       void qc.invalidateQueries({ queryKey: qk.now() });
       void qc.invalidateQueries({ queryKey: qk.inboxItemsAll() });
       toastManager.add({ title: "已忽略该记忆提案（留痕归档，不再重复打扰）", type: "info" });
+    },
+    onError: (err) => toastManager.add({ title: errorMessage(err), type: "error" }),
+  });
+
+  const adoptSkillMutation = useMutation({
+    mutationFn: (input: { item: InboxItem; bindRoleIds?: string[] }) =>
+      rpcCall(
+        "inbox.skillProposals.adopt",
+        { id: input.item.id, actor: "human", bindRoleIds: input.bindRoleIds },
+        { mutate: true },
+      ),
+    onSuccess: (res, vars) => {
+      if (!res.ok) {
+        setSkillConflicts((prev) => ({ ...prev, [vars.item.id]: res }));
+        toastManager.add({
+          title: "目标技能文档已更新（OCC 冲突）",
+          description: `期望版本 ${res.expectedVersion}，当前版本 ${res.currentVersion}`,
+          type: "warning",
+        });
+        return;
+      }
+      setSkillConflicts((prev) => {
+        const next = { ...prev };
+        delete next[vars.item.id];
+        return next;
+      });
+      void qc.invalidateQueries({ queryKey: qk.now() });
+      void qc.invalidateQueries({ queryKey: qk.inboxItemsAll() });
+      void qc.invalidateQueries({ queryKey: qk.docsList() });
+      void qc.invalidateQueries({ queryKey: qk.skills() });
+      void qc.invalidateQueries({ queryKey: qk.roles() });
+      toastManager.add({
+        title: "已采纳并原子写入技能库",
+        description: `${res.entry.uri} (r${res.entry.rev})`,
+        type: "success",
+      });
+    },
+    onError: (err) => toastManager.add({ title: errorMessage(err), type: "error" }),
+  });
+
+  const dismissSkillMutation = useMutation({
+    mutationFn: (item: InboxItem) =>
+      rpcCall("inbox.skillProposals.dismiss", { id: item.id, actor: "human" }, { mutate: true }),
+    onSuccess: (_d, item) => {
+      setSkillConflicts((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      void qc.invalidateQueries({ queryKey: qk.now() });
+      void qc.invalidateQueries({ queryKey: qk.inboxItemsAll() });
+      toastManager.add({ title: "已忽略该技能提案（留痕归档，不再重复打扰）", type: "info" });
     },
     onError: (err) => toastManager.add({ title: errorMessage(err), type: "error" }),
   });
@@ -585,6 +642,41 @@ export function NowDecisionsPanel({ onOpenInboxPlan }: NowDecisionsPanelProps) {
                       }
                       onAdopt={(it) => adoptMemoryMutation.mutate(it)}
                       onDismiss={(it) => dismissMemoryMutation.mutate(it)}
+                      onOpenDoc={(uri) => void navigate({ to: "/docs", search: { uri } })}
+                    />
+                  ))}
+                </FramePanel>
+              </Frame>
+            ) : null}
+
+            {/* 6c. 闲时技能沉淀提案 */}
+            {snap && (snap.skillProposals?.length ?? 0) > 0 ? (
+              <Frame>
+                <FrameHeader className="flex-row items-center gap-2">
+                  <FrameTitle>技能沉淀提案</FrameTitle>
+                  <Badge size="sm" variant="info" className="font-mono tabular-nums">
+                    {snap.skillProposals!.length}
+                  </Badge>
+                </FrameHeader>
+                <FramePanel className="divide-y divide-border p-0">
+                  {snap.skillProposals!.map((proposal) => (
+                    <SkillProposalCard
+                      key={proposal.id}
+                      item={proposal}
+                      roles={rolesQuery.data ?? []}
+                      conflict={skillConflicts[proposal.id] ?? null}
+                      adopting={
+                        adoptSkillMutation.isPending &&
+                        adoptSkillMutation.variables?.item.id === proposal.id
+                      }
+                      dismissing={
+                        dismissSkillMutation.isPending &&
+                        dismissSkillMutation.variables?.id === proposal.id
+                      }
+                      onAdopt={(it, opts) =>
+                        adoptSkillMutation.mutate({ item: it, bindRoleIds: opts?.bindRoleIds })
+                      }
+                      onDismiss={(it) => dismissSkillMutation.mutate(it)}
                       onOpenDoc={(uri) => void navigate({ to: "/docs", search: { uri } })}
                     />
                   ))}

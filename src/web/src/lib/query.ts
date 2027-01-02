@@ -84,6 +84,8 @@ export function unwrapDocsDiffResult(
 export const qk = {
   now: () => ["now", "snapshot"] as const,
   roles: () => ["roles"] as const,
+  skills: () => ["skills"] as const,
+  teachTraces: () => ["teach", "traces"] as const,
   runtimes: () => ["runtimes"] as const,
   llm: () => ["llm"] as const,
   llmCatalog: () => ["llm", "catalog"] as const,
@@ -255,6 +257,7 @@ export const api = {
   now: () => rpcCall<NowSnapshot>("now.snapshot"),
   roles: () => rpcCall<AgentRole[]>("roles.list"),
   skills: () => rpcCall<Skill[]>("skills.list"),
+  teachTraces: () => rpcCall("teach.list", { limit: 30 }),
   mcps: () => rpcCall<McpServer[]>("mcp.list"),
   runtimes: () => rpcCall<RuntimeHealthItem[]>("runtimes.list"),
   llm: () => rpcCall<LlmConfigSnapshot>("llm.list"),

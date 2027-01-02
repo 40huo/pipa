@@ -31,6 +31,12 @@ export {
   type MemoryDistillModelOutcome,
 } from "./pi-adapter/memory-distill.ts";
 export {
+  runSkillDistillAnalysis,
+  runTeachDraftAnalysis,
+  type SkillDistillModelOutcome,
+  type TeachDraftModelOutcome,
+} from "./pi-adapter/skill-distill.ts";
+export {
   buildFallbackHandoff,
   buildHandoffSummarizationMessages,
   buildPiCompactionPolicy,

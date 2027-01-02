@@ -5,6 +5,7 @@ import type {
   AgentRole,
   McpServer,
   McpServerInput,
+  Project,
   RoleInput,
   Skill,
   SkillInput,
@@ -48,9 +49,11 @@ export function useAgentSettings({
 }: AgentsStudioPanelProps) {
   const [subTab, setSubTab] = useState<SubTab>("roles");
   const [skills, setSkills] = useState<Skill[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
   const [mcps, setMcps] = useState<McpServer[]>([]);
   const [runtimes, setRuntimes] = useState<RuntimeHealthItem[]>([]);
   const [loadingRt, setLoadingRt] = useState(false);
+  const [teachOpen, setTeachOpen] = useState(false);
 
   const [editingRole, setEditingRole] = useState<{
     id?: string;
@@ -118,14 +121,16 @@ export function useAgentSettings({
   const loadAssets = useCallback(async () => {
     setLoadingRt(true);
     try {
-      const [sk, mp, rt] = await Promise.all([
+      const [sk, mp, rt, projs] = await Promise.all([
         api.skills(),
         api.mcps(),
         api.runtimes(),
+        api.projects(),
       ]);
       setSkills(sk);
       setMcps(mp);
       setRuntimes(rt);
+      setProjects(projs);
     } catch (err) {
       onNotice("danger", `加载能力配置失败：${errorMessage(err)}`);
     } finally {
@@ -378,8 +383,9 @@ export function useAgentSettings({
   };
 
   return {
-    roles, subTab, setSubTab, skills, mcps, runtimes, loadingRt, setEditingSkill, setEditingMcp,
-    loadAssets, openRoleEditor,
+    roles, subTab, setSubTab, skills, projects, mcps, runtimes, loadingRt,
+    teachOpen, setTeachOpen, setEditingSkill, setEditingMcp,
+    loadAssets, openRoleEditor, onRolesChanged, onNotice,
     catalog: {
       roles, skills, mcps, setEditingSkill, setEditingMcp, openRoleEditor, handleToggleRole,
       handleDeleteRole, handleDeleteSkill, handleDeleteMcp, handleExportPackage,

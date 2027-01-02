@@ -168,7 +168,23 @@ export {
 } from "./security.ts";
 export { deduplicateTaskOutcomes, TaskRunService, type RunIntent } from "./task-runs.ts";
 export {
+  approveSkillDocument,
+  buildMechanicalTeachStarterMarkdown,
+  buildSkillDistillPrompt,
+  buildSkillDocUri,
+  buildSkillMarkdown,
+  buildTeachDraftPrompt,
+  computeSkillProposalFingerprint,
+  isSkillDocUri,
+  normalizeSkillSlug,
+  parseSkillDistillModelOutput,
+  parseSkillMarkdown,
+  parseTeachDraftModelOutput,
+  parseTeachTraceMeta,
   TeachRecorderService,
+  type CandidateSkillProposal,
+  type ParsedSkillDocument,
+  type SkillDistillEvidenceBundle,
   type TeachStep,
   type TeachTraceSession,
 } from "./teach.ts";
@@ -263,7 +279,11 @@ export { WorkflowStore, type DeliveryType } from "./workflow-store.ts";
 export { WakeupService } from "./wakeups.ts";
 export { TaskGraph, type TaskPatch, type NewTask } from "./task-graph.ts";
 export { inspectDelivery, type InspectedDelivery } from "./commit-delivery.ts";
-export { InboxService, parseMemoryProposalPayload } from "./inbox.ts";
+export {
+  InboxService,
+  parseMemoryProposalPayload,
+  parseSkillProposalPayload,
+} from "./inbox.ts";
 export {
   buildLeaseResourceKeys,
   leaseAcquireStatements,
