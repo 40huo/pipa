@@ -20,6 +20,7 @@ import {
   BACKGROUND_CONTEXT,
   CompactionEntry,
   CompactionTask,
+  ConversationIdle,
   LiveDoc,
   ResetEntry,
   estimateMessageTokens,
@@ -83,6 +84,7 @@ export interface PipaFocusRuntimeOptions
   onImplicitReply?: (info: { turnId: string; text: string }) => Promise<void> | void;
   onUsageRecorded?: (usage: Required<TaskRunUsage>) => Promise<void> | void;
   onContextUsageChanged?: (usage: ThreadContextUsage) => Promise<void> | void;
+  onTurnIdle?: () => void;
   reviewRules?: ReviewRuleService;
   now?: () => number;
   onWake?: (wake: Wake) => void;
@@ -161,9 +163,21 @@ interface TurnInput {
   userInitiated?: boolean;
   turnKind?: "message" | "catch_up_digest";
   mode?: "queue" | "steer";
+  whenIdle?: "reject";
   wait?: boolean;
 }
-interface TurnReceipt { deferred?: boolean; submissionId: string; status?: "done" | "unanswered"; answerText?: string }
+interface TurnReceipt { deferred?: boolean; submissionId: string; steered?: boolean; status?: "done" | "unanswered"; answerText?: string }
+
+type PiSubmission = Awaited<ReturnType<Conversation["submit"]>>;
+
+interface ActiveTurnState {
+  turnId: string;
+  userInitiated: boolean;
+  steered: boolean;
+  steeredByUser: boolean;
+  trace?: ReturnType<ExecutionTraceService["recorder"]>;
+  steerSubmissions: PiSubmission[];
+}
 
 export class PipaFocusRuntime {
   static memoryStorage() { return new MemoryStorage(); }
@@ -198,9 +212,21 @@ export class PipaFocusRuntime {
   private readonly modelBox: { current: ModelRef };
   private readonly conciergeBox: { prompt: string };
   private turnQueue = Promise.resolve();
+  private activeTurn: ActiveTurnState | null = null;
+  private activeWorkerSteers: PiSubmission[] | null = null;
   private closing = false;
   private readonly pendingFinalizers = new Set<Promise<void>>();
   readonly harness: Harness;
+
+  isBusy(): boolean {
+    return Boolean(this.activeTurn) || this.pendingFinalizers.size > 0;
+  }
+
+  private notifyIfIdle(): void {
+    if (!this.closing && !this.activeTurn && this.pendingFinalizers.size === 0) {
+      this.opts.onTurnIdle?.();
+    }
+  }
 
   private constructor(
     opts: PipaFocusRuntimeOptions,
@@ -696,7 +722,10 @@ export class PipaFocusRuntime {
       .catch((err) => {
         result.reject(err);
       })
-      .finally(() => this.pendingFinalizers.delete(queued));
+      .finally(() => {
+        this.pendingFinalizers.delete(queued);
+        this.notifyIfIdle();
+      });
     this.turnQueue = queued;
     this.pendingFinalizers.add(queued);
     return result.promise;
@@ -781,7 +810,8 @@ export class PipaFocusRuntime {
   // FocusMetaDoc 只有一个活动轮次槽。排队消息须等前一轮留档后再绑定原意、工具和观察者。
   async enqueue(input: TurnInput): Promise<TurnReceipt> {
     if (this.opts.run || !this.opts.traces || input.focusId) return this.submitTurn(input);
-    if (input.mode === "steer" && this.pendingFinalizers.size) {
+    const currentTurn = this.activeTurn;
+    if (input.mode === "steer" && currentTurn) {
       const conv = await this.harness.root(BACKGROUND_CONTEXT);
       const presenceHeader = this.opts.conciergeState
         ? await this.opts.conciergeState.formatPresenceHeader(this.now())
@@ -793,26 +823,60 @@ export class PipaFocusRuntime {
         originMessageId: input.originMessageId,
         presenceHeader,
       });
-      const sub = await conv.submit({
-        type: "input",
-        content: prependTurnContext(input.content ?? input.text, turnHeader),
-        requestId: input.idempotencyKey,
-        whenBusy: "steer",
-      }, BACKGROUND_CONTEXT);
-      await this.opts.conciergeState?.appendMessage({
-        role: "user",
-        body: input.text,
-        originMessageId: input.originMessageId,
-        isUserInitiated: true,
-        turnId: input.idempotencyKey,
-        attachments: input.attachments,
-        bindAttachmentIds: input.attachmentIds,
-      });
-      if (input.wait) {
-        const settled = await sub.wait(BACKGROUND_CONTEXT);
-        return { submissionId: String(sub.id), status: settled.status };
+      let sub: Awaited<ReturnType<Conversation["submit"]>> | null = null;
+      try {
+        sub = await conv.submit(
+          {
+            type: "input",
+            content: prependTurnContext(input.content ?? input.text, turnHeader),
+            requestId: input.idempotencyKey,
+            whenBusy: "steer",
+            whenIdle: "reject",
+          },
+          BACKGROUND_CONTEXT,
+        );
+      } catch (err) {
+        // 竞态兜底：若当前轮次在插话提交瞬间刚收敛为空闲，则安全回退至标准排队轮次，不丢消息与 Trace
+        if (err instanceof ConversationIdle || (err instanceof Error && err.name === "ConversationIdle")) {
+          sub = null;
+        } else {
+          throw err;
+        }
       }
-      return { submissionId: String(sub.id) };
+      if (sub) {
+        currentTurn.steered = true;
+        if (input.userInitiated !== false) {
+          currentTurn.steeredByUser = true;
+        }
+        currentTurn.steerSubmissions.push(sub);
+        await this.opts.conciergeState?.appendMessage({
+          role: "user",
+          body: input.text,
+          originMessageId: input.originMessageId,
+          isUserInitiated: true,
+          turnId: input.idempotencyKey,
+          attachments: input.attachments,
+          bindAttachmentIds: input.attachmentIds,
+        });
+        const steerLabel =
+          input.text.trim() ||
+          (input.attachments?.length ? `[附件 ${input.attachments.length} 个]` : "");
+        if (currentTurn.trace && steerLabel) {
+          currentTurn.trace.record({ kind: "steer", text: steerLabel, actor: "human" });
+          await currentTurn.trace.flush();
+        }
+        if (input.wait) {
+          const settled = await sub.wait(BACKGROUND_CONTEXT);
+          let answerText: string | undefined;
+          if (settled.status === "done" && settled.answer) {
+            const page = await conv.entries({}, 10, undefined, BACKGROUND_CONTEXT);
+            const ans = page.items.find((e) => e.id === settled.answer);
+            if (ans) answerText = extractAssistantText(ans.model);
+          }
+          return { submissionId: String(sub.id), status: settled.status, answerText, steered: true };
+        }
+        return { submissionId: String(sub.id), steered: true };
+      }
     }
     const busy = this.pendingFinalizers.size > 0;
     const receipt = Promise.withResolvers<TurnReceipt>();
@@ -824,7 +888,10 @@ export class PipaFocusRuntime {
       receipt.reject(err);
       // 持久会话带审批关机时 wait 会被中断，原执行由 pi 在下次打开时继续。
       if (!input.wait && !this.closing) console.warn("对话轮次提交或留档失败");
-    }).finally(() => this.pendingFinalizers.delete(queued));
+    }).finally(() => {
+      this.pendingFinalizers.delete(queued);
+      this.notifyIfIdle();
+    });
     this.turnQueue = queued;
     this.pendingFinalizers.add(queued);
     // 工具写入触发的订阅可反向投递至本会话，不能等待自己完成。
@@ -891,6 +958,11 @@ export class PipaFocusRuntime {
 
     const trace = isConcierge && this.opts.conciergeState
       ? this.opts.traces?.recorder({ threadId: this.opts.conciergeState.threadId, turnId }) : undefined;
+    const turnState: ActiveTurnState | null = isConcierge
+      ? { turnId, userInitiated, steered: false, steeredByUser: false, trace, steerSubmissions: [] }
+      : null;
+    const isWorkerPrimaryTurn = Boolean(this.opts.run) && input.mode !== "steer" && Boolean(input.wait);
+    const workerSteers: PiSubmission[] | null = isWorkerPrimaryTurn ? [] : null;
     const base = isConcierge ? await this.usage() : undefined;
     let stop: (() => Promise<void>) | undefined;
     let aborted = false;
@@ -922,7 +994,16 @@ export class PipaFocusRuntime {
       stop = undefined;
       await release?.();
     };
+    const clearActiveTurn = () => {
+      if (turnState && this.activeTurn === turnState) {
+        this.activeTurn = null;
+      }
+      if (workerSteers && this.activeWorkerSteers === workerSteers) {
+        this.activeWorkerSteers = null;
+      }
+    };
     const failTurn = async (error: unknown): Promise<never> => {
+      clearActiveTurn();
       await detach();
       if (trace && !this.closing) {
         trace.record({ kind: "finished", status: "failed",
@@ -960,127 +1041,167 @@ export class PipaFocusRuntime {
       }
     }
 
+    if (turnState) {
+      this.activeTurn = turnState;
+    }
+    if (workerSteers) {
+      this.activeWorkerSteers = workerSteers;
+    }
+
     const sub = await conv.submit(
       {
         type: "input",
         content: modelContent,
         requestId: input.idempotencyKey,
         whenBusy: input.mode === "steer" ? "steer" : "followUp",
+        ...(input.whenIdle ? { whenIdle: input.whenIdle } : {}),
       },
       BACKGROUND_CONTEXT,
     ).catch(failTurn);
 
+    // Worker 中途 Steer：挂入当前主运行跟踪列表，确保即使主生成已完成文本输出，也等待纠偏生成完成后再关闭 Worker 会话。
+    if (this.opts.run && input.mode === "steer" && this.activeWorkerSteers) {
+      this.activeWorkerSteers.push(sub);
+    }
+
     submitted?.({ submissionId: String(sub.id) });
+
+    const readAnswerText = async (answerId: unknown): Promise<string | undefined> => {
+      if (answerId === undefined || answerId === null) return undefined;
+      const page = await conv.entries({}, 20, undefined, BACKGROUND_CONTEXT);
+      const ans = page.items.find((e) => e.id === answerId);
+      return ans ? extractAssistantText(ans.model) : undefined;
+    };
 
     const finalizeTurn = async (): Promise<{
       status: "done" | "unanswered";
       answerText?: string;
     }> => {
-      const settled = await sub.wait(BACKGROUND_CONTEXT);
-      let answerText: string | undefined;
-      if (settled.status === "done" && settled.answer) {
-        const page = await conv.entries({}, 10, undefined, BACKGROUND_CONTEXT);
-        const ans = page.items.find((e) => e.id === settled.answer);
-        if (ans) {
-          answerText = extractAssistantText(ans.model);
+      try {
+        let settled = await sub.wait(BACKGROUND_CONTEXT);
+        let answerText =
+          settled.status === "done" ? await readAnswerText(settled.answer) : undefined;
+        let lastAnswerId = settled.status === "done" ? settled.answer : undefined;
+
+        // 若运行期间收到中途 Steer（无论是工具调用间隙还是纯文本流式期间），等待所有已受理的 Steer 收敛后再结案。
+        const steerQueue = turnState?.steerSubmissions ?? workerSteers;
+        while (steerQueue && steerQueue.length > 0) {
+          const batch = steerQueue.splice(0);
+          for (const steerSub of batch) {
+            const steerSettled = await steerSub.wait(BACKGROUND_CONTEXT);
+            settled = steerSettled;
+            if (steerSettled.status === "done" && steerSettled.answer !== undefined) {
+              if (steerSettled.answer !== lastAnswerId) {
+                const steerText = await readAnswerText(steerSettled.answer);
+                if (steerText?.trim()) {
+                  answerText = steerText;
+                }
+                lastAnswerId = steerSettled.answer;
+              }
+            }
+          }
         }
-      }
-      if (isConcierge && settled.status === "done" && this.opts.conciergeState) {
-        let explicitEnd = false;
-        await conv.commit(async (tx) => {
-          const doc = await tx.doc(FocusMetaDoc, conv.id);
-          explicitEnd =
-            Boolean(doc.activeTurnExplicitEnd) &&
-            (!doc.activeTurnId || doc.activeTurnId === turnId);
-        }, BACKGROUND_CONTEXT);
-        if (!explicitEnd) {
-          if (userInitiated) {
-            if (answerText?.trim()) {
-              await this.opts.conciergeState.appendMessage({
-                role: "assistant",
-                kind: input.turnKind ?? "message",
-                category: "general",
-                body: answerText.trim(),
-                notify: false,
-                originMessageId: input.originMessageId ?? null,
-                isUserInitiated: true,
+
+        const effectiveUserInitiated = userInitiated || Boolean(turnState?.steeredByUser);
+        if (isConcierge && settled.status === "done" && this.opts.conciergeState) {
+          let explicitEnd = false;
+          await conv.commit(async (tx) => {
+            const doc = await tx.doc(FocusMetaDoc, conv.id);
+            explicitEnd =
+              Boolean(doc.activeTurnExplicitEnd) &&
+              (!doc.activeTurnId || doc.activeTurnId === turnId);
+          }, BACKGROUND_CONTEXT);
+          if (!explicitEnd) {
+            if (effectiveUserInitiated) {
+              if (answerText?.trim()) {
+                await this.opts.conciergeState.appendMessage({
+                  role: "assistant",
+                  kind: input.turnKind ?? "message",
+                  category: "general",
+                  body: answerText.trim(),
+                  notify: false,
+                  originMessageId: input.originMessageId ?? null,
+                  isUserInitiated: true,
+                  turnId,
+                });
+              }
+              await this.opts.onImplicitReply?.({ turnId, text: answerText ?? "" });
+            } else if (input.triggerHeader?.startsWith("wake.")) {
+              // 防止 wake.* 汇总轮次未显式终结时再次回填入 holding_updates 触发无限自唤醒风暴
+              await this.opts.onImplicitReply?.({
                 turnId,
+                text: `[wake_implicit_end] ${answerText ?? ""}`,
+              });
+            } else {
+              await this.opts.conciergeState.recordSilentAck({
+                reason: "holding_updates",
+                isUserInitiated: false,
+                originMessageId: input.originMessageId ?? null,
+                turnId,
+                heldUpdate: {
+                  sourceKind: "background",
+                  sourceRef: turnId,
+                  summary: (answerText?.trim() || input.triggerHeader || "后台有新进展").slice(0, 500),
+                },
               });
             }
-            await this.opts.onImplicitReply?.({ turnId, text: answerText ?? "" });
-          } else if (input.triggerHeader?.startsWith("wake.")) {
-            // 防止 wake.* 汇总轮次未显式终结时再次回填入 holding_updates 触发无限自唤醒风暴
-            await this.opts.onImplicitReply?.({
+            this.opts.onConciergeStateChanged?.();
+          }
+        }
+        if (base) {
+          await detach();
+          const usage = await this.usage();
+          const delta = diffUsage(usage, base);
+          if (turnMaxCostUsd > 0 && delta.costUsd > turnMaxCostUsd) {
+            costExceeded = true;
+          }
+          trace?.record({ kind: "usage", usage: delta });
+          const failed = settled.status !== "done" || costExceeded;
+          const reason = costExceeded
+            ? `超出单轮执行费用上限（$${turnMaxCostUsd}）`
+            : failed
+              ? String(settled.detail ?? settled.reason ?? "对话未完成")
+              : "";
+          if (failed && effectiveUserInitiated) {
+            await this.opts.conciergeState?.appendMessage({
+              role: "assistant",
+              category: "failed",
+              body: costExceeded
+                ? `已中止对话：${reason}`
+                : aborted
+                  ? "已中止对话"
+                  : `对话未完成（${reason}）`,
+              originMessageId: input.originMessageId,
               turnId,
-              text: `[wake_implicit_end] ${answerText ?? ""}`,
-            });
-          } else {
-            await this.opts.conciergeState.recordSilentAck({
-              reason: "holding_updates",
-              isUserInitiated: false,
-              originMessageId: input.originMessageId ?? null,
-              turnId,
-              heldUpdate: {
-                sourceKind: "background",
-                sourceRef: turnId,
-                summary: (answerText?.trim() || input.triggerHeader || "后台有新进展").slice(0, 500),
-              },
+              isUserInitiated: true,
             });
           }
-          this.opts.onConciergeStateChanged?.();
-        }
-      }
-      if (base) {
-        await detach();
-        const usage = await this.usage();
-        const delta = diffUsage(usage, base);
-        if (turnMaxCostUsd > 0 && delta.costUsd > turnMaxCostUsd) {
-          costExceeded = true;
-        }
-        trace?.record({ kind: "usage", usage: delta });
-        const failed = settled.status !== "done" || costExceeded;
-        const reason = costExceeded
-          ? `超出单轮执行费用上限（$${turnMaxCostUsd}）`
-          : failed
-            ? String(settled.detail ?? settled.reason ?? "对话未完成")
-            : "";
-        if (failed && userInitiated) {
-          await this.opts.conciergeState?.appendMessage({
-            role: "assistant",
-            category: "failed",
-            body: costExceeded
-              ? `已中止对话：${reason}`
-              : aborted
-                ? "已中止对话"
-                : `对话未完成（${reason}）`,
-            originMessageId: input.originMessageId,
-            turnId,
-            isUserInitiated: true,
+          trace?.record({
+            kind: "finished",
+            status: failed ? (aborted || costExceeded ? "cancelled" : "failed") : "done",
+            text: failed ? reason : answerText ?? "",
           });
-        }
-        trace?.record({
-          kind: "finished",
-          status: failed ? (aborted || costExceeded ? "cancelled" : "failed") : "done",
-          text: failed ? reason : answerText ?? "",
-        });
-        await trace?.flush();
-        try {
-          await this.opts.onUsageRecorded?.(delta);
-        } catch {
-          // 预算告警检查异常不阻断已完成对话的留档返回
-        }
-        try {
-          if (this.opts.onContextUsageChanged) {
-            await this.opts.onContextUsageChanged(await this.getContextUsage());
+          await trace?.flush();
+          try {
+            await this.opts.onUsageRecorded?.(delta);
+          } catch {
+            // 预算告警检查异常不阻断已完成对话的留档返回
           }
-        } catch {
-          // 上下文占用推送异常不阻断已完成对话的留档返回
+          try {
+            if (this.opts.onContextUsageChanged) {
+              await this.opts.onContextUsageChanged(await this.getContextUsage());
+            }
+          } catch {
+            // 上下文占用推送异常不阻断已完成对话的留档返回
+          }
+          if (costExceeded) {
+            return { status: "unanswered", answerText };
+          }
         }
-        if (costExceeded) {
-          return { status: "unanswered", answerText };
-        }
+        return { status: settled.status, answerText };
+      } finally {
+        clearActiveTurn();
       }
-      return { status: settled.status, answerText };
     };
 
     if (!input.wait) {
@@ -1088,7 +1209,10 @@ export class PipaFocusRuntime {
         const p = finalizeTurn().catch(failTurn)
           .then(() => {})
           .catch(() => { if (!this.closing) console.warn("会话留档失败"); })
-          .finally(() => this.pendingFinalizers.delete(p));
+          .finally(() => {
+            this.pendingFinalizers.delete(p);
+            this.notifyIfIdle();
+          });
         this.pendingFinalizers.add(p);
       }
       return { submissionId: String(sub.id) };

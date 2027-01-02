@@ -14,11 +14,18 @@ import type {
   TaskDisconnectSnapshot,
   TaskRun,
   TaskRunCancelResult,
+  TaskRunSteerResult,
   TaskRunUsage,
 } from "@pipa/protocol";
 import type { RuntimeRegistry } from "./registry.ts";
 import { RoleCompiler, type RoleCompilerDeps } from "./role-compiler.ts";
-import type { AgentRunHandle, CompiledRunSpec, GateDecisionPayload, RuntimeEvent } from "./spi.ts";
+import type {
+  AgentRunHandle,
+  AgentRuntimeAdapter,
+  CompiledRunSpec,
+  GateDecisionPayload,
+  RuntimeEvent,
+} from "./spi.ts";
 
 export interface RunRequest {
   collectorId?: string;
@@ -64,7 +71,9 @@ function cap(value: number | undefined, max: number) {
 interface ActiveRun {
   taskId: string;
   abort: AbortController;
+  adapter?: AgentRuntimeAdapter;
   handle?: AgentRunHandle;
+  trace?: ReturnType<ExecutionTraceService["recorder"]>;
   result: Promise<TaskRun>;
   hash: string;
   ready: () => void;
@@ -438,6 +447,8 @@ export class RuntimeRunner {
     if (recovery && recovery.policyHash !== policyHash) throw new Error("恢复时角色权限已变化");
     if (retry && retry.policyHash !== policyHash) throw new Error("补跑时角色权限已变化，请重新派发");
     const adapter = registry.resolve(role, !!this.deps.bridge, workspaceDir);
+    const activeMeta = this.active.get(runId);
+    if (activeMeta) activeMeta.adapter = adapter;
     if (role.mcpTools.length && !adapter.capabilities.supportsMcpAttach)
       throw new Error("运行时不支持挂载 MCP");
     if (workspaceDir && (!role.policy.allowShell || !role.policy.allowedWorkdirs.includes(workspaceDir))) {
@@ -610,6 +621,7 @@ export class RuntimeRunner {
       let disconnected = false;
       let lease: ReturnType<McpBridge["open"]> | undefined;
       const trace = this.deps.traces?.recorder({ taskId, runId });
+      active.trace = trace;
       trace?.record({ kind: "state", state: "running" });
       const cancel = () => abort.abort("执行已中止");
       const timer = setTimeout(() => abort.abort("执行超时"), maxDurationMs);
@@ -716,6 +728,8 @@ export class RuntimeRunner {
         if (!signal.aborted) abort.abort(reason);
         if (active.handle) await stop(active.handle);
       } finally {
+        active.handle = undefined;
+        active.trace = undefined;
         lease?.close();
         clearTimeout(timer);
         input.signal?.removeEventListener("abort", cancel);
@@ -824,6 +838,70 @@ export class RuntimeRunner {
       cancelled: false,
       status: existing.status,
       message: `当前状态（${existing.status}）不可取消`,
+    };
+  }
+
+  /** 向运行中且具备 steer 能力的 Worker 会话注入中途纠偏指令，并在 ExecutionTrace 中落盘可回放记录 */
+  async steerRun(runId: string, text: string): Promise<TaskRunSteerResult> {
+    const normalizedRunId = runId?.trim();
+    const normalizedText = text?.trim();
+    if (!normalizedRunId) {
+      throw new Error("INVALID_STEER：缺少目标执行 ID（runId）");
+    }
+    if (!normalizedText) {
+      throw new Error("INVALID_STEER：中途纠偏内容不能为空");
+    }
+
+    const entry = this.active.get(normalizedRunId);
+    if (!entry) {
+      const existing = await this.deps.taskRuns.getRun(normalizedRunId);
+      if (!existing) {
+        throw new Error(`RUN_NOT_FOUND：未找到执行记录（${normalizedRunId}）`);
+      }
+      if (existing.status === "queued") {
+        throw new Error(`RUN_QUEUED：执行 ${normalizedRunId} 仍在排队等待启动，暂不可中途纠偏`);
+      }
+      throw new Error(
+        `RUN_NOT_RUNNING：执行 ${normalizedRunId} 已结束（当前状态：${existing.status}），无法中途纠偏`,
+      );
+    }
+
+    if (entry.queued) {
+      throw new Error(`RUN_QUEUED：执行 ${normalizedRunId} 仍在排队等待启动，暂不可中途纠偏`);
+    }
+    if (entry.abort.signal.aborted) {
+      throw new Error(`RUN_NOT_RUNNING：执行 ${normalizedRunId} 正在中止，无法中途纠偏`);
+    }
+
+    const adapter = entry.adapter;
+    if (adapter && !adapter.capabilities.supportsSteer) {
+      throw new Error(
+        `STEER_UNSUPPORTED：运行时 ${adapter.id} 不支持中途纠偏（仅支持具备 steer 能力的运行时，如 pi-durable）`,
+      );
+    }
+    const handle = entry.handle;
+    if (!handle) {
+      throw new Error(`RUN_NOT_READY：执行 ${normalizedRunId} 正在初始化会话，请稍后重试中途纠偏`);
+    }
+    if (typeof handle.steer !== "function") {
+      throw new Error(
+        `STEER_UNSUPPORTED：运行时 ${adapter?.id ?? "unknown"} 未实现中途纠偏接口`,
+      );
+    }
+
+    await handle.steer(normalizedText);
+    if (entry.trace) {
+      entry.trace.record({ kind: "steer", text: normalizedText, actor: "human" });
+      await entry.trace.flush();
+    }
+
+    return {
+      runId: normalizedRunId,
+      taskId: entry.taskId,
+      steered: true,
+      status: "running",
+      text: normalizedText,
+      message: "已向运行中的 Worker 注入中途纠偏指令",
     };
   }
 

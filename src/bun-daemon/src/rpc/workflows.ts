@@ -163,6 +163,22 @@ export async function workflowsRpc({ c, orch, opts, req, p, ok, fail, mutate }: 
           );
         }),
       );
+    case "task_runs.steer":
+      if (p.actor !== undefined && p.actor !== "human") {
+        return fail("FORBIDDEN", "仅人工操作允许向运行中的 Worker 注入中途纠偏指令", 403);
+      }
+      if (!opts.masterSecret) {
+        return fail("FORBIDDEN", "请先启用主密钥鉴权再执行中途纠偏", 403);
+      }
+      return ok(
+        await mutate(async () => {
+          await orch.recordUserActivity(undefined, { deferDrain: true });
+          return orch.steerRun(
+            String(p.runId ?? p.id ?? ""),
+            typeof p.text === "string" ? p.text : "",
+          );
+        }),
+      );
     case "tasks.reconcile":
       if (p.actor === "agent") return fail("FORBIDDEN", "仅人工或受控控制面可确认断连对账", 403);
       return ok(

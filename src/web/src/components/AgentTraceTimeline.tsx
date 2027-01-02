@@ -11,6 +11,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  CornerDownRight,
   ExternalLink,
   FileSearch,
   FileText,
@@ -35,6 +36,7 @@ import {
   resolveSpillUriKind,
 } from "../lib/trace-adapter.ts";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
+import { Badge } from "@/components/ui/badge.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible.tsx";
 import {
@@ -513,6 +515,33 @@ export function AgentTraceTimeline({
                         {row.error || "上游未返回错误详情"}
                       </AlertDescription>
                     </Alert>
+                  </TimelineRow>
+                );
+              }
+
+              if (row.kind === "steer") {
+                return (
+                  <TimelineRow
+                    key={row.id}
+                    isFirstLine={isFirstLine}
+                    marker={<CornerDownRight className="size-3.5 text-primary" />}
+                  >
+                    <div
+                      data-trace-steer={row.id}
+                      className="my-1 flex flex-col gap-1 rounded-md border border-primary/25 bg-primary/5 px-2.5 py-1.5 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge size="sm" variant="info">
+                          中途纠偏
+                        </Badge>
+                        <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                          {new Date(row.createdAt).toLocaleTimeString("zh-CN", { hour12: false })}
+                        </span>
+                      </div>
+                      <div className="min-w-0 text-foreground whitespace-pre-wrap wrap-anywhere">
+                        {row.text}
+                      </div>
+                    </div>
                   </TimelineRow>
                 );
               }

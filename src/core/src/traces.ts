@@ -92,6 +92,7 @@ export class ExecutionTraceService {
           finished = true;
           return save(event, event, ts);
         case "retry":
+        case "steer":
         case "artifact":
         case "error":
           return save(event, event, ts);

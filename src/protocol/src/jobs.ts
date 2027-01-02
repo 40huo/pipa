@@ -124,3 +124,12 @@ export interface TaskRunCancelResult {
   status: TaskRunStatus | "not_found";
   message?: string;
 }
+
+export interface TaskRunSteerResult {
+  runId: string;
+  taskId: string;
+  steered: boolean;
+  status: TaskRunStatus;
+  text: string;
+  message?: string;
+}

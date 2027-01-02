@@ -100,6 +100,12 @@ function traceStepToChunk(step: TraceStep): ExecutionChunk {
         retryAt: step.retryAt,
         error: step.error,
       };
+    case "steer":
+      return {
+        kind: "steer",
+        text: step.text,
+        ...(step.actor ? { actor: step.actor } : {}),
+      };
     case "usage":
       return { kind: "usage", usage: step.usage };
     case "artifact":

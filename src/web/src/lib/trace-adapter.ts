@@ -40,6 +40,13 @@ type TraceSegment =
       calls: NormalizedToolStep[];
     }
   | {
+      kind: "steer";
+      id: string;
+      text: string;
+      actor?: "human";
+      createdAt: number;
+    }
+  | {
       kind: "error";
       id: string;
       text: string;
@@ -85,6 +92,13 @@ export function chunkToTraceStep(
   switch (chunk.kind) {
     case "retry":
       return { ...base, ...chunk };
+    case "steer":
+      return {
+        ...base,
+        kind: "steer",
+        text: chunk.text,
+        ...(chunk.actor ? { actor: chunk.actor } : {}),
+      };
     case "thinking_delta":
       return { ...base, kind: "thinking", text: chunk.text };
     case "text_delta":
@@ -225,6 +239,15 @@ export function reduceTraceSteps(
       case "retry":
         activeRetryId = `retry-${step.seq}`;
         segments.push({ ...step, id: activeRetryId });
+        break;
+      case "steer":
+        segments.push({
+          kind: "steer",
+          id: `steer-${step.seq}`,
+          text: step.text,
+          actor: step.actor,
+          createdAt: step.createdAt,
+        });
         break;
       case "thinking":
         pushThinking(step.text, step.seq, step.createdAt);
@@ -472,6 +495,13 @@ type TraceDisplayRow =
       call: NormalizedToolStep;
     }
   | {
+      kind: "steer";
+      id: string;
+      text: string;
+      actor?: "human";
+      createdAt: number;
+    }
+  | {
       kind: "error";
       id: string;
       text: string;
@@ -489,6 +519,14 @@ export function buildTraceDisplayRows(segments: TraceSegment[]): {
   for (const seg of segments) {
     if (seg.kind === "retry") {
       rows.push(seg);
+    } else if (seg.kind === "steer") {
+      rows.push({
+        kind: "steer",
+        id: seg.id,
+        text: seg.text,
+        actor: seg.actor,
+        createdAt: seg.createdAt,
+      });
     } else if (seg.kind === "thinking") {
       rows.push({
         kind: "thinking",

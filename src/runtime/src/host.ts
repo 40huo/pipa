@@ -5,6 +5,7 @@ import { lazyApi, type ProviderStreams } from "@earendil-works/pi-ai";
 export {
   CompactionEntry,
   CompactionTask,
+  ConversationIdle,
   defineTool,
   hook,
   LiveDoc,

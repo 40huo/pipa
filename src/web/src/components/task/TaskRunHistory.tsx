@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import {
   ChevronDown,
   ChevronRight,
+  CornerDownRight,
   FileText,
   ShieldCheck,
   Square,
@@ -10,9 +11,11 @@ import {
   UserCheck,
 } from "lucide-react";
 import { useMemo, useState } from "react";
+import { errorMessage } from "@/lib/utils.ts";
 import { Badge } from "@/components/ui/badge.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible.tsx";
+import { Input } from "@/components/ui/input.tsx";
 import { Skeleton } from "@/components/ui/skeleton.tsx";
 import { Spinner } from "@/components/ui/spinner.tsx";
 import {
@@ -23,10 +26,99 @@ import {
   RUN_STATUS_META,
 } from "../../lib/format.ts";
 import { api, qk } from "../../lib/query.ts";
+import type { RuntimeHealthItem } from "../../lib/rpc.ts";
 import { mergeTraceSteps } from "../../lib/trace-adapter.ts";
 import { AgentTraceTimeline } from "../AgentTraceTimeline.tsx";
 import { MarkdownRenderer } from "../MarkdownRenderer.tsx";
 import type { useTaskDetail } from "./useTaskDetail.ts";
+
+/** 判断某条执行记录当前是否支持人工中途 Steer（仅运行态且非受限作业，且底层运行时声明 supportsSteer） */
+export function canSteerTaskRun(
+  run: TaskRun | undefined,
+  job: RunnerJob | undefined,
+  runtimes?: readonly RuntimeHealthItem[],
+): boolean {
+  if (job || !run || run.status !== "running") return false;
+  if (run.runtimeId === "git:integration") return false;
+  const matched = runtimes?.find((rt) => rt.id === run.runtimeId);
+  if (matched) {
+    return Boolean(matched.capabilities.supportsSteer);
+  }
+  return run.runtimeId === "pi-durable";
+}
+
+function RunSteerBar({
+  runId,
+  isSteering,
+  onSteerRun,
+}: {
+  runId: string;
+  isSteering: boolean;
+  onSteerRun: (runId: string, text: string) => Promise<unknown>;
+}) {
+  const [draft, setDraft] = useState("");
+  const [feedback, setFeedback] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+
+  const submit = async () => {
+    const trimmed = draft.trim();
+    if (!trimmed || isSteering) return;
+    setFeedback(null);
+    try {
+      await onSteerRun(runId, trimmed);
+      setDraft("");
+      setFeedback({ kind: "ok", text: "已注入纠偏指令，Worker 将在下一检查点立即响应" });
+    } catch (err) {
+      setFeedback({ kind: "error", text: errorMessage(err) });
+    }
+  };
+
+  return (
+    <div data-steer-bar-for={runId} className="flex flex-col gap-1.5 border-t border-border pt-2.5">
+      <form
+        className="flex items-center gap-1.5"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit();
+        }}
+      >
+        <Input
+          size="sm"
+          value={draft}
+          disabled={isSteering}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            if (feedback) setFeedback(null);
+          }}
+          placeholder="发现跑偏？输入中途纠偏指令，Enter 立即插话…"
+          aria-label="向运行中的 Worker 发送中途纠偏指令"
+          className="flex-1 text-xs"
+        />
+        <Button
+          type="submit"
+          variant="default"
+          size="xs"
+          loading={isSteering}
+          disabled={!draft.trim() || isSteering}
+        >
+          <CornerDownRight className="size-3" />
+          <span>中途纠偏</span>
+        </Button>
+      </form>
+      {feedback ? (
+        <div
+          role={feedback.kind === "error" ? "alert" : "status"}
+          className={
+            feedback.kind === "error"
+              ? "text-[11px] text-destructive-foreground"
+              : "text-[11px] text-muted-foreground"
+          }
+        >
+          {feedback.text}
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 function RunJobLogs({ runId, isLive }: { runId: string; isLive: boolean }) {
   const { data: chunks, isLoading } = useQuery({
@@ -65,8 +157,11 @@ function RunTraceCard({
   defaultExpanded,
   liveSteps,
   isLive,
+  canSteer,
   isCancelling,
+  isSteering,
   onCancelRun,
+  onSteerRun,
   onOpenDoc,
 }: {
   run: TaskRun;
@@ -75,8 +170,11 @@ function RunTraceCard({
   defaultExpanded: boolean;
   liveSteps?: TraceStep[];
   isLive: boolean;
+  canSteer: boolean;
   isCancelling: boolean;
+  isSteering: boolean;
   onCancelRun: (runId: string) => void;
+  onSteerRun: (runId: string, text: string) => Promise<unknown>;
   onOpenDoc: (uri: string) => void;
 }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
@@ -203,6 +301,10 @@ function RunTraceCard({
 
           {job ? <RunJobLogs runId={run.id} isLive={run.status === "running"} /> : null}
 
+          {canSteer ? (
+            <RunSteerBar runId={run.id} isSteering={isSteering} onSteerRun={onSteerRun} />
+          ) : null}
+
           {run.summary ? (
             <div className="border-t border-border pt-2.5 text-xs text-foreground">
               <MarkdownRenderer content={run.summary} onOpenDoc={onOpenDoc} />
@@ -258,8 +360,11 @@ export function TaskRunHistory({
   liveTaskRuns,
   roleMap,
   jobMap,
+  runtimes,
   cancellingRunId,
+  steeringRunId,
   onCancelRun,
+  onSteerRun,
   detail,
 }: ReturnType<typeof useTaskDetail>["history"] & { detail: TaskDetail }) {
   const { task, runs, originIntentRef } = detail;
@@ -295,16 +400,18 @@ export function TaskRunHistory({
               {liveTaskRuns.liveEntries.map((entry) => {
                 const runId = entry.runId ?? entry.key;
                 const matchedRun = runs.find((r) => r.id === runId);
+                const matchedJob = jobMap.get(runId);
                 const actor = matchedRun?.roleId
                   ? (roleMap.get(matchedRun.roleId)?.name ?? matchedRun.roleId)
                   : (assignedRole?.name ?? "Worker");
+                const canSteerLive = canSteerTaskRun(matchedRun, matchedJob, runtimes);
                 return (
                   <div
                     key={runId}
                     data-live-run-id={runId}
-                    className="rounded-xl border border-border bg-card p-3.5"
+                    className="flex flex-col gap-2.5 rounded-xl border border-border bg-card p-3.5"
                   >
-                    <div className="mb-2 flex items-center justify-between gap-2">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="font-mono text-[11px] text-muted-foreground">
                         Run {runId.slice(0, 8)}
                       </span>
@@ -325,6 +432,13 @@ export function TaskRunHistory({
                       onOpenDoc={onOpenDoc}
                       hideWhenEmpty={false}
                     />
+                    {canSteerLive ? (
+                      <RunSteerBar
+                        runId={runId}
+                        isSteering={steeringRunId === runId}
+                        onSteerRun={onSteerRun}
+                      />
+                    ) : null}
                   </div>
                 );
               })}
@@ -369,8 +483,11 @@ export function TaskRunHistory({
                   defaultExpanded={expandedByDefault}
                   liveSteps={liveSteps}
                   isLive={isRunLive}
+                  canSteer={canSteerTaskRun(run, job, runtimes)}
                   isCancelling={cancellingRunId === run.id}
+                  isSteering={steeringRunId === run.id}
                   onCancelRun={onCancelRun}
+                  onSteerRun={onSteerRun}
                   onOpenDoc={onOpenDoc}
                 />
               );

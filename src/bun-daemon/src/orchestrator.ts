@@ -25,6 +25,7 @@ import {
   type TaskRerunLaunchResult,
   type TaskRun,
   type TaskRunCancelResult,
+  type TaskRunSteerResult,
   type ThreadContextUsage,
   type WorkflowFrame,
 } from "@pipa/protocol";
@@ -470,12 +471,17 @@ export class PipaLocalOrchestrator {
     this.wakeDeliveries("runtime.retry");
   }
 
-  private wakeDeliveries(eventType: "runtime.retry" | DeliveryType) {
-    if (this.opts.deferDeliveryToOutbox || this.draining) return;
-    const delivery = this.outbox.drain(this.delivery.deliverOutboxItem, this.now(), 50, eventType)
+  private wakeDeliveries(eventType: "runtime.retry" | "concierge.wake" | DeliveryType, currentMs = this.now()) {
+    if (this.opts.deferDeliveryToOutbox || this.draining || this.closed) return;
+    const delivery = this.outbox.drain(this.delivery.deliverOutboxItem, currentMs, 50, eventType)
       .then(() => {}, () => console.warn("执行唤醒暂未投递，等待下轮检查"))
       .finally(() => this.pendingReplies.delete(delivery));
     this.pendingReplies.add(delivery);
+  }
+
+  /** 对话会话从运行态收敛为空闲后，异步补送在会话忙/中途 Steer 期间挂起合批的待审进展 */
+  private wakePendingConciergeUpdates(currentMs = this.now()) {
+    this.wakeDeliveries("concierge.wake", currentMs);
   }
 
   onDeferred(run: TaskRun, target: string, gateId?: string) {
@@ -532,7 +538,7 @@ export class PipaLocalOrchestrator {
     this.conciergeState.setViewContext(ctx);
   }
 
-  async recordUserActivity(nowMs = this.now()) {
+  async recordUserActivity(nowMs = this.now(), opts?: { deferDrain?: boolean }) {
     const res = await this.conciergeState.recordUserActivity(nowMs);
     const idleTargets = await this.db.query<{ target: string }>(
       `SELECT DISTINCT target FROM schedules WHERE status = 'active' AND kind = 'idle'`,
@@ -543,7 +549,11 @@ export class PipaLocalOrchestrator {
       await this.projectAlarms(pid).schedules.deferIdleSchedules(nowMs);
     }
     if (res.triggeredWake === "catch_up" && !this.opts.deferDeliveryToOutbox) {
-      await this.drainOutbox(nowMs);
+      if (opts?.deferDrain) {
+        this.wakePendingConciergeUpdates(nowMs);
+      } else {
+        await this.drainOutbox(nowMs);
+      }
     }
     await this.emitConciergeState();
     return res;
@@ -834,7 +844,7 @@ export class PipaLocalOrchestrator {
         activeModelLabel: unit.runtime.activeModelLabel(),
       });
 
-      await this.recordUserActivity();
+      await this.recordUserActivity(this.now(), { deferDrain: input.mode === "steer" });
       const origin = await this.originMessages.record({
         channel: "web",
         actorKind: "human",
@@ -974,6 +984,17 @@ export class PipaLocalOrchestrator {
       return this.jobExecutor.cancel(runId, reason);
     }
     return this.runner.cancelRun(runId, reason);
+  }
+
+  /** 向运行中且具备 steer 能力的 Worker TaskRun 注入中途纠偏指令（受限作业与已结束/不支持 steer 的运行返回明确错误） */
+  async steerRun(runId: string, text: string): Promise<TaskRunSteerResult> {
+    const normalizedRunId = runId?.trim();
+    if (normalizedRunId) {
+      if (this.jobExecutor.has(normalizedRunId) || (await this.jobs.get(normalizedRunId))) {
+        throw new Error("STEER_UNSUPPORTED：受限检查/构建作业不支持中途纠偏，请取消后重新运行");
+      }
+    }
+    return this.runner.steerRun(runId, text);
   }
 
   /**
@@ -1225,6 +1246,9 @@ export class PipaLocalOrchestrator {
       },
       onContextUsageChanged: async (usage) => {
         await this.emitContextUsage(usage);
+      },
+      onTurnIdle: () => {
+        this.wakePendingConciergeUpdates();
       },
       compaction: this.opts.compaction,
       onImplicitReply: async ({ turnId, text }) => {
