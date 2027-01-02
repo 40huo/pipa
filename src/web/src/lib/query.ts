@@ -97,6 +97,7 @@ export const qk = {
   settings: () => ["settings", "info"] as const,
   projects: () => ["projects"] as const,
   projectRepoOptions: () => ["projectRepoOptions"] as const,
+  projectDetailsAll: () => ["project"] as const,
   projectDetail: (projectId: string) => ["project", projectId, "detail"] as const,
   conciergeStatus: () => ["concierge", "status"] as const,
   chatThreads: (scope?: ChatScope | "all") => ["chat", "threads", scope ?? "all"] as const,

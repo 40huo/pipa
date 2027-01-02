@@ -1,9 +1,15 @@
 // Web 工作台共享格式化、状态标签与工具常量（纯展示映射，无业务逻辑）
 import type {
+  BlackboardAccess,
   CompactionTrigger,
   ConciergeMessageCategory,
+  ExternalAccess,
   OriginChannel,
   PresenceState,
+  ProjectPermissionMode,
+  RoleCapabilities,
+  RolePolicy,
+  ShellAccess,
   SilentReason,
   Task,
   TaskRunStatus,
@@ -11,6 +17,7 @@ import type {
   TaskStatus,
   UrlWatchStatus,
   WakeKind,
+  WorkspaceAccess,
 } from "@pipa/protocol";
 
 export type StatusBadgeVariant = "secondary" | "outline" | "info" | "success" | "warning" | "error";
@@ -147,24 +154,255 @@ interface BuiltinToolOption {
 
 export const BUILTIN_TOOL_OPTIONS: BuiltinToolOption[] = [
   { id: "bb_read", label: "bb_read", hint: "读取黑板文档" },
-  { id: "bb_write", label: "bb_write", hint: "写入黑板文档（手改段落保护）" },
+  { id: "bb_list", label: "bb_list", hint: "列出黑板文档" },
   { id: "bb_search", label: "bb_search", hint: "检索知识与文档库" },
+  { id: "bb_write", label: "bb_write", hint: "写入黑板文档（手改段落保护）" },
+  { id: "bb_append", label: "bb_append", hint: "追加黑板文档内容" },
+  { id: "bb_patch", label: "bb_patch", hint: "局部修改黑板文档（手改段落保护）" },
+  { id: "repo_list", label: "repo_list", hint: "列出授权项目仓库目录" },
+  { id: "repo_read", label: "repo_read", hint: "读取授权项目仓库文本" },
+  { id: "repo_search", label: "repo_search", hint: "检索授权项目仓库文本" },
+  { id: "repo_write", label: "repo_write", hint: "在隔离 Worktree 写入文件" },
+  { id: "repo_edit", label: "repo_edit", hint: "在隔离 Worktree 局部编辑文件" },
+  { id: "sandbox_exec", label: "sandbox_exec", hint: "受控命令执行（随命令行档位生效）" },
   { id: "http_request", label: "http_request", hint: "发起 HTTP 只读请求" },
-  { id: "notify", label: "notify", hint: "发送通知提醒" },
-  { id: "schedule", label: "schedule", hint: "维护定时日程" },
-  { id: "watch_bb", label: "watch_bb", hint: "订阅文档变更" },
   { id: "watch_url", label: "watch_url", hint: "跨 Turn 外部 URL 只读轮询订阅" },
-  { id: "manage_project", label: "manage_project", hint: "维护项目信息" },
+  { id: "unwatch_url", label: "unwatch_url", hint: "取消外部 URL 监听" },
+  { id: "external_action", label: "external_action", hint: "外部写动作（强制过 Action Gate）" },
+  { id: "read_origin_intent", label: "read_origin_intent", hint: "只读回溯原始需求意图" },
+  { id: "notify", label: "notify", hint: "发送通知提醒" },
   { id: "manage_task", label: "manage_task", hint: "创建与更新任务（禁标 done）" },
+  { id: "schedule", label: "schedule", hint: "维护定时日程", conciergeOnly: true },
+  { id: "watch_bb", label: "watch_bb", hint: "订阅文档变更", conciergeOnly: true },
+  { id: "manage_project", label: "manage_project", hint: "维护项目信息", conciergeOnly: true },
+  {
+    id: "conversation_search",
+    label: "conversation_search",
+    hint: "只读检索历史原话（仅总管家/主管）",
+    conciergeOnly: true,
+  },
   {
     id: "dispatch_task",
     label: "dispatch_task",
     hint: "派发 Worker 角色（仅总管家可用）",
     conciergeOnly: true,
   },
-  { id: "external_action", label: "external_action", hint: "外部写动作（强制过 Action Gate）" },
-  { id: "sandbox_exec", label: "sandbox_exec", hint: "受控命令执行（需策略开启 Shell）" },
 ];
+
+export interface CapabilityOption<T extends string> {
+  value: T;
+  label: string;
+  shortLabel: string;
+  description: string;
+  badgeVariant?: StatusBadgeVariant;
+}
+
+export const WORKSPACE_ACCESS_OPTIONS: CapabilityOption<WorkspaceAccess>[] = [
+  {
+    value: "none",
+    label: "无访问",
+    shortLabel: "无代码",
+    description: "不访问项目代码，也不挂载 repo_* 工具",
+    badgeVariant: "outline",
+  },
+  {
+    value: "read_only",
+    label: "只读项目代码",
+    shortLabel: "代码只读",
+    description: "直读主仓库（repo_list / repo_read / repo_search）",
+    badgeVariant: "secondary",
+  },
+  {
+    value: "worktree_write",
+    label: "隔离 Worktree 可写",
+    shortLabel: "Worktree 可写",
+    description: "全套 repo_* 工具 + 任务独立分支与工作树",
+    badgeVariant: "info",
+  },
+];
+
+export const SHELL_ACCESS_OPTIONS: CapabilityOption<ShellAccess>[] = [
+  {
+    value: "none",
+    label: "禁用",
+    shortLabel: "无命令",
+    description: "不挂载 sandbox_exec，禁止运行本地命令",
+    badgeVariant: "outline",
+  },
+  {
+    value: "readonly_checks",
+    label: "仅只读检查与测试",
+    shortLabel: "只读检查",
+    description: "允许只读排查、类型检查与本地测试命令",
+    badgeVariant: "secondary",
+  },
+  {
+    value: "worktree_dev",
+    label: "Worktree 研发命令",
+    shortLabel: "研发命令",
+    description: "允许在独立工作树构建与测试（高危仍过 Gate）",
+    badgeVariant: "info",
+  },
+];
+
+export const EXTERNAL_ACCESS_OPTIONS: CapabilityOption<ExternalAccess>[] = [
+  {
+    value: "none",
+    label: "禁用",
+    shortLabel: "无外网",
+    description: "禁止外部 HTTP 请求、URL 监听与外部写动作",
+    badgeVariant: "outline",
+  },
+  {
+    value: "readonly_http",
+    label: "仅只读 HTTP 与监听",
+    shortLabel: "只读 HTTP",
+    description: "允许只读 http_request 与 watch_url 轮询",
+    badgeVariant: "secondary",
+  },
+  {
+    value: "gated_write",
+    label: "允许外部写动作",
+    shortLabel: "外写过 Gate",
+    description: "含 external_action，执行前强制过 Action Gate",
+    badgeVariant: "warning",
+  },
+];
+
+export const BLACKBOARD_ACCESS_OPTIONS: CapabilityOption<BlackboardAccess>[] = [
+  {
+    value: "read",
+    label: "仅只读",
+    shortLabel: "黑板只读",
+    description: "仅允许读取、列举与检索黑板文档",
+    badgeVariant: "outline",
+  },
+  {
+    value: "write",
+    label: "可读写",
+    shortLabel: "黑板读写",
+    description: "支持写入与局部修订（保留人工段落保护）",
+    badgeVariant: "secondary",
+  },
+];
+
+export const PROJECT_PERMISSION_MODE_OPTIONS: Array<{
+  value: ProjectPermissionMode;
+  label: string;
+  shortLabel: string;
+  description: string;
+  badgeVariant: StatusBadgeVariant;
+}> = [
+  {
+    value: "standard",
+    label: "标准研发（推荐）",
+    shortLabel: "标准研发",
+    description: "允许授权角色只读主仓库、允许研发角色在独立 Worktree 修改代码与跑本地检查。",
+    badgeVariant: "success",
+  },
+  {
+    value: "read_only",
+    label: "只读保护",
+    shortLabel: "只读保护",
+    description: "本项目内所有角色强制降级为最高只读，禁止创建 Worktree 或写本地代码。",
+    badgeVariant: "info",
+  },
+  {
+    value: "strict",
+    label: "严格审批",
+    shortLabel: "严格审批",
+    description: "强制人工确认派工与本地写命令审批。",
+    badgeVariant: "warning",
+  },
+];
+
+const CAPABILITY_BB_READ = ["bb_read", "bb_list", "bb_search"] as const;
+const CAPABILITY_BB_WRITE = ["bb_write", "bb_append", "bb_patch"] as const;
+const CAPABILITY_REPO_READ = ["repo_list", "repo_read", "repo_search"] as const;
+const CAPABILITY_REPO_WRITE = ["repo_write", "repo_edit"] as const;
+const CAPABILITY_HTTP = ["watch_url", "unwatch_url", "http_request"] as const;
+
+const ALL_CAPABILITY_MANAGED_TOOLS = new Set<string>([
+  ...CAPABILITY_BB_READ,
+  ...CAPABILITY_BB_WRITE,
+  ...CAPABILITY_REPO_READ,
+  ...CAPABILITY_REPO_WRITE,
+  "sandbox_exec",
+  ...CAPABILITY_HTTP,
+  "external_action",
+]);
+
+/** 仅用于前端展示与编辑回显，与后端 normalizeRolePolicy 的默认值保持对齐。 */
+export function resolveUiRoleCapabilities(policy: Partial<RolePolicy>): RoleCapabilities {
+  return {
+    workspaceAccess: policy.workspaceAccess ?? "none",
+    shellAccess: policy.shellAccess ?? (policy.allowShell ? "worktree_dev" : "none"),
+    externalAccess: policy.externalAccess ?? (policy.allowExternalActions ? "gated_write" : "readonly_http"),
+    blackboardAccess: policy.blackboardAccess ?? "write",
+  };
+}
+
+/** 列出指定四维能力档位对应的标准内置工具集合。 */
+export function capabilityToolsForProfile(caps: RoleCapabilities): string[] {
+  const tools: string[] = [...CAPABILITY_BB_READ];
+  if (caps.blackboardAccess === "write") tools.push(...CAPABILITY_BB_WRITE);
+  if (caps.workspaceAccess === "read_only" || caps.workspaceAccess === "worktree_write") {
+    tools.push(...CAPABILITY_REPO_READ);
+  }
+  if (caps.workspaceAccess === "worktree_write") tools.push(...CAPABILITY_REPO_WRITE);
+  if (caps.shellAccess !== "none") tools.push("sandbox_exec");
+  if (caps.externalAccess !== "none") tools.push(...CAPABILITY_HTTP);
+  if (caps.externalAccess === "gated_write") tools.push("external_action");
+  return tools;
+}
+
+/** 切换单一能力维度时同步更新受该维度托管的工具，保留统筹工具与其他维度设置。 */
+export function syncToolsForCapabilityChange(
+  currentTools: string[],
+  nextCaps: RoleCapabilities,
+  changedDim: keyof RoleCapabilities,
+): string[] {
+  const dimManaged = new Set<string>(
+    changedDim === "workspaceAccess"
+      ? [...CAPABILITY_REPO_READ, ...CAPABILITY_REPO_WRITE]
+      : changedDim === "shellAccess"
+        ? ["sandbox_exec"]
+        : changedDim === "externalAccess"
+          ? [...CAPABILITY_HTTP, "external_action"]
+          : [...CAPABILITY_BB_READ, ...CAPABILITY_BB_WRITE],
+  );
+  const kept = currentTools.filter((t) => !dimManaged.has(t));
+  const added = capabilityToolsForProfile(nextCaps).filter((t) => dimManaged.has(t));
+  return [...new Set([...kept, ...added])];
+}
+
+export function isCapabilityManagedTool(toolId: string): boolean {
+  return ALL_CAPABILITY_MANAGED_TOOLS.has(toolId);
+}
+
+export function getCapabilityBadges(
+  policy: Partial<RolePolicy>,
+): Array<{ label: string; variant: StatusBadgeVariant; shield?: boolean }> {
+  const caps = resolveUiRoleCapabilities(policy);
+  const ws = WORKSPACE_ACCESS_OPTIONS.find((o) => o.value === caps.workspaceAccess);
+  const sh = SHELL_ACCESS_OPTIONS.find((o) => o.value === caps.shellAccess);
+  const ext = EXTERNAL_ACCESS_OPTIONS.find((o) => o.value === caps.externalAccess);
+  const bb = BLACKBOARD_ACCESS_OPTIONS.find((o) => o.value === caps.blackboardAccess);
+  const badges: Array<{ label: string; variant: StatusBadgeVariant; shield?: boolean }> = [];
+  if (ws) badges.push({ label: ws.shortLabel, variant: ws.badgeVariant ?? "secondary" });
+  if (sh && sh.value !== "none") {
+    badges.push({ label: sh.shortLabel, variant: sh.badgeVariant ?? "secondary" });
+  }
+  if (ext && ext.value !== "none") {
+    badges.push({
+      label: ext.shortLabel,
+      variant: ext.badgeVariant ?? "secondary",
+      shield: ext.value === "gated_write",
+    });
+  }
+  if (bb) badges.push({ label: bb.shortLabel, variant: bb.badgeVariant ?? "secondary" });
+  return badges;
+}
 
 export function formatDateTime(ts: number | null | undefined): string {
   if (!ts) return "-";

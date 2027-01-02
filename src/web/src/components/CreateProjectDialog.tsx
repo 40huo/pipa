@@ -1,6 +1,6 @@
 // 新建项目弹窗（Coss UI DialogPanel 内部滚动 + DialogFooter 固定不裁切）
 import { errorMessage } from "@/lib/utils.ts";
-import type { AgentRole, Project } from "@pipa/protocol";
+import type { AgentRole, Project, ProjectPermissionMode } from "@pipa/protocol";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, ChevronDown, GitBranch } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
@@ -23,6 +23,7 @@ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/c
 import { Textarea } from "@/components/ui/textarea.tsx";
 import { toastManager } from "@/components/ui/toast.tsx";
 import { projectRepoDraft, readRepoDraft } from "@/lib/project-repo.ts";
+import { ProjectPermissionModeSelector } from "./ProjectPermissionPanel.tsx";
 import { ProjectRepoConfigForm } from "./ProjectRepoConfigForm.tsx";
 import { qk } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
@@ -49,6 +50,7 @@ export function CreateProjectDialog({
   const [error, setError] = useState<string | null>(null);
   const [repoOpen, setRepoOpen] = useState(false);
   const [repoDraft, setRepoDraft] = useState(() => projectRepoDraft());
+  const [permissionMode, setPermissionMode] = useState<ProjectPermissionMode>("standard");
   const repo = readRepoDraft(repoDraft, "create");
 
   useEffect(() => {
@@ -60,6 +62,7 @@ export function CreateProjectDialog({
     setInstructionsMd("");
     setRepoOpen(false);
     setRepoDraft(projectRepoDraft());
+    setPermissionMode("standard");
     setError(null);
   }, [open]);
 
@@ -89,6 +92,8 @@ export function CreateProjectDialog({
           description: description.trim() || undefined,
           instructionsMd: instructionsMd.trim() || undefined,
           repoConfig: repo.config,
+          // 默认标准研发时省略该字段，避免未启用主密钥的本机实例被权限模式写门禁拦下。
+          ...(permissionMode !== "standard" ? { permissionMode } : {}),
         },
         { mutate: true },
       );
@@ -189,6 +194,12 @@ export function CreateProjectDialog({
                 </div>
               </CollapsiblePanel>
             </Collapsible>
+
+            <ProjectPermissionModeSelector
+              value={permissionMode}
+              disabled={mutation.isPending}
+              onChange={setPermissionMode}
+            />
 
             <Field>
               <FieldLabel>项目简介</FieldLabel>
