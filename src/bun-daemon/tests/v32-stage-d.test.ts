@@ -333,6 +333,12 @@ describe("PiPa v3.2 Stage D：/healthz、SIGTERM 优雅停机、SQLite WAL 在�
     for (const rel of requiredFiles) {
       expect(await Bun.file(join(REPO_ROOT, rel)).exists()).toBe(true);
     }
+    const compose = Bun.YAML.parse(await Bun.file(join(REPO_ROOT, "deploy/docker/docker-compose.yml")).text()) as {
+      services: Record<string, { volumes: string[] }>;
+    };
+    expect(compose.services["pipa-server"]!.volumes).toContain("pipa_v3_worktrees:/app/.pipa-v3-data-worktrees");
+    expect(await Bun.file(join(REPO_ROOT, "deploy/systemd/pipa-server.service")).text())
+      .toContain("StateDirectory=pipa-worktrees");
 
     const caddy = await Bun.file(join(REPO_ROOT, "deploy/caddy/Caddyfile")).text();
     const nginx = await Bun.file(join(REPO_ROOT, "deploy/nginx/pipa.conf")).text();

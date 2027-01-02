@@ -44,6 +44,7 @@ export function workflowRegistrations(context: ToolContext) {
         }
         if (!args.title) return textResult("新建项目必须提供 title。", true);
         const proj = await deps.workspace.createProject({
+          actor: "agent",
           slug: args.slug,
           title: args.title,
           charterMd: args.charter_md,
@@ -54,6 +55,7 @@ export function workflowRegistrations(context: ToolContext) {
 
       const targetId = args.id ?? deps.projectId;
       const updated = await deps.workspace.updateProject(targetId, {
+        actor: "agent",
         title: args.title,
         status: args.status,
         pulseText: args.pulse_text,

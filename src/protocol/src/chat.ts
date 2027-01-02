@@ -1,7 +1,8 @@
 import type { TaskGraphInput } from "./workflows.ts";
 import type {
   AgentRole, BbEntrySummary, ConciergeMessageItem, FocusStreamChunk, ModelRetry, Project, ProjectStatus,
-  ProjectRepoConfigInput, ProjectRepoInspection, ReportCadence, ReportCadenceUpsertInput,
+  ProjectPermissionMode, ProjectPermissionSummary, ProjectRepoConfigInput, ProjectRepoInspection,
+  ReportCadence, ReportCadenceUpsertInput,
   Task, TaskDetail, TaskRun, TaskRunUsage, TaskStatus, TaskStatusInput,
 } from "./index.ts";
 
@@ -92,6 +93,7 @@ export interface ChatThread {
 
 export interface ProjectDetail {
   project: Project;
+  permissionSummary?: ProjectPermissionSummary;
   leadRole: AgentRole | null;
   taskStats: Record<TaskStatus | "total", number>;
   documents: BbEntrySummary[];
@@ -149,6 +151,7 @@ export type TraceData =
   | Exclude<ExecutionChunk, FocusStreamChunk>;
 
 export interface ProjectFields {
+  permissionMode?: ProjectPermissionMode;
   title?: string;
   leadRoleId?: string | null;
   description?: string;
@@ -156,6 +159,15 @@ export interface ProjectFields {
   repoConfig?: ProjectRepoConfigInput | null;
   status?: ProjectStatus;
   pulseText?: string;
+}
+export interface ProjectCreateParams extends ProjectFields {
+  title: string;
+  slug?: string;
+  charterMd?: string;
+}
+export interface ProjectUpdateParams extends ProjectFields {
+  id: string;
+  bumpGoalRevision?: boolean;
 }
 export interface ChatReceipt {
   threadId: string;
@@ -173,8 +185,8 @@ type ScopeFilter = { scope?: ChatScope; projectId?: string };
 
 // 对接 /rpc 时由客户端在写请求外层提供 clientMutationId。
 export interface V34RpcMethods {
-  "projects.create": Method<ProjectFields & { title: string; slug?: string; charterMd?: string }, Project>;
-  "projects.update": Method<ProjectFields & { id: string; bumpGoalRevision?: boolean }, Project | null>;
+  "projects.create": Method<ProjectCreateParams, Project>;
+  "projects.update": Method<ProjectUpdateParams, Project | null>;
   "projects.inspectRepo": Method<{ localPath?: string; actor?: "human" }, ProjectRepoInspection>;
   "projects.detail": Method<{ id: string }, ProjectDetail | null>;
   "chat.threads.list": Method<ScopeFilter, ChatThread[]>;

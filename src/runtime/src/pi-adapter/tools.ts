@@ -25,6 +25,7 @@ import { dispatchTools } from "./tools/dispatch.ts";
 import { workflowRegistrations } from "./tools/workflows.ts";
 import { messageTools } from "./tools/messages.ts";
 import { actionTools } from "./tools/actions.ts";
+import { repoTools } from "./tools/repo.ts";
 
 export type { PipaToolsDeps } from "./tools/context.ts";
 
@@ -38,6 +39,7 @@ export function createPipaTools(deps: PipaToolsDeps) {
   const all: ToolRegistration[] = [
     ...planning,
     ...documentTools(context),
+    ...repoTools(context),
     spawnFocus,
     cancelFocus,
     ...management,

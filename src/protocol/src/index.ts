@@ -190,6 +190,27 @@ export interface DocDiffLine {
 // ============================================================
 
 export type ProjectStatus = "active" | "paused" | "archived";
+export type ProjectPermissionMode = "standard" | "read_only" | "strict";
+
+import type { RoleCapabilities } from "./agents.ts";
+
+export interface EffectiveRolePermission extends RoleCapabilities {
+  roleId: string;
+  slug: string;
+  name: string;
+  allowedTools: string[];
+  requiresManualDispatch: boolean;
+  requiresShellApproval: boolean;
+  summary: string;
+  reasons: string[];
+}
+
+export interface ProjectPermissionSummary {
+  permissionMode: ProjectPermissionMode;
+  repoConfigured: boolean;
+  lead: EffectiveRolePermission | null;
+  workers: EffectiveRolePermission[];
+}
 
 export type * from "./chat.ts";
 export type * from "./jobs.ts";
@@ -267,6 +288,7 @@ export interface WriteLease {
 }
 
 export interface Project {
+  permissionMode: ProjectPermissionMode;
   leadRoleId: string | null;
   description: string;
   instructionsMd: string;

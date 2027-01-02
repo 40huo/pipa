@@ -8,6 +8,7 @@ web-dist/
 # 运行时数据与密钥
 .pipa-v2-data/
 .pipa-v3-data/
+.pipa-v3-data-worktrees/
 .env
 .env.*
 !.env.example

@@ -72,7 +72,8 @@ test("鉴权 RPC CRUD、幂等、防密钥泄漏与空工具白名单", async ()
     expect(await orch.bb.read("bb://denied")).toBeNull();
     const pkg = await rpc("agents.export", { roleId: a.id });
     const exportData = await buildExportBundle(orch);
-    expect(exportData.roles).toHaveLength(5);
+    expect(exportData.roles).toHaveLength(6);
+    expect(exportData.roles).toContainEqual(expect.objectContaining({ id: "developer", name: "研发工程师" }));
     expect(exportData.skills).toHaveLength(1);
     const ledger = await orch.db.query("SELECT * FROM client_mutations");
     expect(JSON.stringify([mcp, await rpc("mcp.list", {}), pkg, exportData, ledger])).not.toMatch(

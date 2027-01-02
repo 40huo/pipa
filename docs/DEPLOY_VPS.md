@@ -17,6 +17,12 @@
 
 `.pipa-daemon.lock` 记录 `pid`、`port` 和 `startedAt`（Unix 毫秒）。强制终止后留下的记录会在下次成功加锁时覆盖，无需手动删除。在线热备仍可正常执行。
 
+### 研发工作树
+
+本机研发需要 Git 和可访问的项目仓库。使用代码工具的新工作树默认存放在 `<PIPA_DATA_DIR>-worktrees`，与 SQLite 和密钥目录分开。Compose 使用独立卷 `pipa_v3_worktrees`，systemd 默认创建 `/var/lib/pipa-worktrees`。自定义数据目录或项目 `worktreeRoot` 时，需相应调整持久卷或可写目录。SQLite 热备不包含未提交的代码。
+
+请为容器挂载实际需要的仓库并确认镜像中可执行 Git。创建工作树还需要对该仓库的 Git 元数据目录有写权限，使用 systemd 时按项目配置 `ReadWritePaths`。保持控制面数据目录与仓库分离。
+
 ## 2. Docker Compose 部署（推荐）
 
 ### 仅本机回环（配合宿主机 Nginx / Tailscale / Tunnel）
