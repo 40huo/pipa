@@ -5,15 +5,19 @@ import { PIPA_DISPLAY_VERSION, PIPA_VERSION } from "@pipa/protocol";
 import { parseAllowedHosts, sha256Hex, verifyBearerAuth } from "@pipa/core";
 import {
   ExternalIngressService,
+  normalizeDingtalkCardCallback,
   normalizeDingtalkEvent,
+  normalizeFeishuCardCallback,
   normalizeFeishuEvent,
   normalizeGenericWebhook,
+  normalizeTelegramCallbackQuery,
   normalizeTelegramUpdate,
   resolveEmailProjectSlug,
   verifyDingtalkTimestampSign,
   verifyFeishuSignature,
   verifyFeishuToken,
   verifyHmacSha256,
+  verifyTelegramSecretToken,
 } from "@pipa/connectors";
 import { BunSandboxHost, FsBlobStore } from "@pipa/platform/bun";
 import { parseAcpConfig } from "@pipa/runtime";
@@ -201,7 +205,7 @@ export function createBunDaemonApp(
 
   registerAttachmentRoutes(app, orch, opts, authorized);
 
-  app.post("/hooks/feishu", async (c) => {
+  const handleFeishuHook = async (c: Context) => {
     const rawBody = await c.req.text();
     let payload: unknown;
     try {
@@ -209,12 +213,17 @@ export function createBunDaemonApp(
     } catch {
       return c.json({ ok: false, error: "INVALID_JSON" }, 400);
     }
+    const cardCallback = normalizeFeishuCardCallback(payload);
+    const tsHeader = c.req.header("x-lark-request-timestamp");
+    const nonceHeader = c.req.header("x-lark-request-nonce");
+    const sigHeader = c.req.header("x-lark-signature");
+
     if (opts.feishuEncryptKey) {
       const okSig = await verifyFeishuSignature(
-        c.req.header("x-lark-request-timestamp"),
-        c.req.header("x-lark-request-nonce"),
+        tsHeader,
+        nonceHeader,
         rawBody,
-        c.req.header("x-lark-signature"),
+        sigHeader,
         opts.feishuEncryptKey,
       );
       if (!okSig) return c.json({ ok: false, error: "INVALID_FEISHU_SIGNATURE" }, 401);
@@ -222,35 +231,138 @@ export function createBunDaemonApp(
     if (opts.feishuVerificationToken && !verifyFeishuToken(payload, opts.feishuVerificationToken)) {
       return c.json({ ok: false, error: "INVALID_FEISHU_TOKEN" }, 401);
     }
+
+    // 交互审批卡片回调必须通过签名或 verification token 校验（优先使用守护进程配置，其次回退已启用飞书通道密钥）
+    if (cardCallback) {
+      if (!opts.feishuEncryptKey && !opts.feishuVerificationToken) {
+        const secrets = (await orch.imChannels.listStored(true))
+          .filter((ch) => ch.kind === "feishu" && ch.secret.trim().length > 0)
+          .map((ch) => ch.secret.trim());
+        let verified = false;
+        for (const sec of secrets) {
+          if (
+            verifyFeishuToken(payload, sec) ||
+            (await verifyFeishuSignature(tsHeader, nonceHeader, rawBody, sigHeader, sec))
+          ) {
+            verified = true;
+            break;
+          }
+        }
+        if (!verified) {
+          return c.json({ ok: false, error: "INVALID_FEISHU_SIGNATURE" }, 401);
+        }
+      }
+      const res = await orch.handleImCardCallback(cardCallback, { fetchImpl: opts.fetchImpl });
+      return c.json(
+        {
+          ok: res.ok,
+          code: res.code,
+          alreadyHandled: res.alreadyHandled,
+          message: res.message,
+          ...res.feishuResponse,
+        },
+        res.status,
+      );
+    }
+
     const parsed = normalizeFeishuEvent(payload);
     if (parsed.challenge) return c.json({ challenge: parsed.challenge });
     if (!parsed.signal) return c.json({ ok: true, ignored: true });
     return c.json({ ok: true, ...(await ingress.ingestSignal(parsed.signal)) });
-  });
+  };
 
-  app.post("/hooks/dingtalk", async (c) => {
+  app.post("/hooks/feishu", handleFeishuHook);
+  app.post("/hooks/feishu/card", handleFeishuHook);
+
+  const handleDingtalkHook = async (c: Context) => {
+    const tsHeader = c.req.header("timestamp");
+    const signHeader = c.req.header("sign");
+    let payload: unknown;
+    try {
+      payload = await c.req.json();
+    } catch {
+      return c.json({ ok: false, error: "INVALID_JSON" }, 400);
+    }
+    const cardCallback = normalizeDingtalkCardCallback(payload);
+
     if (opts.dingtalkSecret) {
-      const okSig = await verifyDingtalkTimestampSign(
-        c.req.header("timestamp"),
-        c.req.header("sign"),
-        opts.dingtalkSecret,
-      );
+      const okSig = await verifyDingtalkTimestampSign(tsHeader, signHeader, opts.dingtalkSecret);
       if (!okSig) return c.json({ ok: false, error: "INVALID_DINGTALK_SIGNATURE" }, 401);
     }
-    const payload = await c.req.json();
+
+    if (cardCallback) {
+      if (!opts.dingtalkSecret) {
+        const secrets = (await orch.imChannels.listStored(true))
+          .filter((ch) => ch.kind === "dingtalk" && ch.secret.trim().length > 0)
+          .map((ch) => ch.secret.trim());
+        let verified = false;
+        for (const sec of secrets) {
+          if (await verifyDingtalkTimestampSign(tsHeader, signHeader, sec)) {
+            verified = true;
+            break;
+          }
+        }
+        if (!verified) {
+          return c.json({ ok: false, error: "INVALID_DINGTALK_SIGNATURE" }, 401);
+        }
+      }
+      const res = await orch.handleImCardCallback(cardCallback, { fetchImpl: opts.fetchImpl });
+      return c.json(
+        {
+          code: res.code,
+          ...res.dingtalkResponse,
+        },
+        res.status,
+      );
+    }
+
     const signal = normalizeDingtalkEvent(payload);
     if (!signal) return c.json({ ok: true, ignored: true });
     return c.json({ ok: true, ...(await ingress.ingestSignal(signal)) });
-  });
+  };
+
+  app.post("/hooks/dingtalk", handleDingtalkHook);
+  app.post("/hooks/dingtalk/card", handleDingtalkHook);
 
   app.post("/hooks/telegram", async (c) => {
+    const secretHdr = c.req.header("x-telegram-bot-api-secret-token");
     if (opts.telegramSecret) {
-      const hdr = c.req.header("x-telegram-bot-api-secret-token");
-      if (hdr !== opts.telegramSecret) {
+      if (!verifyTelegramSecretToken(secretHdr, opts.telegramSecret)) {
         return c.json({ ok: false, error: "INVALID_TELEGRAM_SECRET" }, 401);
       }
     }
-    const payload = await c.req.json();
+    let payload: unknown;
+    try {
+      payload = await c.req.json();
+    } catch {
+      return c.json({ ok: false, error: "INVALID_JSON" }, 400);
+    }
+
+    const cardCallback = normalizeTelegramCallbackQuery(payload);
+    if (cardCallback) {
+      if (!opts.telegramSecret) {
+        const secrets = (await orch.imChannels.listStored(true))
+          .filter((ch) => ch.kind === "telegram" && ch.secret.trim().length > 0)
+          .map((ch) => ch.secret.trim());
+        const verified = secrets.some((sec) => verifyTelegramSecretToken(secretHdr, sec));
+        if (!verified) {
+          return c.json({ ok: false, error: "INVALID_TELEGRAM_SECRET" }, 401);
+        }
+      }
+      const res = await orch.handleImCardCallback(cardCallback, { fetchImpl: opts.fetchImpl });
+      return c.json(
+        {
+          ok: res.ok,
+          code: res.code,
+          alreadyHandled: res.alreadyHandled,
+          message: res.message,
+          telegramWriteback: res.telegramWriteback,
+          data: res.data,
+        },
+        res.status,
+      );
+    }
+
     const signal = normalizeTelegramUpdate(payload);
     if (!signal) return c.json({ ok: true, ignored: true });
     return c.json({ ok: true, ...(await ingress.ingestSignal(signal)) });

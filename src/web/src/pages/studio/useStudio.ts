@@ -1,5 +1,11 @@
 import { errorMessage } from "@/lib/utils.ts";
-import type { ImChannelKind, LlmProviderProfile, ScheduleKind } from "@pipa/protocol";
+import type {
+  ImChannelKind,
+  ImChannelProfile,
+  ImIngressMode,
+  LlmProviderProfile,
+  ScheduleKind,
+} from "@pipa/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { toastManager } from "@/components/ui/toast.tsx";
@@ -136,29 +142,83 @@ export function useStudio({ activeTab }: StudioPageProps) {
 
   // === Integrations ===
   const [imDialogOpen, setImDialogOpen] = useState(false);
+  const [imEditingId, setImEditingId] = useState<string | null>(null);
   const [imName, setImName] = useState("");
-  const [imKind, setImKind] = useState<ImChannelKind>("feishu");
+  const [imKind, setImKindState] = useState<ImChannelKind>("feishu");
+  const [imIngressMode, setImIngressMode] = useState<ImIngressMode>("webhook");
   const [imUrl, setImUrl] = useState("");
+  const [imChatId, setImChatId] = useState("");
+  const [imAppId, setImAppId] = useState("");
   const [imSecret, setImSecret] = useState("");
+  const [imAllowedSenders, setImAllowedSenders] = useState("");
+
+  const setImKind = (nextKind: ImChannelKind) => {
+    setImKindState(nextKind);
+    setImIngressMode((prev) => {
+      if (prev === "polling" && nextKind !== "telegram") return "webhook";
+      if (prev === "stream" && nextKind !== "feishu" && nextKind !== "dingtalk") return "webhook";
+      return prev;
+    });
+  };
+
+  const openCreateImDialog = () => {
+    setImEditingId(null);
+    setImName("");
+    setImKindState("feishu");
+    setImIngressMode("webhook");
+    setImUrl("");
+    setImChatId("");
+    setImAppId("");
+    setImSecret("");
+    setImAllowedSenders("");
+    setImDialogOpen(true);
+  };
+
+  const openEditImDialog = (ch: ImChannelProfile) => {
+    setImEditingId(ch.id);
+    setImName(ch.name);
+    setImKindState(ch.kind);
+    setImIngressMode(ch.ingressMode ?? "webhook");
+    setImUrl(ch.endpointUrl);
+    setImChatId(ch.chatId ?? "");
+    setImAppId(ch.appId ?? "");
+    setImSecret("");
+    setImAllowedSenders((ch.allowedSenderIds ?? []).join(", "));
+    setImDialogOpen(true);
+  };
 
   const saveImMutation = useMutation({
-    mutationFn: () =>
-      rpcCall(
+    mutationFn: () => {
+      const allowedSenderIds = imAllowedSenders
+        .split(/[,，\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return rpcCall(
         "im.upsert",
         {
+          ...(imEditingId ? { id: imEditingId } : {}),
           name: imName.trim(),
           kind: imKind,
+          ingressMode: imIngressMode,
           endpointUrl: imUrl.trim(),
+          chatId: imChatId.trim(),
+          appId: imAppId.trim(),
           secret: imSecret.trim() || undefined,
+          allowedSenderIds,
           enabled: true,
         },
         { mutate: true },
-      ),
+      );
+    },
     onSuccess: () => {
       setImDialogOpen(false);
+      setImEditingId(null);
       setImName("");
       setImUrl("");
+      setImChatId("");
+      setImAppId("");
       setImSecret("");
+      setImAllowedSenders("");
       void qc.invalidateQueries({ queryKey: qk.im() });
       showNotice("success", "推送通道已保存");
     },
@@ -170,7 +230,7 @@ export function useStudio({ activeTab }: StudioPageProps) {
 
   return {
     activeTab, qc, sectionMeta, rolesQuery, llmQuery, settingsQuery, showNotice,
-    setWakeupCreateOpen, llmEditor, setLlmEditor, setImDialogOpen,
+    setWakeupCreateOpen, llmEditor, setLlmEditor, setImDialogOpen, openCreateImDialog,
     automations: {
       qc, rolesQuery, projectsQuery, tasksQuery, cadencesQuery, presetsQuery, schedulesQuery,
       showNotice, wakeupCreateOpen, setWakeupCreateOpen, collectorCreateOpen,
@@ -180,7 +240,8 @@ export function useStudio({ activeTab }: StudioPageProps) {
       qc, llmQuery, runtimesQuery, usageSummaryQuery, usageDays, setUsageDays, showNotice, setLlmEditor,
     },
     integrations: {
-      qc, imQuery, notificationPolicyQuery, showNotice, setImDialogOpen,
+      qc, imQuery, notificationPolicyQuery, showNotice, setImDialogOpen, openCreateImDialog,
+      openEditImDialog,
     },
     schedule: {
       schedDialogOpen, setSchedDialogOpen, schedTitle, setSchedTitle, schedKind, setSchedKind,
@@ -188,8 +249,10 @@ export function useStudio({ activeTab }: StudioPageProps) {
       schedPrompt, setSchedPrompt, projectItems, roleItems, createScheduleMutation,
     },
     channel: {
-      imDialogOpen, setImDialogOpen, imName, setImName, imKind, setImKind, imUrl, setImUrl,
-      imSecret, setImSecret, saveImMutation,
+      imDialogOpen, setImDialogOpen, imEditingId, imName, setImName, imKind, setImKind,
+      imIngressMode, setImIngressMode, imUrl, setImUrl, imChatId, setImChatId,
+      imAppId, setImAppId, imSecret, setImSecret, imAllowedSenders, setImAllowedSenders,
+      saveImMutation,
     },
   };
 }

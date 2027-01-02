@@ -156,13 +156,28 @@ export async function settingsRpc({ c, orch, opts, req, p, ok, fail, mutate }: R
       return ok(await mutate(() => orch.packages.importPackage(p as unknown as AgentPackage)));
 
     case "im.list":
-      return ok(await orch.imChannels.listProfiles());
+      return ok(await orch.listImChannelsWithStatus());
+    case "im.ingressStatus":
+      return ok(orch.imIngress.listStatuses());
     case "im.upsert":
       return ok(
-        await mutate(() => orch.imChannels.upsert(p as unknown as ImChannelUpsertInput)),
+        await mutate(async () => {
+          const saved = await orch.imChannels.upsert(p as unknown as ImChannelUpsertInput);
+          await orch.syncImIngress();
+          return {
+            ...saved,
+            runtimeStatus: orch.imIngress.getStatus(saved),
+          };
+        }),
       );
     case "im.delete":
-      return ok(await mutate(() => orch.imChannels.delete(String(p.id ?? ""))));
+      return ok(
+        await mutate(async () => {
+          const deleted = await orch.imChannels.delete(String(p.id ?? ""));
+          if (deleted) await orch.syncImIngress();
+          return deleted;
+        }),
+      );
     case "im.test": {
       const ch = await orch.imChannels.getStored(String(p.id ?? ""));
       if (!ch) return fail("NOT_FOUND", `未找到 IM 推送通道：${String(p.id ?? "")}`);

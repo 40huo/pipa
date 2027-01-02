@@ -355,6 +355,10 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     secret_enc TEXT NOT NULL DEFAULT '',
     secret_hint TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
+    ingress_mode TEXT NOT NULL DEFAULT 'webhook',
+    app_id TEXT NOT NULL DEFAULT '',
+    allowed_sender_ids_json TEXT NOT NULL DEFAULT '[]',
+    ingress_cursor TEXT,
     updated_at INTEGER NOT NULL
   )`,
 
@@ -730,6 +734,10 @@ const V3_COLUMN_UPGRADES: ReadonlyArray<{ table: string; column: string; alterSq
     ["task_runs", "required_checks_json", "TEXT NOT NULL DEFAULT '[]'"],
     ["task_runs", "pr_ref", "TEXT"],
     ["llm_providers", "model_overrides_json", "TEXT NOT NULL DEFAULT '{}'"],
+    ["im_channels", "ingress_mode", "TEXT NOT NULL DEFAULT 'webhook'"],
+    ["im_channels", "app_id", "TEXT NOT NULL DEFAULT ''"],
+    ["im_channels", "allowed_sender_ids_json", "TEXT NOT NULL DEFAULT '[]'"],
+    ["im_channels", "ingress_cursor", "TEXT"],
     ["task_runs", "owner_run_id", "TEXT"],
   ].map(([table, column, type]) => ({
     table, column, alterSql: `ALTER TABLE ${table} ADD COLUMN ${column} ${type}`,

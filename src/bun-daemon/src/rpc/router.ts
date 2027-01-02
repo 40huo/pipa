@@ -134,7 +134,8 @@ export function createRpcHandler(orch: PipaLocalOrchestrator, opts: BunDaemonApp
         code === "MEMORY_SIZE_EXCEEDED" ||
         code === "MEMORY_PROPOSAL_INVALID" ||
         code === "SKILL_PROPOSAL_INVALID" ||
-        code === "INVALID_VERSION_TOKEN"
+        code === "INVALID_VERSION_TOKEN" ||
+        code === "INVALID_INGRESS_MODE"
       ) {
         return fail(code, msg);
       }
