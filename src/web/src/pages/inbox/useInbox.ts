@@ -13,6 +13,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { toastManager } from "@/components/ui/toast.tsx";
 import type { MemoryProposalConflict } from "../../components/MemoryProposalCard.tsx";
+import type { SkillProposalConflict } from "../../components/SkillProposalCard.tsx";
 import { api, qk } from "../../lib/query.ts";
 import { rpcCall } from "../../lib/rpc.ts";
 import {
@@ -55,6 +56,7 @@ export function useInbox({
   const [actionDrafts, setActionDrafts] = useState<Record<string, PlanActionDraft>>({});
   const [convertingItem, setConvertingItem] = useState<InboxItem | null>(null);
   const [memoryConflicts, setMemoryConflicts] = useState<Record<string, MemoryProposalConflict>>({});
+  const [skillConflicts, setSkillConflicts] = useState<Record<string, SkillProposalConflict>>({});
 
   useEffect(() => {
     if (initialCollectorsOpen) setCollectorsOpen(true);
@@ -284,6 +286,58 @@ export function useInbox({
     onError: (err) => toastManager.add({ title: errorMessage(err), type: "error" }),
   });
 
+  const adoptSkillMutation = useMutation({
+    mutationFn: (input: { item: InboxItem; bindRoleIds?: string[] }) =>
+      rpcCall(
+        "inbox.skillProposals.adopt",
+        { id: input.item.id, actor: "human", bindRoleIds: input.bindRoleIds },
+        { mutate: true },
+      ),
+    onSuccess: (res, vars) => {
+      if (!res.ok) {
+        setSkillConflicts((prev) => ({ ...prev, [vars.item.id]: res }));
+        toastManager.add({
+          title: "目标技能文档存在版本冲突（OCC 保护）",
+          description: `期望 ${res.expectedVersion}，当前 ${res.currentVersion}`,
+          type: "warning",
+        });
+        return;
+      }
+      setSkillConflicts((prev) => {
+        const next = { ...prev };
+        delete next[vars.item.id];
+        return next;
+      });
+      void qc.invalidateQueries({ queryKey: qk.inboxItemsAll() });
+      void qc.invalidateQueries({ queryKey: qk.docsList() });
+      void qc.invalidateQueries({ queryKey: qk.skills() });
+      void qc.invalidateQueries({ queryKey: qk.roles() });
+      void qc.invalidateQueries({ queryKey: qk.now() });
+      toastManager.add({
+        title: "已采纳并写入技能库",
+        description: `${res.entry.uri} (r${res.entry.rev})`,
+        type: "success",
+      });
+    },
+    onError: (err) => toastManager.add({ title: errorMessage(err), type: "error" }),
+  });
+
+  const dismissSkillMutation = useMutation({
+    mutationFn: (item: InboxItem) =>
+      rpcCall("inbox.skillProposals.dismiss", { id: item.id, actor: "human" }, { mutate: true }),
+    onSuccess: (_res, item) => {
+      setSkillConflicts((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      void qc.invalidateQueries({ queryKey: qk.inboxItemsAll() });
+      void qc.invalidateQueries({ queryKey: qk.now() });
+      toastManager.add({ title: "已忽略该技能提案（留痕归档，不再重复打扰）", type: "info" });
+    },
+    onError: (err) => toastManager.add({ title: errorMessage(err), type: "error" }),
+  });
+
   const generatePlanMutation = useMutation({
     mutationFn: () => rpcCall("inbox.plans.generate", {}, { mutate: true }),
     onSuccess: (job) => {
@@ -389,6 +443,7 @@ export function useInbox({
       setHighlightedActionId, setConvertingItem, itemsAllQuery, projectMap, itemToActionMeta,
       filteredItems, quickCreateMutation, snoozeMutation, dismissMutation, restoreMutation,
       memoryConflicts, adoptMemoryMutation, dismissMemoryMutation,
+      roles, skillConflicts, adoptSkillMutation, dismissSkillMutation,
     },
     plan: {
       setMobilePane, setExpandedItemId, setHoveredItemIds, highlightedActionId, setSelectedPlanId,

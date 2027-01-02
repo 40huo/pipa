@@ -281,20 +281,64 @@ export async function settingsRpc({ c, orch, opts, req, p, ok, fail, mutate }: R
     case "teach.start": {
       const teach = new TeachRecorderService(orch.bb);
       return ok(
-        await teach.start({
-          title: String(p.title ?? "新示教技能"),
-          projectId: String(p.projectId ?? "personal-ops"),
-        }),
+        await mutate(() =>
+          teach.start({
+            title: String(p.title ?? "新示教技能"),
+            projectId: String(p.projectId ?? "personal-ops"),
+          }),
+        ),
+      );
+    }
+    case "teach.list": {
+      const teach = new TeachRecorderService(orch.bb);
+      return ok(
+        await teach.listTraces(typeof p.limit === "number" ? p.limit : 30),
       );
     }
     case "teach.step": {
       const teach = new TeachRecorderService(orch.bb);
       return ok(
-        await teach.appendStep(String(p.traceUri ?? ""), {
-          kind: (p.kind as "navigate" | "click" | "type" | "api_call" | "note") ?? "note",
-          target: p.target ? String(p.target) : undefined,
-          value: p.value ? String(p.value) : undefined,
-          detail: p.detail ? String(p.detail) : undefined,
+        await mutate(() =>
+          teach.appendStep(String(p.traceUri ?? ""), {
+            kind: (p.kind as "navigate" | "click" | "type" | "api_call" | "note") ?? "note",
+            target: p.target ? String(p.target) : undefined,
+            value: p.value ? String(p.value) : undefined,
+            detail: p.detail ? String(p.detail) : undefined,
+          }),
+        ),
+      );
+    }
+    case "teach.draft": {
+      return ok(
+        await orch.generateTeachDraft({
+          traceUri: String(p.traceUri ?? ""),
+          title: typeof p.title === "string" ? p.title : undefined,
+          skillSlug: typeof p.skillSlug === "string" ? p.skillSlug : undefined,
+        }),
+      );
+    }
+    case "teach.approve": {
+      if (p.actor === "agent") return fail("FORBIDDEN", "仅人类可采纳并写入技能库", 403);
+      const teach = new TeachRecorderService(orch.bb);
+      return ok(
+        await mutate(async () => {
+          await orch.recordUserActivity();
+          return teach.approveSkill(
+            {
+              traceUri: typeof p.traceUri === "string" ? p.traceUri : undefined,
+              slug: String(p.slug ?? ""),
+              name: String(p.name ?? ""),
+              description: typeof p.description === "string" ? p.description : undefined,
+              injectMode: p.injectMode === "always" ? "always" : "on_demand",
+              contentMd: String(p.contentMd ?? ""),
+              expectedVersion: typeof p.expectedVersion === "string" ? p.expectedVersion : undefined,
+              bindRoleIds: Array.isArray(p.bindRoleIds)
+                ? p.bindRoleIds.filter((x): x is string => typeof x === "string")
+                : undefined,
+              actor: "human",
+            },
+            orch.agents,
+          );
         }),
       );
     }

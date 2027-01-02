@@ -30,6 +30,7 @@ export async function buildNowSnapshot(
     reportRows,
     ruleRows,
     memoryProposalRows,
+    skillProposalRows,
     receiptRows,
     bgCounts,
     holdingRow,
@@ -63,6 +64,15 @@ export async function buildNowSnapshot(
               raw_payload_json,created_at,updated_at
        FROM inbox_items
        WHERE source_kind = 'memory_proposal' AND status = 'new'
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT 30`,
+    ),
+    db.query<Record<string, unknown>>(
+      `SELECT id,collector_id,source_kind,source_ref,dedupe_key,title,body_md,external_url,trust_level,
+              suggested_project_id,suggested_priority,status,snooze_until,promoted_task_id,plan_id,
+              raw_payload_json,created_at,updated_at
+       FROM inbox_items
+       WHERE source_kind = 'skill_proposal' AND status = 'new'
        ORDER BY created_at DESC, rowid DESC
        LIMIT 30`,
     ),
@@ -152,10 +162,10 @@ export async function buildNowSnapshot(
     updatedAt: Number(r.updated_at),
   }));
 
-  const memoryProposals: InboxItem[] = memoryProposalRows.map((r) => ({
+  const mapProposalRow = (sourceKind: "memory_proposal" | "skill_proposal") => (r: Record<string, unknown>): InboxItem => ({
     id: String(r.id),
     collectorId: r.collector_id ? String(r.collector_id) : null,
-    sourceKind: "memory_proposal",
+    sourceKind,
     sourceRef: r.source_ref ? String(r.source_ref) : null,
     dedupeKey: String(r.dedupe_key),
     title: String(r.title),
@@ -171,7 +181,9 @@ export async function buildNowSnapshot(
     rawPayload: parseStoredJson(r.raw_payload_json, null),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
-  }));
+  });
+  const memoryProposals: InboxItem[] = memoryProposalRows.map(mapProposalRow("memory_proposal"));
+  const skillProposals: InboxItem[] = skillProposalRows.map(mapProposalRow("skill_proposal"));
 
   const unknownReceipts: ExecutionReceipt[] = receiptRows.map((r) => ({
     id: String(r.id),
@@ -265,6 +277,7 @@ export async function buildNowSnapshot(
     pendingReports,
     proposedRules,
     memoryProposals,
+    skillProposals,
     unknownReceipts,
     auditAlerts,
     backgroundSummary: {

@@ -1,4 +1,4 @@
-import { BookMarked, Bot, Cpu, PackageOpen, Plug, Plus, RefreshCw } from "lucide-react";
+import { BookMarked, Bot, CircleDot, Cpu, PackageOpen, Plug, Plus, RefreshCw } from "lucide-react";
 import { Badge } from "@/components/ui/badge.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { Frame, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/frame.tsx";
@@ -8,11 +8,14 @@ import { AgentCatalog } from "./AgentCatalog.tsx";
 import { AgentPackagePanel } from "./AgentPackagePanel.tsx";
 import { RoleEditor } from "./RoleEditor.tsx";
 import { CapabilityEditors } from "./CapabilityEditors.tsx";
+import { TeachRecorderDialog } from "./TeachRecorderDialog.tsx";
 
 export function AgentsStudioPanel(props: AgentsStudioPanelProps) {
   const {
-    roles, subTab, setSubTab, skills, mcps, runtimes, loadingRt, setEditingSkill, setEditingMcp,
-    loadAssets, openRoleEditor, catalog, packages, roleEditor, capabilityEditors,
+    roles, subTab, setSubTab, skills, projects, mcps, runtimes, loadingRt,
+    teachOpen, setTeachOpen, setEditingSkill, setEditingMcp,
+    loadAssets, openRoleEditor, onRolesChanged, onNotice,
+    catalog, packages, roleEditor, capabilityEditors,
   } = useAgentSettings(props);
 
   return (
@@ -112,23 +115,33 @@ export function AgentsStudioPanel(props: AgentsStudioPanelProps) {
               <span>新建角色</span>
             </Button>
           ) : subTab === "skills" ? (
-            <Button
-              size="sm"
-              onClick={() =>
-                setEditingSkill({
-                  slug: "",
-                  name: "",
-                  description: "",
-                  injectMode: "on_demand",
-                  sourceUri: "",
-                  enabled: true,
-                  contentMd: "# 技能说明\n\n在此编写操作规范与检查清单...\n",
-                })
-              }
-            >
-              <Plus />
-              <span>新建技能</span>
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setTeachOpen(true)}
+              >
+                <CircleDot />
+                <span>示教录制</span>
+              </Button>
+              <Button
+                size="sm"
+                onClick={() =>
+                  setEditingSkill({
+                    slug: "",
+                    name: "",
+                    description: "",
+                    injectMode: "on_demand",
+                    sourceUri: "",
+                    enabled: true,
+                    contentMd: "# 技能说明\n\n在此编写操作规范与检查清单...\n",
+                  })
+                }
+              >
+                <Plus />
+                <span>新建技能</span>
+              </Button>
+            </div>
           ) : subTab === "mcp" ? (
             <Button
               size="sm"
@@ -160,6 +173,16 @@ export function AgentsStudioPanel(props: AgentsStudioPanelProps) {
 
       <RoleEditor {...roleEditor} />
       <CapabilityEditors {...capabilityEditors} />
+      <TeachRecorderDialog
+        open={teachOpen}
+        onOpenChange={setTeachOpen}
+        roles={roles}
+        projects={projects}
+        onNotice={onNotice}
+        onApproved={async () => {
+          await Promise.all([loadAssets(), onRolesChanged()]);
+        }}
+      />
     </div>
   );
 }

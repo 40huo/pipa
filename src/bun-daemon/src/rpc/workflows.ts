@@ -62,6 +62,46 @@ export async function workflowsRpc({ c, orch, opts, req, p, ok, fail, mutate }: 
           );
         }),
       );
+    case "inbox.skillProposals.adopt":
+      if (p.actor === "agent") return fail("FORBIDDEN", "仅人类可采纳技能沉淀提案", 403);
+      return ok(
+        await mutate(async r => {
+          await orch.recordUserActivity();
+          return orch.inbox.adoptSkillProposal(
+            {
+              id: String(p.id ?? ""),
+              actor: "human",
+              slug: typeof p.slug === "string" ? p.slug : undefined,
+              name: typeof p.name === "string" ? p.name : undefined,
+              description: typeof p.description === "string" ? p.description : undefined,
+              injectMode: p.injectMode === "always" ? "always" : p.injectMode === "on_demand" ? "on_demand" : undefined,
+              expectedVersion: typeof p.expectedVersion === "string" ? p.expectedVersion : undefined,
+              contentMd: typeof p.contentMd === "string" ? p.contentMd : undefined,
+              bindRoleIds: Array.isArray(p.bindRoleIds)
+                ? p.bindRoleIds.filter((x): x is string => typeof x === "string")
+                : undefined,
+            },
+            orch.bb,
+            orch.agents,
+            r,
+          );
+        }),
+      );
+    case "inbox.skillProposals.dismiss":
+      if (p.actor === "agent") return fail("FORBIDDEN", "仅人类可忽略技能沉淀提案", 403);
+      return ok(
+        await mutate(async r => {
+          await orch.recordUserActivity();
+          return orch.inbox.dismissSkillProposal(
+            {
+              id: String(p.id ?? ""),
+              actor: "human",
+              reason: typeof p.reason === "string" ? p.reason : undefined,
+            },
+            r,
+          );
+        }),
+      );
     case "memory.distill.status":
       return ok(await orch.memoryDistill.getState());
     case "memory.distill.update":

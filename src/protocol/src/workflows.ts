@@ -37,7 +37,14 @@ export interface TaskChildren {
   stages: { stage: number; total: number; done: number; tasks: Task[] }[];
   unstaged: Task[];
 }
-export type InboxSource = "scheduled_agent" | "webhook" | "im_channel" | "email" | "manual" | "memory_proposal";
+export type InboxSource =
+  | "scheduled_agent"
+  | "webhook"
+  | "im_channel"
+  | "email"
+  | "manual"
+  | "memory_proposal"
+  | "skill_proposal";
 export type InboxStatus = "new" | "planned" | "promoted" | "snoozed" | "dismissed";
 export type PlanStatus = "draft" | "approved" | "partially_promoted" | "archived";
 
@@ -124,12 +131,147 @@ export interface MemoryDistillRunResult {
   reason?: string;
   triggerKind?: MemoryDistillTriggerKind;
   proposalsCreated?: number;
+  skillProposalsCreated?: number;
   skippedDuplicates?: number;
   skippedInvalid?: number;
   windowStartMs?: number;
   windowEndMs?: number;
   jobId?: string | null;
 }
+
+export type SkillProposalOperation = "create" | "update";
+export type SkillProposalTriggerKind = "teach_recorder" | "idle_schedule" | "manual";
+
+export interface SkillProposalPayload {
+  kind: "skill_proposal";
+  slug: string;
+  name: string;
+  description: string;
+  triggerScenarios: string[];
+  injectMode: "on_demand" | "always";
+  targetUri: string;
+  operation: SkillProposalOperation;
+  baseVersionToken: string;
+  baseRev: number;
+  rationale: string;
+  contentMd: string;
+  sourceRefs: string[];
+  diffLines: import("./index.ts").DocDiffLine[];
+  triggerKind: SkillProposalTriggerKind;
+  dismissalFingerprint: string;
+  adoption?: {
+    adoptedAt: number;
+    adoptedBy: string;
+    rev: number;
+    versionToken: string;
+    skillId: string;
+  } | null;
+  dismissal?: {
+    dismissedAt: number;
+    dismissedBy: string;
+    reason?: string | null;
+  } | null;
+}
+
+export interface SkillProposalAdoptInput {
+  id: string;
+  actor?: "human" | "agent";
+  slug?: string;
+  name?: string;
+  description?: string;
+  injectMode?: "on_demand" | "always";
+  expectedVersion?: string;
+  contentMd?: string;
+  bindRoleIds?: string[];
+}
+
+export type SkillProposalAdoptResult =
+  | {
+      ok: true;
+      item: InboxItem;
+      entry: import("./index.ts").BbEntry;
+      skill: import("./index.ts").Skill;
+    }
+  | {
+      ok: false;
+      conflict: true;
+      code: "VERSION_CONFLICT";
+      item: InboxItem;
+      uri: string;
+      expectedVersion: string;
+      currentVersion: string;
+      latestRev: number;
+      updatedBy: string;
+      latestBodyPreview: string;
+      latestDiffLines: import("./index.ts").DocDiffLine[];
+    };
+
+export type TeachStepKind = "navigate" | "click" | "type" | "api_call" | "note";
+
+export interface TeachStepInput {
+  kind: TeachStepKind;
+  target?: string;
+  value?: string;
+  detail?: string;
+  ts?: number;
+}
+
+export interface TeachTraceSummary {
+  uri: string;
+  title: string;
+  skillSlug: string;
+  projectId: string;
+  stepCount: number;
+  rev: number;
+  updatedAt: number;
+}
+
+export interface TeachDraftResult {
+  traceUri: string;
+  skillUri: string;
+  slug: string;
+  name: string;
+  description: string;
+  injectMode: "on_demand" | "always";
+  triggerScenarios: string[];
+  baseVersionToken: string;
+  baseRev: number;
+  contentMd: string;
+  executed: boolean;
+  reason?: string;
+}
+
+export interface TeachApproveInput {
+  traceUri?: string;
+  slug: string;
+  name: string;
+  description?: string;
+  injectMode?: "on_demand" | "always";
+  contentMd: string;
+  expectedVersion?: string;
+  bindRoleIds?: string[];
+  actor?: "human" | "agent";
+}
+
+export type TeachApproveResult =
+  | {
+      ok: true;
+      uri: string;
+      entry: import("./index.ts").BbEntry;
+      skill: import("./index.ts").Skill;
+    }
+  | {
+      ok: false;
+      conflict: true;
+      code: "VERSION_CONFLICT";
+      uri: string;
+      expectedVersion: string;
+      currentVersion: string;
+      latestRev: number;
+      updatedBy: string;
+      latestBodyPreview: string;
+      latestDiffLines: import("./index.ts").DocDiffLine[];
+    };
 export interface InboxCollector {
   id: string;
   name: string;
@@ -320,9 +462,17 @@ export interface V35RpcMethods extends V34RpcMethods {
   "inbox.items.dismiss": Method<Id, InboxItem>;
   "inbox.memoryProposals.adopt": Method<MemoryProposalAdoptInput, MemoryProposalAdoptResult>;
   "inbox.memoryProposals.dismiss": Method<Id & { actor?: "human" | "agent"; reason?: string }, InboxItem>;
+  "inbox.skillProposals.adopt": Method<SkillProposalAdoptInput, SkillProposalAdoptResult>;
+  "inbox.skillProposals.dismiss": Method<Id & { actor?: "human" | "agent"; reason?: string }, InboxItem>;
   "memory.distill.status": Method<Empty, MemoryDistillState>;
   "memory.distill.update": Method<MemoryDistillConfigInput, MemoryDistillState>;
   "memory.distill.runNow": Method<{ force?: boolean; wait?: boolean }, MemoryDistillRunResult>;
+  "teach.start": Method<{ title: string; projectId?: string }, { id: string; title: string; skillSlug: string; projectId: string; traceUri: string; steps: TeachStepInput[] }>;
+  "teach.list": Method<{ limit?: number }, TeachTraceSummary[]>;
+  "teach.step": Method<{ traceUri: string } & TeachStepInput, { uri: string; rev: number }>;
+  "teach.finish": Method<{ traceUri: string; title: string; projectId?: string; skillSlug?: string; wait?: boolean }, { traceUri: string; skillUri: string; prompt: string }>;
+  "teach.draft": Method<{ traceUri: string; title?: string; skillSlug?: string }, TeachDraftResult>;
+  "teach.approve": Method<TeachApproveInput, TeachApproveResult>;
   "inbox.plans.list": Method<{ status?: PlanStatus }, InboxPlan[]>;
   "inbox.plans.get": Method<Id, InboxPlan | null>;
   "inbox.plans.generate": Method<Empty, InboxJob>;

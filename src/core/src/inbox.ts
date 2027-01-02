@@ -1,9 +1,11 @@
 import type {
   CollectorInput, InboxCollector, InboxFilter, InboxItem, InboxItemInput, InboxJob, InboxPlan, InboxIngestReceipt,
   InboxStatus, MemoryDistillTriggerKind, MemoryProposalAdoptInput, MemoryProposalAdoptResult, MemoryProposalPayload,
-  PlanAction, PlanInput, PlanningSchedule, PlanPromotion, PlanStage, PlanStatus, PlanTask, Task,
+  PlanAction, PlanInput, PlanningSchedule, PlanPromotion, PlanStage, PlanStatus, PlanTask,
+  SkillProposalAdoptInput, SkillProposalAdoptResult, SkillProposalPayload, SkillProposalTriggerKind, Task,
 } from "@pipa/protocol";
 import { ulid } from "ulid";
+import type { AgentConfigService } from "./agent-config.ts";
 import {
   buildVersionConflictPayload,
   formatVersionToken,
@@ -17,6 +19,13 @@ import type { MutationReceipt } from "./idempotency.ts";
 import { assertTimezone } from "./schedules.ts";
 import { constantTimeEqual } from "./security.ts";
 import type { TaskGraph } from "./task-graph.ts";
+import {
+  approveSkillDocument,
+  buildSkillDocUri,
+  computeSkillProposalFingerprint,
+  normalizeSkillSlug,
+  parseSkillMarkdown,
+} from "./teach.ts";
 import { flag, nextCron, positive, priority, required, roleRef } from "./workflow-values.ts";
 import type { WorkflowStore } from "./workflow-store.ts";
 
@@ -255,6 +264,14 @@ export class InboxService {
             dismissal: { dismissedAt: ts, dismissedBy: "human", reason: null },
           } satisfies MemoryProposalPayload);
         }
+      } else if (cur.sourceKind === "skill_proposal" && status === "dismissed") {
+        const parsed = parseSkillProposalPayload(cur.rawPayload);
+        if (parsed) {
+          nextRawJson = JSON.stringify({
+            ...parsed,
+            dismissal: { dismissedAt: ts, dismissedBy: "human", reason: null },
+          } satisfies SkillProposalPayload);
+        }
       }
       if (nextRawJson !== null) {
         this.db.run(
@@ -298,7 +315,7 @@ export class InboxService {
 
   private queuePlan(ts: number, scheduled: boolean): InboxJob {
     const itemIds = this.db.all<{ id: string }>(
-      "SELECT id FROM inbox_items WHERE status='new' AND source_kind!='memory_proposal' ORDER BY rowid",
+      "SELECT id FROM inbox_items WHERE status='new' AND source_kind NOT IN ('memory_proposal','skill_proposal') ORDER BY rowid",
     ).map(i => i.id);
     if (!itemIds.length) return { jobId: null, queued: false, itemIds };
     const jobId = `inbox.plan:${ulid()}`;
@@ -352,8 +369,12 @@ export class InboxService {
         if (!Array.isArray(a.inboxItemIds) || !a.inboxItemIds.length) throw new Error("每条建议必须关联收件箱条目");
         for (const ref of a.inboxItemIds) {
           const r = this.get(required(ref, "条目 ID"));
-          if (r.sourceKind === "memory_proposal")
-            throw new Error("INBOX_CONFLICT：记忆更新提案请直接采纳或忽略，不纳入任务规划");
+          if (r.sourceKind === "memory_proposal" || r.sourceKind === "skill_proposal")
+            throw new Error(
+              r.sourceKind === "skill_proposal"
+                ? "INBOX_CONFLICT：技能沉淀提案请直接采纳或忽略，不纳入任务规划"
+                : "INBOX_CONFLICT：记忆更新提案请直接采纳或忽略，不纳入任务规划",
+            );
           if (scope && (r.suggestedProjectId !== scope || (a.projectId && a.projectId !== scope)))
             throw new Error("FORBIDDEN_PROJECT_SCOPE：只能规划本项目条目");
           if (r.status !== "new" || entries.has(ref) || (allowed && !allowed.has(ref)))
@@ -674,6 +695,267 @@ export class InboxService {
       return this.get(id);
     }, receipt);
   }
+
+  /**
+   * 创建待人审阅的技能沉淀提案（仅落盘至 Inbox，绝不私自写入 bb://skills/*）：
+   * - 确定性结构校验：合法 ASCII slug、有效 SKILL.md、至少含 1 条来源引用（TaskRun ID / 示教轨迹 URI）；
+   * - 确定性去重：同内容指纹或已被人忽略的同目标同来源提案不再重复打扰。
+   */
+  async createSkillProposal(
+    input: {
+      slug: string;
+      name: string;
+      description?: string;
+      triggerScenarios?: string[];
+      injectMode?: "on_demand" | "always";
+      rationale: string;
+      contentMd: string;
+      sourceRefs: string[];
+      triggerKind: SkillProposalTriggerKind;
+      dedupeKey?: string;
+    },
+    bb: UnifiedBlackboard,
+  ): Promise<{ created: boolean; skippedReason?: "duplicate_key" | "previously_dismissed" | "no_diff"; item?: InboxItem }> {
+    const sourceRefs = [...new Set(input.sourceRefs.map((s) => s.trim()).filter(Boolean))];
+    if (sourceRefs.length === 0) {
+      throw new Error("SKILL_PROPOSAL_INVALID：技能沉淀提案必须附带至少一条来源引用（sourceRefs）");
+    }
+    const normalizedSlug = normalizeSkillSlug(input.slug);
+    const targetUri = buildSkillDocUri(normalizedSlug);
+    const title = required(input.name, "技能名称", 256);
+    const rationale = required(input.rationale, "沉淀理由", 4000);
+    const parsedDoc = parseSkillMarkdown(input.contentMd, {
+      slug: normalizedSlug,
+      name: title,
+      description: input.description,
+      injectMode: input.injectMode,
+      triggerScenarios: input.triggerScenarios,
+    });
+    const contentMd = required(parsedDoc.fullMd, "技能文档内容", 32000);
+    const triggerScenarios =
+      parsedDoc.triggerScenarios.length > 0
+        ? parsedDoc.triggerScenarios
+        : (input.triggerScenarios ?? []).map((s) => s.trim()).filter(Boolean);
+
+    const existingDoc = (await bb.read(targetUri))?.entry ?? null;
+    if (existingDoc && existingDoc.body.trim() === contentMd.trim()) {
+      return { created: false, skippedReason: "no_diff" };
+    }
+    const baseVersionToken = existingDoc
+      ? (existingDoc.versionToken ?? formatVersionToken(existingDoc.rev, existingDoc.contentHash))
+      : "new";
+    const baseRev = existingDoc?.rev ?? 0;
+    const diffLines = diffMarkdownLines(existingDoc?.body ?? "", contentMd);
+    const dismissalFingerprint = await computeSkillProposalFingerprint({
+      slug: normalizedSlug,
+      sourceRefs,
+    });
+    const bodyDigest = (await sha256Hex(contentMd.trim())).slice(0, 16);
+    const dedupeKey = required(input.dedupeKey ?? `skill:${normalizedSlug}:${bodyDigest}`, "去重键", 512);
+
+    const payload: SkillProposalPayload = {
+      kind: "skill_proposal",
+      slug: normalizedSlug,
+      name: title,
+      description: parsedDoc.description || input.description?.trim() || "",
+      triggerScenarios,
+      injectMode: parsedDoc.injectMode,
+      targetUri,
+      operation: existingDoc ? "update" : "create",
+      baseVersionToken,
+      baseRev,
+      rationale,
+      contentMd,
+      sourceRefs,
+      diffLines,
+      triggerKind: input.triggerKind,
+      dismissalFingerprint,
+      adoption: null,
+      dismissal: null,
+    };
+    const rawJson = JSON.stringify(payload);
+    if (rawJson.length > 64000) {
+      throw new Error("SKILL_PROPOSAL_INVALID：提案载荷过大，请精简 SKILL.md 草稿内容");
+    }
+
+    return this.db.write(() => {
+      const dup = this.db.get<ItemRow>(
+        items + " WHERE coalesce(collector_id,'')='' AND source_kind='skill_proposal' AND dedupe_key=?",
+        dedupeKey,
+      );
+      if (dup) {
+        return { created: false, skippedReason: "duplicate_key" as const, item: item(dup) };
+      }
+
+      const dismissedRows = this.db.all<ItemRow>(
+        items + " WHERE source_kind='skill_proposal' AND source_ref=? AND status='dismissed'",
+        targetUri,
+      );
+      for (const row of dismissedRows) {
+        const prev = parseSkillProposalPayload(JSON.parse(row.raw));
+        if (!prev) continue;
+        if (prev.dismissalFingerprint === dismissalFingerprint) {
+          return { created: false, skippedReason: "previously_dismissed" as const, item: item(row) };
+        }
+        if (prev.sourceRefs.length > 0) {
+          const prevSet = new Set(prev.sourceRefs);
+          if (sourceRefs.every((ref) => prevSet.has(ref))) {
+            return { created: false, skippedReason: "previously_dismissed" as const, item: item(row) };
+          }
+        }
+      }
+
+      const ts = this.db.now();
+      const id = ulid();
+      const bodySummary = [
+        rationale,
+        `目标技能：${targetUri}（${existingDoc ? `更新 ${baseVersionToken}` : "新建"}）`,
+        ...(triggerScenarios.length > 0 ? [`触发场景：${triggerScenarios.join("；")}`] : []),
+        `关联证据：${sourceRefs.join(", ")}`,
+      ].join("\n");
+      this.db.run(
+        `INSERT INTO inbox_items(id,collector_id,source_kind,source_ref,dedupe_key,title,body_md,
+          external_url,trust_level,suggested_project_id,suggested_priority,status,raw_payload_json,created_at,updated_at)
+         VALUES(?,NULL,'skill_proposal',?,?,?,?,NULL,'external_untrusted',NULL,'none','new',?,?,?)`,
+        id,
+        targetUri,
+        dedupeKey,
+        title,
+        bodySummary,
+        rawJson,
+        ts,
+        ts,
+      );
+      this.changed("item", id);
+      return { created: true, item: this.get(id) };
+    });
+  }
+
+  /** 人工采纳技能沉淀提案：按 OCC 原子写入 bb://skills/<slug>.md，并同步注册到 skills 表及可选角色绑定 */
+  async adoptSkillProposal(
+    input: SkillProposalAdoptInput,
+    bb: UnifiedBlackboard,
+    agents: AgentConfigService,
+    receipt?: MutationReceipt,
+  ): Promise<SkillProposalAdoptResult> {
+    if (input.actor === "agent") {
+      throw new Error("FORBIDDEN_AGENT_ADOPT_SKILL：严禁 Agent 自行采纳技能沉淀提案，必须由人审确认");
+    }
+    const id = required(input.id, "提案 ID");
+    const cur = this.get(id);
+    if (cur.sourceKind !== "skill_proposal") {
+      throw new Error("INBOX_CONFLICT：该收件箱条目不是技能沉淀提案");
+    }
+    if (cur.status !== "new" && cur.status !== "snoozed") {
+      throw new Error("INBOX_CONFLICT：该技能提案已处理或已忽略，不可重复采纳");
+    }
+    const payload = parseSkillProposalPayload(cur.rawPayload);
+    if (!payload) {
+      throw new Error("INBOX_CONFLICT：技能提案载荷损坏");
+    }
+
+    const expectedVersion = (input.expectedVersion ?? payload.baseVersionToken).trim();
+    const contentMd = input.contentMd !== undefined ? input.contentMd : payload.contentMd;
+    const slug = input.slug !== undefined ? normalizeSkillSlug(input.slug) : payload.slug;
+    const name = input.name?.trim() || payload.name;
+    const description = input.description !== undefined ? input.description.trim() : payload.description;
+    const injectMode = input.injectMode ?? payload.injectMode;
+
+    const approved = await approveSkillDocument({
+      bb,
+      agents,
+      slug,
+      name,
+      description,
+      injectMode,
+      contentMd,
+      expectedVersion,
+      bindRoleIds: input.bindRoleIds,
+      actor: "human",
+      message: `采纳技能沉淀提案：${name}`,
+    });
+
+    if (!approved.ok) {
+      return {
+        ...approved,
+        item: cur,
+      };
+    }
+
+    return this.db.write((): SkillProposalAdoptResult => {
+      const fresh = this.get(id);
+      if (fresh.status !== "new" && fresh.status !== "snoozed") {
+        throw new Error("INBOX_CONFLICT：提案状态在写入期间发生变化");
+      }
+      const ts = this.db.now();
+      const versionToken =
+        approved.entry.versionToken ?? formatVersionToken(approved.entry.rev, approved.entry.contentHash);
+      const nextPayload: SkillProposalPayload = {
+        ...payload,
+        slug: approved.skill.slug,
+        name: approved.skill.name,
+        description: approved.skill.description,
+        injectMode: approved.skill.injectMode,
+        targetUri: approved.uri,
+        contentMd: approved.entry.body,
+        adoption: {
+          adoptedAt: ts,
+          adoptedBy: "human",
+          rev: approved.entry.rev,
+          versionToken,
+          skillId: approved.skill.id,
+        },
+      };
+      this.db.run(
+        "UPDATE inbox_items SET status='promoted',snooze_until=NULL,raw_payload_json=?,updated_at=? WHERE id=?",
+        JSON.stringify(nextPayload),
+        ts,
+        id,
+      );
+      this.changed("item", id);
+      return { ok: true, item: this.get(id), entry: approved.entry, skill: approved.skill };
+    }, receipt);
+  }
+
+  /** 人工忽略/丢弃技能沉淀提案：留痕归档为 dismissed（不可物理删除），记录忽略指纹防重复打扰 */
+  dismissSkillProposal(
+    input: { id: string; actor?: "human" | "agent"; reason?: string },
+    receipt?: MutationReceipt,
+  ): InboxItem {
+    if (input.actor === "agent") {
+      throw new Error("FORBIDDEN_AGENT_DISMISS_SKILL：技能沉淀提案仅允许人类裁决");
+    }
+    const id = required(input.id, "提案 ID");
+    return this.db.write(() => {
+      const cur = this.get(id);
+      if (cur.sourceKind !== "skill_proposal") {
+        throw new Error("INBOX_CONFLICT：该收件箱条目不是技能沉淀提案");
+      }
+      if (cur.status === "promoted") {
+        throw new Error("INBOX_CONFLICT：已采纳的技能提案不可忽略");
+      }
+      const ts = this.db.now();
+      const payload = parseSkillProposalPayload(cur.rawPayload);
+      const nextRaw = payload
+        ? JSON.stringify({
+            ...payload,
+            dismissal: {
+              dismissedAt: ts,
+              dismissedBy: "human",
+              reason: input.reason?.trim() || null,
+            },
+          } satisfies SkillProposalPayload)
+        : JSON.stringify(cur.rawPayload ?? null);
+      this.db.run(
+        "UPDATE inbox_items SET status='dismissed',snooze_until=NULL,plan_id=NULL,raw_payload_json=?,updated_at=? WHERE id=?",
+        nextRaw,
+        ts,
+        id,
+      );
+      this.changed("item", id);
+      return this.get(id);
+    }, receipt);
+  }
 }
 
 export function parseMemoryProposalPayload(raw: unknown): MemoryProposalPayload | null {
@@ -682,4 +964,14 @@ export function parseMemoryProposalPayload(raw: unknown): MemoryProposalPayload 
   if (rec.kind !== "memory_proposal") return null;
   if (typeof rec.targetUri !== "string" || typeof rec.proposedBody !== "string") return null;
   return rec as unknown as MemoryProposalPayload;
+}
+
+export function parseSkillProposalPayload(raw: unknown): SkillProposalPayload | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (rec.kind !== "skill_proposal") return null;
+  if (typeof rec.slug !== "string" || typeof rec.targetUri !== "string" || typeof rec.contentMd !== "string") {
+    return null;
+  }
+  return rec as unknown as SkillProposalPayload;
 }

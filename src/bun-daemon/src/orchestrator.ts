@@ -28,6 +28,7 @@ import {
   type TaskRun,
   type TaskRunCancelResult,
   type TaskRunSteerResult,
+  type TeachDraftResult,
   type ThreadContextUsage,
   type TypingHeartbeatInput,
   type TypingHeartbeatResult,
@@ -42,6 +43,7 @@ import {
   AlarmMultiplexer,
   applyCoreMigrations,
   BudgetService,
+  buildSkillDocUri,
   ChatAttachmentService,
   ConciergeStateService,
   ChatService,
@@ -59,10 +61,12 @@ import {
   type MemoryDistillServiceOptions,
   MutationIdempotencyService,
   type MutationReceipt,
+  normalizeSkillSlug,
   NotificationPolicyService,
   OriginMessageService,
   OutboxService,
   parseCompactCommand,
+  parseTeachTraceMeta,
   ReportCadenceService,
   ReviewRuleService,
   RunnerJobService,
@@ -94,6 +98,8 @@ import {
   parseModelRef,
   resolveCompactionConfig,
   runMemoryDistillAnalysis,
+  runSkillDistillAnalysis,
+  runTeachDraftAnalysis,
   RuntimeRunner,
   type ConciergeSession,
   type RuntimeContext,
@@ -705,6 +711,7 @@ export class PipaLocalOrchestrator {
       }
 
       let proposalsCreated = 0;
+      let skillProposalsCreated = 0;
       let skippedDuplicates = 0;
       let skippedInvalid = outcome.invalidCount;
 
@@ -728,16 +735,74 @@ export class PipaLocalOrchestrator {
         }
       }
 
+      // 复用 P1-1a 闲时与冷却管线：仅当窗口内存在新增成功 TaskRun 或示教轨迹时触发只读技能沉淀分析
+      let skillUsageTriggered = false;
+      if (evidence.taskRuns.length > 0 || evidence.teachTraces.length > 0) {
+        const skillEvidence = await this.memoryDistill.collectRecentSkillContext(
+          input.windowStartMs,
+          input.windowEndMs,
+        );
+        const skillSummaries = await this.bb.list({ prefix: "bb://skills/", limit: 50 });
+        const existingSkills = [];
+        for (const summary of skillSummaries) {
+          const read = await this.bb.read(summary.uri);
+          if (!read) continue;
+          const slugFromUri = read.entry.uri.replace(/^bb:\/\/skills\//, "").replace(/\.md$/i, "");
+          existingSkills.push({
+            uri: read.entry.uri,
+            slug: normalizeSkillSlug(slugFromUri),
+            rev: read.entry.rev,
+            versionToken: read.entry.versionToken,
+            body: read.entry.body,
+          });
+        }
+        const dismissedSkillHints = await this.memoryDistill.listDismissedSkillHints(30);
+        const skillOutcome = await runSkillDistillAnalysis({
+          models,
+          modelRef,
+          evidence: skillEvidence,
+          existingSkills,
+          dismissedHints: dismissedSkillHints,
+          nowMs,
+        });
+        if (skillOutcome.executed) {
+          skillUsageTriggered = Boolean(skillOutcome.usage);
+          skippedInvalid += skillOutcome.invalidCount;
+          for (const candidate of skillOutcome.proposals) {
+            try {
+              const res = await this.inbox.createSkillProposal(
+                {
+                  slug: candidate.slug,
+                  name: candidate.name,
+                  description: candidate.description,
+                  triggerScenarios: candidate.triggerScenarios,
+                  injectMode: candidate.injectMode,
+                  rationale: candidate.rationale,
+                  contentMd: candidate.contentMd,
+                  sourceRefs: candidate.sourceRefs,
+                  triggerKind: input.triggerKind === "manual" ? "manual" : "idle_schedule",
+                },
+                this.bb,
+              );
+              if (res.created) skillProposalsCreated += 1;
+              else skippedDuplicates += 1;
+            } catch {
+              skippedInvalid += 1;
+            }
+          }
+        }
+      }
+
       await this.memoryDistill.markCompleted({
         windowEndMs: input.windowEndMs,
         compactionId: input.compactionId,
-        proposalsCreated,
+        proposalsCreated: proposalsCreated + skillProposalsCreated,
         skippedDuplicates,
         skippedInvalid,
         nowMs: this.now(),
       });
 
-      if (outcome.usage) {
+      if (outcome.usage || skillUsageTriggered) {
         await this.checkBudgetAlerts();
       }
 
@@ -746,6 +811,7 @@ export class PipaLocalOrchestrator {
         ran: true,
         triggerKind: input.triggerKind,
         proposalsCreated,
+        skillProposalsCreated,
         skippedDuplicates,
         skippedInvalid,
         windowStartMs: input.windowStartMs,
@@ -756,6 +822,72 @@ export class PipaLocalOrchestrator {
       await this.memoryDistill.markFailed(msg, this.now());
       throw err;
     }
+  }
+
+  /** 基于示教轨迹生成可编辑 SKILL.md 草稿预览（不直接落盘 bb://skills/，须经人审 approve） */
+  async generateTeachDraft(input: {
+    traceUri: string;
+    title?: string;
+    skillSlug?: string;
+  }): Promise<TeachDraftResult> {
+    const read = await this.bb.read(input.traceUri);
+    if (!read) {
+      throw new Error(`未找到示教轨迹：${input.traceUri}`);
+    }
+    const meta = parseTeachTraceMeta(
+      read.entry.uri,
+      read.entry.title,
+      read.entry.body,
+      read.entry.rev,
+      read.entry.updatedAt,
+    );
+    const title = input.title?.trim() || meta.title;
+    const skillSlug = normalizeSkillSlug(input.skillSlug?.trim() || meta.skillSlug || title);
+    const skillUri = buildSkillDocUri(skillSlug);
+    const existingSkill = (await this.bb.read(skillUri))?.entry ?? null;
+    const baseVersionToken = existingSkill?.versionToken ?? "new";
+    const baseRev = existingSkill?.rev ?? 0;
+
+    const conciergeRole = await this.sessions.lead();
+    const modelRef = conciergeRole?.modelRef
+      ? parseModelRef(conciergeRole.modelRef)
+      : this.opts.modelsForProject
+        ? (this.opts.defaultModel ?? FAKE_MODEL_REF)
+        : this.dynamicModels.getActiveModelRef();
+    const models = this.opts.modelsForProject
+      ? this.opts.modelsForProject(meta.projectId || "personal-ops")
+      : this.dynamicModels.models;
+
+    const outcome = await runTeachDraftAnalysis({
+      models,
+      modelRef,
+      traceUri: read.entry.uri,
+      title,
+      skillSlug,
+      traceBody: read.entry.body,
+      existingSkillBody: existingSkill?.body ?? null,
+      nowMs: this.now(),
+    });
+    if (outcome.usage) {
+      await this.checkBudgetAlerts();
+    }
+    const finalSlug = normalizeSkillSlug(outcome.slug || skillSlug);
+    const finalSkillUri = buildSkillDocUri(finalSlug);
+    const finalExisting = finalSkillUri === skillUri ? existingSkill : (await this.bb.read(finalSkillUri))?.entry ?? null;
+    return {
+      traceUri: read.entry.uri,
+      skillUri: finalSkillUri,
+      slug: finalSlug,
+      name: outcome.name,
+      description: outcome.description,
+      injectMode: outcome.injectMode,
+      triggerScenarios: outcome.triggerScenarios,
+      baseVersionToken: finalExisting?.versionToken ?? baseVersionToken,
+      baseRev: finalExisting?.rev ?? baseRev,
+      contentMd: outcome.contentMd,
+      executed: outcome.executed,
+      ...(outcome.reason ? { reason: outcome.reason } : {}),
+    };
   }
 
   /** 手动触发一次只读记忆提炼分析（可选 wait=true 立即执行并返回统计结果） */

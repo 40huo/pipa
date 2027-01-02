@@ -71,7 +71,8 @@ function acceptsRequestId(method: string): boolean {
     method === "runner.jobs.run" || method === "runner.jobs.cancel" ||
     method === "cadences.presets.install" ||
     method.startsWith("tasks.dependencies.") || method.startsWith("chat.") ||
-    method.startsWith("inbox.") || method.startsWith("memory.") || method.startsWith("wakeups.");
+    method.startsWith("inbox.") || method.startsWith("memory.") || method.startsWith("wakeups.") ||
+    method === "teach.approve";
 }
 
 export function createRpcHandler(orch: PipaLocalOrchestrator, opts: BunDaemonAppOptions) {
@@ -132,6 +133,7 @@ export function createRpcHandler(orch: PipaLocalOrchestrator, opts: BunDaemonApp
         code === "MEMORY_FRONTMATTER_INVALID" ||
         code === "MEMORY_SIZE_EXCEEDED" ||
         code === "MEMORY_PROPOSAL_INVALID" ||
+        code === "SKILL_PROPOSAL_INVALID" ||
         code === "INVALID_VERSION_TOKEN"
       ) {
         return fail(code, msg);
