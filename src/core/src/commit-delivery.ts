@@ -1,9 +1,10 @@
-import type { CheckEvidence, ProjectRepoConfig, RequiredCheck, Task } from "@pipa/protocol";
+import type { CheckEvidence, CheckPause, ProjectRepoConfig, RequiredCheck, Task } from "@pipa/protocol";
 import { ulid } from "ulid";
 import { resolveRestrictedJobCommand } from "./runner-jobs.ts";
 import type { WorkflowStore } from "./workflow-store.ts";
 import { required } from "./workflow-values.ts";
 import { assertTrustedRunner, readDeliveryHead } from "./worktree.ts";
+import { WakeupService } from "./wakeups.ts";
 
 export function requiredChecks(value: unknown = []): RequiredCheck[] {
   if (!Array.isArray(value) || value.some(k => k !== "check" && k !== "test" && k !== "build"))
@@ -36,10 +37,11 @@ export function checkResults(db: WorkflowStore, task: Task): CheckEvidence[] {
   return rows;
 }
 
-export function assertDeliverySource(db: WorkflowStore, task: Task) {
+export function assertDeliverySource(db: WorkflowStore, task: Task, purpose: "required" | "optional" = "required") {
+  if (task.checkPause) throw new Error("CHECK_PAUSED：重复检查失败，请先由人确认前提或补充指令重新派发");
   if (task.disconnectSnapshot && !task.disconnectSnapshot.reconciled)
     throw new Error("UNRECONCILED_DISCONNECT：请先对账断连现场再交付或验收");
-  if (!task.requiredChecks?.length || !task.worktreePath || !task.repoRef || !task.baseSha ||
+  if ((purpose === "required" && !task.requiredChecks?.length) || !task.worktreePath || !task.repoRef || !task.baseSha ||
       !task.branch || task.nodeId !== "server")
     throw new Error("CHECK_REQUIRED：缺少可信的本机任务工作树和基线，请先在登记仓库的隔离分支上集成");
   const project = db.get<{ config: string | null }>("SELECT repo_config_json config FROM projects WHERE id=?", task.projectId);
@@ -53,9 +55,76 @@ export function assertDeliverySource(db: WorkflowStore, task: Task) {
   return { path: task.worktreePath, branch: task.branch, repoRef: task.repoRef, baseSha: task.baseSha };
 }
 
+export function assertNotRollingBack(db: WorkflowStore, id: string, path?: string | null) {
+  if (db.get(`SELECT 1 FROM write_leases WHERE status='active' AND owner_run_id LIKE 'rollback:%'
+      AND (task_id=? OR worktree_path=?) LIMIT 1`, id, path ?? null))
+    throw new Error("LEASE_BUSY：任务工作树正在回退，请稍后再试");
+}
+
+// 只移动计数起点，保留全部检查和失败回执。标记使用 Run ID，重启、同毫秒提交都不会串轮。
+export function resetCheckFailures(db: WorkflowStore, taskId: string, reason: "confirmed" | "rerun" | "cancelled" | "rollback") {
+  const ts = db.now();
+  const result = db.run(`UPDATE tasks SET check_reset_run_id=(
+      SELECT id FROM task_runs WHERE task_id=tasks.id AND delivery_run_id IS NOT NULL ORDER BY rowid DESC LIMIT 1),
+      status=CASE WHEN check_pause_json IS NOT NULL AND status='waiting' THEN 'in_review' ELSE status END,
+      wait_reason=CASE WHEN check_pause_json IS NOT NULL THEN NULL ELSE wait_reason END,
+      wait_summary=CASE WHEN check_pause_json IS NOT NULL THEN NULL ELSE wait_summary END,
+      check_pause_json=NULL,updated_at=?
+    WHERE id=? AND EXISTS (SELECT 1 FROM task_runs WHERE task_id=tasks.id AND delivery_run_id IS NOT NULL)`, ts, taskId);
+  if (result.changes) db.run(`INSERT INTO events(id,type,target,payload,created_at)
+    SELECT ?,'task.check_reset','project:'||project_id,json_object('taskId',id,'reason',?,'throughRunId',check_reset_run_id),?
+    FROM tasks WHERE id=?`, ulid(), reason, ts, taskId);
+}
+
+type Attempt = {
+  runId: string; deliveryRunId: string; current: string; baseSha: string; headSha: string;
+  kind: RequiredCheck; exitCode: number; validFailure: number; projectId: string;
+};
+
+// 先取最近两次入队，再判定失败。不能先筛失败，否则中间的成功、取消或更换检查会被跳过。
+export function pauseRepeatedCheck(db: WorkflowStore, taskId: string, runId: string) {
+  const [last, prior] = db.all<Attempt>(`SELECT r.id runId,r.project_id projectId,r.delivery_run_id deliveryRunId,
+      t.delivery_run_id current,r.base_sha baseSha,r.head_sha headSha,j.kind,j.exit_code exitCode,
+      (r.status='failed' AND j.status='failed' AND j.exit_code IS NOT NULL AND j.ended_at IS NOT NULL
+        AND r.base_sha=t.base_sha AND r.node_id='server' AND j.node_id=r.node_id
+        AND r.head_sha=j.head_sha AND r.worktree_path=j.cwd AND r.focus_id='job:'||j.kind) validFailure
+    FROM tasks t JOIN task_runs r ON r.task_id=t.id
+    LEFT JOIN runner_jobs j ON j.run_id=r.id AND j.task_id=t.id AND j.project_id=t.project_id
+    WHERE t.id=? AND t.status NOT IN ('done','cancelled') AND t.check_pause_json IS NULL
+      AND r.delivery_run_id IS NOT NULL
+      AND r.rowid>coalesce((SELECT rowid FROM task_runs WHERE id=t.check_reset_run_id),0)
+    ORDER BY r.rowid DESC LIMIT 2`, taskId);
+  if (!last?.validFailure || !prior?.validFailure || last.current !== last.deliveryRunId ||
+      (last.runId !== runId && (prior.runId !== runId || prior.deliveryRunId !== last.current)) ||
+      last.kind !== prior.kind || last.exitCode !== prior.exitCode) return;
+  const attempt = ({ runId, headSha }: Attempt) => {
+    // 末块常常只有脚本退出码，连同前几块截尾才能看到实际检查输出。
+    const tail = db.all<{ text: string }>(`SELECT substr(text,-360) text FROM runner_job_logs
+      WHERE run_id=? ORDER BY chunk_index DESC LIMIT 6`, runId).reverse().map(r => r.text).join("").trim();
+    const summary = tail.slice(-360) || db.get<{ error: string }>(
+      "SELECT substr(error_text,-360) error FROM runner_jobs WHERE run_id=?", runId)?.error || "未输出日志";
+    return { runId, headSha, logRef: `job-log://${runId}`, summary };
+  };
+  const { kind, exitCode, baseSha, projectId } = last;
+  const pause: CheckPause = { kind, exitCode, baseSha, attempts: [attempt(prior), attempt(last)] };
+  const question = `${kind} 在同一基线 ${baseSha.slice(0, 10)} 连续失败 2 次（退出码 ${exitCode}）。请核对前置假设，确认后重试或补充指令重新派发。`;
+  const ts = db.now();
+  db.run(`UPDATE tasks SET status='waiting',wait_reason='needs_human',wait_summary=?,last_failure_summary=?,
+    check_pause_json=?,updated_at=? WHERE id=?`, question, question, JSON.stringify(pause), ts, taskId);
+  // 检查日志只在任务详情按纯文本展示，不把仓库输出拼进主管的指令。
+  const facts = { taskId, baseSha, kind, exitCode, attempts: pause.attempts.map(({ runId, headSha, logRef }) =>
+    ({ runId, headSha, logRef })) };
+  db.run(`INSERT INTO events(id,type,target,payload,created_at) VALUES(?,'task.check_paused',?,?,?)`,
+    ulid(), `project:${projectId}`, JSON.stringify(facts), ts);
+  new WakeupService(db).insert({
+    kind: "one_shot", fireAt: ts, targetKind: "task_lead", targetId: taskId, title: "重复检查失败，待人工确认",
+    instructionMd: `请提醒人审视任务前提，暂停自动派发。\n${question}\n${JSON.stringify(facts)}`,
+  }, "system");
+}
+
 // Git 探测不能占着 SQLite 写锁。提交事务内重新核对交付编号、写者和所有作业事实。
-export async function inspectDelivery(db: WorkflowStore, task: Task) {
-  const source = assertDeliverySource(db, task);
+export async function inspectDelivery(db: WorkflowStore, task: Task, purpose: "required" | "optional" = "required") {
+  const source = assertDeliverySource(db, task, purpose);
   if (!task.headSha || !task.deliveryRunId)
     throw new Error("CHECK_REQUIRED：尚无候选提交，请提交干净工作树并登记交付后再运行必需检查");
   await readDeliveryHead(source.path, source.branch, task.headSha);

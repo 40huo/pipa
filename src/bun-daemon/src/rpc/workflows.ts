@@ -13,6 +13,9 @@ import type {
 import type { RpcContext } from "./router.ts";
 
 export async function workflowsRpc({ c, orch, opts, req, p, ok, fail, mutate }: RpcContext) {
+  if ((req.method === "tasks.create" || req.method === "tasks.update") && p.autonomyMode !== undefined &&
+      (!opts.masterSecret || (p.actor !== undefined && p.actor !== "human")))
+    return fail("FORBIDDEN", "仅已鉴权的人可以设置任务自主度", 403);
   switch (req.method) {
     case "inbox.collectors.list": return ok(orch.inbox.listCollectors());
     case "inbox.collectors.upsert": return ok(await mutate(r => orch.inbox.upsert(p, r)));
@@ -105,6 +108,7 @@ export async function workflowsRpc({ c, orch, opts, req, p, ok, fail, mutate }: 
             {
               parentTaskId: graph.parentTaskId, stage: graph.stage, requiresHumanReview: graph.requiresHumanReview,
               blockedBy: graph.blockedBy, dispatchMode: graph.dispatchMode, priority: graph.priority,
+              autonomyMode: graph.autonomyMode,
               title: p.title ? String(p.title) : undefined,
               status: p.status as TaskStatusInput | undefined,
               roleId: typeof p.roleId === "string" || p.roleId === null ? p.roleId : undefined,
@@ -130,7 +134,27 @@ export async function workflowsRpc({ c, orch, opts, req, p, ok, fail, mutate }: 
       if (!opts.masterSecret || p.actor === "agent") return fail("FORBIDDEN", "仅已鉴权的人可登记集成提交", 403);
       return ok(await mutate(receipt => orch.workspace.graph.deliver(String(p.id ?? ""),
         p.headSha as string | undefined, p.prRef as string | undefined, receipt)));
+    case "tasks.rollback":
+    case "tasks.confirmRetry": {
+      if (!opts.masterSecret || (p.actor !== undefined && p.actor !== "human"))
+        return fail("FORBIDDEN", "仅已鉴权的人可回退改动或确认重试", 403);
+      const clientMutationId = typeof req.clientMutationId === "string" && req.clientMutationId.trim();
+      if (!clientMutationId)
+        return fail("INVALID_MUTATION_ID", "请提供 clientMutationId，防止重复操作");
+      const id = String(p.id ?? p.taskId ?? "");
+      if (req.method === "tasks.confirmRetry")
+        return ok(await mutate(async receipt => orch.workspace.graph.confirmRetry(id, String(p.failedRunId ?? ""), receipt)));
+      return ok(await mutate(async receipt => {
+        if (orch.runner.isTaskBusy(id)) throw new Error("LEASE_BUSY：任务还有活跃写者，请先停止后再回退");
+        return orch.workspace.rollbackTask(id, {
+          actor: "human", clientMutationId, leases: orch.leases, receipt, signal: c.req.raw.signal,
+          expectedDeliveryRunId: p.expectedDeliveryRunId as string | null | undefined,
+          expectedOwnerRunId: p.expectedOwnerRunId as string | null | undefined,
+        });
+      }));
+    }
     case "tasks.rerun":
+      if (p.actor !== undefined && p.actor !== "human") return fail("FORBIDDEN", "仅人可确认重新派发", 403);
       if (!opts.masterSecret) return fail("FORBIDDEN", "请先启用主密钥鉴权再重跑任务", 403);
       return ok(
         await mutate(async () => {

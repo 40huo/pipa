@@ -135,6 +135,8 @@ export class OutboxService {
        AND event_type NOT IN (SELECT value FROM json_each(?))
        AND (event_type<>'task.dispatch' OR (
          NOT EXISTS (SELECT 1 FROM task_blockers WHERE task_id=json_extract(outbox.payload_json,'$.taskId'))
+         AND NOT EXISTS (SELECT 1 FROM manual_tasks m JOIN tasks t ON m.id=t.id
+           WHERE m.id=json_extract(outbox.payload_json,'$.taskId') AND t.status='todo' AND t.dispatch_key=outbox.idempotency_key)
          AND NOT EXISTS (SELECT 1 FROM write_leases WHERE resource_key='task:'||json_extract(outbox.payload_json,'$.taskId') AND status='active')
        ))
        -- 离线、待审批与未对账断连都是正常等待，不能耗尽退避次数、占住队首或自动换机续写。

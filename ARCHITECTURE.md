@@ -2,9 +2,9 @@
 
 > **面向个人常驻 VPS 的 AI 管家**
 >
-> 版本 v3.6（本地仓库绑定、隔离执行与按提交验收） · [工作流与交付协议](docs/v3.5-protocol.md) · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
+> 版本 v3.8 P1-3b（任务自主度、重复检查暂停与隔离分支回退） · [工作流与交付协议](docs/v3.5-protocol.md) · 设计基线 [ARCHITECTURE_V3.md](docs/ARCHITECTURE_V3.md) · [变更历史](CHANGELOG.md)
 
-## 当前实现（v3.6）
+## 当前实现（v3.8 P1-3b）
 
 单进程 Bun 通过 Hono 提供鉴权 RPC、实时流与 SPA 静态托管。控制面 SQLite WAL 保存项目、原意、会话索引、消息、执行记录与 Outbox。pi 的会话存储只用于模型上下文与运行恢复。前端按 [v3.4 协议](docs/v3.4-protocol.md) 和 [v3.5 工作流契约](docs/v3.5-protocol.md) 读取控制面，协议类型从 `@pipa/protocol` 导出。
 
@@ -23,6 +23,14 @@
 5. `task_blockers` 同时约束手动依赖、阶段、派发与 Run 启动。取消带必需检查的任务仍阻塞后续任务和父任务验收，条件唤醒将其视为受阻。恢复路径为重开、重新交付、重新检查和验收。普通任务的取消语义保持不变。
 
 CI 在 `main`、`feature/v3` 的 push 和以这两个分支为目标的 PR 上执行类型检查、Web 构建和全量测试。发布工作流在发布提交上执行 `bun run verify:publish`，三项全部成功才执行 npm 发布。
+
+### 人工派发、重复失败与回退
+
+任务的 `autonomy_mode` 为空时保留原派发策略。`supervised` 允许主管按既有规则派发和验收普通子任务。`manual_tasks` 视图按任务与父任务的当前设置计算人工范围，任一方为 `manual` 都要求人工派发和验收。工作流事务解锁、Outbox 补送、主管工具、Run 入队与启动、断线重试均复核。阶段依赖解除后，人工任务留在待办，人通过详情页选定 Worker 并确认派发。运行中的 Worker 可交卷，不能自行推进下一阶段。顶层任务、高风险子任务和 Git 合并保留人工终审。
+
+检查 Run 首次写入失败终态时，同事务按入队顺序取任务最近两次绑定候选的本机预设检查。两次基线、检查项和退出码相同且都失败时，写入 `check_pause_json`、`task.check_paused` 和一次性 `task_lead` 唤醒。Now 显示 `waiting / needs_human`，任务详情展示两次 HEAD、日志尾部和引用，主管唤醒只带结构化事实。成功、取消或不同指纹会打断连续计数。人用 `tasks.confirmRetry` 确认，或换角色、补充指令后重新派发，以 Run ID 标记新的计数起点。检查证据仍须通过原门禁。
+
+人工 `tasks.rollback` 检查写者、排队 Run、独立作业和断连现场，同时占用任务与工作树写租约。在本机核对登记仓库、真实目录、Git 关联检出、任务专属分支与基线后，先建立 `refs/pipa/rollbacks/<id>` 保存原提交。Git 写入前用事务记录 `task.rollback_started`、撤销候选和旧派发，再按原 SHA 比较并更新任务引用，重置索引和文件，清理普通未跟踪文件。校验干净后在同一事务写入 `task.rollback` 与幂等回执。中途失败时旧交付保持无效，同键不能再次清理文件。已取消任务保持已取消，其他任务转入等待人工处理。全程不推送远端，不改主检出，保留运行、检查和 Trace 历史。
 
 ### 数据目录单实例
 

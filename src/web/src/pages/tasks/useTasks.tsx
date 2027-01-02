@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge.tsx";
+import { AutonomyBadge } from "@/components/task/TaskAutonomy.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "@/components/ui/menu.tsx";
 import { toastManager } from "@/components/ui/toast.tsx";
@@ -238,6 +239,7 @@ export function useTasks({ lockedProjectId }: TasksPageProps) {
               <span className="truncate text-[13px] font-medium text-foreground">
                 {t.title}
               </span>
+              <AutonomyBadge task={t} />
               {prog ? (
                 <Badge
                   size="sm"

@@ -1,5 +1,6 @@
 import { CheckCircle2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge.tsx";
+import { AutonomyBadge } from "@/components/task/TaskAutonomy.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { Card, CardPanel } from "@/components/ui/card.tsx";
 import { Frame } from "@/components/ui/frame.tsx";
@@ -45,6 +46,7 @@ export function TaskBoard({
                         <span className="truncate text-[11px] text-muted-foreground">
                           {proj?.title ?? t.projectId}
                         </span>
+                        <AutonomyBadge task={t} />
                         <Badge size="sm" variant={sm.variant}>
                           {sm.label}
                         </Badge>

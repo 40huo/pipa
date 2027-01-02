@@ -5,6 +5,32 @@ export type RunnerJobKind = "check" | "test" | "build" | "preview";
 export type RunnerJobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 export type RequiredCheck = Exclude<RunnerJobKind, "preview">;
 
+export interface TaskRollbackReceipt {
+  taskId: string;
+  projectId: string;
+  actor: "human";
+  branch: string;
+  fromSha: string;
+  rollbackRef: string;
+  backupRef: string;
+  deliveryRunId: string | null;
+  rolledBackAt: number;
+}
+
+export interface FailedCheckAttempt {
+  runId: string;
+  headSha: string;
+  logRef: string;
+  summary: string;
+}
+
+export interface CheckPause {
+  baseSha: string;
+  kind: RequiredCheck;
+  exitCode: number;
+  attempts: [FailedCheckAttempt, FailedCheckAttempt];
+}
+
 export interface CommitDelivery {
   requiredChecks?: RequiredCheck[];
   /** 产出候选提交的 Run。每次重新交付都独立验收。 */

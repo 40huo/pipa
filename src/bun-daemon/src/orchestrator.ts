@@ -661,7 +661,7 @@ export class PipaLocalOrchestrator {
       projectId, title: input.title, roleId: input.roleId, priority: input.priority,
       note: input.note, requestText: input.requestText, briefMd: input.briefMd,
       parentTaskId: input.parentTaskId, stage: input.stage, blockedBy: input.blockedBy,
-      requiredChecks: input.requiredChecks, prRef: input.prRef,
+      requiredChecks: input.requiredChecks, prRef: input.prRef, autonomyMode: input.autonomyMode,
       requiresHumanReview: input.requiresHumanReview, outcomeAt: input.outcomeAt, actor, updatedBy: actor,
       status: mode === "backlog_only" && actor === "human" ? "todo" : input.status,
       dispatchMode: actor === "human" ? mode : undefined, receipt,
@@ -1153,6 +1153,8 @@ export class PipaLocalOrchestrator {
       initial.title;
     const enqueuedRun = await this.taskRuns.enqueueRun({
       id: queueOwnerRunId,
+      humanDispatch: true,
+      revisedInstruction: !!input.instruction?.trim() || role.id !== initial.roleId,
       taskId: initial.id,
       projectId: initial.projectId,
       roleId: role.id,
@@ -1228,6 +1230,7 @@ export class PipaLocalOrchestrator {
         const handoffText = handoffLines.join("\n");
         const runParams = {
           roleId: effectiveRole.id,
+          humanDispatch: true,
           workerOnly: true,
           projectId: cur.projectId,
           taskId: cur.id,

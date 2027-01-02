@@ -136,6 +136,8 @@ export function createRpcHandler(orch: PipaLocalOrchestrator, opts: BunDaemonApp
         code === "LEASE_BUSY" ||
         code === "UNRECONCILED_DISCONNECT" ||
         code === "CHECK_REQUIRED" ||
+        code === "CHECK_PAUSED" ||
+        code === "ROLLBACK_UNSAFE" ||
         code === "ATTACHMENT_BOUND" ||
         code === "BUDGET_EXCEEDED" ||
         code === "CONVERSATION_BUSY" ||

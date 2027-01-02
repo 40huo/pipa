@@ -7,6 +7,7 @@ import type {
   ProjectRepoConfig,
   ProjectStatus,
   Task,
+  TaskRollbackReceipt,
   TaskListFilter,
   BbWriteInput,
   BbEntry,
@@ -28,7 +29,10 @@ import {
 } from "./bb-memory.ts";
 import { buildNowSnapshot } from "./now-snapshot.ts";
 import { parseStoredJson } from "./stored-json.ts";
-import { GitWorktreeManager } from "./worktree.ts";
+import { assertTrustedRunner, GitWorktreeManager } from "./worktree.ts";
+import { resetCheckFailures } from "./commit-delivery.ts";
+import { retireRetries } from "./task-runs.ts";
+import type { WriteLeaseService } from "./write-leases.ts";
 
 interface ProjectRow {
   id: string;
@@ -551,6 +555,80 @@ export class WorkspaceService {
 
   async updateTask(id: string, patch: TaskPatch, actor: ActorKind = "human", receipt?: MutationReceipt) {
     return this.graph.update(id, patch, actor, receipt);
+  }
+
+  async rollbackTask(id: string, opts: {
+    actor: ActorKind; clientMutationId: string; leases: WriteLeaseService; signal?: AbortSignal; receipt?: MutationReceipt;
+    expectedDeliveryRunId?: string | null; expectedOwnerRunId?: string | null;
+  }): Promise<TaskRollbackReceipt> {
+    if (opts.actor !== "human" || !opts.receipt || !opts.clientMutationId.trim())
+      throw new Error("FORBIDDEN_ROLLBACK：仅人可带幂等键回退任务");
+    const db = this.graph.db;
+    const intentKey = `task.rollback:${opts.clientMutationId}`;
+    // 已成功的重放由 client_mutations 直接返回。只有开始事件时，不能再清理中断后新增的文件。
+    if (db.get("SELECT 1 FROM events WHERE idempotency_key=?", intentKey))
+      throw new Error("ROLLBACK_UNSAFE：上次回退中断，请核实现场后重新确认，不可自动重放");
+    const task = this.graph.get(id);
+    if (!task?.worktreePath || !task.repoRef || !task.baseSha || task.rollbackRef !== task.baseSha ||
+        !task.branch || task.nodeId !== "server")
+      throw new Error("ROLLBACK_UNSAFE：仅可回退已登记固定基线的本机隔离工作树");
+    if (task.disconnectSnapshot && !task.disconnectSnapshot.reconciled)
+      throw new Error("UNRECONCILED_DISCONNECT：回退前请先对账断连现场");
+    if ((opts.expectedOwnerRunId !== undefined && opts.expectedOwnerRunId !== task.ownerRunId) ||
+        (opts.expectedDeliveryRunId !== undefined && opts.expectedDeliveryRunId !== task.deliveryRunId))
+      throw new Error("ROLLBACK_UNSAFE：任务写者或交付已变更，请刷新后重新确认");
+    const { projectId, branch, worktreePath, rollbackRef } = task;
+    const binding = () => db.get<{ config: string | null }>(
+      "SELECT repo_config_json config FROM projects WHERE id=?", projectId)?.config;
+    const config = binding();
+    const repo: ProjectRepoConfig | null = config ? JSON.parse(config) : null;
+    if (repo?.repoRef !== task.repoRef) throw new Error("ROLLBACK_UNSAFE：项目仓库绑定已变更");
+    assertTrustedRunner(repo, "server");
+    const operationId = ulid();
+    const ownerRunId = `rollback:${operationId}`;
+    const backupRef = `refs/pipa/rollbacks/${operationId}`;
+    // 受限作业不持有写租约，同样不得在它读取代码期间改变工作树。
+    if (db.get(`SELECT 1 FROM task_runs WHERE (task_id=? OR worktree_path=?) AND status IN ('queued','running')
+        UNION ALL SELECT 1 FROM runner_jobs WHERE (task_id=? OR cwd=?) AND status IN ('queued','running') LIMIT 1`,
+        id, worktreePath, id, worktreePath) ||
+        !opts.leases.acquire({ taskId: id, ownerRunId, nodeId: "server", worktreePath, branch }).ok)
+      throw new Error("LEASE_BUSY：任务或工作树有活跃租约、排队或运行中的作业，请先停止后再回退");
+
+    const event = (type: string, payload: Omit<TaskRollbackReceipt, "rolledBackAt">, ts: number, key?: string) =>
+      db.run("INSERT INTO events(id,type,target,payload,created_at,idempotency_key) VALUES(?,?,?,?,?,?)",
+        ulid(), type, `project:${projectId}`, JSON.stringify(payload), ts, key ?? null);
+    const facts = (fromSha: string) => ({
+      taskId: id, projectId, actor: "human" as const, branch, fromSha, rollbackRef, backupRef,
+      deliveryRunId: task.deliveryRunId ?? null,
+    });
+    try {
+      const fromSha = await this.worktrees.rollbackTaskWorktree({
+        projectId, taskId: id, repoConfig: repo, worktreePath, branch, rollbackRef, backupRef, signal: opts.signal,
+        beforeReset: sha => db.write(() => {
+          if (binding() !== config) throw new Error("ROLLBACK_UNSAFE：项目绑定已变更，请刷新后再回退");
+          // Git 与 SQLite 无法共同提交。先撤销交付并记录原提交，进程中断也不能用旧绿灯验收。
+          const ts = db.now();
+          for (const stmt of retireRetries(id, ts)) db.execute(stmt);
+          resetCheckFailures(db, id, "rollback");
+          db.run(`UPDATE tasks SET delivery_run_id=NULL,pr_ref=NULL,dispatch_key=NULL,outcome_at=NULL,
+            status=CASE WHEN status='cancelled' THEN status ELSE 'waiting' END,
+            wait_reason=CASE WHEN status!='cancelled' THEN 'needs_human' END,
+            wait_summary=CASE WHEN status!='cancelled' THEN '回退尚未确认完成，请核实工作树后再派发' END,
+            updated_at=? WHERE id=?`, ts, id);
+          event("task.rollback_started", facts(sha), ts, intentKey);
+        }),
+      });
+      return db.write(() => {
+        const rolledBackAt = db.now();
+        const receipt = { ...facts(fromSha), rolledBackAt };
+        db.run(`UPDATE tasks SET wait_summary=?,updated_at=? WHERE id=? AND status='waiting'`,
+          `已回退至 ${rollbackRef.slice(0, 10)}，请确认后续安排`, rolledBackAt, id);
+        event("task.rollback", receipt, rolledBackAt);
+        return receipt;
+      }, opts.receipt);
+    } finally {
+      opts.leases.release(ownerRunId);
+    }
   }
 
   /** API 层物理禁止 Agent 删除任务记录 */

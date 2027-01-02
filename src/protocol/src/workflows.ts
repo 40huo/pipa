@@ -6,7 +6,9 @@ import type {
 } from "./index.ts";
 
 export type TaskPriority = "urgent" | "high" | "medium" | "low" | "none";
+export type AutonomyMode = "supervised" | "manual";
 export interface TaskGraphInput {
+  autonomyMode?: AutonomyMode | null;
   parentTaskId?: string | null;
   stage?: number | null;
   requiresHumanReview?: boolean;
@@ -202,6 +204,8 @@ export interface V35RpcMethods extends V34RpcMethods {
   "tasks.list": Method<TaskListFilter, Task[]>;
   "tasks.update": Method<TaskUpdateParams, Task | null>;
   "tasks.deliver": Method<Id & { headSha?: string; prRef?: string }, Task>;
+  "tasks.rollback": Method<Id & { actor?: "human"; expectedDeliveryRunId?: string | null; expectedOwnerRunId?: string | null }, import("./jobs.ts").TaskRollbackReceipt>;
+  "tasks.confirmRetry": Method<Id & { actor?: "human"; failedRunId: string }, Task>;
   "tasks.reconcile": Method<Id & { note?: string; clearSnapshot?: boolean }, Task>;
   "tasks.complete": Method<Id & { actor?: TaskUpdateParams["actor"]; note?: string; outcomeAt?: number }, Task | null>;
   "tasks.children": Method<{ parentTaskId: string }, TaskChildren>;

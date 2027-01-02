@@ -28,6 +28,8 @@ import type {
 } from "./spi.ts";
 
 export interface RunRequest {
+  /** 仅供已鉴权的人工派发入口使用，重试和模型工具不能继承。 */
+  humanDispatch?: boolean;
   collectorId?: string;
   roleId: string;
   workerOnly?: boolean;
@@ -221,6 +223,7 @@ export class RuntimeRunner {
 
     const queuedRun = await taskRuns.enqueueRun({
       id: runId,
+      humanDispatch: input.humanDispatch,
       projectId: input.projectId,
       taskId,
       requestText: input.inputText,
@@ -481,6 +484,9 @@ export class RuntimeRunner {
           throw new Error("任务不存在、已关闭或不属于指定项目");
         }
         if (existingTask.blockedCount) throw new Error("TASK_BLOCKED：前置任务尚未结束");
+        if (existingTask.checkPause) throw new Error("CHECK_PAUSED：请先由人确认检查前提");
+        if (existingTask.effectiveAutonomyMode === "manual" && !input.humanDispatch && !recovery)
+          throw new Error("FORBIDDEN_AUTONOMY：人工模式下须由人确认派发任务");
         // 未显式对账前严禁自动或手动切换到其他节点续写断连现场
         const snap = existingTask.disconnectSnapshot;
         if (
@@ -581,6 +587,7 @@ export class RuntimeRunner {
         };
         if (preQueued) {
           await taskRuns.promoteQueuedRun(runId, {
+            humanDispatch: input.humanDispatch,
             roleId,
             runtimeId,
             nodeId,

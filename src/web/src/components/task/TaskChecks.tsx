@@ -36,9 +36,11 @@ export function TaskChecks({ task }: { task: Task }) {
   const [pr, setPr] = useState("");
   const closed = task.status === "done" || task.status === "cancelled";
   const mutation = useMutation({
-    mutationFn: async (action: RequiredCheck | "deliver" | "reopen") => {
+    mutationFn: async (action: RequiredCheck | "deliver" | "reopen" | "confirm") => {
       const id = task.id;
-      if (action === "deliver") {
+      if (action === "confirm") {
+        await rpcCall("tasks.confirmRetry", { id, failedRunId: task.checkPause!.attempts[1].runId, actor: "human" }, { mutate: true });
+      } else if (action === "deliver") {
         await rpcCall("tasks.deliver", { id, prRef: pr.trim() || undefined }, { mutate: true });
       } else if (action === "reopen") {
         await rpcCall("tasks.update", { id, status: "todo" }, { mutate: true });
@@ -50,12 +52,32 @@ export function TaskChecks({ task }: { task: Task }) {
       if (action === "deliver") setPr("");
       void qc.invalidateQueries({ queryKey: qk.taskDetail(task.id) });
       void qc.invalidateQueries({ queryKey: qk.runnerJobs(task.id) });
+      void qc.invalidateQueries({ queryKey: qk.tasksAll() });
+      void qc.invalidateQueries({ queryKey: qk.now() });
     },
   });
   return (
     <Frame>
-      <FrameHeader><FrameTitle>交付与必需检查</FrameTitle></FrameHeader>
+      <FrameHeader><FrameTitle>{task.requiredChecks?.length ? "交付与必需检查" : "检查记录"}</FrameTitle></FrameHeader>
       <FramePanel className="grid min-w-0 gap-3 text-xs">
+        {task.checkPause ? (
+          <section role="alert" className="grid min-w-0 gap-2 rounded-lg border border-warning/40 bg-warning/5 p-3">
+            <strong>重复检查失败，已暂停重试</strong>
+            <p>{task.waitSummary}</p>
+            {task.checkPause.attempts.map((attempt, index) => (
+              <div key={attempt.runId} className="min-w-0 font-mono text-[11px] break-all">
+                <div>第 {index + 1} 次 · HEAD {attempt.headSha}</div>
+                <div className="text-muted-foreground">{attempt.logRef}</div>
+                <pre className="mt-1 whitespace-pre-wrap">{attempt.summary}</pre>
+              </div>
+            ))}
+            <div>
+              <Button size="xs" variant="outline" disabled={mutation.isPending} onClick={() => mutation.mutate("confirm")}>
+                已核实前提，允许重试
+              </Button>
+            </div>
+          </section>
+        ) : null}
         <div className="grid gap-1 font-mono text-[11px] break-all text-muted-foreground">
           {task.headSha ? <span className="text-foreground">候选 {task.headSha}</span> :
             <span>请在本机任务分支解决冲突、提交改动后登记 HEAD。</span>}
@@ -81,7 +103,7 @@ export function TaskChecks({ task }: { task: Task }) {
               ) : null}
               {!closed ? (
                 <Button size="xs" variant="outline" className="ms-auto"
-                  disabled={mutation.isPending || busy || !task.headSha} onClick={() => mutation.mutate(kind)}>
+                  disabled={mutation.isPending || busy || !task.headSha || !!task.checkPause} onClick={() => mutation.mutate(kind)}>
                   {result ? "重测" : "运行"}
                 </Button>
               ) : null}
@@ -94,7 +116,7 @@ export function TaskChecks({ task }: { task: Task }) {
             <Button size="xs" variant="outline" disabled={mutation.isPending} onClick={() => mutation.mutate("reopen")}>重开任务</Button>
           </div>
         ) : null}
-        {!closed && task.worktreePath ? (
+        {!closed && !task.checkPause && task.worktreePath ? (
           <div className="flex flex-wrap items-center gap-2">
             <Input className="min-w-32 flex-1" aria-label="关联 PR" value={pr}
               onChange={e => setPr(e.target.value)} placeholder="关联 PR（选填）" />
