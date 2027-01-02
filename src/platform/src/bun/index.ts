@@ -301,6 +301,7 @@ export {
   type OsSandboxBuildInput,
   type OsSandboxCommandSpec,
 } from "./sandbox.ts";
+export { buildProjectSandbox } from "./project-sandbox.ts";
 
 /** 可控内存 AlarmHost（供单机墙钟或模拟时钟单测精确校验武装时刻） */
 export class MemoryAlarmHost implements AlarmHost {

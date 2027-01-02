@@ -115,6 +115,7 @@ injectMode: on_demand
 
 ## 安全边界说明
 
+- 绑定本机 Git 仓库后，项目主管可以只读查阅代码。Worker 的项目命令需要 macOS `sandbox-exec` 或 Linux `bwrap`（`bubblewrap` 包且系统允许创建隔离命名空间）。缺少可用后端时，文件工具仍按授权工作，项目命令会拒绝执行。
 - 工作台原样保留 Agent Trace、工具回显、外溢全文、收件箱内容和监听 URL。请限制工作台、数据库和备份的访问权限，分享排障信息前检查其中的令牌和凭证。
 - **必须开启 `PIPA_MASTER_SECRET`** 后方可保存 MCP 凭证、启用 ACP / 远端节点或触发 `roles.run` / `tasks.rerun`；所有反向代理配置须保留 `/ws`、`/ws/runner` 转发且**禁止记录** `Authorization` 与 `X-Pipa-Node` 请求头。
 - 外部 ACP CLI、stdio MCP 服务与远端 `pipa runner` 属于人显式信任的执行器，白名单与最小环境变量不提供 OS 级强沙箱隔离，请使用低权限账号运行。

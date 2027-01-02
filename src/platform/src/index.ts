@@ -6,6 +6,7 @@ export type {
   PlatformEnv,
   PrecheckResult,
   SandboxBackendKind,
+  SandboxExecOptions,
   SandboxExecResult,
   SandboxExecStreamOptions,
   SandboxHost,

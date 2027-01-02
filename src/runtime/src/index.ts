@@ -91,7 +91,9 @@ export {
   type RuntimeContext,
   type ProjectSession,
 } from "./adapters/pi-durable/index.ts";
-export { RoleCompiler, allowedBuiltins, projectLeadTools } from "./role-compiler.ts";
+export {
+  RoleCompiler, allowedBuiltins, projectLeadTools, projectLeadRepoRoot, projectPermissionSummary,
+} from "./role-compiler.ts";
 export { RuntimeRegistry } from "./registry.ts";
 export { RuntimeRunner, type RunRequest } from "./runner.ts";
 export {

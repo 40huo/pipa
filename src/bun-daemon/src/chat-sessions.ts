@@ -1,6 +1,7 @@
 import type { AgentRole, ChatThread } from "@pipa/protocol";
 import {
   allowedBuiltins,
+  projectLeadRepoRoot,
   projectLeadTools,
   DynamicModelsRegistry,
   FAKE_MODEL_REF,
@@ -18,7 +19,7 @@ interface ConciergeUnit {
 
 // 会话池只保存正在打开或已打开的运行时，关停、空闲等待与模型热更新共享同一集合。
 export function createChatSessions(
-  orch: Pick<PipaLocalOrchestrator, "workspace" | "agents" | "resolveRole" | "chat" | "llmConfig">,
+  orch: Pick<PipaLocalOrchestrator, "workspace" | "agents" | "resolveRole" | "chat" | "llmConfig" | "worktrees">,
   opts: Pick<LocalOrchestratorOptions, "modelsForProject" | "defaultModel">,
   dynamicModels: DynamicModelsRegistry,
   openConciergeSession: (thread?: ChatThread, lead?: AgentRole) => Promise<ConciergeUnit>,
@@ -28,10 +29,10 @@ export function createChatSessions(
   const threads = new Map<string, Promise<ConciergeUnit>>();
   const appliedConfigSig = new WeakMap<ConciergeUnit, string>();
 
-  function configFor(role: AgentRole, projectScope = false) {
+  function configFor(role: AgentRole, projectScope = false, repoReady = false) {
     return {
       systemPrompt: role.systemPrompt,
-      allowedTools: projectScope ? projectLeadTools(role) : allowedBuiltins(role),
+      allowedTools: projectScope ? projectLeadTools(role, repoReady) : allowedBuiltins(role),
       model: role.modelRef ? parseModelRef(role.modelRef) : opts.modelsForProject
         ? opts.defaultModel ?? FAKE_MODEL_REF : dynamicModels.getActiveModelRef(),
       thinkingLevel: role.thinkingLevel,
@@ -49,7 +50,7 @@ export function createChatSessions(
     const project = thread.projectId ? await orch.workspace.getProject(thread.projectId) : null;
     const role = await lead(project?.leadRoleId);
     if (!role?.enabled) throw new Error("对话主管已停用或不存在，请重新指定主管");
-    const nextConfig = configFor(role, Boolean(project));
+    const nextConfig = configFor(role, !!project, !!(project && await projectLeadRepoRoot(project, orch.worktrees)));
     const nextSig = JSON.stringify([role.id, nextConfig]);
     let opening = threads.get(thread.id);
     if (!opening) {

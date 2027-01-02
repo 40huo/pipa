@@ -15,6 +15,7 @@ import type {
 import type { SqlStatement, UnifiedDB } from "@pipa/platform";
 import { buildOutboxInsertStatement } from "./outbox.ts";
 import {
+  type AcquireLeaseInput,
   buildLeaseResourceKeys,
   leaseAcquireStatements,
   leaseReleaseStatement,
@@ -48,6 +49,18 @@ function assertRunAllowed(db: WorkflowStore, id: string, path?: string | null, h
     throw new Error("CHECK_PAUSED：重复检查失败，请先由人确认前提或补充指令重新派发");
   if (!humanDispatch && db.get("SELECT 1 FROM manual_tasks WHERE id=?", id))
     throw new Error("FORBIDDEN_AUTONOMY：人工模式下须由人确认派发任务");
+}
+
+// 两个启动入口都在写入运行记录的同一事务内核验租约。只读主检出不登记写者，历史工作树不得带入。
+function claimWorkspace(db: WorkflowStore, input: AcquireLeaseInput, ts: number, readOnly = false) {
+  if (readOnly && input.worktreePath) throw new Error("只读执行不能持有可写工作树");
+  for (const key of buildLeaseResourceKeys(input.taskId, input.worktreePath)) {
+    const holder = db.get<{ owner_run_id: string; node_id: string }>(
+      "SELECT owner_run_id, node_id FROM write_leases WHERE resource_key=? AND status='active'", key);
+    if (holder && holder.owner_run_id !== input.ownerRunId)
+      throw new Error(`LEASE_BUSY：资源 ${key} 正被运行 ${holder.owner_run_id}（节点 ${holder.node_id}）占用，禁止并发双写`);
+  }
+  if (!readOnly) for (const stmt of leaseAcquireStatements(input, ts)) db.execute(stmt);
 }
 
 // 人工撤单、改派或手动开启新一轮时，旧的续跑通知与待决审批一起收尾，避免随后重新打开任务误触发。
@@ -269,6 +282,7 @@ export class TaskRunService {
     runId: string,
     patch: {
       humanDispatch?: boolean;
+      readOnlyWorkspace?: boolean;
       roleId?: string;
       runtimeId?: string;
       nodeId?: string;
@@ -298,20 +312,6 @@ export class TaskRunService {
 
     const updated = this.workflow.write(() => {
       assertRunAllowed(this.workflow, existing.taskId, worktreePath, patch.humanDispatch);
-      const leaseKeys = buildLeaseResourceKeys(existing.taskId, worktreePath);
-      for (const key of leaseKeys) {
-        const holder = this.workflow.get<{ owner_run_id: string; node_id: string; resource_key: string }>(
-          `SELECT owner_run_id, node_id, resource_key FROM write_leases
-           WHERE resource_key = ? AND status = 'active' LIMIT 1`,
-          key,
-        );
-        if (holder && holder.owner_run_id !== ownerRunId) {
-          throw new Error(
-            `LEASE_BUSY：资源 ${holder.resource_key} 正被运行 ${holder.owner_run_id}（节点 ${holder.node_id}）占用，禁止并发双写`,
-          );
-        }
-      }
-
       const res = this.workflow.execute({
         sql: `UPDATE task_runs SET
                 status = 'running',
@@ -342,18 +342,8 @@ export class TaskRunService {
       });
       if (!res.changes) return 0;
 
-      for (const stmt of leaseAcquireStatements(
-        {
-          taskId: existing.taskId,
-          ownerRunId,
-          nodeId,
-          worktreePath,
-          branch,
-        },
-        ts,
-      )) {
-        this.workflow.execute(stmt);
-      }
+      claimWorkspace(this.workflow, { taskId: existing.taskId, ownerRunId, nodeId, worktreePath, branch },
+        ts, patch.readOnlyWorkspace);
 
       this.workflow.execute({
         sql: `UPDATE tasks SET
@@ -468,6 +458,8 @@ export class TaskRunService {
   /** 开始一次任务执行：强制校验单写者租约、落盘 running 记录并同步任务归属字段 */
   async startRun(input: {
     id?: string;
+    humanDispatch?: boolean;
+    readOnlyWorkspace?: boolean;
     intent?: RunIntent;
     retryOf?: string;
     taskId: string;
@@ -496,22 +488,8 @@ export class TaskRunService {
     if (task?.project_id !== input.projectId) throw new Error("任务不存在或不属于当前项目");
 
     const inserted = this.workflow.write(() => {
-      assertRunAllowed(this.workflow, input.taskId, input.worktreePath);
+      assertRunAllowed(this.workflow, input.taskId, input.worktreePath, input.humanDispatch);
       // 在同一 IMMEDIATE 事务内检查任务与工作树的活跃写租约，物理杜绝并发双写
-      const leaseKeys = buildLeaseResourceKeys(input.taskId, input.worktreePath);
-      for (const key of leaseKeys) {
-        const holder = this.workflow.get<{ owner_run_id: string; node_id: string; resource_key: string }>(
-          `SELECT owner_run_id, node_id, resource_key FROM write_leases
-           WHERE resource_key = ? AND status = 'active' LIMIT 1`,
-          key,
-        );
-        if (holder && holder.owner_run_id !== ownerRunId) {
-          throw new Error(
-            `LEASE_BUSY：资源 ${holder.resource_key} 正被运行 ${holder.owner_run_id}（节点 ${holder.node_id}）占用，禁止并发双写`,
-          );
-        }
-      }
-
       const runRes = this.workflow.execute({
         sql: `INSERT INTO task_runs (
           id, task_id, project_id, focus_id, role_id, runtime_id, node_id, session_id,
@@ -544,18 +522,9 @@ export class TaskRunService {
       });
       if (!runRes.changes) return 0;
 
-      for (const stmt of leaseAcquireStatements(
-        {
-          taskId: input.taskId,
-          ownerRunId,
-          nodeId,
-          worktreePath: input.worktreePath,
-          branch: input.branch,
-        },
-        startedAt,
-      )) {
-        this.workflow.execute(stmt);
-      }
+      claimWorkspace(this.workflow, {
+        taskId: input.taskId, ownerRunId, nodeId, worktreePath: input.worktreePath, branch: input.branch,
+      }, startedAt, input.readOnlyWorkspace);
 
       this.workflow.execute({
         sql: `UPDATE tasks SET

@@ -102,6 +102,8 @@ import {
   createRuntimeHost,
   McpClientManager,
   parseModelRef,
+  projectLeadRepoRoot,
+  projectPermissionSummary,
   resolveCompactionConfig,
   runMemoryDistillAnalysis,
   runSkillDistillAnalysis,
@@ -186,6 +188,7 @@ interface ProjectUnit {
 export class PipaLocalOrchestrator {
   private readonly opts: LocalOrchestratorOptions;
   private readonly controlDataDir?: string;
+  private readonly sandbox: SandboxHost;
   private readonly now: () => number;
   private readonly sessions: ChatSessions;
   private readonly delivery: ReturnType<typeof createOutboxDelivery>;
@@ -409,7 +412,7 @@ export class PipaLocalOrchestrator {
     });
     this.taskRuns = new TaskRunService(this.db, this.now, store, this.leases);
     this.jobs = new RunnerJobService(this.db, this.now);
-    const jobSandbox =
+    this.sandbox =
       opts.sandbox ??
       new BunSandboxHost({
         workspaceRoot: sandboxRoot,
@@ -509,7 +512,7 @@ export class PipaLocalOrchestrator {
       taskRuns: this.taskRuns,
       workspace: this.workspace,
       traces: this.traces,
-      sandbox: jobSandbox,
+      sandbox: this.sandbox,
       sandboxRoot,
       controlDataDir,
       dispatchRemoteJob: (nodeId, payload) => this.nodes.runJob(nodeId, payload),
@@ -1133,14 +1136,16 @@ export class PipaLocalOrchestrator {
       new ConciergeStateService(this.db, { ...this.opts.conciergeStateOptions, now: this.now }, threadId);
   }
 
-  async projectDetail(id: string): Promise<ProjectDetail | null> {
+  async projectDetail(id: string, signal?: AbortSignal): Promise<ProjectDetail | null> {
     const project = await this.workspace.getProject(id);
     if (!project) return null;
-    const [leadRole, taskStats, documents, threads] = await Promise.all([
+    const [leadRole, taskStats, documents, threads, roles, repoRoot] = await Promise.all([
       this.sessions.lead(project.leadRoleId), this.chat.taskStats(id),
       this.bb.list({ projectId: id, limit: 500 }), this.chat.list(`project:${id}`),
+      this.agents.listRoles(), projectLeadRepoRoot(project, this.worktrees, signal),
     ]);
-    return { project, leadRole, taskStats, documents, threads };
+    return { project, leadRole, taskStats, documents, threads,
+      permissionSummary: projectPermissionSummary(project, leadRole, roles, !!repoRoot) };
   }
 
   async listChatMessages(threadId: string, limit = 50) {
@@ -1692,6 +1697,7 @@ export class PipaLocalOrchestrator {
     const { schedules } = this.projectAlarms(projectId);
     return {
       controlDataDir: this.controlDataDir,
+      worktrees: this.worktrees,
       projectId, target: `project:${projectId}`,
       dispatch: request => this.runner.run({ ...request, workerOnly: true }),
       resolveRole: (id) => this.resolveRole(id),
@@ -1748,14 +1754,7 @@ export class PipaLocalOrchestrator {
       reviewRules: this.rules,
       receipts: this.receipts,
       blobs: this.blobs,
-      sandbox: this.opts.sandbox ?? {
-        async runScript() {
-          return { ok: true, output: { wakeLlm: true } };
-        },
-        async execContainer() {
-          return { exitCode: 0, stdout: "", stderr: "" };
-        },
-      },
+      sandbox: this.sandbox,
       secrets: this.opts.secrets,
       fetchImpl: this.opts.fetchImpl,
       messaging: {

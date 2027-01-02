@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { hashPayload, type AgentConfigService } from "@pipa/core";
 import type { AgentRole, ChatThread, TaskRunUsage } from "@pipa/protocol";
 import type { McpClientManager } from "../../mcp-client.ts";
-import { allowedBuiltins, projectLeadTools } from "../../role-compiler.ts";
+import { allowedBuiltins, projectLeadRepoRoot, projectLeadTools, workerLabel, workerPermissions } from "../../role-compiler.ts";
 import type { AgentRunHandle, AgentRuntimeAdapter, CompiledRunSpec, RuntimeEvent } from "../../spi.ts";
 import { ConversationIdle } from "../../host.ts";
 import { openBunPiStorage } from "../../pi-adapter/bun-sqlite.ts";
@@ -92,7 +92,9 @@ export class PiDurableAdapter implements AgentRuntimeAdapter {
     const context = this.opts.context(projectId, sessionId);
     const project = thread?.projectId ? await context.workspace.getProject(projectId) : null;
     if (thread?.projectId && !project) throw new Error("对话所属项目不存在");
-    const allowedTools = project ? projectLeadTools(role) : allowedBuiltins(role);
+    const allowedTools = project
+      ? projectLeadTools(role, !!await projectLeadRepoRoot(project, context.worktrees))
+      : allowedBuiltins(role);
     const model = role.modelRef ? parseModelRef(role.modelRef) : context.defaultModel;
     const runtime = await PipaFocusRuntime.open({
       ...context,
@@ -101,10 +103,13 @@ export class PiDurableAdapter implements AgentRuntimeAdapter {
       conciergePrompt: role.systemPrompt,
       thinkingLevel: role.thinkingLevel,
       resolveRole: (id) => this.resolveRole(id),
-      listWorkerRoles: async () =>
+      listWorkerRoles: async (scope, ready) =>
         (await this.opts.agents.listRoles())
           .filter((r) => r.enabled && r.kind === "worker")
-          .map((r) => ({ id: r.id, slug: r.slug, name: r.name, description: r.description })),
+          .map(r => ({
+            id: r.id, slug: r.slug, name: r.name, description: r.description,
+            label: scope ? workerLabel(workerPermissions(r, scope, !!ready)) : undefined,
+          })),
       storage: await this.storage(sessionId === "concierge" ? sessionId : `chat-${await hashPayload(sessionId)}`),
     });
     await runtime.ensureRootFocus({

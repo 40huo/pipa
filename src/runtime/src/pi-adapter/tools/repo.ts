@@ -2,26 +2,37 @@ import {
   RepoError, repoEdit, repoList, repoRead, repoSearch, repoWrite, type RepoAccess,
 } from "@pipa/core";
 import { bool, defineTool, num, obj, opt, str, type ToolRegistration } from "../../host.ts";
+import { projectLeadRepoRoot } from "../../role-compiler.ts";
 import { maybeSpillOutput } from "../spill.ts";
-import { textResult, type ToolContext } from "./context.ts";
+import { textResult, type ToolContext, workspaceChanged } from "./context.ts";
 
 export function repoTools({ run, deps }: ToolContext): ToolRegistration[] {
-  if (!run || run.spec.role.kind !== "worker") return [];
-  const { role, runId, repoRoot, worktreePath } = run.spec;
-  const { onArtifact } = run;
-  const effectiveWorkspaceAccess = role.policy.workspaceAccess;
+  const lead = !run && deps.projectScope && deps.worktrees;
+  if (!lead && run?.spec.role.kind !== "worker") return [];
+  const effectiveWorkspaceAccess = lead ? "read_only" : run?.spec.role.policy.workspaceAccess;
   if (effectiveWorkspaceAccess !== "read_only" && effectiveWorkspaceAccess !== "worktree_write") return [];
+  const { repoRoot, worktreePath } = run?.spec ?? {};
   const writable = effectiveWorkspaceAccess === "worktree_write" && !!worktreePath;
-  if (!repoRoot && !writable) return [];
+  if (!lead && !repoRoot && !writable) return [];
   // 根目录只来自本轮受信宿主，绝不从参数或 workspaceDir 推导。
-  const access: RepoAccess = { effectiveWorkspaceAccess, repoRoot, worktreePath, controlDataDir: deps.controlDataDir };
-  async function invoke(operation: () => string | Promise<string>, signal?: AbortSignal) {
+  const base: RepoAccess = { effectiveWorkspaceAccess, repoRoot, worktreePath, controlDataDir: deps.controlDataDir };
+  async function invoke(operation: (access: RepoAccess) => string | Promise<string>, signal?: AbortSignal) {
     try {
       signal?.throwIfAborted();
-      const output = await operation();
+      if (await workspaceChanged(deps)) throw new RepoError("项目仓库或权限模式已变更，请重新派发");
+      const access = { ...base };
+      if (lead) {
+        // 项目会话长期复用，每次读取都要检查解绑、换库和受信节点变化。
+        const project = await deps.workspace.getProject(deps.projectId);
+        access.repoRoot = project && await projectLeadRepoRoot(project, lead, signal);
+        if (!access.repoRoot) throw new RepoError("项目本地仓库未就绪，请检查仓库绑定和受信 Runner");
+      }
+      const output = await operation(access);
       signal?.throwIfAborted();
-      const spill = await maybeSpillOutput(output, { bb: deps.bb, blobs: deps.blobs, updatedBy: `run:${runId}` });
-      if (spill.spillUri) onArtifact(spill.spillUri);
+      const spill = await maybeSpillOutput(output, {
+        bb: deps.bb, blobs: deps.blobs, updatedBy: run ? `run:${run.spec.runId}` : `project:${deps.projectId}`,
+      });
+      if (spill.spillUri) run?.onArtifact(spill.spillUri);
       return textResult(spill.text);
     } catch (error) {
       if (signal?.aborted) return textResult("仓库操作已中止", true);
@@ -37,7 +48,7 @@ export function repoTools({ run, deps }: ToolContext): ToolRegistration[] {
       replay: "safe",
       parameters: obj({ path: opt(path), max_depth: opt(num()), limit: opt(num()) }),
       execute(args, _api, ctx) {
-        return invoke(() => repoList(access, { path: args.path, maxDepth: args.max_depth, limit: args.limit }), ctx.abortSignal);
+        return invoke(access => repoList(access, { path: args.path, maxDepth: args.max_depth, limit: args.limit }), ctx.abortSignal);
       },
     }),
     defineTool({
@@ -46,7 +57,7 @@ export function repoTools({ run, deps }: ToolContext): ToolRegistration[] {
       replay: "safe",
       parameters: obj({ path, offset: opt(num()), limit: opt(num()) }),
       execute(args, _api, ctx) {
-        return invoke(() => repoRead(access, args), ctx.abortSignal);
+        return invoke(access => repoRead(access, args), ctx.abortSignal);
       },
     }),
     defineTool({
@@ -58,7 +69,7 @@ export function repoTools({ run, deps }: ToolContext): ToolRegistration[] {
         path: opt(path), glob: opt(str()), limit: opt(num()),
       }),
       execute(args, _api, ctx) {
-        return invoke(() => repoSearch(access, args, ctx.abortSignal), ctx.abortSignal);
+        return invoke(access => repoSearch(access, args, ctx.abortSignal), ctx.abortSignal);
       },
     }),
   ];
@@ -68,7 +79,7 @@ export function repoTools({ run, deps }: ToolContext): ToolRegistration[] {
       description: "仅在任务隔离工作树中创建或覆盖 UTF-8 文件，自动创建父目录。局部替换请用 repo_edit。",
       parameters: obj({ path, content: str() }),
       execute(args, _api, ctx) {
-        return invoke(() => repoWrite(access, args), ctx.abortSignal);
+        return invoke(access => repoWrite(access, args), ctx.abortSignal);
       },
     }),
     defineTool({
@@ -76,7 +87,7 @@ export function repoTools({ run, deps }: ToolContext): ToolRegistration[] {
       description: "仅在任务隔离工作树中精确替换原文，默认要求唯一命中，返回 unified diff 片段。",
       parameters: obj({ path, old_text: str(), new_text: str(), replace_all: opt(bool({ description: "替换全部匹配" })) }),
       execute(args, _api, ctx) {
-        return invoke(() => repoEdit(access, {
+        return invoke(access => repoEdit(access, {
           path: args.path, oldText: args.old_text, newText: args.new_text, replaceAll: args.replace_all,
         }), ctx.abortSignal);
       },

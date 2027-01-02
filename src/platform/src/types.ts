@@ -79,15 +79,23 @@ export interface SandboxExecResult {
   sandboxDegradeReason?: string;
 }
 
-export interface SandboxExecStreamOptions {
+export interface SandboxExecOptions {
   cwd?: string;
   timeoutMs?: number;
-  /** 允许的超时上限（默认：execContainer 为 120s 或宿主配置，execStreaming 为 1h） */
-  maxTimeoutMs?: number;
   authorizedRoot?: string;
+  /** 本机仓库仅作归属凭据，写权限的唯一根是已核实的工作树。 */
+  repoRoot?: string;
+  readOnly?: boolean;
+  allowNetwork?: boolean;
+  allowGitWrite?: boolean;
   /** 可选单次调用覆盖沙箱模式（auto / os / process） */
   sandboxMode?: SandboxMode;
   signal?: AbortSignal;
+}
+
+export interface SandboxExecStreamOptions extends SandboxExecOptions {
+  /** 允许的超时上限（默认：execContainer 为 120s 或宿主配置，execStreaming 为 1h） */
+  maxTimeoutMs?: number;
   /** 可选隔离 HOME 目录（仅受控作业如 preview 使用，防止缓存写入代码仓库） */
   homeDir?: string;
   /** 仅用于受控作业传递非密钥运行参数（如隔离端口、临时数据目录） */
@@ -113,7 +121,7 @@ export interface SandboxHost {
   execContainer(
     projectId: string,
     cmd: string,
-    opts?: { cwd?: string; timeoutMs?: number; authorizedRoot?: string; sandboxMode?: SandboxMode },
+    opts?: SandboxExecOptions,
   ): Promise<{
     exitCode: number;
     stdout: string;
