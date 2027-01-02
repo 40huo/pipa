@@ -1,5 +1,5 @@
 // 今日待决拍板面板（内嵌于 /inbox?view=decisions，原 /now 重定向至此）
-import type { ActionGate } from "@pipa/protocol";
+import type { ActionGate, InboxItem } from "@pipa/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -12,7 +12,7 @@ import {
   ShieldAlert,
   Sparkles,
 } from "lucide-react";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert.tsx";
 import { Badge } from "@/components/ui/badge.tsx";
 import { Button } from "@/components/ui/button.tsx";
@@ -28,6 +28,10 @@ import { Frame, FrameHeader, FramePanel, FrameTitle } from "@/components/ui/fram
 import { Skeleton } from "@/components/ui/skeleton.tsx";
 import { toastManager } from "@/components/ui/toast.tsx";
 import { errorMessage } from "@/lib/utils.ts";
+import {
+  MemoryProposalCard,
+  type MemoryProposalConflict,
+} from "../components/MemoryProposalCard.tsx";
 import { StatusDot } from "../components/StatusDot.tsx";
 import { formatDateTime } from "../lib/format.ts";
 import { api, qk } from "../lib/query.ts";
@@ -41,6 +45,7 @@ interface NowDecisionsPanelProps {
 export function NowDecisionsPanel({ onOpenInboxPlan }: NowDecisionsPanelProps) {
   const navigate = useNavigate();
   const qc = useQueryClient();
+  const [memoryConflicts, setMemoryConflicts] = useState<Record<string, MemoryProposalConflict>>({});
 
   const snapQuery = useQuery({ queryKey: qk.now(), queryFn: api.now });
   const rolesQuery = useQuery({ queryKey: qk.roles(), queryFn: api.roles });
@@ -92,6 +97,52 @@ export function NowDecisionsPanel({ onOpenInboxPlan }: NowDecisionsPanelProps) {
         type: "info",
       });
     },
+  });
+
+  const adoptMemoryMutation = useMutation({
+    mutationFn: (item: InboxItem) =>
+      rpcCall("inbox.memoryProposals.adopt", { id: item.id, actor: "human" }, { mutate: true }),
+    onSuccess: (res, item) => {
+      if (!res.ok) {
+        setMemoryConflicts((prev) => ({ ...prev, [item.id]: res }));
+        toastManager.add({
+          title: "目标记忆文档已更新（OCC 冲突）",
+          description: `期望版本 ${res.expectedVersion}，当前版本 ${res.currentVersion}`,
+          type: "warning",
+        });
+        return;
+      }
+      setMemoryConflicts((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      void qc.invalidateQueries({ queryKey: qk.now() });
+      void qc.invalidateQueries({ queryKey: qk.inboxItemsAll() });
+      void qc.invalidateQueries({ queryKey: qk.docsList() });
+      toastManager.add({
+        title: "已采纳并原子写入记忆文档",
+        description: `${res.entry.uri} (r${res.entry.rev})`,
+        type: "success",
+      });
+    },
+    onError: (err) => toastManager.add({ title: errorMessage(err), type: "error" }),
+  });
+
+  const dismissMemoryMutation = useMutation({
+    mutationFn: (item: InboxItem) =>
+      rpcCall("inbox.memoryProposals.dismiss", { id: item.id, actor: "human" }, { mutate: true }),
+    onSuccess: (_d, item) => {
+      setMemoryConflicts((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      void qc.invalidateQueries({ queryKey: qk.now() });
+      void qc.invalidateQueries({ queryKey: qk.inboxItemsAll() });
+      toastManager.add({ title: "已忽略该记忆提案（留痕归档，不再重复打扰）", type: "info" });
+    },
+    onError: (err) => toastManager.add({ title: errorMessage(err), type: "error" }),
   });
 
   const snap = snapQuery.data;
@@ -440,6 +491,38 @@ export function NowDecisionsPanel({ onOpenInboxPlan }: NowDecisionsPanelProps) {
                         </Button>
                       </div>
                     </div>
+                  ))}
+                </FramePanel>
+              </Frame>
+            ) : null}
+
+            {/* 6b. 闲时记忆更新提案 */}
+            {snap && (snap.memoryProposals?.length ?? 0) > 0 ? (
+              <Frame>
+                <FrameHeader className="flex-row items-center gap-2">
+                  <FrameTitle>记忆更新提案</FrameTitle>
+                  <Badge size="sm" variant="info" className="font-mono tabular-nums">
+                    {snap.memoryProposals!.length}
+                  </Badge>
+                </FrameHeader>
+                <FramePanel className="divide-y divide-border p-0">
+                  {snap.memoryProposals!.map((proposal) => (
+                    <MemoryProposalCard
+                      key={proposal.id}
+                      item={proposal}
+                      conflict={memoryConflicts[proposal.id] ?? null}
+                      adopting={
+                        adoptMemoryMutation.isPending &&
+                        adoptMemoryMutation.variables?.id === proposal.id
+                      }
+                      dismissing={
+                        dismissMemoryMutation.isPending &&
+                        dismissMemoryMutation.variables?.id === proposal.id
+                      }
+                      onAdopt={(it) => adoptMemoryMutation.mutate(it)}
+                      onDismiss={(it) => dismissMemoryMutation.mutate(it)}
+                      onOpenDoc={(uri) => void navigate({ to: "/docs", search: { uri } })}
+                    />
                   ))}
                 </FramePanel>
               </Frame>

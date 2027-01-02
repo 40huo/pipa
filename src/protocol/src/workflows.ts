@@ -35,9 +35,99 @@ export interface TaskChildren {
   stages: { stage: number; total: number; done: number; tasks: Task[] }[];
   unstaged: Task[];
 }
-export type InboxSource = "scheduled_agent" | "webhook" | "im_channel" | "email" | "manual";
+export type InboxSource = "scheduled_agent" | "webhook" | "im_channel" | "email" | "manual" | "memory_proposal";
 export type InboxStatus = "new" | "planned" | "promoted" | "snoozed" | "dismissed";
 export type PlanStatus = "draft" | "approved" | "partially_promoted" | "archived";
+
+export type MemoryProposalOperation = "create" | "update";
+export type MemoryDistillTriggerKind = "idle_schedule" | "compaction_hook" | "manual";
+
+export interface MemoryProposalPayload {
+  kind: "memory_proposal";
+  targetUri: string;
+  layer: import("./index.ts").MemoryLayer | null;
+  operation: MemoryProposalOperation;
+  baseVersionToken: string;
+  baseRev: number;
+  rationale: string;
+  proposedBody: string;
+  sourceRefs: string[];
+  diffLines: import("./index.ts").DocDiffLine[];
+  triggerKind: MemoryDistillTriggerKind;
+  adoption?: {
+    adoptedAt: number;
+    adoptedBy: string;
+    rev: number;
+    versionToken: string;
+  } | null;
+  dismissal?: {
+    dismissedAt: number;
+    dismissedBy: string;
+    reason?: string | null;
+  } | null;
+}
+
+export interface MemoryProposalAdoptInput {
+  id: string;
+  actor?: "human" | "agent";
+  expectedVersion?: string;
+  proposedBody?: string;
+}
+
+export type MemoryProposalAdoptResult =
+  | {
+      ok: true;
+      item: InboxItem;
+      entry: import("./index.ts").BbEntry;
+    }
+  | {
+      ok: false;
+      conflict: true;
+      code: "VERSION_CONFLICT";
+      item: InboxItem;
+      uri: string;
+      expectedVersion: string;
+      currentVersion: string;
+      latestRev: number;
+      updatedBy: string;
+      latestBodyPreview: string;
+      latestDiffLines: import("./index.ts").DocDiffLine[];
+    };
+
+export interface MemoryDistillState {
+  enabled: boolean;
+  idleThresholdMs: number;
+  cooldownMs: number;
+  lastRunAt: number | null;
+  lastWindowEndAt: number;
+  pendingCompactionId: string | null;
+  pendingCompactionAt: number | null;
+  lastCompactionId: string | null;
+  lastTriggerKind: MemoryDistillTriggerKind | null;
+  lastStatus: string | null;
+  lastError: string | null;
+  pendingProposalsCount: number;
+  updatedAt: number;
+}
+
+export interface MemoryDistillConfigInput {
+  enabled?: boolean;
+  idleThresholdMs?: number;
+  cooldownMs?: number;
+}
+
+export interface MemoryDistillRunResult {
+  queued: boolean;
+  ran?: boolean;
+  reason?: string;
+  triggerKind?: MemoryDistillTriggerKind;
+  proposalsCreated?: number;
+  skippedDuplicates?: number;
+  skippedInvalid?: number;
+  windowStartMs?: number;
+  windowEndMs?: number;
+  jobId?: string | null;
+}
 export interface InboxCollector {
   id: string;
   name: string;
@@ -183,7 +273,7 @@ export type WorkflowFrame = { seq: number } & (
   | { type: "wakeup.fired"; wakeupId: string; eventId: string; firedCount: number }
 );
 export interface WakeupFilter { status?: WakeupStatus; targetKind?: WakeupTarget; targetId?: string }
-export interface InboxFilter { status?: InboxStatus; collectorId?: string; projectId?: string }
+export interface InboxFilter { status?: InboxStatus; collectorId?: string; projectId?: string; sourceKind?: InboxSource }
 type Id = { id: string };
 type Dependency = { taskId: string; blockedByTaskId: string };
 type Method<P, R> = { params: P; result: R };
@@ -224,6 +314,11 @@ export interface V35RpcMethods extends V34RpcMethods {
   "inbox.items.updateStatus": Method<Id & { status: "new" | "dismissed" | "snoozed"; snoozeUntil?: number }, InboxItem>;
   "inbox.items.snooze": Method<Id & { snoozeUntil: number }, InboxItem>;
   "inbox.items.dismiss": Method<Id, InboxItem>;
+  "inbox.memoryProposals.adopt": Method<MemoryProposalAdoptInput, MemoryProposalAdoptResult>;
+  "inbox.memoryProposals.dismiss": Method<Id & { actor?: "human" | "agent"; reason?: string }, InboxItem>;
+  "memory.distill.status": Method<Empty, MemoryDistillState>;
+  "memory.distill.update": Method<MemoryDistillConfigInput, MemoryDistillState>;
+  "memory.distill.runNow": Method<{ force?: boolean; wait?: boolean }, MemoryDistillRunResult>;
   "inbox.plans.list": Method<{ status?: PlanStatus }, InboxPlan[]>;
   "inbox.plans.get": Method<Id, InboxPlan | null>;
   "inbox.plans.generate": Method<Empty, InboxJob>;

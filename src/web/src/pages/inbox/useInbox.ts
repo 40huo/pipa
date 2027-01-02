@@ -12,6 +12,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { toastManager } from "@/components/ui/toast.tsx";
+import type { MemoryProposalConflict } from "../../components/MemoryProposalCard.tsx";
 import { api, qk } from "../../lib/query.ts";
 import { rpcCall } from "../../lib/rpc.ts";
 import {
@@ -53,6 +54,7 @@ export function useInbox({
   const [selectedActionIds, setSelectedActionIds] = useState<Set<string>>(new Set());
   const [actionDrafts, setActionDrafts] = useState<Record<string, PlanActionDraft>>({});
   const [convertingItem, setConvertingItem] = useState<InboxItem | null>(null);
+  const [memoryConflicts, setMemoryConflicts] = useState<Record<string, MemoryProposalConflict>>({});
 
   useEffect(() => {
     if (initialCollectorsOpen) setCollectorsOpen(true);
@@ -236,6 +238,52 @@ export function useInbox({
     },
   });
 
+  const adoptMemoryMutation = useMutation({
+    mutationFn: (item: InboxItem) =>
+      rpcCall("inbox.memoryProposals.adopt", { id: item.id, actor: "human" }, { mutate: true }),
+    onSuccess: (res, item) => {
+      if (!res.ok) {
+        setMemoryConflicts((prev) => ({ ...prev, [item.id]: res }));
+        toastManager.add({
+          title: "目标记忆文档存在版本冲突（OCC 保护）",
+          description: `期望 ${res.expectedVersion}，当前 ${res.currentVersion}`,
+          type: "warning",
+        });
+        return;
+      }
+      setMemoryConflicts((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      void qc.invalidateQueries({ queryKey: qk.inboxItemsAll() });
+      void qc.invalidateQueries({ queryKey: qk.docsList() });
+      void qc.invalidateQueries({ queryKey: qk.now() });
+      toastManager.add({
+        title: "已采纳并写入记忆文档",
+        description: `${res.entry.uri} (r${res.entry.rev})`,
+        type: "success",
+      });
+    },
+    onError: (err) => toastManager.add({ title: errorMessage(err), type: "error" }),
+  });
+
+  const dismissMemoryMutation = useMutation({
+    mutationFn: (item: InboxItem) =>
+      rpcCall("inbox.memoryProposals.dismiss", { id: item.id, actor: "human" }, { mutate: true }),
+    onSuccess: (_res, item) => {
+      setMemoryConflicts((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      void qc.invalidateQueries({ queryKey: qk.inboxItemsAll() });
+      void qc.invalidateQueries({ queryKey: qk.now() });
+      toastManager.add({ title: "已忽略该记忆提案（留痕归档）", type: "info" });
+    },
+    onError: (err) => toastManager.add({ title: errorMessage(err), type: "error" }),
+  });
+
   const generatePlanMutation = useMutation({
     mutationFn: () => rpcCall("inbox.plans.generate", {}, { mutate: true }),
     onSuccess: (job) => {
@@ -336,10 +384,11 @@ export function useInbox({
     convertingItem, setConvertingItem, projects, roles, enabledCollectorsCount, decisionCount,
     filteredItems, generatePlanMutation, setView, hasDraftPlan,
     queue: {
-      setMobilePane, setCollectorsOpen, statusFilter, setStatusFilter, sourceFilter,
+      navigate, setMobilePane, setCollectorsOpen, statusFilter, setStatusFilter, sourceFilter,
       setSourceFilter, quickInput, setQuickInput, expandedItemId, setExpandedItemId, hoveredItemIds,
       setHighlightedActionId, setConvertingItem, itemsAllQuery, projectMap, itemToActionMeta,
       filteredItems, quickCreateMutation, snoozeMutation, dismissMutation, restoreMutation,
+      memoryConflicts, adoptMemoryMutation, dismissMemoryMutation,
     },
     plan: {
       setMobilePane, setExpandedItemId, setHoveredItemIds, highlightedActionId, setSelectedPlanId,

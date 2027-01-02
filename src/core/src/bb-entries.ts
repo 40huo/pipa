@@ -1,5 +1,11 @@
 import type { BbEntry, BbEntrySummary, BbRevision, DocDiffLine, DocKind } from "@pipa/protocol";
-import { buildBbPreview, formatVersionToken, parseBbFrontmatter, utf8ByteLength } from "./bb-memory.ts";
+import {
+  buildBbPreview,
+  formatVersionToken,
+  parseBbFrontmatter,
+  resolveMemoryLayer,
+  utf8ByteLength,
+} from "./bb-memory.ts";
 import { parseStoredStrings } from "./stored-json.ts";
 
 export interface BbRow {
@@ -75,6 +81,7 @@ export function inferDocKind(uri: string, explicit?: DocKind): DocKind {
 
 export function rowToEntry(row: BbRow): BbEntry {
   const frontmatter = parseBbFrontmatter(row.body);
+  const memoryLayer = resolveMemoryLayer(row.uri, frontmatter);
   return {
     uri: row.uri,
     title: row.title,
@@ -89,12 +96,14 @@ export function rowToEntry(row: BbRow): BbEntry {
     updatedAt: row.updated_at,
     versionToken: formatVersionToken(row.rev, row.content_hash),
     frontmatter,
+    ...(memoryLayer ? { memoryLayer } : {}),
   };
 }
 
 export function rowToSummary(r: Partial<BbRow> & Omit<BbRow, "body">, includePreview = false): BbEntrySummary {
   const hasBody = typeof r.body === "string";
   const frontmatter = hasBody ? parseBbFrontmatter(r.body!) : null;
+  const memoryLayer = resolveMemoryLayer(r.uri, frontmatter);
   const summary: BbEntrySummary = {
     uri: r.uri,
     title: r.title,
@@ -108,6 +117,7 @@ export function rowToSummary(r: Partial<BbRow> & Omit<BbRow, "body">, includePre
     updatedAt: r.updated_at,
     versionToken: formatVersionToken(r.rev, r.content_hash),
     ...(hasBody ? { frontmatter, byteSize: utf8ByteLength(r.body!) } : {}),
+    ...(memoryLayer ? { memoryLayer } : {}),
   };
   if (includePreview && hasBody) {
     summary.preview = buildBbPreview(r.body!, frontmatter);

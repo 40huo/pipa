@@ -61,7 +61,7 @@ const builtins: RoleInput[] = [
     kind: "concierge",
     description: "统一受理需求、归类项目、派工和协调汇报。",
     systemPrompt: "明确目标与验收口径，选择合适的 Worker。维护项目活简报，仅在 Needs you / Finished / Failed 时用 post_message 汇报，否则用 no_reply_needed 保持沉默。",
-    builtinTools: [...docs, ...workflowTools, "dispatch_task", "manage_project", "manage_task", "schedule", "watch_bb", "watch_url", "unwatch_url", "post_message", "no_reply_needed"],
+    builtinTools: [...docs, ...workflowTools, "conversation_search", "dispatch_task", "manage_project", "manage_task", "schedule", "watch_bb", "watch_url", "unwatch_url", "post_message", "no_reply_needed"],
   },
   {
     slug: "researcher",
@@ -224,12 +224,18 @@ function roleStatement(r: AgentRole, mode: "seed" | "insert" | "update"): SqlSta
 
 // 标志和四个角色同事务提交，用户删改后重启不会复原。
 export function seedRoles(): SqlStatement[] {
+  const conciergeTools = builtins[0]!.builtinTools!;
+  const prevV35Tools = conciergeTools.filter((t) => t !== "conversation_search");
+  const prevPreV35Tools = prevV35Tools.filter((t) => !workflowTools.includes(t));
   return [
     // 只升级仍使用默认清单的旧总管家，不覆盖人手收窄的权限。
     {
-      sql: "UPDATE agent_roles SET builtin_tools_json=? WHERE id='concierge' AND is_builtin=1 AND builtin_tools_json=?",
-      params: [JSON.stringify(builtins[0]!.builtinTools),
-        JSON.stringify(builtins[0]!.builtinTools!.filter(t => !workflowTools.includes(t)))],
+      sql: "UPDATE agent_roles SET builtin_tools_json=? WHERE id='concierge' AND is_builtin=1 AND builtin_tools_json IN (?,?)",
+      params: [
+        JSON.stringify(conciergeTools),
+        JSON.stringify(prevV35Tools),
+        JSON.stringify(prevPreV35Tools),
+      ],
     },
     ...builtins.map((r) => roleStatement({ ...buildRole(r), id: r.slug!, isBuiltin: true }, "seed")),
     { sql: "INSERT OR IGNORE INTO meta_counters (key,value) VALUES ('roles_seeded',1)" },

@@ -1,8 +1,17 @@
 import type {
   CollectorInput, InboxCollector, InboxFilter, InboxItem, InboxItemInput, InboxJob, InboxPlan, InboxIngestReceipt,
-  InboxStatus, PlanAction, PlanInput, PlanningSchedule, PlanPromotion, PlanStage, PlanStatus, PlanTask, Task,
+  InboxStatus, MemoryDistillTriggerKind, MemoryProposalAdoptInput, MemoryProposalAdoptResult, MemoryProposalPayload,
+  PlanAction, PlanInput, PlanningSchedule, PlanPromotion, PlanStage, PlanStatus, PlanTask, Task,
 } from "@pipa/protocol";
 import { ulid } from "ulid";
+import {
+  buildVersionConflictPayload,
+  formatVersionToken,
+  isMemoryDocUri,
+  resolveMemoryLayer,
+  validateProgressiveMemoryWrite,
+} from "./bb-memory.ts";
+import { diffMarkdownLines, normalizeBbUri, type UnifiedBlackboard } from "./blackboard.ts";
 import { sha256Hex } from "./crypto.ts";
 import type { MutationReceipt } from "./idempotency.ts";
 import { assertTimezone } from "./schedules.ts";
@@ -153,9 +162,9 @@ export class InboxService {
 
   list(filter: InboxFilter = {}) {
     return this.db.all<ItemRow>(items + ` WHERE (? IS NULL OR status=?) AND (? IS NULL OR collector_id=?)
-      AND (? IS NULL OR suggested_project_id=?) ORDER BY created_at DESC,rowid DESC`,
+      AND (? IS NULL OR suggested_project_id=?) AND (? IS NULL OR source_kind=?) ORDER BY created_at DESC,rowid DESC`,
       filter.status ?? null, filter.status ?? null, filter.collectorId ?? null, filter.collectorId ?? null,
-      filter.projectId ?? null, filter.projectId ?? null).map(item);
+      filter.projectId ?? null, filter.projectId ?? null, filter.sourceKind ?? null, filter.sourceKind ?? null).map(item);
   }
   private get(id: string) {
     const row = this.db.get<ItemRow>(items + " WHERE id=?", id);
@@ -237,7 +246,24 @@ export class InboxService {
         throw new Error("INBOX_CONFLICT：不可手改规划、转化关系或重复转化");
       const wake = status === "snoozed" ? positive(until, "延后时间") : null;
       if (wake !== null && wake <= ts) throw new Error("延后时间必须在未来");
-      this.db.run("UPDATE inbox_items SET status=?,snooze_until=?,plan_id=NULL,updated_at=? WHERE id=?", status, wake, ts, id);
+      let nextRawJson: string | null = null;
+      if (cur.sourceKind === "memory_proposal" && status === "dismissed") {
+        const parsed = parseMemoryProposalPayload(cur.rawPayload);
+        if (parsed) {
+          nextRawJson = JSON.stringify({
+            ...parsed,
+            dismissal: { dismissedAt: ts, dismissedBy: "human", reason: null },
+          } satisfies MemoryProposalPayload);
+        }
+      }
+      if (nextRawJson !== null) {
+        this.db.run(
+          "UPDATE inbox_items SET status=?,snooze_until=?,plan_id=NULL,raw_payload_json=?,updated_at=? WHERE id=?",
+          status, wake, nextRawJson, ts, id,
+        );
+      } else {
+        this.db.run("UPDATE inbox_items SET status=?,snooze_until=?,plan_id=NULL,updated_at=? WHERE id=?", status, wake, ts, id);
+      }
       if (cur.planId) {
         const draft = this.getPlan(cur.planId)!;
         // 合并建议中的一条已撤回，剩余原文回到待规划队列，不能继续执行失效的整组建议。
@@ -271,7 +297,9 @@ export class InboxService {
   }
 
   private queuePlan(ts: number, scheduled: boolean): InboxJob {
-    const itemIds = this.db.all<{ id: string }>("SELECT id FROM inbox_items WHERE status='new' ORDER BY rowid").map(i => i.id);
+    const itemIds = this.db.all<{ id: string }>(
+      "SELECT id FROM inbox_items WHERE status='new' AND source_kind!='memory_proposal' ORDER BY rowid",
+    ).map(i => i.id);
     if (!itemIds.length) return { jobId: null, queued: false, itemIds };
     const jobId = `inbox.plan:${ulid()}`;
     this.db.enqueue("inbox.plan", jobId, "concierge", { itemIds, scheduled }, ts);
@@ -324,6 +352,8 @@ export class InboxService {
         if (!Array.isArray(a.inboxItemIds) || !a.inboxItemIds.length) throw new Error("每条建议必须关联收件箱条目");
         for (const ref of a.inboxItemIds) {
           const r = this.get(required(ref, "条目 ID"));
+          if (r.sourceKind === "memory_proposal")
+            throw new Error("INBOX_CONFLICT：记忆更新提案请直接采纳或忽略，不纳入任务规划");
           if (scope && (r.suggestedProjectId !== scope || (a.projectId && a.projectId !== scope)))
             throw new Error("FORBIDDEN_PROJECT_SCOPE：只能规划本项目条目");
           if (r.status !== "new" || entries.has(ref) || (allowed && !allowed.has(ref)))
@@ -400,4 +430,256 @@ export class InboxService {
       return { plan: this.getPlan(p.id)!, tasks };
     }, receipt);
   }
+
+  /**
+   * 创建待人审阅的记忆更新提案（仅落盘至 Inbox，绝不私自覆盖 bb://memory/*）：
+   * - 确定性结构校验：目标必须位于 bb://memory/*，正文通过渐进式记忆 frontmatter 与 8KB 校验，至少含 1 条来源引用；
+   * - 确定性去重：同内容指纹或已被人忽略的同目标同来源提案不再重复打扰。
+   */
+  async createMemoryProposal(
+    input: {
+      targetUri: string;
+      title: string;
+      rationale: string;
+      proposedBody: string;
+      sourceRefs: string[];
+      triggerKind: MemoryDistillTriggerKind;
+      dedupeKey?: string;
+    },
+    bb: UnifiedBlackboard,
+  ): Promise<{ created: boolean; skippedReason?: "duplicate_key" | "previously_dismissed" | "no_diff"; item?: InboxItem }> {
+    const targetUri = normalizeBbUri(input.targetUri);
+    if (!isMemoryDocUri(targetUri)) {
+      throw new Error(`MEMORY_PROPOSAL_INVALID：记忆更新提案仅允许指向 bb://memory/*（收到：${targetUri}）`);
+    }
+    const sourceRefs = [...new Set(input.sourceRefs.map((s) => s.trim()).filter(Boolean))];
+    if (sourceRefs.length === 0) {
+      throw new Error("MEMORY_PROPOSAL_INVALID：记忆更新提案必须附带至少一条来源引用（sourceRefs）");
+    }
+    const title = required(input.title, "提案标题", 1024);
+    const rationale = required(input.rationale, "提炼理由", 4000);
+    const proposedBody = required(input.proposedBody, "提议正文", 16000);
+
+    const existingDoc = (await bb.read(targetUri))?.entry ?? null;
+    if (existingDoc && existingDoc.body.trim() === proposedBody.trim()) {
+      return { created: false, skippedReason: "no_diff" };
+    }
+    const validation = validateProgressiveMemoryWrite({
+      uri: targetUri,
+      body: proposedBody,
+      isNew: !existingDoc,
+    });
+    const layer = resolveMemoryLayer(targetUri, validation.frontmatter);
+    const baseVersionToken = existingDoc
+      ? (existingDoc.versionToken ?? formatVersionToken(existingDoc.rev, existingDoc.contentHash))
+      : "new";
+    const baseRev = existingDoc?.rev ?? 0;
+    const diffLines = diffMarkdownLines(existingDoc?.body ?? "", proposedBody);
+
+    const bodyDigest = (await sha256Hex(proposedBody.trim())).slice(0, 16);
+    const dedupeKey = required(input.dedupeKey ?? `mem:${targetUri}:${bodyDigest}`, "去重键", 512);
+
+    const payload: MemoryProposalPayload = {
+      kind: "memory_proposal",
+      targetUri,
+      layer,
+      operation: existingDoc ? "update" : "create",
+      baseVersionToken,
+      baseRev,
+      rationale,
+      proposedBody,
+      sourceRefs,
+      diffLines,
+      triggerKind: input.triggerKind,
+      adoption: null,
+      dismissal: null,
+    };
+    const rawJson = JSON.stringify(payload);
+    if (rawJson.length > 64000) {
+      throw new Error("MEMORY_PROPOSAL_INVALID：提案载荷过大，请精简单主题记忆文档");
+    }
+
+    return this.db.write(() => {
+      // 1. 精确指纹去重：无论此前是 new / promoted / dismissed，绝不重复入箱或复活已丢弃条目
+      const dup = this.db.get<ItemRow>(
+        items + " WHERE coalesce(collector_id,'')='' AND source_kind='memory_proposal' AND dedupe_key=?",
+        dedupeKey,
+      );
+      if (dup) {
+        return { created: false, skippedReason: "duplicate_key" as const, item: item(dup) };
+      }
+
+      // 2. 已忽略证据集合去重：若同一 targetUri 曾被人工丢弃且历史已忽略的 sourceRefs 覆盖本提案全部证据，不再重复打扰
+      const dismissedRows = this.db.all<ItemRow>(
+        items + " WHERE source_kind='memory_proposal' AND source_ref=? AND status='dismissed'",
+        targetUri,
+      );
+      for (const row of dismissedRows) {
+        const prev = parseMemoryProposalPayload(JSON.parse(row.raw));
+        if (!prev || prev.sourceRefs.length === 0) continue;
+        const prevSet = new Set(prev.sourceRefs);
+        if (sourceRefs.every((ref) => prevSet.has(ref))) {
+          return { created: false, skippedReason: "previously_dismissed" as const, item: item(row) };
+        }
+      }
+
+      const ts = this.db.now();
+      const id = ulid();
+      const bodySummary = [
+        rationale,
+        `目标文档：${targetUri}（${existingDoc ? `更新 ${baseVersionToken}` : "新建"}）`,
+        `来源引用：${sourceRefs.join(", ")}`,
+      ].join("\n");
+      this.db.run(
+        `INSERT INTO inbox_items(id,collector_id,source_kind,source_ref,dedupe_key,title,body_md,
+          external_url,trust_level,suggested_project_id,suggested_priority,status,raw_payload_json,created_at,updated_at)
+         VALUES(?,NULL,'memory_proposal',?,?,?,?,NULL,'external_untrusted',NULL,'none','new',?,?,?)`,
+        id,
+        targetUri,
+        dedupeKey,
+        title,
+        bodySummary,
+        rawJson,
+        ts,
+        ts,
+      );
+      this.changed("item", id);
+      return { created: true, item: this.get(id) };
+    });
+  }
+
+  /**
+   * 人工采纳记忆更新提案：严格按 OCC 版本令牌原子写入目标 bb://memory/* 文档，
+   * 若目标文档在提案生成后被修改则返回 VERSION_CONFLICT 而不覆盖。
+   */
+  async adoptMemoryProposal(
+    input: MemoryProposalAdoptInput,
+    bb: UnifiedBlackboard,
+    receipt?: MutationReceipt,
+  ): Promise<MemoryProposalAdoptResult> {
+    if (input.actor === "agent") {
+      throw new Error("FORBIDDEN_AGENT_ADOPT_MEMORY：严禁 Agent 自行采纳记忆更新提案，必须由人审确认");
+    }
+    const id = required(input.id, "提案 ID");
+    const cur = this.get(id);
+    if (cur.sourceKind !== "memory_proposal") {
+      throw new Error("INBOX_CONFLICT：该收件箱条目不是记忆更新提案");
+    }
+    if (cur.status !== "new" && cur.status !== "snoozed") {
+      throw new Error("INBOX_CONFLICT：该记忆提案已处理或已忽略，不可重复采纳");
+    }
+    const payload = parseMemoryProposalPayload(cur.rawPayload);
+    if (!payload || !isMemoryDocUri(payload.targetUri)) {
+      throw new Error("INBOX_CONFLICT：记忆提案载荷损坏或目标路径非法");
+    }
+
+    const expectedVersion = (input.expectedVersion ?? payload.baseVersionToken).trim();
+    const proposedBody = input.proposedBody !== undefined ? input.proposedBody : payload.proposedBody;
+    validateProgressiveMemoryWrite({
+      uri: payload.targetUri,
+      body: proposedBody,
+      isNew: expectedVersion === "new",
+    });
+
+    const writeRes = await bb.write({
+      uri: payload.targetUri,
+      body: proposedBody,
+      ifVersion: expectedVersion,
+      updatedBy: "human",
+      message: `采纳记忆更新提案：${cur.title}`,
+    });
+
+    if (!writeRes.ok) {
+      const conflict = buildVersionConflictPayload(writeRes);
+      return {
+        ok: false,
+        conflict: true,
+        code: "VERSION_CONFLICT",
+        item: cur,
+        uri: payload.targetUri,
+        expectedVersion,
+        currentVersion: conflict.current_version,
+        latestRev: writeRes.latestRev,
+        updatedBy: writeRes.updatedBy,
+        latestBodyPreview: conflict.latest_body_preview,
+        latestDiffLines: diffMarkdownLines(writeRes.latestBody, proposedBody),
+      };
+    }
+
+    const entry = writeRes.entry;
+    return this.db.write((): MemoryProposalAdoptResult => {
+      const fresh = this.get(id);
+      if (fresh.status !== "new" && fresh.status !== "snoozed") {
+        throw new Error("INBOX_CONFLICT：提案状态在写入期间发生变化");
+      }
+      const ts = this.db.now();
+      const versionToken = entry.versionToken ?? formatVersionToken(entry.rev, entry.contentHash);
+      const nextPayload: MemoryProposalPayload = {
+        ...payload,
+        proposedBody,
+        adoption: {
+          adoptedAt: ts,
+          adoptedBy: "human",
+          rev: entry.rev,
+          versionToken,
+        },
+      };
+      this.db.run(
+        "UPDATE inbox_items SET status='promoted',snooze_until=NULL,raw_payload_json=?,updated_at=? WHERE id=?",
+        JSON.stringify(nextPayload),
+        ts,
+        id,
+      );
+      this.changed("item", id);
+      return { ok: true, item: this.get(id), entry };
+    }, receipt);
+  }
+
+  /** 人工忽略/丢弃记忆更新提案：留痕归档为 dismissed（受触发器保护不可物理删除），避免重复提炼打扰 */
+  dismissMemoryProposal(
+    input: { id: string; actor?: "human" | "agent"; reason?: string },
+    receipt?: MutationReceipt,
+  ): InboxItem {
+    if (input.actor === "agent") {
+      throw new Error("FORBIDDEN_AGENT_DISMISS_MEMORY：记忆更新提案仅允许人类裁决");
+    }
+    const id = required(input.id, "提案 ID");
+    return this.db.write(() => {
+      const cur = this.get(id);
+      if (cur.sourceKind !== "memory_proposal") {
+        throw new Error("INBOX_CONFLICT：该收件箱条目不是记忆更新提案");
+      }
+      if (cur.status === "promoted") {
+        throw new Error("INBOX_CONFLICT：已采纳的记忆提案不可忽略");
+      }
+      const ts = this.db.now();
+      const payload = parseMemoryProposalPayload(cur.rawPayload);
+      const nextRaw = payload
+        ? JSON.stringify({
+            ...payload,
+            dismissal: {
+              dismissedAt: ts,
+              dismissedBy: "human",
+              reason: input.reason?.trim() || null,
+            },
+          } satisfies MemoryProposalPayload)
+        : JSON.stringify(cur.rawPayload ?? null);
+      this.db.run(
+        "UPDATE inbox_items SET status='dismissed',snooze_until=NULL,plan_id=NULL,raw_payload_json=?,updated_at=? WHERE id=?",
+        nextRaw,
+        ts,
+        id,
+      );
+      this.changed("item", id);
+      return this.get(id);
+    }, receipt);
+  }
+}
+
+export function parseMemoryProposalPayload(raw: unknown): MemoryProposalPayload | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (rec.kind !== "memory_proposal") return null;
+  if (typeof rec.targetUri !== "string" || typeof rec.proposedBody !== "string") return null;
+  return rec as unknown as MemoryProposalPayload;
 }

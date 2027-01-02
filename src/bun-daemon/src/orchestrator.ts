@@ -16,6 +16,8 @@ import {
   type ConciergeStatus,
   type DomainEvent,
   type ExecutionReceipt,
+  type MemoryDistillRunResult,
+  type MemoryDistillTriggerKind,
   PIPA_VERSION,
   type PresenceState,
   type PushNotification,
@@ -53,6 +55,8 @@ import {
   hashPayload,
   ImChannelService,
   LlmConfigService,
+  MemoryDistillService,
+  type MemoryDistillServiceOptions,
   MutationIdempotencyService,
   type MutationReceipt,
   NotificationPolicyService,
@@ -62,6 +66,7 @@ import {
   ReportCadenceService,
   ReviewRuleService,
   RunnerJobService,
+  searchConversationArchives,
   TaskRunService,
   UnifiedBlackboard,
   UrlWatchService,
@@ -88,6 +93,7 @@ import {
   McpClientManager,
   parseModelRef,
   resolveCompactionConfig,
+  runMemoryDistillAnalysis,
   RuntimeRunner,
   type ConciergeSession,
   type RuntimeContext,
@@ -138,6 +144,7 @@ export interface LocalOrchestratorOptions {
   onGateResolved?: (gate: ActionGate) => Promise<void> | void;
   conciergeStateOptions?: Omit<ConciergeStateOptions, "now">;
   compaction?: CompactionThresholds;
+  memoryDistill?: Omit<MemoryDistillServiceOptions, "now">;
   watchOptions?: Omit<UrlWatchServiceOptions, "now" | "encryptionSecret" | "fetchImpl" | "secrets">;
   /** runner_offline 任务在 Now 浮出前的静默等待阈值（默认 30min） */
   runnerOfflineAlertMs?: number;
@@ -204,6 +211,7 @@ export class PipaLocalOrchestrator {
   readonly bb: UnifiedBlackboard;
   readonly workspace: WorkspaceService;
   readonly inbox: InboxService;
+  readonly memoryDistill: MemoryDistillService;
   readonly wakeups: WakeupService;
   private readonly workflowListeners = new Set<(frame: WorkflowFrame) => void>();
   readonly chat: ChatService;
@@ -331,6 +339,10 @@ export class PipaLocalOrchestrator {
     });
     this.workspace = new WorkspaceService(this.db, this.bb, this.now, store, this.worktrees);
     this.inbox = new InboxService(this.workspace.graph, opts.defaultTimezone);
+    this.memoryDistill = new MemoryDistillService(this.db, {
+      ...opts.memoryDistill,
+      now: this.now,
+    });
     this.wakeups = new WakeupService(store, opts.defaultTimezone);
     this.originMessages = new OriginMessageService(this.db, this.now);
     this.conciergeState = new ConciergeStateService(this.db, {
@@ -596,6 +608,192 @@ export class PipaLocalOrchestrator {
     return this.activeChatTurns.has(threadId);
   }
 
+  /** 判断当前是否有活跃会话轮次，避免闲时记忆提炼与前台对话争抢 */
+  isSystemBusyForDistill(): boolean {
+    return this.activeChatTurns.size > 0;
+  }
+
+  /** 执行受控只读记忆提炼分析，产出仅落入 Inbox 待人审阅，绝不私自覆盖 bb://memory/* */
+  async executeMemoryDistillJob(input: {
+    windowStartMs: number;
+    windowEndMs: number;
+    triggerKind: MemoryDistillTriggerKind;
+    compactionId?: string | null;
+    manual?: boolean;
+  }): Promise<MemoryDistillRunResult> {
+    const nowMs = this.now();
+    try {
+      const evidence = await this.memoryDistill.collectEvidence(
+        input.windowStartMs,
+        input.windowEndMs,
+      );
+      if (!evidence.hasEvidence) {
+        await this.memoryDistill.markCompleted({
+          windowEndMs: input.windowEndMs,
+          compactionId: input.compactionId,
+          proposalsCreated: 0,
+          skippedDuplicates: 0,
+          skippedInvalid: 0,
+          nowMs,
+        });
+        return {
+          queued: false,
+          ran: true,
+          reason: "no_new_evidence",
+          triggerKind: input.triggerKind,
+          proposalsCreated: 0,
+          skippedDuplicates: 0,
+          skippedInvalid: 0,
+          windowStartMs: input.windowStartMs,
+          windowEndMs: input.windowEndMs,
+        };
+      }
+
+      const memSummaries = await this.bb.list({ prefix: "bb://memory/", limit: 40 });
+      const existingMemories = [];
+      for (const summary of memSummaries) {
+        const read = await this.bb.read(summary.uri);
+        if (!read) continue;
+        existingMemories.push({
+          uri: read.entry.uri,
+          rev: read.entry.rev,
+          versionToken: read.entry.versionToken,
+          memoryLayer: read.entry.memoryLayer ?? null,
+          body: read.entry.body,
+        });
+      }
+      const dismissedHints = await this.memoryDistill.listDismissedHints(30);
+
+      const conciergeRole = await this.sessions.lead();
+      const modelRef = conciergeRole?.modelRef
+        ? parseModelRef(conciergeRole.modelRef)
+        : this.opts.modelsForProject
+          ? (this.opts.defaultModel ?? FAKE_MODEL_REF)
+          : this.dynamicModels.getActiveModelRef();
+      const models = this.opts.modelsForProject
+        ? this.opts.modelsForProject("personal-ops")
+        : this.dynamicModels.models;
+
+      const outcome = await runMemoryDistillAnalysis({
+        models,
+        modelRef,
+        evidence,
+        existingMemories,
+        dismissedHints,
+        nowMs,
+      });
+
+      if (!outcome.executed) {
+        await this.memoryDistill.markFailed(
+          outcome.reason === "model_unconfigured" ? "未配置可用模型，跳过记忆提炼" : "记忆提炼未执行",
+          nowMs,
+        );
+        return {
+          queued: false,
+          ran: false,
+          reason: outcome.reason ?? "skipped",
+          triggerKind: input.triggerKind,
+          proposalsCreated: 0,
+          skippedDuplicates: 0,
+          skippedInvalid: 0,
+          windowStartMs: input.windowStartMs,
+          windowEndMs: input.windowEndMs,
+        };
+      }
+
+      let proposalsCreated = 0;
+      let skippedDuplicates = 0;
+      let skippedInvalid = outcome.invalidCount;
+
+      for (const candidate of outcome.proposals) {
+        try {
+          const res = await this.inbox.createMemoryProposal(
+            {
+              targetUri: candidate.targetUri,
+              title: candidate.title,
+              rationale: candidate.rationale,
+              proposedBody: candidate.proposedBody,
+              sourceRefs: candidate.sourceRefs,
+              triggerKind: input.triggerKind,
+            },
+            this.bb,
+          );
+          if (res.created) proposalsCreated += 1;
+          else skippedDuplicates += 1;
+        } catch {
+          skippedInvalid += 1;
+        }
+      }
+
+      await this.memoryDistill.markCompleted({
+        windowEndMs: input.windowEndMs,
+        compactionId: input.compactionId,
+        proposalsCreated,
+        skippedDuplicates,
+        skippedInvalid,
+        nowMs: this.now(),
+      });
+
+      if (outcome.usage) {
+        await this.checkBudgetAlerts();
+      }
+
+      return {
+        queued: false,
+        ran: true,
+        triggerKind: input.triggerKind,
+        proposalsCreated,
+        skippedDuplicates,
+        skippedInvalid,
+        windowStartMs: input.windowStartMs,
+        windowEndMs: input.windowEndMs,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await this.memoryDistill.markFailed(msg, this.now());
+      throw err;
+    }
+  }
+
+  /** 手动触发一次只读记忆提炼分析（可选 wait=true 立即执行并返回统计结果） */
+  async runMemoryDistillNow(opts?: { force?: boolean; wait?: boolean }): Promise<MemoryDistillRunResult> {
+    const nowMs = this.now();
+    const budgetState = await this.budget.getGuardState(nowMs);
+    if (budgetState.hardCircuitOpen && !budgetState.config.allowManualWhenExceeded) {
+      throw new Error(
+        `BUDGET_EXCEEDED：${budgetState.warningMessage ?? "已达到全局预算上限，当前配置禁止手动触发记忆提炼"}`,
+      );
+    }
+    const queued = await this.memoryDistill.evaluateAndEnqueueDue(nowMs, {
+      force: opts?.force ?? true,
+      triggerKind: "manual",
+      skipIdleCheck: true,
+    });
+    if (!queued.queued) return queued;
+    if (opts?.wait === false || this.opts.deferDeliveryToOutbox) {
+      if (!this.opts.deferDeliveryToOutbox) {
+        this.wakeDeliveries("memory.distill", nowMs);
+      }
+      return queued;
+    }
+    const state = await this.memoryDistill.getState();
+    const res = await this.executeMemoryDistillJob({
+      windowStartMs: queued.windowStartMs ?? 0,
+      windowEndMs: queued.windowEndMs ?? nowMs,
+      triggerKind: "manual",
+      compactionId: state.pendingCompactionId,
+      manual: true,
+    });
+    if (queued.jobId) {
+      await this.db.run(
+        `UPDATE outbox SET status = 'delivered', attempts = attempts + 1, delivered_at = ?
+         WHERE idempotency_key = ? AND status != 'delivered'`,
+        [this.now(), queued.jobId],
+      );
+    }
+    return { ...res, jobId: queued.jobId };
+  }
+
   async ensureProjectThread(projectId: string): Promise<ChatThread> {
     const id = `project:${projectId}`;
     await this.db.run(
@@ -717,7 +915,7 @@ export class PipaLocalOrchestrator {
     await orch.discoverActiveSchedules();
     if (opts.autoDrainOnOpen !== false && !opts.deferDeliveryToOutbox) {
       // 主管派活可能等待人工审批。必须先让服务能够接收审批，补送仍跟随停机排水。
-      const asyncTypes: DeliveryType[] = ["task.dispatch", "inbox.plan", "inbox.collect", "wakeup.fired"];
+      const asyncTypes: DeliveryType[] = ["task.dispatch", "inbox.plan", "inbox.collect", "wakeup.fired", "memory.distill"];
       await orch.outbox.drain(orch.delivery.deliverOutboxItem, orch.now(), 50, { except: asyncTypes });
       for (const type of asyncTypes) orch.wakeDeliveries(type);
     }
@@ -1327,6 +1525,7 @@ export class PipaLocalOrchestrator {
       workspace: this.workspace, inbox: this.inbox, wakeups: this.wakeups,
       originMessages: this.originMessages,
       conciergeState: this.threadState(threadId),
+      searchConversations: (searchOpts) => searchConversationArchives(this.db, searchOpts),
       traces: this.traces,
       urlWatches: this.urlWatches,
       onConciergeStateChanged: () => {
@@ -1337,6 +1536,9 @@ export class PipaLocalOrchestrator {
       },
       onContextUsageChanged: async (usage) => {
         await this.emitContextUsage(usage);
+      },
+      onCompactionRecorded: async (compaction) => {
+        await this.memoryDistill.noteCompaction(compaction);
       },
       onTurnIdle: () => {
         this.wakePendingConciergeUpdates();
@@ -1436,6 +1638,11 @@ export class PipaLocalOrchestrator {
 
     // 检查全局日/月预算并触发软告警/硬熔断状态同步
     await this.checkBudgetAlerts(currentMs);
+
+    // 评估闲时记忆自动提炼（空闲 + 冷却 + 有新证据才入队，无新证据 0-Token 跳过）
+    await this.memoryDistill.evaluateAndEnqueueDue(currentMs, {
+      busy: this.isSystemBusyForDistill(),
+    });
 
     if (!this.opts.deferDeliveryToOutbox) {
       await this.drainOutbox(currentMs);

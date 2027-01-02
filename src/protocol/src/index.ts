@@ -21,9 +21,43 @@ export type DocKind =
   | "template"
   | "scratch";
 
+export type MemoryLayer = "profile" | "semantic" | "episodic";
+
 export interface BbFrontmatter {
   name?: string;
   description?: string;
+  layer?: MemoryLayer;
+  sourceRefs?: string[];
+  updatedAt?: string;
+}
+
+export interface WorkingStateData {
+  /** 用户历史纠正（中途纠偏、Steer 与审阅反馈） */
+  userCorrections: string[];
+  /** 长期约束与不可违背边界 */
+  longTermConstraints: string[];
+  /** 待答问题与待拍板事项 */
+  openQuestions: string[];
+  /** 已知缺口与待核实项 */
+  knownGaps: string[];
+  sourceRefs?: string[];
+  updatedAt?: string;
+}
+
+export interface ConversationSearchHit {
+  source: "concierge" | "origin";
+  id: string;
+  threadId: string | null;
+  projectId: string | null;
+  role: "user" | "assistant" | "system" | "external";
+  channel?: OriginChannel | null;
+  actorKind?: OriginActorKind | null;
+  originMessageId?: string | null;
+  turnId?: string | null;
+  createdAt: number;
+  excerpt: string;
+  body: string;
+  truncated: boolean;
 }
 
 export interface BbEntry {
@@ -42,6 +76,8 @@ export interface BbEntry {
   versionToken?: string;
   /** v3.3 渐进式记忆元信息 */
   frontmatter?: BbFrontmatter | null;
+  /** v3.8 三层记忆归属（profile / semantic / episodic，兼容扁平记忆为 null） */
+  memoryLayer?: MemoryLayer | null;
 }
 
 export interface BbEntrySummary {
@@ -59,6 +95,8 @@ export interface BbEntrySummary {
   versionToken?: string;
   /** v3.3 渐进式记忆元信息 */
   frontmatter?: BbFrontmatter | null;
+  /** v3.8 三层记忆归属（profile / semantic / episodic） */
+  memoryLayer?: MemoryLayer | null;
   byteSize?: number;
   preview?: string;
 }
@@ -937,6 +975,8 @@ export interface NowSnapshot {
   activeSchedules: ScheduleRecord[];
   pendingReports: ReportRecord[];
   proposedRules: ReviewRule[];
+  /** v3.8 闲时自动提炼生成的待审记忆更新提案（来自 inbox_items source_kind='memory_proposal'） */
+  memoryProposals?: import("./workflows.ts").InboxItem[];
   unknownReceipts: ExecutionReceipt[];
   auditAlerts: Array<{ reportId: string; periodKey: string; docUri: string; gaps: ReportAuditGap[] }>;
   /** v3.3 后台静默推进中脉冲摘要 */

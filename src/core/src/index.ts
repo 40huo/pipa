@@ -13,16 +13,50 @@ export {
   buildVersionConflictPayload,
   CONFLICT_BODY_PREVIEW_MAX_CHARS,
   formatVersionToken,
+  formatWorkingStateIndex,
+  formatWorkingStateMarkdown,
+  hasWorkingStateContent,
+  inferMemoryLayerFromUri,
+  isMemoryDocUri,
+  isMemoryLayer,
   isProgressiveMemoryUri,
   MEMORY_DESCRIPTION_MAX_CHARS,
   MEMORY_HARD_LIMIT_BYTES,
+  MEMORY_LAYER_PREFIXES,
+  MEMORY_LAYERS,
   MEMORY_SOFT_LIMIT_BYTES,
+  MEMORY_SOURCE_REF_MAX_CHARS,
+  MEMORY_SOURCE_REFS_MAX_COUNT,
   parseBbFrontmatter,
   parseVersionToken,
+  parseWorkingStateMarkdown,
+  resolveMemoryLayer,
+  resolveWorkingStateUri,
   utf8ByteLength,
   validateProgressiveMemoryWrite,
+  WORKING_STATE_GLOBAL_URI,
   type ParsedVersionToken,
 } from "./bb-memory.ts";
+export {
+  CONVERSATION_SEARCH_TRUST_NOTE,
+  searchConversationArchives,
+  type ConversationSearchOptions,
+} from "./conversation-search.ts";
+export {
+  buildMemoryDistillPrompt,
+  DEFAULT_MEMORY_DISTILL_COOLDOWN_MS,
+  DEFAULT_MEMORY_DISTILL_IDLE_MS,
+  isMemoryDistillSchedulePrompt,
+  MEMORY_DISTILL_SCHEDULE_MARKER,
+  MemoryDistillService,
+  MIN_MEMORY_DISTILL_COOLDOWN_MS,
+  MIN_MEMORY_DISTILL_IDLE_MS,
+  parseDistillModelOutput,
+  type CandidateMemoryProposal,
+  type ExistingMemoryDocForDistill,
+  type MemoryDistillEvidenceBundle,
+  type MemoryDistillServiceOptions,
+} from "./memory-distill.ts";
 export { ExecutionTraceService, type TraceTarget } from "./traces.ts";
 export { ChatService, chatScope } from "./chat.ts";
 export {
@@ -222,7 +256,7 @@ export { WorkflowStore, type DeliveryType } from "./workflow-store.ts";
 export { WakeupService } from "./wakeups.ts";
 export { TaskGraph, type TaskPatch, type NewTask } from "./task-graph.ts";
 export { inspectDelivery, type InspectedDelivery } from "./commit-delivery.ts";
-export { InboxService } from "./inbox.ts";
+export { InboxService, parseMemoryProposalPayload } from "./inbox.ts";
 export {
   buildLeaseResourceKeys,
   leaseAcquireStatements,

@@ -2,6 +2,7 @@ import type {
   TaskUpdateParams,
   InboxItemInput,
   InboxStatus,
+  MemoryDistillConfigInput,
   PlanPromotion,
   PlanStatus,
   WakeupInput,
@@ -26,6 +27,59 @@ export async function workflowsRpc({ c, orch, opts, req, p, ok, fail, mutate }: 
       return ok(await mutate(async r => orch.inbox.change(String(p.id),
         req.method === "inbox.items.snooze" ? "snoozed" : req.method === "inbox.items.dismiss" ? "dismissed" :
           p.status as InboxStatus, p.snoozeUntil as number | undefined, r)));
+    case "inbox.memoryProposals.adopt":
+      if (p.actor === "agent") return fail("FORBIDDEN", "仅人类可采纳记忆更新提案", 403);
+      return ok(
+        await mutate(async r => {
+          await orch.recordUserActivity();
+          return orch.inbox.adoptMemoryProposal(
+            {
+              id: String(p.id ?? ""),
+              actor: "human",
+              expectedVersion: typeof p.expectedVersion === "string" ? p.expectedVersion : undefined,
+              proposedBody: typeof p.proposedBody === "string" ? p.proposedBody : undefined,
+            },
+            orch.bb,
+            r,
+          );
+        }),
+      );
+    case "inbox.memoryProposals.dismiss":
+      if (p.actor === "agent") return fail("FORBIDDEN", "仅人类可忽略记忆更新提案", 403);
+      return ok(
+        await mutate(async r => {
+          await orch.recordUserActivity();
+          return orch.inbox.dismissMemoryProposal(
+            {
+              id: String(p.id ?? ""),
+              actor: "human",
+              reason: typeof p.reason === "string" ? p.reason : undefined,
+            },
+            r,
+          );
+        }),
+      );
+    case "memory.distill.status":
+      return ok(await orch.memoryDistill.getState());
+    case "memory.distill.update":
+      if (p.actor === "agent") return fail("FORBIDDEN", "仅人类可修改闲时记忆提炼配置", 403);
+      return ok(
+        await mutate(async () => {
+          await orch.recordUserActivity();
+          return orch.memoryDistill.updateConfig(p as unknown as MemoryDistillConfigInput);
+        }),
+      );
+    case "memory.distill.runNow":
+      if (p.actor === "agent") return fail("FORBIDDEN", "仅人类可手动触发记忆提炼", 403);
+      return ok(
+        await mutate(async () => {
+          await orch.recordUserActivity();
+          return orch.runMemoryDistillNow({
+            force: p.force !== false,
+            wait: p.wait !== false,
+          });
+        }),
+      );
     case "inbox.plans.schedule.get": return ok(orch.inbox.getSchedule());
     case "inbox.plans.schedule.set": return ok(await mutate(async r => orch.inbox.setSchedule(
       p.scheduleExpr as string | null, p.timezone as string | undefined, r)));

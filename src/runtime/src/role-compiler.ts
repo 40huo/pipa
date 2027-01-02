@@ -22,7 +22,7 @@ const worker = new Set([
   "notify",
   "manage_task",
 ]);
-const concierge = new Set([...workflowTools, "dispatch_task", "manage_project", "schedule", "watch_bb", "post_message", "no_reply_needed"]);
+const concierge = new Set([...workflowTools, "conversation_search", "dispatch_task", "manage_project", "schedule", "watch_bb", "post_message", "no_reply_needed"]);
 
 export function allowedBuiltins(role: AgentRole): string[] {
   return role.builtinTools.filter(
@@ -38,6 +38,7 @@ export function allowedBuiltins(role: AgentRole): string[] {
 export function projectLeadTools(role: AgentRole): string[] {
   const coordination = [
     ...workflowTools,
+    "conversation_search",
     "bb_read", "bb_list", "bb_search", "bb_write", "bb_append", "bb_patch",
     "dispatch_task", "manage_task", "watch_url", "unwatch_url", "read_origin_intent",
     "post_message", "no_reply_needed",

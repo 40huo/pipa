@@ -1,6 +1,7 @@
 import type {
   ActionGate,
   ExecutionReceipt,
+  InboxItem,
   NowSnapshot,
   ReportAuditResult,
   ReportRecord,
@@ -27,6 +28,7 @@ export async function buildNowSnapshot(
     schedRows,
     reportRows,
     ruleRows,
+    memoryProposalRows,
     receiptRows,
     bgCounts,
     holdingRow,
@@ -51,6 +53,15 @@ export async function buildNowSnapshot(
     ),
     db.query<Record<string, unknown>>(
       `SELECT * FROM review_rules WHERE status = 'proposed' ORDER BY occurrences DESC, updated_at DESC LIMIT 30`,
+    ),
+    db.query<Record<string, unknown>>(
+      `SELECT id,collector_id,source_kind,source_ref,dedupe_key,title,body_md,external_url,trust_level,
+              suggested_project_id,suggested_priority,status,snooze_until,promoted_task_id,plan_id,
+              raw_payload_json,created_at,updated_at
+       FROM inbox_items
+       WHERE source_kind = 'memory_proposal' AND status = 'new'
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT 30`,
     ),
     db.query<Record<string, unknown>>(
       `SELECT * FROM execution_receipts WHERE delivery_status = 'unknown_halt' ORDER BY updated_at DESC LIMIT 30`,
@@ -138,6 +149,27 @@ export async function buildNowSnapshot(
     updatedAt: Number(r.updated_at),
   }));
 
+  const memoryProposals: InboxItem[] = memoryProposalRows.map((r) => ({
+    id: String(r.id),
+    collectorId: r.collector_id ? String(r.collector_id) : null,
+    sourceKind: "memory_proposal",
+    sourceRef: r.source_ref ? String(r.source_ref) : null,
+    dedupeKey: String(r.dedupe_key),
+    title: String(r.title),
+    bodyMd: String(r.body_md ?? ""),
+    externalUrl: r.external_url ? String(r.external_url) : null,
+    trustLevel: (r.trust_level === "human" ? "human" : "external_untrusted") as InboxItem["trustLevel"],
+    suggestedProjectId: r.suggested_project_id ? String(r.suggested_project_id) : null,
+    suggestedPriority: String(r.suggested_priority ?? "none") as InboxItem["suggestedPriority"],
+    status: String(r.status) as InboxItem["status"],
+    snoozeUntil: r.snooze_until != null ? Number(r.snooze_until) : null,
+    promotedTaskId: r.promoted_task_id ? String(r.promoted_task_id) : null,
+    planId: r.plan_id ? String(r.plan_id) : null,
+    rawPayload: parseStoredJson(r.raw_payload_json, null),
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
+  }));
+
   const unknownReceipts: ExecutionReceipt[] = receiptRows.map((r) => ({
     id: String(r.id),
     gateId: String(r.gate_id),
@@ -211,6 +243,7 @@ export async function buildNowSnapshot(
     })),
     pendingReports,
     proposedRules,
+    memoryProposals,
     unknownReceipts,
     auditAlerts,
     backgroundSummary: {

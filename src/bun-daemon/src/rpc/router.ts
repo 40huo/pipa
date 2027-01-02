@@ -30,6 +30,7 @@ function handlerFor(method: string) {
     case "traces":
       return workspaceRpc;
     case "inbox":
+    case "memory":
     case "wakeups":
     case "tasks":
     case "leases":
@@ -70,7 +71,7 @@ function acceptsRequestId(method: string): boolean {
     method === "runner.jobs.run" || method === "runner.jobs.cancel" ||
     method === "cadences.presets.install" ||
     method.startsWith("tasks.dependencies.") || method.startsWith("chat.") ||
-    method.startsWith("inbox.") || method.startsWith("wakeups.");
+    method.startsWith("inbox.") || method.startsWith("memory.") || method.startsWith("wakeups.");
 }
 
 export function createRpcHandler(orch: PipaLocalOrchestrator, opts: BunDaemonAppOptions) {
@@ -125,7 +126,11 @@ export function createRpcHandler(orch: PipaLocalOrchestrator, opts: BunDaemonApp
         code === "IMAGE_TOO_LARGE_FOR_MODEL" ||
         code === "INVALID_ATTACHMENT" ||
         code === "INVALID_STEER" ||
-        code === "RUN_NOT_FOUND"
+        code === "RUN_NOT_FOUND" ||
+        code === "MEMORY_FRONTMATTER_INVALID" ||
+        code === "MEMORY_SIZE_EXCEEDED" ||
+        code === "MEMORY_PROPOSAL_INVALID" ||
+        code === "INVALID_VERSION_TOKEN"
       ) {
         return fail(code, msg);
       }
