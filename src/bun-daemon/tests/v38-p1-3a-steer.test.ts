@@ -111,7 +111,6 @@ test("项目主管线程与非默认全局线程运行中 chat.send(mode=steer) 
     const lead = await orch.agents.upsertRole({
       name: "架构主管",
       slug: "arch-lead",
-      kind: "concierge",
       systemPrompt: "你是架构主管。",
     });
     const projRes = await rpcJson<Project>(base, "projects.create", {
@@ -287,6 +286,9 @@ test("同会话串行 + 不丢待审回报红线：中途 Steer 不覆盖、不�
     modelsForProject: () =>
       createScriptedTestModels((ctx) => {
         modelCalls.push(ctx.lastUserText);
+        if (ctx.messages.some((m) => m.role === "toolResult")) {
+          return { text: "完成" };
+        }
         if (ctx.lastUserText.includes("[回归汇总唤醒]") || ctx.lastUserText.includes("[静默期合并唤醒]")) {
           return {
             text: "汇总汇报已完成：包含后台交卷A与后台交卷B。",
@@ -306,9 +308,6 @@ test("同会话串行 + 不丢待审回报红线：中途 Steer 不覆盖、不�
         }
         if (ctx.lastUserText.includes("中途插话：先给摘要")) {
           return { text: "已按中途插话先给出摘要结论。" };
-        }
-        if (ctx.messages.some((m) => m.role === "toolResult")) {
-          return { text: "完成" };
         }
         firstTurnActive.resolve();
         return {
@@ -460,8 +459,7 @@ test("task_runs.steer RPC 全链路：鉴权防越权、幂等去重、实时 SS
       };
     },
   });
-  await orch.agents.upsertRole({
-    id: "plain-acp-worker",
+  const plainAcpRole = await orch.agents.upsertRole({
     slug: "plain-acp-worker",
     name: "外部 ACP Worker",
     kind: "worker",
@@ -588,7 +586,7 @@ test("task_runs.steer RPC 全链路：鉴权防越权、幂等去重、实时 SS
 
     // 5) 不支持 steer 的 ACP Worker -> 返回 409 STEER_UNSUPPORTED
     const acpLaunch = await rpcJson<TaskRunLaunchResult>(base, "roles.run", {
-      roleId: "plain-acp-worker",
+      roleId: plainAcpRole.id,
       inputText: "运行外部编码器",
     });
     expect(acpLaunch.body.ok).toBe(true);

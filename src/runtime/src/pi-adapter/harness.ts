@@ -168,12 +168,15 @@ interface TurnInput {
 }
 interface TurnReceipt { deferred?: boolean; submissionId: string; steered?: boolean; status?: "done" | "unanswered"; answerText?: string }
 
+type PiSubmission = Awaited<ReturnType<Conversation["submit"]>>;
+
 interface ActiveTurnState {
   turnId: string;
   userInitiated: boolean;
   steered: boolean;
   steeredByUser: boolean;
   trace?: ReturnType<ExecutionTraceService["recorder"]>;
+  steerSubmissions: PiSubmission[];
 }
 
 export class PipaFocusRuntime {
@@ -210,6 +213,7 @@ export class PipaFocusRuntime {
   private readonly conciergeBox: { prompt: string };
   private turnQueue = Promise.resolve();
   private activeTurn: ActiveTurnState | null = null;
+  private activeWorkerSteers: PiSubmission[] | null = null;
   private closing = false;
   private readonly pendingFinalizers = new Set<Promise<void>>();
   readonly harness: Harness;
@@ -844,6 +848,7 @@ export class PipaFocusRuntime {
         if (input.userInitiated !== false) {
           currentTurn.steeredByUser = true;
         }
+        currentTurn.steerSubmissions.push(sub);
         await this.opts.conciergeState?.appendMessage({
           role: "user",
           body: input.text,
@@ -954,8 +959,10 @@ export class PipaFocusRuntime {
     const trace = isConcierge && this.opts.conciergeState
       ? this.opts.traces?.recorder({ threadId: this.opts.conciergeState.threadId, turnId }) : undefined;
     const turnState: ActiveTurnState | null = isConcierge
-      ? { turnId, userInitiated, steered: false, steeredByUser: false, trace }
+      ? { turnId, userInitiated, steered: false, steeredByUser: false, trace, steerSubmissions: [] }
       : null;
+    const isWorkerPrimaryTurn = Boolean(this.opts.run) && input.mode !== "steer" && Boolean(input.wait);
+    const workerSteers: PiSubmission[] | null = isWorkerPrimaryTurn ? [] : null;
     const base = isConcierge ? await this.usage() : undefined;
     let stop: (() => Promise<void>) | undefined;
     let aborted = false;
@@ -990,6 +997,9 @@ export class PipaFocusRuntime {
     const clearActiveTurn = () => {
       if (turnState && this.activeTurn === turnState) {
         this.activeTurn = null;
+      }
+      if (workerSteers && this.activeWorkerSteers === workerSteers) {
+        this.activeWorkerSteers = null;
       }
     };
     const failTurn = async (error: unknown): Promise<never> => {
@@ -1034,6 +1044,9 @@ export class PipaFocusRuntime {
     if (turnState) {
       this.activeTurn = turnState;
     }
+    if (workerSteers) {
+      this.activeWorkerSteers = workerSteers;
+    }
 
     const sub = await conv.submit(
       {
@@ -1046,23 +1059,50 @@ export class PipaFocusRuntime {
       BACKGROUND_CONTEXT,
     ).catch(failTurn);
 
+    // Worker 中途 Steer：挂入当前主运行跟踪列表，确保即使主生成已完成文本输出，也等待纠偏生成完成后再关闭 Worker 会话。
+    if (this.opts.run && input.mode === "steer" && this.activeWorkerSteers) {
+      this.activeWorkerSteers.push(sub);
+    }
+
     submitted?.({ submissionId: String(sub.id) });
+
+    const readAnswerText = async (answerId: unknown): Promise<string | undefined> => {
+      if (answerId === undefined || answerId === null) return undefined;
+      const page = await conv.entries({}, 20, undefined, BACKGROUND_CONTEXT);
+      const ans = page.items.find((e) => e.id === answerId);
+      return ans ? extractAssistantText(ans.model) : undefined;
+    };
 
     const finalizeTurn = async (): Promise<{
       status: "done" | "unanswered";
       answerText?: string;
     }> => {
       try {
-        const settled = await sub.wait(BACKGROUND_CONTEXT);
-        const effectiveUserInitiated = userInitiated || Boolean(turnState?.steeredByUser);
-        let answerText: string | undefined;
-        if (settled.status === "done" && settled.answer) {
-          const page = await conv.entries({}, 10, undefined, BACKGROUND_CONTEXT);
-          const ans = page.items.find((e) => e.id === settled.answer);
-          if (ans) {
-            answerText = extractAssistantText(ans.model);
+        let settled = await sub.wait(BACKGROUND_CONTEXT);
+        let answerText =
+          settled.status === "done" ? await readAnswerText(settled.answer) : undefined;
+        let lastAnswerId = settled.status === "done" ? settled.answer : undefined;
+
+        // 若运行期间收到中途 Steer（无论是工具调用间隙还是纯文本流式期间），等待所有已受理的 Steer 收敛后再结案。
+        const steerQueue = turnState?.steerSubmissions ?? workerSteers;
+        while (steerQueue && steerQueue.length > 0) {
+          const batch = steerQueue.splice(0);
+          for (const steerSub of batch) {
+            const steerSettled = await steerSub.wait(BACKGROUND_CONTEXT);
+            settled = steerSettled;
+            if (steerSettled.status === "done" && steerSettled.answer !== undefined) {
+              if (steerSettled.answer !== lastAnswerId) {
+                const steerText = await readAnswerText(steerSettled.answer);
+                if (steerText?.trim()) {
+                  answerText = steerText;
+                }
+                lastAnswerId = steerSettled.answer;
+              }
+            }
           }
         }
+
+        const effectiveUserInitiated = userInitiated || Boolean(turnState?.steeredByUser);
         if (isConcierge && settled.status === "done" && this.opts.conciergeState) {
           let explicitEnd = false;
           await conv.commit(async (tx) => {

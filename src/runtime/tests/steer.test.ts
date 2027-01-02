@@ -218,8 +218,7 @@ test("RuntimeRunner.steerRun 对排队中 Run 和不支持 steer 的外部适配
     },
   });
 
-  await agents.upsertRole({
-    id: "acp-worker",
+  const acpRole = await agents.upsertRole({
     slug: "acp-worker",
     name: "外部编码器",
     kind: "worker",
@@ -241,12 +240,12 @@ test("RuntimeRunner.steerRun 对排队中 Run 和不支持 steer 的外部适配
     const task = await workspace.createTask({
       projectId: "personal-ops",
       title: "验证 ACP 与排队 Steer 错误",
-      roleId: "acp-worker",
+      roleId: acpRole.id,
       actor: "human",
     });
 
     const first = await runner.start({
-      roleId: "acp-worker",
+      roleId: acpRole.id,
       workerOnly: true,
       projectId: "personal-ops",
       taskId: task.id,
@@ -257,7 +256,7 @@ test("RuntimeRunner.steerRun 对排队中 Run 和不支持 steer 的外部适配
 
     // 同一任务再启第二轮，因写租约被占用进入 queued
     const second = await runner.start({
-      roleId: "acp-worker",
+      roleId: acpRole.id,
       workerOnly: true,
       projectId: "personal-ops",
       taskId: task.id,
