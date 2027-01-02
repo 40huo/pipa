@@ -94,7 +94,10 @@ export function StudioPage(props: StudioPageProps) {
             <AgentsStudioPanel
               roles={rolesQuery.data ?? []}
               onRolesChanged={async () => {
-                await qc.invalidateQueries({ queryKey: qk.roles() });
+                await Promise.all([
+                  qc.invalidateQueries({ queryKey: qk.roles() }),
+                  qc.invalidateQueries({ queryKey: qk.projectDetailsAll() }),
+                ]);
               }}
               onNotice={showNotice}
             />

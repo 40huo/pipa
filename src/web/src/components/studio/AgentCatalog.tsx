@@ -22,6 +22,7 @@ import {
 } from "@/components/ui/empty.tsx";
 import { Switch } from "@/components/ui/switch.tsx";
 import { TabsPanel } from "@/components/ui/tabs.tsx";
+import { getCapabilityBadges } from "../../lib/format.ts";
 import type { useAgentSettings } from "./useAgentSettings.ts";
 
 export function AgentCatalog({
@@ -121,6 +122,14 @@ export function AgentCatalog({
                     {r.description || "暂无职责描述"}
                   </p>
                   <div className="flex flex-wrap gap-1.5">
+                    {getCapabilityBadges(r.policy).map((b) => (
+                      <Badge key={b.label} size="sm" variant={b.variant}>
+                        {b.shield ? <Shield className="size-3" /> : null}
+                        <span>{b.label}</span>
+                      </Badge>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
                     <Badge size="sm" variant="secondary" className="font-mono tabular-nums">
                       工具 {r.builtinTools.length}
                     </Badge>
@@ -133,12 +142,6 @@ export function AgentCatalog({
                     <Badge size="sm" variant="secondary" className="font-mono tabular-nums">
                       {r.policy.maxRunMinutes}m / ${r.policy.maxCostUsd}
                     </Badge>
-                    {r.policy.allowExternalActions ? (
-                      <Badge size="sm" variant="warning">
-                        <Shield className="size-3" />
-                        <span>外写过 Gate</span>
-                      </Badge>
-                    ) : null}
                   </div>
                 </CardPanel>
 

@@ -29,8 +29,10 @@ import {
 } from "../lib/scroll-pin.ts";
 import {
   buildTraceDisplayRows,
+  extractRepoWriteSummary,
   extractToolTargetLabel,
   formatToolCompactArgs,
+  isRepoWriteTool,
   type NormalizedToolStep,
   reduceTraceSteps,
   resolveSpillUriKind,
@@ -646,12 +648,16 @@ export function AgentTraceTimeline({
                 );
               }
 
-              // 常规工具调用单行
+              // 常规工具调用单行（repo_write / repo_edit 突出文件相对路径与状态）
               const { call } = row;
               const isOpen = rowExpansion.expandedRowIds.has(row.id);
               const compactArgs = formatToolCompactArgs(call);
               const dur = formatMs(call.durationMs);
               const isErr = call.status === "error";
+              const repoWriteInfo = isRepoWriteTool(call.toolName)
+                ? extractRepoWriteSummary(call)
+                : null;
+              const displayArgs = repoWriteInfo?.path ?? compactArgs;
 
               return (
                 <TimelineRow
@@ -676,7 +682,9 @@ export function AgentTraceTimeline({
                     onClick={() => toggleRow(row.id)}
                     className="flex w-full cursor-pointer items-center gap-2 rounded-md py-0.5 text-left text-xs transition-colors hover:bg-accent/50"
                   >
-                    <span className="shrink-0 text-muted-foreground">运行</span>
+                    <span className="shrink-0 text-muted-foreground">
+                      {repoWriteInfo ? repoWriteInfo.action : "运行"}
+                    </span>
                     <span
                       className={cn(
                         "shrink-0 font-mono font-medium",
@@ -685,13 +693,27 @@ export function AgentTraceTimeline({
                     >
                       {call.toolName}
                     </span>
-                    {compactArgs ? (
-                      <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">
-                        {compactArgs}
+                    {displayArgs ? (
+                      <span
+                        title={displayArgs}
+                        className="min-w-0 flex-1 truncate font-mono text-muted-foreground"
+                      >
+                        {displayArgs}
                       </span>
                     ) : (
                       <span className="flex-1" />
                     )}
+                    {repoWriteInfo ? (
+                      <Badge
+                        size="sm"
+                        variant={
+                          isErr ? "error" : call.status === "running" ? "info" : "secondary"
+                        }
+                        className="shrink-0"
+                      >
+                        {repoWriteInfo.statusLabel}
+                      </Badge>
+                    ) : null}
                     {dur ? (
                       <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
                         {dur}

@@ -1,5 +1,10 @@
 // 项目详情外壳与 4 子页（Coss UI · Breadcrumb + InlineTitleEdit + leadRoleId 切换 + Underline Tabs）
-import type { AgentRole, ProjectRepoConfigInput, ProjectStatus } from "@pipa/protocol";
+import type {
+  AgentRole,
+  ProjectPermissionMode,
+  ProjectRepoConfigInput,
+  ProjectStatus,
+} from "@pipa/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
 import {
@@ -32,9 +37,13 @@ import { cn } from "@/lib/utils.ts";
 import { CreateTaskDialog } from "../components/CreateTaskDialog.tsx";
 import { InlineTitleEdit } from "../components/InlineTitleEdit.tsx";
 import { MarkdownRenderer } from "../components/MarkdownRenderer.tsx";
+import {
+  ProjectPermissionMatrix,
+  ProjectPermissionModeSelector,
+} from "../components/ProjectPermissionPanel.tsx";
 import { ProjectRepoConfigForm } from "../components/ProjectRepoConfigForm.tsx";
 import { WakeupList } from "../components/WakeupList.tsx";
-import { formatRelativeTime } from "../lib/format.ts";
+import { formatRelativeTime, PROJECT_PERMISSION_MODE_OPTIONS } from "../lib/format.ts";
 import { projectRepoDraft, readRepoDraft } from "../lib/project-repo.ts";
 import { api, qk } from "../lib/query.ts";
 import { rpcCall } from "../lib/rpc.ts";
@@ -320,13 +329,23 @@ export function ProjectOverviewView({ projectId }: { projectId: string }) {
       description?: string;
       instructionsMd?: string;
       repoConfig?: ProjectRepoConfigInput | null;
+      permissionMode?: ProjectPermissionMode;
     }) => {
       const updated = await rpcCall("projects.update", { id: projectId, ...fields }, { mutate: true });
       if (!updated) throw new Error("未找到该项目，请刷新后再试");
       return updated;
     },
     onSuccess: (_data, vars) => {
-      if (vars.repoConfig !== undefined) {
+      if (vars.permissionMode !== undefined) {
+        const label =
+          PROJECT_PERMISSION_MODE_OPTIONS.find((opt) => opt.value === vars.permissionMode)?.label ??
+          vars.permissionMode;
+        toastManager.add({
+          title: "项目安全模式已更新",
+          description: `当前生效模式：${label}`,
+          type: "success",
+        });
+      } else if (vars.repoConfig !== undefined) {
         setEditingRepo(false);
         toastManager.add({
           title: vars.repoConfig === null ? "已清除仓库绑定" : "项目仓库配置已保存",
@@ -499,7 +518,7 @@ export function ProjectOverviewView({ projectId }: { projectId: string }) {
 
           <Frame>
             <FrameHeader className="flex-row items-center justify-between gap-2">
-              <FrameTitle>代码仓库与隔离</FrameTitle>
+              <FrameTitle>代码仓库与权限</FrameTitle>
               <Button
                 variant="ghost"
                 size="xs"
@@ -512,7 +531,7 @@ export function ProjectOverviewView({ projectId }: { projectId: string }) {
                 {editingRepo ? "取消" : project.repoConfig ? "编辑" : "配置"}
               </Button>
             </FrameHeader>
-            <FramePanel className="flex flex-col gap-2.5 text-xs">
+            <FramePanel className="flex flex-col gap-3 text-xs">
               {editingRepo ? (
                 <form className="flex min-w-0 flex-col gap-4" onSubmit={e => {
                   e.preventDefault();
@@ -562,6 +581,28 @@ export function ProjectOverviewView({ projectId }: { projectId: string }) {
                   非研发项目无需绑定；配置后可为每个可写任务自动创建固定 SHA 独立 worktree 与分支。
                 </p>
               )}
+
+              <div className="border-t border-border pt-3">
+                <ProjectPermissionModeSelector
+                  compact
+                  value={project.permissionMode ?? "standard"}
+                  disabled={saveMutation.isPending}
+                  onChange={(nextMode) => {
+                    if (nextMode !== (project.permissionMode ?? "standard")) {
+                      saveMutation.mutate({ permissionMode: nextMode });
+                    }
+                  }}
+                />
+              </div>
+            </FramePanel>
+          </Frame>
+
+          <Frame>
+            <FrameHeader>
+              <FrameTitle>生效权限矩阵</FrameTitle>
+            </FrameHeader>
+            <FramePanel className="p-0">
+              <ProjectPermissionMatrix summary={detail.permissionSummary} />
             </FramePanel>
           </Frame>
 

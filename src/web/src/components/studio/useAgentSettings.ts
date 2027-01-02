@@ -6,11 +6,13 @@ import type {
   McpServer,
   McpServerInput,
   Project,
+  RoleCapabilities,
   RoleInput,
   Skill,
   SkillInput,
 } from "@pipa/protocol";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { resolveUiRoleCapabilities, syncToolsForCapabilityChange } from "../../lib/format.ts";
 import { type RuntimeHealthItem, rpcCall } from "../../lib/rpc.ts";
 
 export interface AgentsStudioPanelProps {
@@ -42,6 +44,130 @@ function parseKeyValues(text: string, sep: "=" | ":"): Record<string, string> | 
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+export interface RoleEditorDraft extends RoleCapabilities {
+  id?: string;
+  slug: string;
+  name: string;
+  kind: "concierge" | "worker";
+  description: string;
+  enabled: boolean;
+  systemPrompt: string;
+  runtimeId: string;
+  executionTarget: string;
+  modelRef: string;
+  thinkingLevel: "off" | "low" | "medium" | "high";
+  builtinTools: string[];
+  skillIds: string[];
+  mcpServerIds: string[];
+  allowedWorkdirsText: string;
+  maxRunMinutes: number;
+  maxCostUsd: number;
+}
+
+export function createRoleEditorDraft(r?: AgentRole): RoleEditorDraft {
+  if (r) {
+    const caps = resolveUiRoleCapabilities(r.policy);
+    return {
+      id: r.id,
+      slug: r.slug,
+      name: r.name,
+      kind: r.kind,
+      description: r.description,
+      enabled: r.enabled,
+      systemPrompt: r.systemPrompt,
+      runtimeId: r.runtimeId,
+      executionTarget: r.executionTarget,
+      modelRef: r.modelRef ?? "",
+      thinkingLevel: r.thinkingLevel,
+      builtinTools: [...r.builtinTools],
+      skillIds: [...r.skillIds],
+      mcpServerIds: [...r.mcpServerIds],
+      ...caps,
+      allowedWorkdirsText: r.policy.allowedWorkdirs.join("\n"),
+      maxRunMinutes: r.policy.maxRunMinutes,
+      maxCostUsd: r.policy.maxCostUsd,
+    };
+  }
+  return {
+    slug: "",
+    name: "",
+    kind: "worker",
+    description: "",
+    enabled: true,
+    systemPrompt: "",
+    runtimeId: "pi-durable",
+    executionTarget: "server",
+    modelRef: "",
+    thinkingLevel: "off",
+    workspaceAccess: "none",
+    shellAccess: "none",
+    externalAccess: "none",
+    blackboardAccess: "write",
+    builtinTools: ["bb_read", "bb_list", "bb_search", "bb_write", "bb_append", "bb_patch", "read_origin_intent"],
+    skillIds: [],
+    mcpServerIds: [],
+    allowedWorkdirsText: "",
+    maxRunMinutes: 30,
+    maxCostUsd: 5,
+  };
+}
+
+export function applyRoleCapabilityChange<K extends keyof RoleCapabilities>(
+  draft: RoleEditorDraft,
+  key: K,
+  value: RoleCapabilities[K],
+): RoleEditorDraft {
+  const nextCaps: RoleCapabilities = {
+    workspaceAccess: draft.workspaceAccess,
+    shellAccess: draft.shellAccess,
+    externalAccess: draft.externalAccess,
+    blackboardAccess: draft.blackboardAccess,
+    [key]: value,
+  };
+  return {
+    ...draft,
+    ...nextCaps,
+    builtinTools: syncToolsForCapabilityChange(draft.builtinTools, nextCaps, key),
+  };
+}
+
+export function buildRoleSavePayload(draft: RoleEditorDraft): RoleInput {
+  const caps: RoleCapabilities = {
+    workspaceAccess: draft.kind === "concierge" ? "none" : draft.workspaceAccess,
+    shellAccess: draft.shellAccess,
+    externalAccess: draft.externalAccess,
+    blackboardAccess: draft.blackboardAccess,
+  };
+  return {
+    id: draft.id,
+    slug: draft.slug.trim(),
+    name: draft.name.trim(),
+    kind: draft.kind,
+    description: draft.description.trim(),
+    enabled: draft.enabled,
+    systemPrompt: draft.systemPrompt,
+    runtimeId: draft.runtimeId.trim() as AgentRole["runtimeId"],
+    executionTarget: draft.executionTarget.trim() as AgentRole["executionTarget"],
+    modelRef: draft.modelRef.trim() || null,
+    thinkingLevel: draft.thinkingLevel,
+    builtinTools:
+      draft.kind === "worker"
+        ? draft.builtinTools.filter((t) => t !== "dispatch_task")
+        : draft.builtinTools,
+    skillIds: draft.skillIds,
+    mcpServerIds: draft.mcpServerIds,
+    policy: {
+      ...caps,
+      // 同步回写兼容开关，保证旧接口与读模型一致，彻底消除双重开关割裂。
+      allowShell: caps.shellAccess !== "none",
+      allowedWorkdirs: parseCsv(draft.allowedWorkdirsText),
+      allowExternalActions: caps.externalAccess === "gated_write",
+      maxRunMinutes: Number(draft.maxRunMinutes) || 30,
+      maxCostUsd: Number(draft.maxCostUsd) || 5,
+    },
+  };
+}
+
 export function useAgentSettings({
   roles,
   onRolesChanged,
@@ -55,27 +181,7 @@ export function useAgentSettings({
   const [loadingRt, setLoadingRt] = useState(false);
   const [teachOpen, setTeachOpen] = useState(false);
 
-  const [editingRole, setEditingRole] = useState<{
-    id?: string;
-    slug: string;
-    name: string;
-    kind: "concierge" | "worker";
-    description: string;
-    enabled: boolean;
-    systemPrompt: string;
-    runtimeId: string;
-    executionTarget: string;
-    modelRef: string;
-    thinkingLevel: "off" | "low" | "medium" | "high";
-    builtinTools: string[];
-    skillIds: string[];
-    mcpServerIds: string[];
-    allowShell: boolean;
-    allowedWorkdirsText: string;
-    allowExternalActions: boolean;
-    maxRunMinutes: number;
-    maxCostUsd: number;
-  } | null>(null);
+  const [editingRole, setEditingRole] = useState<RoleEditorDraft | null>(null);
 
   const [editingSkill, setEditingSkill] = useState<{
     id?: string;
@@ -143,50 +249,7 @@ export function useAgentSettings({
   }, [loadAssets]);
 
   const openRoleEditor = (r?: AgentRole) => {
-    if (r) {
-      setEditingRole({
-        id: r.id,
-        slug: r.slug,
-        name: r.name,
-        kind: r.kind,
-        description: r.description,
-        enabled: r.enabled,
-        systemPrompt: r.systemPrompt,
-        runtimeId: r.runtimeId,
-        executionTarget: r.executionTarget,
-        modelRef: r.modelRef ?? "",
-        thinkingLevel: r.thinkingLevel,
-        builtinTools: [...r.builtinTools],
-        skillIds: [...r.skillIds],
-        mcpServerIds: [...r.mcpServerIds],
-        allowShell: r.policy.allowShell,
-        allowedWorkdirsText: r.policy.allowedWorkdirs.join("\n"),
-        allowExternalActions: r.policy.allowExternalActions,
-        maxRunMinutes: r.policy.maxRunMinutes,
-        maxCostUsd: r.policy.maxCostUsd,
-      });
-    } else {
-      setEditingRole({
-        slug: "",
-        name: "",
-        kind: "worker",
-        description: "",
-        enabled: true,
-        systemPrompt: "",
-        runtimeId: "pi-durable",
-        executionTarget: "server",
-        modelRef: "",
-        thinkingLevel: "off",
-        builtinTools: ["bb_read", "bb_write", "bb_search"],
-        skillIds: [],
-        mcpServerIds: [],
-        allowShell: false,
-        allowedWorkdirsText: "",
-        allowExternalActions: false,
-        maxRunMinutes: 30,
-        maxCostUsd: 5,
-      });
-    }
+    setEditingRole(createRoleEditorDraft(r));
   };
 
   const saveEditor = async (failure: string, save: () => Promise<void>) => {
@@ -203,32 +266,7 @@ export function useAgentSettings({
   const handleSaveRole = async () => {
     if (!editingRole) return;
     return saveEditor("保存角色失败", async () => {
-      const payload: RoleInput = {
-        id: editingRole.id,
-        slug: editingRole.slug.trim(),
-        name: editingRole.name.trim(),
-        kind: editingRole.kind,
-        description: editingRole.description.trim(),
-        enabled: editingRole.enabled,
-        systemPrompt: editingRole.systemPrompt,
-        runtimeId: editingRole.runtimeId.trim() as AgentRole["runtimeId"],
-        executionTarget: editingRole.executionTarget.trim() as AgentRole["executionTarget"],
-        modelRef: editingRole.modelRef.trim() || null,
-        thinkingLevel: editingRole.thinkingLevel,
-        builtinTools:
-          editingRole.kind === "worker"
-            ? editingRole.builtinTools.filter((t) => t !== "dispatch_task")
-            : editingRole.builtinTools,
-        skillIds: editingRole.skillIds,
-        mcpServerIds: editingRole.mcpServerIds,
-        policy: {
-          allowShell: editingRole.allowShell,
-          allowedWorkdirs: parseCsv(editingRole.allowedWorkdirsText),
-          allowExternalActions: editingRole.allowExternalActions,
-          maxRunMinutes: Number(editingRole.maxRunMinutes) || 30,
-          maxCostUsd: Number(editingRole.maxCostUsd) || 5,
-        },
-      };
+      const payload = buildRoleSavePayload(editingRole);
       await rpcCall("roles.upsert", payload, {
         mutate: true,
       });

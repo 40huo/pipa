@@ -407,6 +407,9 @@ const READ_ONLY_TOOLS = new Set([
   "bb_read",
   "bb_list",
   "bb_search",
+  "repo_list",
+  "repo_read",
+  "repo_search",
   "read_file",
   "read",
   "docs_read",
@@ -416,6 +419,23 @@ const READ_ONLY_TOOLS = new Set([
   "glob",
   "grep",
 ]);
+
+export function isRepoWriteTool(toolName: string): boolean {
+  const lower = toolName.toLowerCase();
+  return lower === "repo_write" || lower === "repo_edit";
+}
+
+export function extractRepoWriteSummary(call: NormalizedToolStep): {
+  action: "写入" | "编辑";
+  path: string | null;
+  statusLabel: string;
+} {
+  const input = call.parsedInput;
+  const rawPath = input && typeof input.path === "string" && input.path.trim() ? input.path.trim() : null;
+  const action: "写入" | "编辑" = call.toolName.toLowerCase() === "repo_edit" ? "编辑" : "写入";
+  const statusLabel = call.status === "running" ? "执行中" : call.status === "error" ? "失败" : "已更新";
+  return { action, path: rawPath, statusLabel };
+}
 
 function isReadOnlyToolName(toolName: string): boolean {
   const lower = toolName.toLowerCase();
@@ -455,9 +475,14 @@ export function extractToolTargetLabel(call: NormalizedToolStep): string {
 export function formatToolCompactArgs(call: NormalizedToolStep): string {
   const input = call.parsedInput;
   if (input) {
+    if (isRepoWriteTool(call.toolName)) {
+      const pathVal = typeof input.path === "string" && input.path.trim() ? input.path.trim() : null;
+      if (pathVal) return pathVal;
+    }
     const parts: string[] = [];
     for (const [k, v] of Object.entries(input)) {
       if (v === undefined || v === null || v === "") continue;
+      if (isRepoWriteTool(call.toolName) && (k === "content" || k === "old_text" || k === "new_text")) continue;
       if (typeof v === "string") {
         const trimmed = v.length > 36 ? `${v.slice(0, 35)}…` : v;
         parts.push(parts.length === 0 && (k === "title" || k === "command" || k === "cmd") ? `"${trimmed}"` : `${k}=${trimmed}`);
