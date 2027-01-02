@@ -125,6 +125,8 @@ export function createRpcHandler(orch: PipaLocalOrchestrator, opts: BunDaemonApp
         code === "IMAGE_TOO_LARGE_FOR_MODEL" ||
         code === "INVALID_ATTACHMENT" ||
         code === "INVALID_STEER" ||
+        code === "INVALID_GRANT_SCOPE" ||
+        code === "GATE_SCOPE_UNAVAILABLE" ||
         code === "RUN_NOT_FOUND"
       ) {
         return fail(code, msg);

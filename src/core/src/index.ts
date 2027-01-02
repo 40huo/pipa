@@ -47,7 +47,12 @@ export {
 } from "./attachments.ts";
 export { canonicalJson, hashPayload, sha256Hex } from "./crypto.ts";
 export { DocCommentService } from "./doc-comments.ts";
-export { ActionGateService, type ActionGateServiceOptions } from "./gates.ts";
+export {
+  ActionGateService,
+  deriveGateScope,
+  type ActionGateServiceOptions,
+  type GateScopeDescriptor,
+} from "./gates.ts";
 export {
   IdempotencyConflictError,
   MutationIdempotencyService,
@@ -120,8 +125,10 @@ export {
   checkCommandSafety,
   classifySandboxCommand,
   constantTimeEqual,
+  deriveSandboxCommandScope,
   verifyBearerAuth,
   type SandboxCommandAssessment,
+  type SandboxCommandScope,
   type SandboxCommandTier,
   type SecretRule,
 } from "./security.ts";

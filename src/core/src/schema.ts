@@ -260,13 +260,18 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
   )`,
 
   // ============================================================
-  // 7. action_gates & execution_receipts（防篡改门控 + 三段式外部回执）
+  // 7. action_gates、task_gate_grants & execution_receipts（防篡改门控 + 任务内同类范围授权 + 三段式外部回执）
   // ============================================================
   `CREATE TABLE IF NOT EXISTS action_gates (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL,
     focus_id TEXT NOT NULL,
     task_id TEXT,
+    business_task_id TEXT,
+    tool_name TEXT,
+    scope_fingerprint TEXT,
+    scope_summary TEXT,
+    grant_scope TEXT,
     kind TEXT NOT NULL,
     title TEXT NOT NULL,
     preview TEXT NOT NULL,
@@ -280,6 +285,24 @@ export const CORE_MIGRATION_STATEMENTS: readonly string[] = [
     resolved_at INTEGER
   )`,
   `CREATE INDEX IF NOT EXISTS idx_gates_pending ON action_gates(status, created_at DESC)`,
+
+  `CREATE TABLE IF NOT EXISTS task_gate_grants (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    project_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    scope_fingerprint TEXT NOT NULL,
+    scope_summary TEXT NOT NULL,
+    source_gate_id TEXT NOT NULL REFERENCES action_gates(id),
+    goal_revision INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked','expired')),
+    granted_by TEXT NOT NULL DEFAULT 'human',
+    created_at INTEGER NOT NULL,
+    revoked_at INTEGER
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_task_gate_grants_active
+    ON task_gate_grants(task_id, tool_name, scope_fingerprint) WHERE status = 'active'`,
+  `CREATE INDEX IF NOT EXISTS idx_task_gate_grants_task ON task_gate_grants(task_id, status)`,
 
   `CREATE TABLE IF NOT EXISTS execution_receipts (
     id TEXT PRIMARY KEY,
@@ -761,6 +784,31 @@ const V3_COLUMN_UPGRADES: ReadonlyArray<{ table: string; column: string; alterSq
     table: "action_gates",
     column: "snapshot_hash",
     alterSql: `ALTER TABLE action_gates ADD COLUMN snapshot_hash TEXT`,
+  },
+  {
+    table: "action_gates",
+    column: "business_task_id",
+    alterSql: `ALTER TABLE action_gates ADD COLUMN business_task_id TEXT`,
+  },
+  {
+    table: "action_gates",
+    column: "tool_name",
+    alterSql: `ALTER TABLE action_gates ADD COLUMN tool_name TEXT`,
+  },
+  {
+    table: "action_gates",
+    column: "scope_fingerprint",
+    alterSql: `ALTER TABLE action_gates ADD COLUMN scope_fingerprint TEXT`,
+  },
+  {
+    table: "action_gates",
+    column: "scope_summary",
+    alterSql: `ALTER TABLE action_gates ADD COLUMN scope_summary TEXT`,
+  },
+  {
+    table: "action_gates",
+    column: "grant_scope",
+    alterSql: `ALTER TABLE action_gates ADD COLUMN grant_scope TEXT`,
   },
 ];
 

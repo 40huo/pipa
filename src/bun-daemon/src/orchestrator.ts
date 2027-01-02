@@ -124,6 +124,8 @@ export interface LocalOrchestratorOptions {
   masterSecret?: string;
   acp?: AcpConfig;
   gateWaitMs?: number;
+  /** 外部 MCP 工具启用按需 tool_search 的数量阈值（默认 10；<= 阈值保持全量直出） */
+  mcpToolSearchThreshold?: number;
   /** 启动时自动补送未投递的 Outbox（默认 true） */
   autoDrainOnOpen?: boolean;
   /** 仅测试用：将定时唤醒和订阅扇出延迟到 Outbox，模拟投递前崩溃 */
@@ -464,6 +466,7 @@ export class PipaLocalOrchestrator {
       bridge: this.bridge,
       traces: this.traces,
       worktrees: this.worktrees,
+      mcpToolSearchThreshold: opts.mcpToolSearchThreshold,
       now: this.now,
       onDeferred: (run, target, gateId) => this.onDeferred(run, target, gateId),
       onRunFinished: async () => {

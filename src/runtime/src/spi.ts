@@ -10,9 +10,12 @@ export interface RuntimeCapabilities {
 
 export interface McpToolBinding {
   serverId: string;
+  serverSlug?: string;
+  serverName?: string;
   revision: string;
   tool: string;
   name: string;
+  description?: string;
   requireGate: boolean;
 }
 
@@ -20,6 +23,9 @@ export interface McpToolBinding {
 export interface CompiledRoleProfile extends Omit<AgentRole, "skillIds" | "mcpServerIds"> {
   skills: Array<{ id: string; slug: string; injectMode: "always" | "on_demand" }>;
   mcpTools: McpToolBinding[];
+  /** 当外部 MCP 工具总数超过阈值时开启按需 tool_search，避免首轮全量 Schema 爆 Prompt 与破坏前缀缓存 */
+  mcpToolSearchEnabled?: boolean;
+  mcpToolSearchThreshold?: number;
   readonlyPrefixes: string[];
 }
 

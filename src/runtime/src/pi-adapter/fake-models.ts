@@ -7,6 +7,7 @@ import {
   createAssistantMessageEventStream,
   createModels,
   createProvider,
+  getCurrentTools,
   type AssistantMessage,
   type Model,
   type Models,
@@ -18,6 +19,9 @@ interface ScriptedContext {
   systemText: string;
   lastUserText: string;
   cacheRetention?: string;
+  /** 当前模型可见的工具声明（按 pi-ai transcript 增量状态重放） */
+  tools: ReturnType<typeof getCurrentTools>;
+  toolNames: string[];
 }
 
 export type ScriptedModelStep = (
@@ -125,12 +129,15 @@ export function createScriptedTestModels(
     const s = createAssistantMessageEventStream();
     void (async () => {
       await Promise.resolve();
+      const offeredTools = getCurrentTools(context.messages);
       const plan = handler(
         {
           messages: context.messages,
           systemText: extractSystemText(context.messages),
           lastUserText: extractLastUserText(context.messages),
           cacheRetention: options?.cacheRetention,
+          tools: offeredTools,
+          toolNames: offeredTools.map((t) => t.name),
         },
         idx,
       );

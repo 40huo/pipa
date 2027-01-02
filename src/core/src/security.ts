@@ -542,3 +542,140 @@ export function classifySandboxCommand(
     reason: "非只读白名单写操作命令，需人工审批",
   };
 }
+
+export interface SandboxCommandScope {
+  category: "network" | "destructive" | "package" | "git" | "write";
+  fingerprint: string;
+  summary: string;
+}
+
+const SUBCOMMAND_CLIS = new Set([
+  "git", "npm", "pnpm", "yarn", "bun", "cargo", "go",
+  "docker", "podman", "kubectl", "helm", "gh", "aws", "gcloud", "az",
+  "pip", "pip3", "brew", "apt", "apt-get", "yum", "dnf", "apk", "gem", "composer",
+  "systemctl", "launchctl", "service",
+]);
+
+function extractCommandPrefix(tokens: string[]): { bin: string; subcmd?: string; prefix: string } | null {
+  if (tokens.length === 0) return null;
+  const rawBin = tokens[0]!;
+  const bin = (rawBin.includes("/") ? rawBin.slice(rawBin.lastIndexOf("/") + 1) : rawBin).toLowerCase();
+  const args = tokens.slice(1);
+  if (!SUBCOMMAND_CLIS.has(bin)) {
+    return { bin, prefix: bin };
+  }
+  let i = 0;
+  if (bin === "git") {
+    while (i < args.length) {
+      const a = args[i]!;
+      if (a === "-C" || a === "--git-dir" || a === "--work-tree") {
+        i += 2;
+        continue;
+      }
+      if (a.startsWith("-")) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+  } else {
+    while (i < args.length && args[i]!.startsWith("-")) {
+      i += 1;
+    }
+  }
+  const sub = args[i];
+  const subcmd = sub && /^[a-z0-9][a-z0-9:_-]{0,48}$/i.test(sub) ? sub.toLowerCase() : undefined;
+  return { bin, subcmd, prefix: subcmd ? `${bin} ${subcmd}` : bin };
+}
+
+const SANDBOX_CATEGORY_RANK: Record<SandboxCommandScope["category"], number> = {
+  write: 1,
+  git: 2,
+  package: 3,
+  destructive: 4,
+  network: 5,
+};
+
+const SANDBOX_CATEGORY_LABEL: Record<SandboxCommandScope["category"], string> = {
+  network: "网络/外部命令",
+  destructive: "系统/变更命令",
+  package: "包管理命令",
+  git: "Git 命令",
+  write: "本地写入命令",
+};
+
+/**
+ * 为需要审批的沙箱命令派生确定性安全范围指纹（供任务内 `task_similar` 范围授权使用）：
+ * - 触发 checkCommandSafety 硬拦截、包含子 Shell/命令替换或敏感环境变量修改的命令一律返回 null（不可范围授权）
+ * - 仅绑定同类命令类别 + 规范化可执行前缀（含多命令 CLI 子命令）+ 重定向边界 + 可选 cwd
+ */
+export function deriveSandboxCommandScope(cmd: string, cwd?: string): SandboxCommandScope | null {
+  if (!checkCommandSafety(cmd).ok) return null;
+  const parsed = splitShellSegments(cmd);
+  if (parsed.hasSubshellOrSubstitution || parsed.segments.length === 0) return null;
+
+  let category: SandboxCommandScope["category"] = "write";
+  const keys: string[] = [];
+  const labels: string[] = [];
+
+  for (const seg of parsed.segments) {
+    if (seg.hasDangerousEnvAssign) return null;
+    const hasRedirects = seg.writeRedirects.length > 0;
+    const isReadOnly = isReadOnlySegment(seg.tokens);
+    // 纯只读辅助段（无重定向）不扩大权限边界，聚焦实际需要门控的命令段
+    if (isReadOnly && !hasRedirects) continue;
+
+    const redirectSuffix = hasRedirects
+      ? seg.writeRedirects.every(isSafeRelativeTarget)
+        ? ">rel"
+        : ">ext"
+      : "";
+    const redirectLabel = hasRedirects
+      ? redirectSuffix === ">rel"
+        ? " (工作区重定向写入)"
+        : " (外部路径重定向写入)"
+      : "";
+
+    const info = extractCommandPrefix(seg.tokens);
+    if (!info) {
+      if (!hasRedirects) continue;
+      keys.push(`redirect${redirectSuffix}`);
+      labels.push(redirectSuffix === ">rel" ? "工作区重定向写入" : "外部路径重定向写入");
+      continue;
+    }
+
+    let segCategory: SandboxCommandScope["category"] = "write";
+    if (
+      ALWAYS_GATED_NETWORK_CMDS.has(info.bin) ||
+      (info.bin === "git" && info.subcmd !== undefined && ["push", "fetch", "pull", "clone", "remote"].includes(info.subcmd))
+    ) {
+      segCategory = "network";
+    } else if (
+      ALWAYS_GATED_DANGEROUS_CMDS.has(info.bin) ||
+      (info.bin === "git" && info.subcmd !== undefined && ["reset", "clean", "rebase", "filter-branch"].includes(info.subcmd))
+    ) {
+      segCategory = "destructive";
+    } else if (
+      (["npm", "pnpm", "yarn", "bun"].includes(info.bin) && info.subcmd !== undefined && PKG_MUTATING_SUBCMDS.has(info.subcmd)) ||
+      (["cargo", "go"].includes(info.bin) && info.subcmd !== undefined && ["install", "publish", "get"].includes(info.subcmd))
+    ) {
+      segCategory = "package";
+    } else if (info.bin === "git") {
+      segCategory = "git";
+    }
+
+    if (SANDBOX_CATEGORY_RANK[segCategory] > SANDBOX_CATEGORY_RANK[category]) {
+      category = segCategory;
+    }
+    keys.push(`${info.prefix}${redirectSuffix}`);
+    labels.push(`${info.prefix}${redirectLabel}`);
+  }
+
+  if (keys.length === 0) return null;
+  const uniqueKeys = [...new Set(keys)].sort();
+  const uniqueLabels = [...new Set(labels)];
+  const normalizedCwd = cwd?.trim() ?? "";
+  const fingerprint = `sandbox:${category}:${uniqueKeys.join("|")}${normalizedCwd ? `@cwd=${normalizedCwd}` : ""}`;
+  const summary = `沙箱${SANDBOX_CATEGORY_LABEL[category]}：${uniqueLabels.join(" + ")}${normalizedCwd ? `（目录 ${normalizedCwd}）` : ""}`;
+  return { category, fingerprint, summary };
+}

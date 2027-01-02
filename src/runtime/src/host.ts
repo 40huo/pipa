@@ -75,6 +75,7 @@ export {
   estimateMessageTokens,
   estimateTextTokens,
 } from "@earendil-works/pi-ai/utils/estimate";
+export { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 export { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 export { cloudflareAIGatewayProvider } from "@earendil-works/pi-ai/providers/cloudflare-ai-gateway";
 export { deepseekProvider } from "@earendil-works/pi-ai/providers/deepseek";

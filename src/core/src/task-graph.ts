@@ -337,6 +337,8 @@ export class TaskGraph {
       this.db.run("UPDATE schedules SET status='completed',next_fire_at=NULL,updated_at=? WHERE task_id=? AND status='active'", ts, id);
       this.db.run(`UPDATE url_watches SET status='cancelled',next_check_at=NULL,last_check_outcome='task_closed',updated_at=?
         WHERE task_id=? AND status='active'`, ts, id);
+      this.db.run(`UPDATE task_gate_grants SET status='expired',revoked_at=?
+        WHERE task_id=? AND status='active'`, ts, id);
     }
     const task = this.get(id)!;
     if (next === "done") this.assertRequiredPredecessors(task);

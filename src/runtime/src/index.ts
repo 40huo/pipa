@@ -84,6 +84,20 @@ export {
 export { RoleCompiler, allowedBuiltins, projectLeadTools } from "./role-compiler.ts";
 export { RuntimeRegistry } from "./registry.ts";
 export { RuntimeRunner, type RunRequest } from "./runner.ts";
-export { McpClientManager, mcpPayload, type McpCall } from "./mcp-client.ts";
+export {
+  DEFAULT_MCP_TOOL_SEARCH_LIMIT,
+  DEFAULT_MCP_TOOL_SEARCH_THRESHOLD,
+  formatMcpCatalogSummary,
+  formatMcpSearchResults,
+  MAX_MCP_TOOL_SEARCH_LIMIT,
+  McpClientManager,
+  mcpPayload,
+  resolveMcpToolSearchThreshold,
+  searchMcpTools,
+  shouldEnableMcpToolSearch,
+  tokenizeSearchText,
+  type McpCall,
+  type McpToolSearchMatch,
+} from "./mcp-client.ts";
 export { McpBridge } from "./mcp-bridge.ts";
 export { parseAcpConfig, type AcpConfig } from "./adapters/acp/config.ts";

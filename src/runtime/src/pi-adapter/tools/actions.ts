@@ -82,6 +82,8 @@ export function actionTools(context: ToolContext) {
       }
 
       const meta = await readFocusMeta(api, ctx);
+      const businessTaskId = run?.spec.taskId || meta?.activeTaskId || null;
+      const focusId = gateFocus(meta?.focusId || String(api.conversationId));
       const lockedPayload = {
         action: args.action,
         params: (args.params && typeof args.params === "object" ? args.params : {}) as Record<
@@ -89,10 +91,55 @@ export function actionTools(context: ToolContext) {
           unknown
         >,
       };
+
+      const autoApproved = await deps.gates.tryAutoApproveWithGrant({
+        projectId: deps.projectId,
+        focusId,
+        taskId: String(api.taskId),
+        businessTaskId,
+        toolName: "external_action",
+        title: args.action,
+        preview: args.preview,
+        payload: lockedPayload,
+      });
+      if (autoApproved) {
+        if (!deps.executeExternalAction) {
+          return textResult(
+            JSON.stringify({
+              approved: true,
+              executed: false,
+              gateId: autoApproved.gate.id,
+              action: lockedPayload.action,
+              message:
+                "已命中任务内同类范围授权，但当前宿主尚未配置对应的外部动作执行器，外部动作尚未实际执行。请如实告知用户。",
+            }),
+            true,
+          );
+        }
+        if (deps.receipts) {
+          const { receipt } = await deps.receipts.executeApprovedGate({
+            gateId: autoApproved.gate.id,
+            expectedPayloadHash: autoApproved.gate.payloadHash,
+            action: lockedPayload.action,
+            executor: async (verifiedPayload) => {
+              const raw = await deps.executeExternalAction!(
+                verifiedPayload as { action: string; params: Record<string, unknown> },
+              );
+              return { kind: "delivered", externalRef: raw };
+            },
+          });
+          return textResult(JSON.stringify(receipt), receipt.deliveryStatus !== "delivered");
+        }
+        const out = await deps.executeExternalAction(lockedPayload);
+        return textResult(out);
+      }
+
       const gate: ActionGate = await deps.gates.create({
         projectId: deps.projectId,
-        focusId: gateFocus(meta?.focusId || String(api.conversationId)),
+        focusId,
         taskId: String(api.taskId),
+        businessTaskId,
+        toolName: "external_action",
         kind: "approve",
         title: args.action,
         preview: args.preview,
@@ -241,6 +288,8 @@ export function actionTools(context: ToolContext) {
       }
 
       const meta = await readFocusMeta(api, ctx);
+      const businessTaskId = run?.spec.taskId || meta?.activeTaskId || null;
+      const focusId = gateFocus(meta?.focusId || String(api.conversationId));
       const lockedPayload = {
         url: args.url,
         method,
@@ -248,13 +297,54 @@ export function actionTools(context: ToolContext) {
         body: args.body,
         secret_alias: args.secret_alias,
       };
+      const gateTitle = `HTTP ${method} ${parsedUrl.hostname}`;
+      const gatePreview = args.preview ?? `${method} ${args.url}`;
+
+      // SSRF_BLOCKED 与主机白名单已在上方 validateWatchUrl 硬拦截，此处仅对通过安全校验的请求检查任务内同类授权
+      const autoApproved = await deps.gates.tryAutoApproveWithGrant({
+        projectId: deps.projectId,
+        focusId,
+        taskId: String(api.taskId),
+        businessTaskId,
+        toolName: "http_request",
+        title: gateTitle,
+        preview: gatePreview,
+        payload: lockedPayload,
+      });
+      if (autoApproved) {
+        if (deps.receipts) {
+          let response: ReturnType<typeof textResult> | undefined;
+          const { receipt } = await deps.receipts.executeApprovedGate({
+            gateId: autoApproved.gate.id,
+            expectedPayloadHash: autoApproved.gate.payloadHash,
+            action: `HTTP ${method}`,
+            executor: async (verified) => {
+              response = await executeHttp(verified as typeof lockedPayload);
+              return response.isError
+                ? { kind: "failed", error: "HTTP 请求未成功" }
+                : { kind: "delivered", externalRef: parsedUrl.hostname };
+            },
+          });
+          return (
+            response ??
+            textResult(
+              `外部执行回执 ${receipt.deliveryStatus}，未重发`,
+              receipt.deliveryStatus !== "delivered",
+            )
+          );
+        }
+        return executeHttp(lockedPayload);
+      }
+
       const gate = await deps.gates.create({
         projectId: deps.projectId,
-        focusId: gateFocus(meta?.focusId || String(api.conversationId)),
+        focusId,
         taskId: String(api.taskId),
+        businessTaskId,
+        toolName: "http_request",
         kind: "approve",
-        title: `HTTP ${method} ${parsedUrl.hostname}`,
-        preview: args.preview ?? `${method} ${args.url}`,
+        title: gateTitle,
+        preview: gatePreview,
         payload: lockedPayload,
       });
       return {
@@ -363,18 +453,39 @@ export function actionTools(context: ToolContext) {
       }
 
       const meta = await readFocusMeta(api, ctx);
+      const businessTaskId = run?.spec.taskId || meta?.activeTaskId || null;
+      const focusId = gateFocus(meta?.focusId || String(api.conversationId));
       const lockedPayload = {
         cmd: args.cmd,
         cwd: effectiveCwd,
         timeoutMs: args.timeout_ms ?? 30_000,
       };
+      const gatePreview = args.preview ?? `[${assessment.reason}] ${args.cmd}`;
+
+      // checkCommandSafety 硬拦截已在上方 assessment.tier === "deny" 与 executeShell 双重卡死，不可被范围授权绕过
+      const autoApproved = await deps.gates.tryAutoApproveWithGrant({
+        projectId: deps.projectId,
+        focusId,
+        taskId: String(api.taskId),
+        businessTaskId,
+        toolName: "sandbox_exec",
+        title: "sandbox_exec",
+        preview: gatePreview,
+        payload: lockedPayload,
+      });
+      if (autoApproved) {
+        return executeShell(lockedPayload);
+      }
+
       const gate = await deps.gates.create({
         projectId: deps.projectId,
-        focusId: gateFocus(meta?.focusId || String(api.conversationId)),
+        focusId,
         taskId: String(api.taskId),
+        businessTaskId,
+        toolName: "sandbox_exec",
         kind: "approve",
         title: "sandbox_exec",
-        preview: args.preview ?? `[${assessment.reason}] ${args.cmd}`,
+        preview: gatePreview,
         payload: lockedPayload,
       });
       return {

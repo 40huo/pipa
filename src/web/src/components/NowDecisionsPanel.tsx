@@ -1,5 +1,5 @@
 // 今日待决拍板面板（内嵌于 /inbox?view=decisions，原 /now 重定向至此）
-import type { ActionGate } from "@pipa/protocol";
+import type { ActionGate, ActionGateGrantScope } from "@pipa/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -38,6 +38,99 @@ interface NowDecisionsPanelProps {
   onOpenInboxPlan?: () => void;
 }
 
+export function canGrantTaskSimilar(gate: ActionGate): boolean {
+  return Boolean(gate.businessTaskId && gate.scopeSummary);
+}
+
+export interface ActionGateCardProps {
+  gate: ActionGate;
+  projectTitle: string;
+  pending?: boolean;
+  onResolve: (input: {
+    gate: ActionGate;
+    decision: "approved" | "rejected";
+    grantScope?: ActionGateGrantScope;
+  }) => void;
+}
+
+export function ActionGateCard({
+  gate,
+  projectTitle,
+  pending = false,
+  onResolve,
+}: ActionGateCardProps) {
+  const supportsTaskSimilar = canGrantTaskSimilar(gate);
+  return (
+    <div className="flex flex-col gap-2.5 p-4" data-testid="action-gate-card">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="flex min-w-0 flex-col gap-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <ShieldAlert className="size-4 shrink-0 text-warning-foreground" />
+            <span className="text-sm font-medium text-foreground">{gate.title}</span>
+            <Badge size="sm" variant="warning">
+              {gate.kind === "approve" ? "外部动作审批" : "请求人工接管"}
+            </Badge>
+            {gate.taskTitle ? (
+              <Badge size="sm" variant="secondary">
+                任务：{gate.taskTitle}
+              </Badge>
+            ) : null}
+          </div>
+          <div className="text-xs text-muted-foreground">
+            {projectTitle} ·{" "}
+            <span className="font-mono tabular-nums">{formatDateTime(gate.createdAt)}</span>
+          </div>
+        </div>
+        <div className="flex flex-wrap shrink-0 items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            loading={pending}
+            onClick={() => onResolve({ gate, decision: "rejected" })}
+          >
+            拒绝
+          </Button>
+          <Button
+            variant={supportsTaskSimilar ? "outline" : "default"}
+            size="sm"
+            loading={pending}
+            onClick={() => onResolve({ gate, decision: "approved", grantScope: "once" })}
+          >
+            仅本次批准
+          </Button>
+          {supportsTaskSimilar ? (
+            <Button
+              size="sm"
+              loading={pending}
+              title={`本任务内同类操作允许：${gate.scopeSummary}`}
+              onClick={() =>
+                onResolve({ gate, decision: "approved", grantScope: "task_similar" })
+              }
+            >
+              本任务同类允许
+            </Button>
+          ) : null}
+        </div>
+      </div>
+      {supportsTaskSimilar ? (
+        <div
+          className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-border/80 bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
+          data-testid="gate-scope-summary"
+        >
+          <span className="font-medium text-foreground">本任务同类范围：</span>
+          <span className="font-mono text-foreground">{gate.scopeSummary}</span>
+          <span>（仅限当前任务，任务结束自动失效，不跨任务复用）</span>
+        </div>
+      ) : null}
+      {gate.preview ? (
+        <div className="whitespace-pre-wrap rounded-lg border border-border bg-code p-3 font-mono text-xs text-muted-foreground">
+          {gate.preview}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function NowDecisionsPanel({ onOpenInboxPlan }: NowDecisionsPanelProps) {
   const navigate = useNavigate();
   const qc = useQueryClient();
@@ -46,13 +139,18 @@ export function NowDecisionsPanel({ onOpenInboxPlan }: NowDecisionsPanelProps) {
   const rolesQuery = useQuery({ queryKey: qk.roles(), queryFn: api.roles });
 
   const resolveGateMutation = useMutation({
-    mutationFn: (input: { gate: ActionGate; decision: "approved" | "rejected" }) =>
+    mutationFn: (input: {
+      gate: ActionGate;
+      decision: "approved" | "rejected";
+      grantScope?: ActionGateGrantScope;
+    }) =>
       rpcCall(
         "gates.resolve",
         {
           gateId: input.gate.id,
           payloadHash: input.gate.payloadHash,
           decision: input.decision,
+          grantScope: input.grantScope,
           expectedGoalRevision: input.gate.goalRevision,
         },
         { mutate: true },
@@ -61,10 +159,16 @@ export function NowDecisionsPanel({ onOpenInboxPlan }: NowDecisionsPanelProps) {
       void qc.invalidateQueries({ queryKey: qk.now() });
       void qc.invalidateQueries({ queryKey: qk.tasksAll() });
       toastManager.add({
-        title: vars.decision === "approved" ? "已批准执行" : "已拒绝操作",
+        title:
+          vars.decision === "rejected"
+            ? "已拒绝操作"
+            : vars.grantScope === "task_similar"
+              ? "已批准并允许本任务内同类操作"
+              : "已批准本次执行",
         type: vars.decision === "approved" ? "success" : "info",
       });
     },
+    onError: (err) => toastManager.add({ title: errorMessage(err), type: "error" }),
   });
 
   const completeTaskMutation = useMutation({
@@ -186,53 +290,13 @@ export function NowDecisionsPanel({ onOpenInboxPlan }: NowDecisionsPanelProps) {
                 </FrameHeader>
                 <FramePanel className="divide-y divide-border p-0">
                   {snap.gates.map((gate) => (
-                    <div key={gate.id} className="flex flex-col gap-2.5 p-4">
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="flex min-w-0 flex-col gap-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <ShieldAlert className="size-4 shrink-0 text-warning-foreground" />
-                            <span className="text-sm font-medium text-foreground">
-                              {gate.title}
-                            </span>
-                            <Badge size="sm" variant="warning">
-                              {gate.kind === "approve" ? "外部动作审批" : "请求人工接管"}
-                            </Badge>
-                          </div>
-                          <div className="text-xs text-muted-foreground">
-                            {projectMap.get(gate.projectId) ?? gate.projectId} ·{" "}
-                            <span className="font-mono tabular-nums">
-                              {formatDateTime(gate.createdAt)}
-                            </span>
-                          </div>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-2">
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            loading={resolveGateMutation.isPending}
-                            onClick={() =>
-                              resolveGateMutation.mutate({ gate, decision: "rejected" })
-                            }
-                          >
-                            拒绝
-                          </Button>
-                          <Button
-                            size="sm"
-                            loading={resolveGateMutation.isPending}
-                            onClick={() =>
-                              resolveGateMutation.mutate({ gate, decision: "approved" })
-                            }
-                          >
-                            批准执行
-                          </Button>
-                        </div>
-                      </div>
-                      {gate.preview ? (
-                        <div className="whitespace-pre-wrap rounded-lg border border-border bg-code p-3 font-mono text-xs text-muted-foreground">
-                          {gate.preview}
-                        </div>
-                      ) : null}
-                    </div>
+                    <ActionGateCard
+                      key={gate.id}
+                      gate={gate}
+                      projectTitle={projectMap.get(gate.projectId) ?? gate.projectId}
+                      pending={resolveGateMutation.isPending}
+                      onResolve={(input) => resolveGateMutation.mutate(input)}
+                    />
                   ))}
                 </FramePanel>
               </Frame>
