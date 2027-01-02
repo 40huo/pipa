@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import type { TraceStep } from "@pipa/protocol";
+import React, { type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   AgentTraceTimeline,
@@ -239,4 +240,204 @@ test("Prompt Cache 轻量化命中率展示：仅在有缓存命中时展示，�
     false,
   );
   expect(legacyHtml).not.toContain("缓存 ");
+});
+
+function createStatefulHookHarness<P>(Component: (props: P) => ReactElement | null) {
+  type Slot = { kind: string; value: unknown; deps?: unknown[] };
+  type ReactInternals = { H: Record<string, unknown> | null };
+  const internals = (
+    React as unknown as { __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE: ReactInternals }
+  ).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  if (!internals) {
+    throw new Error("当前 React 版本未暴露 dispatcher 内部槽位，无法执行 Hook 顺序回归测试");
+  }
+
+  let mounted = false;
+  let slots: Slot[] = [];
+  let cursor = 0;
+
+  const sameDeps = (prev?: unknown[], next?: unknown[]) => {
+    if (!prev || !next || prev.length !== next.length) return false;
+    return prev.every((item, i) => Object.is(item, next[i]));
+  };
+
+  const track = (kind: string): Slot => {
+    const idx = cursor++;
+    if (!mounted) {
+      const slot: Slot = { kind, value: undefined };
+      slots.push(slot);
+      return slot;
+    }
+    if (idx >= slots.length) {
+      throw new Error("Minified React error #310: Rendered more hooks than during the previous render.");
+    }
+    const slot = slots[idx]!;
+    if (slot.kind !== kind) {
+      throw new Error(
+        `React has detected a change in the order of Hooks: expected ${slot.kind}, got ${kind} at index ${idx}.`,
+      );
+    }
+    return slot;
+  };
+
+  const dispatcher = new Proxy<Record<string, unknown>>(
+    {
+      useState: (initial: unknown) => {
+        const slot = track("useState");
+        if (slot.value === undefined) {
+          slot.value = typeof initial === "function" ? (initial as () => unknown)() : initial;
+        }
+        const setState = (next: unknown) => {
+          slot.value = typeof next === "function" ? (next as (prev: unknown) => unknown)(slot.value) : next;
+        };
+        return [slot.value, setState];
+      },
+      useMemo: (factory: () => unknown, deps?: unknown[]) => {
+        const slot = track("useMemo");
+        if (!sameDeps(slot.deps, deps) || slot.deps === undefined) {
+          slot.value = factory();
+          slot.deps = deps;
+        }
+        return slot.value;
+      },
+      useCallback: (fn: unknown, deps?: unknown[]) => {
+        const slot = track("useCallback");
+        if (!sameDeps(slot.deps, deps) || slot.deps === undefined) {
+          slot.value = fn;
+          slot.deps = deps;
+        }
+        return slot.value;
+      },
+      useRef: (initial: unknown) => {
+        const slot = track("useRef");
+        if (slot.value === undefined) {
+          slot.value = { current: initial };
+        }
+        return slot.value;
+      },
+      useEffect: (_create: () => unknown, deps?: unknown[]) => {
+        const slot = track("useEffect");
+        slot.deps = deps;
+      },
+      useLayoutEffect: (_create: () => unknown, deps?: unknown[]) => {
+        const slot = track("useLayoutEffect");
+        slot.deps = deps;
+      },
+      useId: () => {
+        const slot = track("useId");
+        if (slot.value === undefined) slot.value = `:r${cursor}:`;
+        return slot.value;
+      },
+    },
+    {
+      get(target, prop) {
+        if (prop in target) return target[prop as string];
+        if (typeof prop === "string" && prop.startsWith("use")) {
+          return () => {
+            track(prop);
+          };
+        }
+        return undefined;
+      },
+    },
+  );
+
+  return {
+    render(props: P): { element: ReactElement | null; html: string; hookCount: number } {
+      cursor = 0;
+      const prevH = internals.H;
+      internals.H = dispatcher;
+      let element: ReactElement | null;
+      try {
+        element = Component(props);
+      } finally {
+        internals.H = prevH;
+      }
+      if (mounted && cursor < slots.length) {
+        throw new Error("Minified React error #300: Rendered fewer hooks than during the previous render.");
+      }
+      mounted = true;
+      return {
+        element,
+        html: element ? renderToStaticMarkup(element) : "",
+        hookCount: cursor,
+      };
+    },
+  };
+}
+
+test("AgentTraceTimeline 同一挂载实例跨空等待态/流式思考/工具调用/缓存摘要/完成态及反向回退保持 Hook 顺序稳定", () => {
+  // 先确认回归夹具自身能拦截早退后调用 Hook 的 React #310 错误
+  function BrokenComponent({ show }: { show: boolean }) {
+    if (!show) return <div>waiting</div>;
+    const label = React.useMemo(() => "after-return", []);
+    return <div>{label}</div>;
+  }
+  const broken = createStatefulHookHarness(BrokenComponent);
+  expect(broken.render({ show: false }).html).toContain("waiting");
+  expect(() => broken.render({ show: true })).toThrow(/#310|Rendered more hooks/);
+
+  // 真实 AgentTraceTimeline 同一实例连续状态迁移
+  const timeline = createStatefulHookHarness(AgentTraceTimeline);
+
+  // 1. 初始空流实时态（rows.length === 0 早退占位）
+  const r0 = timeline.render({ steps: [], isLive: true, actorName: "项目主管" });
+  expect(r0.html).toContain("项目主管 正在思考…");
+
+  // 2. 首帧仅 running（仍走 rows.length === 0 早退分支）
+  const r1 = timeline.render({ steps: [running], isLive: true, actorName: "项目主管" });
+  expect(r1.html).toContain("项目主管 正在思考…");
+  expect(r1.hookCount).toBe(r0.hookCount);
+
+  // 3. thinking_delta 到达（跳过早退分支）
+  const thinking = chunkToTraceStep({ kind: "thinking_delta", text: "分析需求" }, 2);
+  const r2 = timeline.render({ steps: [running, thinking], isLive: true, actorName: "项目主管" });
+  expect(r2.html).not.toContain("正在思考…");
+  expect(r2.html).toContain("正在工作");
+  expect(r2.html).toContain("分析需求");
+  expect(r2.hookCount).toBe(r0.hookCount);
+
+  // 4. tool_start + tool_end + usage（含 Prompt Cache 指标）
+  const toolStart = chunkToTraceStep({ kind: "tool_start", callId: "t1", tool: "bb_read", summary: "读文档" }, 3);
+  const toolEnd = chunkToTraceStep({ kind: "tool_end", callId: "t1", tool: "bb_read", ok: true, durationMs: 80 }, 4);
+  const usage = chunkToTraceStep(
+    { kind: "usage", usage: { inputTokens: 100, outputTokens: 50, cacheReadTokens: 4000, cacheWriteTokens: 0 } },
+    5,
+  );
+  const r3 = timeline.render({
+    steps: [running, thinking, toolStart, toolEnd, usage],
+    isLive: true,
+    actorName: "项目主管",
+  });
+  expect(r3.html).toContain("缓存 4.0k (98%)");
+  expect(r3.hookCount).toBe(r0.hookCount);
+
+  // 5. finished 历史态
+  const finished = chunkToTraceStep({ kind: "finished", status: "done", text: "已完成" }, 6);
+  const r4 = timeline.render({
+    steps: [running, thinking, toolStart, toolEnd, usage, finished],
+    isLive: false,
+    actorName: "项目主管",
+  });
+  expect(r4.html).toContain("已工作");
+  expect(r4.html).toContain("缓存 4.0k (98%)");
+  expect(r4.hookCount).toBe(r0.hookCount);
+
+  // 6. 反向切回仅 running 空等待帧
+  const r5 = timeline.render({ steps: [running], isLive: true, actorName: "项目主管" });
+  expect(r5.html).toContain("项目主管 正在思考…");
+  expect(r5.hookCount).toBe(r0.hookCount);
+
+  // 7. 切回非实时空帧（return null）再切回含缓存展示帧
+  const r6 = timeline.render({ steps: [running], isLive: false, actorName: "项目主管" });
+  expect(r6.html).toBe("");
+  expect(r6.hookCount).toBe(r0.hookCount);
+
+  const r7 = timeline.render({
+    steps: [running, toolStart, toolEnd, usage, finished],
+    isLive: false,
+    actorName: "项目主管",
+  });
+  expect(r7.html).toContain("缓存 4.0k (98%)");
+  expect(r7.hookCount).toBe(r0.hookCount);
 });
