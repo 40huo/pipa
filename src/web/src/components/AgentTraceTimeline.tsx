@@ -351,6 +351,7 @@ export function AgentTraceTimeline({
     () => buildTraceDisplayRows(vm.segments),
     [vm.segments],
   );
+  const cacheSummary = useMemo(() => formatCacheUsageSummary(vm.usage), [vm.usage]);
 
   const shouldDefaultOpen = isLive || vm.hasError;
   const [outerOpen, setOuterOpen] = useState(shouldDefaultOpen);
@@ -438,7 +439,6 @@ export function AgentTraceTimeline({
   const summaryText = isRunning
     ? `正在工作 · ${logicalStepCount} 步`
     : `已工作 ${formatTotalSeconds(vm.totalDurationMs)}s · ${logicalStepCount} 步`;
-  const cacheSummary = useMemo(() => formatCacheUsageSummary(vm.usage), [vm.usage]);
 
   return (
     <div className={cn("min-w-0 pl-0", className)}>
