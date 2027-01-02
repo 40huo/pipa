@@ -1,8 +1,9 @@
-// IM Webhook 推送通道配置存储（飞书 / 钉钉 / Telegram / Generic Webhook），与 LLM 配置同构采用静态加密 + 脱敏返回
+// IM 推送与无公网入站通道配置存储（飞书 / 钉钉 / Telegram / Generic Webhook），与 LLM 配置同构采用静态加密 + 脱敏返回
 import type {
   ImChannelKind,
   ImChannelProfile,
   ImChannelUpsertInput,
+  ImIngressMode,
 } from "@pipa/protocol";
 import type { UnifiedDB } from "@pipa/platform";
 import { ulid } from "ulid";
@@ -17,11 +18,45 @@ interface ImChannelRow {
   secret_enc: string;
   secret_hint: string;
   enabled: number;
+  ingress_mode?: string | null;
+  app_id?: string | null;
+  allowed_sender_ids_json?: string | null;
+  ingress_cursor?: string | null;
   updated_at: number;
 }
 
 export interface StoredImChannel extends ImChannelProfile {
   secret: string;
+}
+
+function normalizeIngressMode(kind: ImChannelKind, raw?: string | null): ImIngressMode {
+  const mode = (raw?.trim() || "webhook") as ImIngressMode;
+  if (mode !== "webhook" && mode !== "polling" && mode !== "stream") {
+    throw new Error(`INVALID_INGRESS_MODE：不支持的入站模式 "${String(raw)}"`);
+  }
+  if (mode === "polling" && kind !== "telegram") {
+    throw new Error(`INVALID_INGRESS_MODE：仅 Telegram 通道支持 polling 长轮询模式`);
+  }
+  if (mode === "stream" && kind !== "feishu" && kind !== "dingtalk") {
+    throw new Error(`INVALID_INGRESS_MODE：仅飞书与钉钉通道支持 stream 长连接模式`);
+  }
+  return mode;
+}
+
+function parseAllowedSenderIds(raw?: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return [...new Set(parsed.map((item) => String(item).trim()).filter(Boolean))];
+  } catch {
+    return [];
+  }
+}
+
+function sanitizeAllowedSenderIds(input?: string[]): string[] {
+  if (!Array.isArray(input)) return [];
+  return [...new Set(input.map((item) => String(item).trim()).filter(Boolean))];
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -78,6 +113,9 @@ async function decryptSecret(stored: string, secret?: string): Promise<string> {
 }
 
 function rowToProfile(r: ImChannelRow): ImChannelProfile {
+  const mode = (r.ingress_mode === "polling" || r.ingress_mode === "stream"
+    ? r.ingress_mode
+    : "webhook") as ImIngressMode;
   return {
     id: r.id,
     name: r.name,
@@ -87,6 +125,10 @@ function rowToProfile(r: ImChannelRow): ImChannelProfile {
     hasSecret: Boolean(r.secret_enc),
     secretHint: r.secret_hint,
     enabled: Boolean(r.enabled),
+    ingressMode: mode,
+    appId: r.app_id ?? "",
+    allowedSenderIds: parseAllowedSenderIds(r.allowed_sender_ids_json),
+    ingressCursor: r.ingress_cursor ?? null,
     updatedAt: r.updated_at,
   };
 }
@@ -122,11 +164,23 @@ export class ImChannelService {
     }
 
     const enabled = input.enabled ?? (existing ? Boolean(existing.enabled) : true);
+    const ingressMode = normalizeIngressMode(
+      input.kind,
+      input.ingressMode ?? (existing?.kind === input.kind ? existing.ingress_mode : "webhook"),
+    );
+    const appId = input.appId !== undefined ? input.appId.trim() : (existing?.app_id ?? "");
+    const allowedSenderIds =
+      input.allowedSenderIds !== undefined
+        ? sanitizeAllowedSenderIds(input.allowedSenderIds)
+        : parseAllowedSenderIds(existing?.allowed_sender_ids_json);
+    const allowedSenderIdsJson = JSON.stringify(allowedSenderIds);
+
     if (existing) {
       await this.db.run(
         `UPDATE im_channels
          SET name = ?, kind = ?, endpoint_url = ?, chat_id = ?,
-             secret_enc = ?, secret_hint = ?, enabled = ?, updated_at = ?
+             secret_enc = ?, secret_hint = ?, enabled = ?,
+             ingress_mode = ?, app_id = ?, allowed_sender_ids_json = ?, updated_at = ?
          WHERE id = ?`,
         [
           input.name.trim(),
@@ -136,6 +190,9 @@ export class ImChannelService {
           secretEnc,
           secretHint,
           enabled ? 1 : 0,
+          ingressMode,
+          appId,
+          allowedSenderIdsJson,
           ts,
           id,
         ],
@@ -143,8 +200,9 @@ export class ImChannelService {
     } else {
       await this.db.run(
         `INSERT INTO im_channels (
-          id, name, kind, endpoint_url, chat_id, secret_enc, secret_hint, enabled, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, name, kind, endpoint_url, chat_id, secret_enc, secret_hint, enabled,
+          ingress_mode, app_id, allowed_sender_ids_json, ingress_cursor, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
         [
           id,
           input.name.trim(),
@@ -154,6 +212,9 @@ export class ImChannelService {
           secretEnc,
           secretHint,
           enabled ? 1 : 0,
+          ingressMode,
+          appId,
+          allowedSenderIdsJson,
           ts,
         ],
       );
@@ -193,6 +254,14 @@ export class ImChannelService {
       ...rowToProfile(row),
       secret: await decryptSecret(row.secret_enc, this.encryptionSecret),
     };
+  }
+
+  /** 持久化入站轮询/流式断点游标（如 Telegram getUpdates offset），崩溃重启后幂等续传 */
+  async updateIngressCursor(id: string, cursor: string | null): Promise<void> {
+    await this.db.run(
+      `UPDATE im_channels SET ingress_cursor = ?, updated_at = ? WHERE id = ?`,
+      [cursor, this.now(), id],
+    );
   }
 
   async delete(id: string): Promise<boolean> {

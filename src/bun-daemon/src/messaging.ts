@@ -14,6 +14,9 @@ import {
 } from "@pipa/core";
 import {
   broadcastImPush,
+  buildActionGateCard,
+  buildInboxPlanCard,
+  buildTaskReviewCard,
   sendImPush,
   type ExternalSignal,
   type ImPushDeliveryResult,
@@ -78,6 +81,8 @@ export function createMessaging(
     budget?: PipaLocalOrchestrator["budget"];
     notificationPolicy?: PipaLocalOrchestrator["notificationPolicy"];
     workspace?: PipaLocalOrchestrator["workspace"];
+    gates?: PipaLocalOrchestrator["gates"];
+    inbox?: PipaLocalOrchestrator["inbox"];
     ensureProjectThread?: PipaLocalOrchestrator["ensureProjectThread"];
     getThreadSession?: PipaLocalOrchestrator["getThreadSession"];
     abortChat?: PipaLocalOrchestrator["abortChat"];
@@ -89,6 +94,9 @@ export function createMessaging(
   pendingReplies: Set<Promise<void>>,
   pushListeners: Set<(msg: PushNotification) => Promise<void> | void>,
 ) {
+  const notifiedPlanIds = new Set<string>();
+  const notifiedReviewTasks = new Set<string>();
+
   async function getPolicySafe(): Promise<NotificationPolicy> {
     if (!orch.notificationPolicy) return DEFAULT_NOTIFICATION_POLICY;
     return orch.notificationPolicy.getPolicy();
@@ -99,6 +107,15 @@ export function createMessaging(
     channelIds?: readonly string[],
     opts?: { bypassKind?: CriticalBypassKind; isBudgetAlert?: boolean },
   ): Promise<void> {
+    // 若为 ActionGate 通知且尚未附带交互卡片，自动补全三端交互审批卡片载荷（含 P1-5 同类授权按钮判定）
+    let effectiveMsg = msg;
+    if (msg.gateId && !msg.card && orch.gates) {
+      const gate = await orch.gates.get(msg.gateId);
+      if (gate) {
+        effectiveMsg = { ...msg, card: buildActionGateCard(gate) };
+      }
+    }
+
     const nowMs = now();
     const policy = await getPolicySafe();
     const quietHoursActive = isInQuietHours(policy, nowMs);
@@ -106,7 +123,7 @@ export function createMessaging(
     const snap = await orch.conciergeState.getSnapshot(nowMs);
 
     const decision = classifyPushDelivery({
-      msg,
+      msg: effectiveMsg,
       presenceState: snap.presenceState,
       policy,
       quietHoursActive,
@@ -124,9 +141,9 @@ export function createMessaging(
       const budgetState = await orch.budget.getGuardState(nowMs);
       if (budgetState.hardCircuitOpen) {
         const isCritical =
-          msg.urgency === "critical" ||
-          msg.level === "L2" ||
-          Boolean(msg.gateId) ||
+          effectiveMsg.urgency === "critical" ||
+          effectiveMsg.level === "L2" ||
+          Boolean(effectiveMsg.gateId) ||
           opts?.bypassKind === "action_gate" ||
           opts?.bypassKind === "unknown_halt" ||
           opts?.bypassKind === "budget_limit";
@@ -140,8 +157,8 @@ export function createMessaging(
     if (decision.deferToHeld) {
       const { inserted } = await orch.conciergeState.enqueueHeldUpdate({
         sourceKind: "deferred_push",
-        sourceRef: buildDeferredPushSourceRef(msg, nowMs, opts),
-        summary: `${msg.title}：${msg.body}`.slice(0, 500),
+        sourceRef: buildDeferredPushSourceRef(effectiveMsg, nowMs, opts),
+        summary: `${effectiveMsg.title}：${effectiveMsg.body}`.slice(0, 500),
         severity: "info",
         nowMs,
       });
@@ -152,10 +169,10 @@ export function createMessaging(
     }
 
     if (decision.deliverWeb) {
-      orch.pushedNotifications.push(msg);
-      await config.onPush?.(msg);
+      orch.pushedNotifications.push(effectiveMsg);
+      await config.onPush?.(effectiveMsg);
       for (const listener of pushListeners) {
-        await listener(msg);
+        await listener(effectiveMsg);
       }
     }
 
@@ -166,7 +183,7 @@ export function createMessaging(
 
     const channels = await orch.imChannels.listStored(true);
     if (channels.length === 0) return;
-    const results = await broadcastImPush(channels, msg, {
+    const results = await broadcastImPush(channels, effectiveMsg, {
       channelIds,
       fetchImpl: config.fetchImpl,
       nowMs: now(),
@@ -174,6 +191,51 @@ export function createMessaging(
     if (results.length > 0) {
       await config.onImPushResults?.(results);
     }
+  }
+
+  /** 当生成新的每日规划草案且存在已启用的 IM 通道时，发送一键采纳/忽略交互卡片 */
+  async function notifyInboxPlanDraft(planId: string): Promise<void> {
+    if (!orch.inbox || notifiedPlanIds.has(planId)) return;
+    const plan = orch.inbox.getPlan(planId);
+    if (!plan || plan.status !== "draft") return;
+    const channels = await orch.imChannels.listStored(true);
+    if (channels.length === 0) return;
+    notifiedPlanIds.add(planId);
+    const card = buildInboxPlanCard(plan);
+    await dispatchPush({
+      title: `每日规划草案待确认：${plan.title}`,
+      body: card.summary || plan.summaryMd || `共 ${plan.proposedActions.length} 项建议待采纳`,
+      urgency: "normal",
+      planId: plan.id,
+      card,
+    });
+  }
+
+  /** 当需人工验收的任务进入 in_review 且存在已启用的 IM 通道时，发送一键确认 done/退回重做卡片 */
+  async function notifyTaskInReview(taskId: string): Promise<void> {
+    if (!orch.workspace) return;
+    const task = await orch.workspace.getTask(taskId);
+    if (!task) return;
+    if (task.status !== "in_review") {
+      // 任务退回或完成后清除去重标记，若未来重新交付进入 in_review 可再次提醒
+      notifiedReviewTasks.delete(taskId);
+      return;
+    }
+    // 仅顶层任务或显式标记需人工终审的子任务发送人工验收卡片
+    if (task.parentTaskId && !task.requiresHumanReview) return;
+    if (notifiedReviewTasks.has(taskId)) return;
+    const channels = await orch.imChannels.listStored(true);
+    if (channels.length === 0) return;
+    notifiedReviewTasks.add(taskId);
+    const card = buildTaskReviewCard(task);
+    await dispatchPush({
+      title: `任务待验收：${task.title}`,
+      body: card.summary || task.title,
+      urgency: "normal",
+      projectId: task.projectId,
+      taskId: task.id,
+      card,
+    });
   }
 
   /** 解析 IM 入站消息路由目标：#slug 命中真实项目则直达项目独立线程，未命中回退全局总管家并友好提示 */
@@ -489,5 +551,5 @@ export function createMessaging(
     return result;
   }
 
-  return { dispatchPush, handleImInbound, replyToIm };
+  return { dispatchPush, handleImInbound, replyToIm, notifyInboxPlanDraft, notifyTaskInReview };
 }

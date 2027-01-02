@@ -1,11 +1,19 @@
-// 出站 IM Webhook 推送通道（飞书 / 钉钉 / Telegram / Generic Signed Webhook）
+// 出站 IM Webhook 与交互卡片推送通道（飞书 / 钉钉 / Telegram / Generic Signed Webhook）
 import type { PushNotification } from "@pipa/protocol";
 import type { StoredImChannel } from "@pipa/core";
+import {
+  buildDingtalkActionCard,
+  buildFeishuInteractiveCard,
+  buildTelegramInlineKeyboard,
+  deriveTelegramApiBase,
+} from "./im-cards.ts";
 import { signHmacSha256 } from "./webhooks.ts";
 
 export interface ImPushSendOptions {
   /** 可选原生线程回复关联原消息 ID（飞书 / 钉钉 / Telegram / Webhook） */
   replyToMessageId?: string;
+  /** 强制降级为纯文本/Markdown（用于不支持交互卡片的简易机器人兼容） */
+  plainTextFallback?: boolean;
 }
 
 export interface ImPushDeliveryResult {
@@ -45,9 +53,13 @@ export async function sendImPush(
     msg.urgency === "critical" ? "🚨 [紧急]" : msg.urgency === "silent" ? "📝" : "🔔";
   const textLine = `${urgencyLabel} ${msg.title}\n\n${msg.body}`;
   const replyToMessageId = opts?.replyToMessageId?.trim() || undefined;
+  const useCard = Boolean(msg.card && !opts?.plainTextFallback);
 
   try {
     if (channel.kind === "feishu") {
+      const cardObj = useCard && msg.card
+        ? buildFeishuInteractiveCard(msg.title, msg.body, msg.urgency, msg.card)
+        : null;
       const isOpenApiMessages =
         /\/open-apis\/im\/v1\/messages\/?(\?.*)?$/.test(channel.endpointUrl);
       if (isOpenApiMessages && replyToMessageId) {
@@ -56,10 +68,11 @@ export async function sendImPush(
         const res = await fetchImpl(replyUrl, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            msg_type: "text",
-            content: JSON.stringify({ text: textLine }),
-          }),
+          body: JSON.stringify(
+            cardObj
+              ? { msg_type: "interactive", content: JSON.stringify(cardObj) }
+              : { msg_type: "text", content: JSON.stringify({ text: textLine }) },
+          ),
         });
         const text = await res.text();
         return {
@@ -71,10 +84,21 @@ export async function sendImPush(
           error: res.ok ? undefined : `HTTP ${res.status}: ${text.slice(0, 160)}`,
         };
       }
-      const payload: Record<string, unknown> = {
-        msg_type: "text",
-        content: { text: textLine },
-      };
+      const payload: Record<string, unknown> = cardObj
+        ? isOpenApiMessages
+          ? {
+              ...(channel.chatId ? { receive_id: channel.chatId } : {}),
+              msg_type: "interactive",
+              content: JSON.stringify(cardObj),
+            }
+          : {
+              msg_type: "interactive",
+              card: cardObj,
+            }
+        : {
+            msg_type: "text",
+            content: { text: textLine },
+          };
       if (replyToMessageId) {
         payload.reply_to_message_id = replyToMessageId;
       }
@@ -110,10 +134,16 @@ export async function sendImPush(
         const sep = url.includes("?") ? "&" : "?";
         url = `${url}${sep}timestamp=${timestamp}&sign=${sign}`;
       }
-      const payload: Record<string, unknown> = {
-        msgtype: "markdown",
-        markdown: { title: msg.title, text: `### ${urgencyLabel} ${msg.title}\n\n${msg.body}` },
-      };
+      const payload: Record<string, unknown> =
+        useCard && msg.card
+          ? {
+              msgtype: "actionCard",
+              actionCard: buildDingtalkActionCard(msg.title, msg.body, msg.urgency, msg.card),
+            }
+          : {
+              msgtype: "markdown",
+              markdown: { title: msg.title, text: `### ${urgencyLabel} ${msg.title}\n\n${msg.body}` },
+            };
       if (replyToMessageId) {
         payload.reply_to_message_id = replyToMessageId;
       }
@@ -134,27 +164,48 @@ export async function sendImPush(
     }
 
     if (channel.kind === "telegram") {
+      const telegramText =
+        useCard && msg.card?.subtitle
+          ? `${textLine}\n\n${msg.card.subtitle}`
+          : textLine;
       const payload: Record<string, unknown> = {
         chat_id: channel.chatId,
-        text: textLine,
+        text: telegramText,
       };
+      if (useCard && msg.card) {
+        payload.reply_markup = buildTelegramInlineKeyboard(msg.card);
+      }
       if (replyToMessageId) {
         payload.reply_to_message_id = /^\d+$/.test(replyToMessageId)
           ? Number(replyToMessageId)
           : replyToMessageId;
       }
-      const res = await fetchImpl(channel.endpointUrl, {
+      const targetUrl = /\/bot[^/]+\/?$/i.test(channel.endpointUrl.trim())
+        ? `${deriveTelegramApiBase(channel.endpointUrl)}/sendMessage`
+        : channel.endpointUrl;
+      const res = await fetchImpl(targetUrl, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(payload),
       });
       const text = await res.text();
+      let externalRef = res.ok ? `telegram:${nowMs}` : undefined;
+      if (res.ok && text) {
+        try {
+          const parsed = JSON.parse(text) as { result?: { message_id?: number | string } };
+          if (parsed?.result?.message_id != null) {
+            externalRef = `telegram:${channel.chatId}:${String(parsed.result.message_id)}`;
+          }
+        } catch {
+          // 响应非 JSON 时回退默认 externalRef
+        }
+      }
       return {
         channelId: channel.id,
         kind: channel.kind,
         ok: res.ok,
         status: res.status,
-        externalRef: res.ok ? `telegram:${nowMs}` : undefined,
+        externalRef,
         error: res.ok ? undefined : `HTTP ${res.status}: ${text.slice(0, 160)}`,
       };
     }

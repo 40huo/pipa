@@ -973,6 +973,40 @@ export type ServerFrame =
   | { type: "notification"; notification: PushNotification }
   | ({ type: "concierge.state" } & SyncConciergeState);
 
+export type PushCardKind = "action_gate" | "inbox_plan" | "task_review";
+
+export type PushCardActionKind =
+  | "gate.approve_once"
+  | "gate.approve_task_similar"
+  | "gate.reject"
+  | "inbox_plan.promote_all"
+  | "inbox_plan.dismiss"
+  | "task.approve_done"
+  | "task.request_redo";
+
+export interface PushCardButton {
+  label: string;
+  style?: "primary" | "default" | "danger";
+  action: PushCardActionKind;
+  targetId: string;
+  /** ActionGate 场景的防篡改载荷哈希 */
+  payloadHash?: string;
+}
+
+export interface PushCardSpec {
+  kind: PushCardKind;
+  targetId: string;
+  subtitle?: string;
+  summary?: string;
+  /** ActionGate 若支持任务内同类范围授权，展示人类可读范围摘要 */
+  scopeSummary?: string | null;
+  payloadHash?: string;
+  buttons: PushCardButton[];
+  /** 已处理回写文案（用于更新原卡片并隐藏操作按钮） */
+  resolvedText?: string;
+  resolvedStatus?: "approved" | "rejected" | "done" | "redo" | "dismissed" | "conflict";
+}
+
 export interface PushNotification {
   title: string;
   body: string;
@@ -983,6 +1017,10 @@ export interface PushNotification {
   gateId?: string;
   payloadHash?: string;
   reportId?: string;
+  planId?: string;
+  taskId?: string;
+  /** 可选结构化交互卡片定义；不支持卡片的通道或显式降级时回退为纯文本 */
+  card?: PushCardSpec;
 }
 
 export interface NowBackgroundSummary {
@@ -1017,6 +1055,26 @@ export interface NowSnapshot {
 // ============================================================
 
 export type ImChannelKind = "feishu" | "dingtalk" | "telegram" | "webhook";
+export type ImIngressMode = "webhook" | "polling" | "stream";
+export type ImIngressConnectionState =
+  | "idle"
+  | "webhook"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "error"
+  | "stopped";
+
+export interface ImIngressRuntimeStatus {
+  channelId: string;
+  kind: ImChannelKind;
+  ingressMode: ImIngressMode;
+  state: ImIngressConnectionState;
+  lastEventAt: number | null;
+  lastError: string | null;
+  reconnectAttempts: number;
+  cursor?: string | null;
+}
 
 export interface ImChannelProfile {
   id: string;
@@ -1027,6 +1085,16 @@ export interface ImChannelProfile {
   hasSecret: boolean;
   secretHint: string;
   enabled: boolean;
+  /** 入站接入模式：webhook（需公网回调）| polling（Telegram Long Polling）| stream（飞书/钉钉长连接） */
+  ingressMode?: ImIngressMode;
+  /** 可选入站应用标识（飞书 App ID / 钉钉 Client ID） */
+  appId?: string;
+  /** 可选允许执行交互审批的绑定发送者 ID 白名单（open_id / staffId / Telegram user id） */
+  allowedSenderIds?: string[];
+  /** 长轮询持久化断点（如 Telegram getUpdates offset） */
+  ingressCursor?: string | null;
+  /** 运行态入站连接指示（im.list 返回时实时叠加） */
+  runtimeStatus?: ImIngressRuntimeStatus;
   updatedAt: number;
 }
 
@@ -1038,6 +1106,9 @@ export interface ImChannelUpsertInput {
   chatId?: string;
   secret?: string;
   enabled?: boolean;
+  ingressMode?: ImIngressMode;
+  appId?: string;
+  allowedSenderIds?: string[];
 }
 
 // ============================================================

@@ -16,6 +16,7 @@ import {
   type ConciergeStatus,
   type DomainEvent,
   type ExecutionReceipt,
+  type ImChannelProfile,
   type MemoryDistillRunResult,
   type MemoryDistillTriggerKind,
   PIPA_VERSION,
@@ -78,7 +79,12 @@ import {
   WakeupService,
   type DeliveryType,
 } from "@pipa/core";
-import type { ExternalSignal, ImPushDeliveryResult } from "@pipa/connectors";
+import type {
+  ExternalSignal,
+  ImCardCallbackEvent,
+  ImPushDeliveryResult,
+  ImStreamTransportFactory,
+} from "@pipa/connectors";
 import {
   AcpRuntimeAdapter,
   classifyContextLevel,
@@ -110,6 +116,8 @@ import { backupSqliteOnline, type BackupResult } from "./backup.ts";
 import { createChatSessions, type ChatSessions } from "./chat-sessions.ts";
 import { createOutboxDelivery } from "./outbox-delivery.ts";
 import { createMessaging } from "./messaging.ts";
+import { executeImCardCallback, type ImCardActionExecutionResult } from "./im-card-actions.ts";
+import { ImIngressManager, type ImIngressManagerOptions } from "./im-ingress-manager.ts";
 import { DaemonJobExecutor } from "./job-runner.ts";
 
 export interface LocalOrchestratorOptions {
@@ -144,6 +152,12 @@ export interface LocalOrchestratorOptions {
   onBbWritten?: (entry: BbEntrySummary, event: DomainEvent) => Promise<void> | void;
   onGateCreated?: (gate: ActionGate) => Promise<void> | void;
   onGateResolved?: (gate: ActionGate) => Promise<void> | void;
+  /** 可选注入式 WebSocket 传输工厂，供飞书/钉钉长连接离线测试使用 */
+  imStreamTransport?: ImStreamTransportFactory;
+  /** 启动时自动拉起已启用的 polling / stream IM 入站通道（默认 true） */
+  autoStartImIngress?: boolean;
+  /** 可选 IM 入站轮询/长连接参数覆盖（如测试用短退避时间） */
+  imIngressOptions?: Omit<ImIngressManagerOptions, "fetchImpl" | "transport" | "now">;
   conciergeStateOptions?: Omit<ConciergeStateOptions, "now">;
   compaction?: CompactionThresholds;
   memoryDistill?: Omit<MemoryDistillServiceOptions, "now">;
@@ -238,6 +252,7 @@ export class PipaLocalOrchestrator {
   readonly budget: BudgetService;
   readonly notificationPolicy: NotificationPolicyService;
   readonly imChannels: ImChannelService;
+  readonly imIngress: ImIngressManager;
   readonly pushedNotifications: PushNotification[] = [];
 
   private constructor(opts: LocalOrchestratorOptions, db: BunSqliteDB) {
@@ -325,7 +340,24 @@ export class PipaLocalOrchestrator {
       }
     });
     const store = new WorkflowStore(db, this.now, (frames, deliveries) => {
-      for (const frame of frames) for (const listener of this.workflowListeners) listener(frame);
+      for (const frame of frames) {
+        for (const listener of this.workflowListeners) listener(frame);
+        if (!this.draining && !this.closed && this.messaging) {
+          if (frame.type === "inbox.updated" && frame.entity === "plan") {
+            const p = this.messaging
+              .notifyInboxPlanDraft(frame.id)
+              .catch(() => {})
+              .finally(() => this.pendingReplies.delete(p));
+            this.pendingReplies.add(p);
+          } else if (frame.type === "task.updated") {
+            const p = this.messaging
+              .notifyTaskInReview(frame.taskId)
+              .catch(() => {})
+              .finally(() => this.pendingReplies.delete(p));
+            this.pendingReplies.add(p);
+          }
+        }
+      }
       for (const type of deliveries) this.wakeDeliveries(type);
     });
     const controlDataDir =
@@ -451,6 +483,12 @@ export class PipaLocalOrchestrator {
     this.registry = host.registry;
     this.sessions = createChatSessions(this, opts, this.dynamicModels, host.openConciergeSession);
     this.messaging = createMessaging(this, opts, this.now, this.pendingReplies, this.pushListeners);
+    this.imIngress = new ImIngressManager(this, {
+      ...opts.imIngressOptions,
+      fetchImpl: opts.fetchImpl,
+      transport: opts.imStreamTransport,
+      now: this.now,
+    });
     this.delivery = createOutboxDelivery(this, this.sessions, this.now, opts);
     if (opts.acp) {
       for (const id of Object.keys(opts.acp.runtimes))
@@ -916,6 +954,9 @@ export class PipaLocalOrchestrator {
     await orch.runner.recover(orch.now());
     // 冷启动自动发现并武装所有活跃日程（无人打开项目也能准时触发）
     await orch.discoverActiveSchedules();
+    if (opts.autoStartImIngress !== false) {
+      await orch.syncImIngress();
+    }
     if (opts.autoDrainOnOpen !== false && !opts.deferDeliveryToOutbox) {
       // 主管派活可能等待人工审批。必须先让服务能够接收审批，补送仍跟随停机排水。
       const asyncTypes: DeliveryType[] = ["task.dispatch", "inbox.plan", "inbox.collect", "wakeup.fired", "memory.distill"];
@@ -1664,6 +1705,29 @@ export class PipaLocalOrchestrator {
     }
   }
 
+  /** 同步无公网 IM 入站连接（Telegram Long Polling / 飞书钉钉 Stream 长连接） */
+  async syncImIngress(): Promise<void> {
+    if (this.draining || this.closed) return;
+    await this.imIngress.syncChannels();
+  }
+
+  /** 返回所有 IM 通道配置并实时叠加运行态入站连接状态 */
+  async listImChannelsWithStatus(): Promise<ImChannelProfile[]> {
+    const profiles = await this.imChannels.listProfiles();
+    return this.imIngress.enrichProfiles(profiles);
+  }
+
+  /** 受控执行三端 IM 交互卡片回调（actor="human" + 渠道身份校验 + clientMutationId 幂等） */
+  async handleImCardCallback(
+    callback: ImCardCallbackEvent,
+    opts?: { fetchImpl?: typeof fetch },
+  ): Promise<ImCardActionExecutionResult> {
+    return executeImCardCallback(this, callback, {
+      fetchImpl: opts?.fetchImpl ?? this.opts.fetchImpl,
+      now: this.now,
+    });
+  }
+
   /** 标记服务进入优雅停机排水态（停接新单，/healthz 返回 503） */
   beginDrain(): void {
     this.draining = true;
@@ -1753,6 +1817,7 @@ export class PipaLocalOrchestrator {
     this.draining = true;
     const timeoutMs = opts.timeoutMs ?? 15_000;
     this.shutdownPromise = (async () => {
+      await this.imIngress.stopAll();
       const deadline = performance.now() + timeoutMs;
       while (this.pendingReplies.size > 0 && performance.now() < deadline) {
         let timer: ReturnType<typeof setTimeout> | undefined;

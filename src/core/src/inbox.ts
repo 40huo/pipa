@@ -431,6 +431,36 @@ export class InboxService {
     }, receipt);
   }
 
+  /** 一键忽略规划草案：单事务将未转化的 planned 条目标记为 dismissed 并归档草案 */
+  dismissPlan(planId: string, receipt?: MutationReceipt): { plan: InboxPlan; dismissedItemIds: string[] } {
+    return this.db.write(() => {
+      const p = this.getPlan(required(planId, "规划 ID"));
+      if (!p || !["draft", "partially_promoted"].includes(p.status)) {
+        throw new Error("INBOX_CONFLICT：规划不存在或已结束");
+      }
+      const ts = this.db.now();
+      const dismissedItemIds: string[] = [];
+      for (const action of p.proposedActions) {
+        if (action.promotedTaskId) continue;
+        for (const itemId of action.inboxItemIds) {
+          const { changes } = this.db.run(
+            `UPDATE inbox_items SET status='dismissed',plan_id=NULL,snooze_until=NULL,updated_at=?
+             WHERE id=? AND plan_id=? AND status='planned'`,
+            ts,
+            itemId,
+            p.id,
+          );
+          if (changes) {
+            dismissedItemIds.push(itemId);
+            this.changed("item", itemId);
+          }
+        }
+      }
+      this.refreshPlan(p);
+      return { plan: this.getPlan(p.id)!, dismissedItemIds };
+    }, receipt);
+  }
+
   /**
    * 创建待人审阅的记忆更新提案（仅落盘至 Inbox，绝不私自覆盖 bb://memory/*）：
    * - 确定性结构校验：目标必须位于 bb://memory/*，正文通过渐进式记忆 frontmatter 与 8KB 校验，至少含 1 条来源引用；

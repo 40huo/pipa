@@ -25,7 +25,7 @@ export type { StudioTab } from "./studio/useStudio.ts";
 export function StudioPage(props: StudioPageProps) {
   const {
     activeTab, qc, sectionMeta, rolesQuery, llmQuery, settingsQuery, showNotice,
-    setWakeupCreateOpen, llmEditor, setLlmEditor, setImDialogOpen, automations, models,
+    setWakeupCreateOpen, llmEditor, setLlmEditor, openCreateImDialog, automations, models,
     integrations, schedule, channel,
   } = useStudio(props);
 
@@ -69,7 +69,7 @@ export function StudioPage(props: StudioPageProps) {
             </>
           ) : null}
           {activeTab === "integrations" ? (
-            <Button size="sm" onClick={() => setImDialogOpen(true)}>
+            <Button size="sm" onClick={() => openCreateImDialog()}>
               <Plus />
               <span>添加通道</span>
             </Button>
