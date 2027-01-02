@@ -93,6 +93,7 @@ export type SandboxCommandTier = "deny" | "readonly" | "worktree_write" | "requi
 export interface SandboxCommandAssessment {
   tier: SandboxCommandTier;
   requiresGate: boolean;
+  gitWrite?: boolean;
   reason: string;
 }
 
@@ -118,18 +119,18 @@ const ALWAYS_GATED_DANGEROUS_CMDS = new Set([
 const READONLY_UTILITY_CMDS = new Set([
   "ls", "ll", "pwd", "echo", "printf", "cat", "head", "tail", "wc",
   "grep", "egrep", "fgrep", "rg", "ag", "stat", "file", "which", "whereis",
-  "command", "type", "test", "[", "[[", "true", "false", "exit",
-  "date", "uname", "whoami", "id", "hostname",
+  "type", "test", "[", "[[", "true", "false", "exit",
+  "uname", "whoami", "id",
   "diff", "cmp", "comm", "sort", "uniq", "cut", "tr", "paste", "fold", "fmt", "column",
   "jq", "tree", "du", "df", "realpath", "readlink", "dirname", "basename",
   "md5", "md5sum", "shasum", "sha256sum", "cksum", "strings", "hexdump", "xxd", "od",
-  "env", "printenv",
+  "printenv",
 ]);
 
 const GIT_READONLY_SUBCMDS = new Set([
   "status", "diff", "log", "show", "rev-parse", "rev-list", "ls-files", "ls-tree",
   "cat-file", "blame", "grep", "describe", "shortlog", "merge-base", "check-ignore",
-  "name-rev", "for-each-ref", "symbolic-ref", "--version", "-v",
+  "name-rev", "for-each-ref", "--version", "-v",
 ]);
 
 const GIT_ALWAYS_GATED_SUBCMDS = new Set([
@@ -146,9 +147,10 @@ const BUN_READONLY_SCRIPTS = new Set([
   "check", "check:backend", "check:web", "test", "test:backend", "lint", "typecheck",
 ]);
 
-const WORKTREE_LOCAL_WRITE_CMDS = new Set(["mkdir", "touch", "cp", "tee"]);
+const WORKTREE_LOCAL_WRITE_CMDS = new Set(["mkdir", "touch", "cp", "mv", "tee"]);
+const LOCAL_SCRIPT = /^(?:check|test|build|lint|typecheck|format)(?::[a-zA-Z0-9][\w-]*)*$/;
 
-const SENSITIVE_ASSIGN_RE = /^(?:PATH|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_|NODE_OPTIONS|BUN_|GIT_SSH|GIT_PROXY|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY)/i;
+const SAFE_ASSIGN_RE = /^(?:CI|NO_COLOR|FORCE_COLOR|NODE_ENV|LANG|LC_ALL|TZ)=[\w.@+-]+$/;
 
 interface ParsedSegment {
   tokens: string[];
@@ -167,16 +169,12 @@ function splitShellSegments(cmd: string): {
   let cur = "";
   let quote: "'" | '"' | null = null;
   let expectingRedirectTarget = false;
-  let isSafeDevNullRedirect = false;
 
   const pushToken = () => {
     if (!cur) return;
     if (expectingRedirectTarget) {
-      if (!isSafeDevNullRedirect && cur !== "/dev/null") {
-        writeRedirects.push(cur);
-      }
+      if (cur !== "/dev/null") writeRedirects.push(cur);
       expectingRedirectTarget = false;
-      isSafeDevNullRedirect = false;
     } else {
       tokens.push(cur);
     }
@@ -193,7 +191,7 @@ function splitShellSegments(cmd: string): {
       let hasDangerousEnvAssign = false;
       let idx = 0;
       while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]!)) {
-        if (SENSITIVE_ASSIGN_RE.test(tokens[idx]!)) hasDangerousEnvAssign = true;
+        if (!SAFE_ASSIGN_RE.test(tokens[idx]!)) hasDangerousEnvAssign = true;
         idx++;
       }
       segments.push({
@@ -270,7 +268,6 @@ function splitShellSegments(cmd: string): {
     if (ch === "&" && next === ">") {
       pushToken();
       expectingRedirectTarget = true;
-      isSafeDevNullRedirect = false;
       i++;
       if (cmd[i + 1] === ">") i++;
       continue;
@@ -285,21 +282,18 @@ function splitShellSegments(cmd: string): {
       if (fdPrefix) cur = "";
       else pushToken();
       if (next === "&") {
-        // 形如 2>&1：读取目标 fd 并跳过
+        if (!/^[12](?:\s|[;&|]|$)/.test(cmd.slice(i + 2)))
+          return { segments: [], hasSubshellOrSubstitution: true, reason: "非常规文件描述符重定向需人工审批" };
         i += 2;
-        while (i < cmd.length && /\d/.test(cmd[i]!)) i++;
-        i--;
         continue;
       }
       if (next === ">" || next === "|") i++;
       expectingRedirectTarget = true;
-      isSafeDevNullRedirect = false;
       continue;
     }
     if (ch === "<" && next === ">") {
       pushToken();
       expectingRedirectTarget = true;
-      isSafeDevNullRedirect = false;
       i++;
       continue;
     }
@@ -310,24 +304,31 @@ function splitShellSegments(cmd: string): {
     cur += ch;
   }
 
+  if (quote) return { segments: [], hasSubshellOrSubstitution: true, reason: "引号不完整，需人工审批" };
   finishSegment();
   return { segments, hasSubshellOrSubstitution: false };
 }
 
 function isSafeRelativeTarget(target: string): boolean {
-  if (!target || target.startsWith("/") || target.startsWith("~") || target.includes("$")) {
+  if (!target || /^[\/~]/.test(target) || /[$*?\[\]\\\x00-\x1f]/.test(target)) {
     return false;
   }
   const parts = target.split(/[\\/]+/);
-  return !parts.includes("..");
+  return !parts.some(part => part === ".." || /^\.git[. ]*$/i.test(part));
 }
 
 function isReadOnlySegment(tokens: string[]): boolean {
   if (tokens.length === 0) return true;
-  const rawBin = tokens[0]!;
-  const bin = rawBin.includes("/") ? rawBin.slice(rawBin.lastIndexOf("/") + 1) : rawBin;
+  // 可执行文件只能经宿主 PATH 定位。路径同名程序、包装命令和工具自带的执行/输出选项不能继承只读身份。
+  const bin = tokens[0]!;
   const args = tokens.slice(1);
 
+  if (bin === "env" || bin === "date" || bin === "hostname") return args.length === 0;
+  if (bin === "command") return args[0] === "-v" || args[0] === "-V";
+  if (bin === "sort" && args.some(a => /^(-o|--output|--compress-program)/.test(a))) return false;
+  if (bin === "rg" && args.some(a => a.startsWith("--pre"))) return false;
+  if (bin === "xxd" && (args.includes("-r") || args.length > 1)) return false;
+  if (bin === "uniq" && args.filter(a => !a.startsWith("-")).length > 1) return false;
   if (READONLY_UTILITY_CMDS.has(bin)) return true;
 
   if (bin === "find") {
@@ -338,7 +339,9 @@ function isReadOnlySegment(tokens: string[]): boolean {
   }
 
   if (bin === "sed") {
-    return !args.some((a) => a === "-i" || a.startsWith("-i") || a.startsWith("--in-place"));
+    const index = args[0] === "-n" ? 1 : 0;
+    return /^(\d+|\$)?(,(\d+|\$))?p$/.test(args[index] ?? "") &&
+      args.slice(index + 1).every(a => !a.startsWith("-") && isSafeRelativeTarget(a));
   }
 
   if (bin === "git") {
@@ -346,7 +349,7 @@ function isReadOnlySegment(tokens: string[]): boolean {
     let i = 0;
     while (i < args.length) {
       const a = args[i]!;
-      if (a === "-C" || a === "--git-dir" || a === "--work-tree") {
+      if (a === "-C" && isSafeRelativeTarget(args[i + 1] ?? "")) {
         i += 2;
         continue;
       }
@@ -359,6 +362,8 @@ function isReadOnlySegment(tokens: string[]): boolean {
     const sub = args[i];
     const rest = args.slice(i + 1);
     if (!sub) return true;
+    if (rest.some(a => /^--(?:output|ext-diff|textconv|exec|open-files-in-pager)|^-O/.test(a))) return false;
+    if (sub === "symbolic-ref") return rest.length === 1 && rest[0] === "HEAD";
     if (GIT_READONLY_SUBCMDS.has(sub)) return true;
     if (sub === "branch") {
       const mutFlags = new Set(["-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy", "-f"]);
@@ -374,8 +379,9 @@ function isReadOnlySegment(tokens: string[]): boolean {
 
   if (bin === "bun") {
     const sub = args[0];
-    if (sub === "--version" || sub === "-v" || sub === "test") return true;
-    if (sub === "run" && args[1] && BUN_READONLY_SCRIPTS.has(args[1])) return true;
+    if (sub === "--version" || sub === "-v") return args.length === 1;
+    if (sub === "test") return safeScriptArgs(args.slice(1));
+    if (sub === "run" && args[1] && BUN_READONLY_SCRIPTS.has(args[1])) return isLocalScript(tokens);
     return false;
   }
 
@@ -452,18 +458,34 @@ function checkAlwaysGatedSegment(tokens: string[]): string | null {
   return null;
 }
 
+function safeScriptArgs(args: string[]): boolean {
+  return args.every(a => isSafeRelativeTarget(a) && !/^--?(?:C|cwd|prefix|dir|script-shell|config|preload|require|eval)/.test(a));
+}
+
+function isLocalScript(tokens: string[]): boolean {
+  const [bin, sub, script] = tokens;
+  if (!bin || !["bun", "npm", "pnpm", "yarn"].includes(bin) || sub !== "run" ||
+      !script || !LOCAL_SCRIPT.test(script)) return false;
+  return script.toLowerCase().split(":").every(part => !PKG_MUTATING_SUBCMDS.has(part) && !GIT_ALWAYS_GATED_SUBCMDS.has(part) &&
+    !ALWAYS_GATED_NETWORK_CMDS.has(part) && !["deploy", "release"].includes(part)) &&
+    safeScriptArgs(tokens.slice(3));
+}
+
 function isAllowedWorktreeLocalWriteSegment(tokens: string[]): boolean {
-  if (isReadOnlySegment(tokens)) return true;
-  if (tokens.length === 0) return true;
-  const rawBin = tokens[0]!;
-  const bin = rawBin.includes("/") ? rawBin.slice(rawBin.lastIndexOf("/") + 1) : rawBin;
-  const args = tokens.slice(1);
+  const [bin, ...args] = tokens;
+  if (!bin) return false;
+  if (isLocalScript(tokens)) return true;
   if (WORKTREE_LOCAL_WRITE_CMDS.has(bin)) {
-    const pathArgs = args.filter((a) => !a.startsWith("-"));
-    return pathArgs.length > 0 && pathArgs.every(isSafeRelativeTarget);
+    return args.some(a => !a.startsWith("-")) &&
+      args.every(a => a.startsWith("-") ? /^--?$|^-[aprRnvi]+$/.test(a) : isSafeRelativeTarget(a));
   }
-  if (bin === "git" && (args[0] === "add" || args[0] === "commit")) {
-    return true;
+  if (bin === "git" && args[0] === "add") {
+    return args.slice(1).every(a => a.startsWith("-") ? /^(--|--all|--update|--force|-[Aauf]+)$/.test(a) : isSafeRelativeTarget(a));
+  }
+  if (bin === "git" && args[0] === "commit") {
+    return args.slice(1).every((a, i) => args[i] === "-m" || args[i] === "--message" ||
+      /^(-[am]+|--(all|message|message=.+|allow-empty|no-edit))$/.test(a) ||
+      (!a.startsWith("-") && isSafeRelativeTarget(a)));
   }
   return false;
 }
@@ -500,6 +522,7 @@ export function classifySandboxCommand(
   let hasWriteRedirect = false;
   let allReadOnly = true;
   let allWorktreeLocalWrite = true;
+  let gitWrite = false;
 
   for (const seg of parsed.segments) {
     if (seg.hasDangerousEnvAssign) {
@@ -520,11 +543,13 @@ export function classifySandboxCommand(
         };
       }
     }
-    if (!isReadOnlySegment(seg.tokens)) {
+    // 工作树中的项目脚本会执行仓库代码，严格模式必须能审批，不能被旧版 bun 只读检查名单短路。
+    const bunTest = seg.tokens[0] === "bun" && seg.tokens[1] === "test" && safeScriptArgs(seg.tokens.slice(2));
+    const readOnly = isReadOnlySegment(seg.tokens) && !(opts?.inIsolatedWorktree && (isLocalScript(seg.tokens) || bunTest));
+    if (!readOnly) {
       allReadOnly = false;
-    }
-    if (!isAllowedWorktreeLocalWriteSegment(seg.tokens)) {
-      allWorktreeLocalWrite = false;
+      if (!bunTest && !isAllowedWorktreeLocalWriteSegment(seg.tokens)) allWorktreeLocalWrite = false;
+      if (seg.tokens[0] === "git") gitWrite = true;
     }
   }
 
@@ -533,7 +558,10 @@ export function classifySandboxCommand(
   }
 
   if (opts?.inIsolatedWorktree && allWorktreeLocalWrite) {
-    return { tier: "worktree_write", requiresGate: false, reason: "隔离工作树内受限本地写入" };
+    // 同一 Shell 的各段共享 OS 授权，不能把 Git 写权限顺带交给仓库脚本或重定向。
+    if (gitWrite && (hasWriteRedirect || parsed.segments.some(seg => seg.tokens[0] !== "git")))
+      return { tier: "require_gate", requiresGate: true, gitWrite, reason: "Git 写入与其他命令混用，请分开执行或提交审批" };
+    return { tier: "worktree_write", requiresGate: false, reason: "隔离工作树内受限本地写入", ...(gitWrite && { gitWrite }) };
   }
 
   return {

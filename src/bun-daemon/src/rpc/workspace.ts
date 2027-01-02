@@ -22,6 +22,8 @@ export async function workspaceRpc({ c, orch, opts, req, p, ok, fail, mutate }: 
   const protectedFields = writing && (Object.hasOwn(p, "permissionMode") || Object.hasOwn(p, "repoConfig"));
   if ((protectedFields || req.method === "projects.inspectRepo") && p.actor !== undefined && p.actor !== "human")
     return fail("FORBIDDEN", "仅人可以修改项目权限模式、检测或绑定代码目录", 403);
+  if (writing && Object.hasOwn(p, "permissionMode") && !opts.masterSecret)
+    return fail("FORBIDDEN", "请先启用主密钥鉴权再设置项目权限模式", 403);
   const path = writing
     ? (p.repoConfig as ProjectFields["repoConfig"])?.localPath : undefined;
   if (req.method === "projects.inspectRepo" || path) {
@@ -37,7 +39,7 @@ export async function workspaceRpc({ c, orch, opts, req, p, ok, fail, mutate }: 
       );
 
     case "projects.detail":
-      return ok(await orch.projectDetail(String(p.id ?? p.projectId ?? "")));
+      return ok(await orch.projectDetail(String(p.id ?? p.projectId ?? ""), c.req.raw.signal));
     case "projects.list":
       return ok(await orch.workspace.listProjects());
     case "projects.inspectRepo": {

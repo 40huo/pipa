@@ -97,7 +97,7 @@ export async function settingsRpc({ c, orch, opts, req, p, ok, fail, mutate }: R
           humanDispatch: true,
           roleId: String(p.roleId ?? ""), projectId: String(p.projectId ?? "personal-ops"),
           taskId: typeof p.taskId === "string" ? p.taskId : undefined,
-          workspaceDir: typeof p.workspaceDir === "string" ? p.workspaceDir : undefined,
+          workspaceDir: typeof p.workspaceDir === "string" ? p.workspaceDir.trim() || undefined : undefined,
           resumeSessionId: typeof p.resumeSessionId === "string" ? p.resumeSessionId : undefined,
           inputText: String(p.inputText ?? ""), idempotencyKey: req.clientMutationId ?? req.id,
         });

@@ -3,7 +3,6 @@ import {
   hashPayload,
   inspectWorktreeState,
   type ExecutionTraceService,
-  type GitWorktreeManager,
   type RunIntent,
   type TaskRunService,
 } from "@pipa/core";
@@ -18,7 +17,7 @@ import type {
   TaskRunUsage,
 } from "@pipa/protocol";
 import type { RuntimeRegistry } from "./registry.ts";
-import { RoleCompiler, type RoleCompilerDeps } from "./role-compiler.ts";
+import { RoleCompiler, workspaceRevision, type RoleCompilerDeps } from "./role-compiler.ts";
 import type {
   AgentRunHandle,
   AgentRuntimeAdapter,
@@ -53,7 +52,6 @@ interface RunnerDeps extends RoleCompilerDeps {
   registry: RuntimeRegistry;
   bridge?: McpBridge;
   traces?: ExecutionTraceService;
-  worktrees?: GitWorktreeManager;
   now?: () => number;
   onDeferred?: (run: TaskRun, target: string, gateId?: string) => void;
   onRunFinished?: (run: TaskRun) => Promise<void> | void;
@@ -106,6 +104,66 @@ export class RuntimeRunner {
     return this.submit(input);
   }
 
+  /** 入队、同步派发与恢复共用授权入口。模型提供的目录只能匹配已有授权，不能充当本机仓库根。 */
+  private async authorize(input: RunRequest, recovering = false) {
+    const { workspace, registry, worktrees } = this.deps;
+    const project = await workspace.getProject(input.projectId);
+    if (!project) throw new Error("项目不存在");
+    if (project.permissionMode === "strict" && !input.humanDispatch && !recovering)
+      throw new Error("FORBIDDEN_AUTONOMY：严格审批项目须经人工确认派发");
+    const repo = project.repoConfig;
+    const role = await this.compiler.compile(input.roleId, input.projectId, input.toolLimit, {
+      project, repoReady: !!(repo && worktrees?.hasLocalRepoPath(repo.localPath)),
+    });
+    if (input.workerOnly && role.kind !== "worker") throw new Error("只能派发 Worker 角色");
+    let workspaceDir = input.workspaceDir?.trim() || undefined;
+    const local = role.executionTarget === "server" && role.runtimeId === "pi-durable";
+    const { workspaceAccess, allowShell, allowedWorkdirs } = role.policy;
+    if (local && repo) {
+      assertTrustedRunner(repo, "server");
+      if (workspaceDir) {
+        const localReady = !!(worktrees?.hasLocalRepoPath(repo.localPath));
+        const root = localReady && worktrees ? await worktrees.resolveLocalRepoRoot(repo, input.signal) : null;
+        const matchesProject = root && worktrees
+          ? await worktrees.matchesProjectDir(workspaceDir, repo, root)
+          : workspaceDir === repo.localPath;
+        if (matchesProject) {
+          if (workspaceAccess === "none") {
+            if (!localReady)
+              throw new Error("项目本地仓库未就绪，请绑定本机 Git 目录或选用已授权目录别名的远端角色");
+            throw new Error("角色没有本项目的代码工作目录访问权限，请选用代码只读或隔离工作树可写的角色");
+          }
+          workspaceDir = undefined;
+        }
+      }
+    }
+    // 外部 CLI 的目录是执行节点上的别名，不能把本机路径或仓库授权透传过去。
+    if (workspaceDir && (!allowShell || !allowedWorkdirs.includes(workspaceDir)))
+      throw new Error("跨项目工作目录未授权。使用本项目仓库请省略 workspace_dir，外部目录请由人在角色 allowedWorkdirs 中授权别名");
+    const adapter = registry.resolve(role, !!this.deps.bridge, workspaceDir);
+    if (role.mcpTools.length && !adapter.capabilities.supportsMcpAttach)
+      throw new Error("运行时不支持挂载 MCP");
+    const nodeId = adapter.kind === "remote-node" ? adapter.id.slice(7) : "server";
+    if (!local) assertTrustedRunner(repo, nodeId);
+    // 采集授权来自内部调度，不从模型参数、角色包或用户输入推导。
+    if (input.collectorId) {
+      role.builtinTools = [...role.builtinTools.filter(t => t === "http_request" || t === "skill_read"), "inbox_add_item"];
+    }
+    const { kind, policy, runtimeId, executionTarget, builtinTools, skills, mcpTools } = role;
+    const policyHash = await hashPayload({
+      kind,
+      policy,
+      permissionMode: role.permissionMode,
+      ...(local && repo ? { repoConfig: repo } : {}),
+      runtimeId,
+      executionTarget,
+      builtinTools,
+      skills,
+      mcpTools,
+    });
+    return { role, project, adapter, nodeId, workspaceDir, policyHash };
+  }
+
   /**
    * 异步持久化启动：先校验并落库 queued 态 TaskRun，再脱离调用方 HTTP 生命周期后台运行，
    * 立即返回 runId 与当前状态（若同任务已有活跃写租约，queued=true 且保持 FIFO 串行排队）。
@@ -120,7 +178,7 @@ export class RuntimeRunner {
     if (this.closed) throw new Error("运行器已关闭");
     const runId = await hashPayload(["run", input.idempotencyKey]);
     const hash = await hashPayload(params);
-    const { taskRuns, workspace, registry } = this.deps;
+    const { taskRuns, workspace } = this.deps;
 
     const existingActive = this.active.get(runId);
     if (existingActive) {
@@ -160,27 +218,9 @@ export class RuntimeRunner {
       };
     }
 
-    const role = await this.compiler.compile(input.roleId, input.projectId, input.toolLimit);
-    if (input.workerOnly && role.kind !== "worker") throw new Error("只能派发 Worker 角色");
-    if (role.permissionMode === "strict" && !input.humanDispatch)
-      throw new Error("FORBIDDEN_AUTONOMY：严格审批项目须经人工确认派发");
-    const adapter = registry.resolve(role, !!this.deps.bridge, input.workspaceDir);
-    if (role.mcpTools.length && !adapter.capabilities.supportsMcpAttach) {
-      throw new Error("运行时不支持挂载 MCP");
-    }
-    if (
-      input.workspaceDir &&
-      (!role.policy.allowShell || !role.policy.allowedWorkdirs.includes(input.workspaceDir))
-    ) {
-      throw new Error("工作目录未获角色授权");
-    }
+    const { role, nodeId, workspaceDir, policyHash } = await this.authorize(input);
     const maxDurationMs = cap(input.maxDurationMs, role.policy.maxRunMinutes * 60_000);
     const maxCostUsd = cap(input.maxCostUsd, role.policy.maxCostUsd);
-    const nodeId = adapter.kind === "remote-node" ? adapter.id.slice(7) : "server";
-    const project = await workspace.getProject(input.projectId);
-    if (!project) throw new Error("项目不存在");
-    if (project.permissionMode !== role.permissionMode) throw new Error("项目权限模式已变更，请重新派发");
-    assertTrustedRunner(project.repoConfig, nodeId);
 
     if (input.taskId) {
       const existingTask = await workspace.getTask(taskId);
@@ -210,17 +250,7 @@ export class RuntimeRunner {
       });
     }
 
-    const { kind, policy, runtimeId, executionTarget, builtinTools, skills, mcpTools } = role;
-    const policyHash = await hashPayload({
-      kind,
-      policy,
-      permissionMode: role.permissionMode,
-      runtimeId,
-      executionTarget,
-      builtinTools,
-      skills,
-      mcpTools,
-    });
+    const { runtimeId } = role;
     const busyBefore =
       Boolean(taskRuns.leases.getActiveForTask(taskId)) ||
       [...this.active.values()].some((a) => a.taskId === taskId);
@@ -243,7 +273,7 @@ export class RuntimeRunner {
         toolLimit: input.toolLimit,
         collectorId: input.collectorId,
         ...(runtimeId.startsWith("acp:")
-          ? { workspaceDir: input.workspaceDir, triggerHeader: input.triggerHeader }
+          ? { workspaceDir, triggerHeader: input.triggerHeader }
           : {}),
       },
     });
@@ -393,10 +423,11 @@ export class RuntimeRunner {
     const taskId = input.taskId ?? `task-${runId}`;
     const result = this.execute(input, runId, abort, hash, recovery, retry, preQueued)
       .catch(async err => {
-        if (preQueued && abort.signal.aborted) {
+        if (preQueued) {
           const cur = await this.deps.taskRuns.getRun(runId);
           if (cur?.status === "queued") {
-            return this.finishInterrupted(runId, "cancelled", "排队已取消");
+            if (abort.signal.aborted) return this.finishInterrupted(runId, "cancelled", "排队已取消");
+            return this.finishInterrupted(runId, "failed", err instanceof Error ? err.message : "排队后启动失败");
           }
           if (cur && cur.status !== "running") return cur;
         }
@@ -417,8 +448,8 @@ export class RuntimeRunner {
     retry?: Continuation,
     preQueued = false,
   ): Promise<TaskRun> {
-    const { taskRuns, workspace, registry } = this.deps;
-    const { projectId, roleId, inputText, triggerHeader, resumeSessionId, workspaceDir } = input;
+    const { taskRuns, workspace } = this.deps;
+    const { projectId, roleId, inputText, triggerHeader, resumeSessionId } = input;
     const taskId = input.taskId ?? `task-${runId}`;
     const previous = await taskRuns.getRun(runId);
     if (previous && !recovery && !preQueued) {
@@ -435,42 +466,14 @@ export class RuntimeRunner {
     if (preQueued && previous && previous.status !== "queued") {
       return previous;
     }
-    const role = await this.compiler.compile(roleId, projectId, input.toolLimit);
-    if (input.workerOnly && role.kind !== "worker") throw new Error("只能派发 Worker 角色");
-    if (role.permissionMode === "strict" && !input.humanDispatch && !recovery)
-      throw new Error("FORBIDDEN_AUTONOMY：严格审批项目须经人工确认派发");
-    // 采集授权来自内部调度，不从模型参数、角色包或用户输入推导。
-    if (input.collectorId) {
-      role.builtinTools = [...role.builtinTools.filter(t => t === "http_request" || t === "skill_read"), "inbox_add_item"];
-    }
-    const { kind, policy, runtimeId, executionTarget, builtinTools, skills, mcpTools } = role;
-    const policyHash = await hashPayload({
-      kind,
-      policy,
-      permissionMode: role.permissionMode,
-      runtimeId,
-      executionTarget,
-      builtinTools,
-      skills,
-      mcpTools,
-    });
+    const { role, project, adapter, nodeId, workspaceDir, policyHash } = await this.authorize(input, !!recovery);
+    const { policy, runtimeId, executionTarget, builtinTools } = role;
     if (recovery && recovery.policyHash !== policyHash) throw new Error("恢复时角色权限已变化");
     if (retry && retry.policyHash !== policyHash) throw new Error("补跑时角色权限已变化，请重新派发");
-    const adapter = registry.resolve(role, !!this.deps.bridge, workspaceDir);
     const activeMeta = this.active.get(runId);
     if (activeMeta) activeMeta.adapter = adapter;
-    if (role.mcpTools.length && !adapter.capabilities.supportsMcpAttach)
-      throw new Error("运行时不支持挂载 MCP");
-    if (workspaceDir && (!role.policy.allowShell || !role.policy.allowedWorkdirs.includes(workspaceDir))) {
-      throw new Error("工作目录未获角色授权");
-    }
     const maxDurationMs = cap(input.maxDurationMs, role.policy.maxRunMinutes * 60_000);
     const maxCostUsd = cap(input.maxCostUsd, role.policy.maxCostUsd);
-    const nodeId = adapter.kind === "remote-node" ? adapter.id.slice(7) : "server";
-    const project = await workspace.getProject(projectId);
-    if (!project) throw new Error("项目不存在");
-    if (project.permissionMode !== role.permissionMode) throw new Error("项目权限模式已变更，请重新派发");
-    assertTrustedRunner(project.repoConfig, nodeId);
 
     const runWithLease = async (): Promise<TaskRun> => {
       if (resumeSessionId && !recovery) {
@@ -527,14 +530,21 @@ export class RuntimeRunner {
         });
       }
 
-      // 为绑定了代码仓库的可写任务准备固定 baseSha 独立 git worktree 与任务分支
-      let repoRef = existingTask?.repoRef ?? null;
-      let worktreePath = existingTask?.worktreePath ?? null;
-      let branch = existingTask?.branch ?? null;
-      let baseSha = existingTask?.baseSha ?? null;
-      let repoRoot: string | null = null;
-      const repoTools = adapter.kind === "pi-durable" && builtinTools.some(t => t.startsWith("repo_"));
+      // 队列等待期间可能已切换到只读或换库。禁止拿编译时的旧授权创建工作树。
+      const revision = await workspaceRevision(project);
+      const current = await workspace.getProject(projectId);
+      if (!current || await workspaceRevision(current) !== revision)
+        throw new Error("项目仓库或权限模式已变更，请重新派发");
+      const local = adapter.kind === "pi-durable";
       const writable = policy.workspaceAccess === "worktree_write";
+      const readOnlyWorkspace = local && policy.workspaceAccess === "read_only";
+      // 只读重跑不继承写入路径。远端续写仍要保留已有工作树供断连对账，发给节点的只有目录别名。
+      let repoRef = (writable && existingTask?.repoRef) || project.repoConfig?.repoRef || null;
+      let worktreePath = writable ? existingTask?.worktreePath ?? null : null;
+      let branch = writable ? existingTask?.branch ?? null : null;
+      let baseSha = (writable && existingTask?.baseSha) || project.repoConfig?.defaultBaseSha || null;
+      let repoRoot: string | null = null;
+      const repoTools = local && builtinTools.some(t => t.startsWith("repo_"));
       if (
         !recovery &&
         project.repoConfig &&
@@ -554,15 +564,14 @@ export class RuntimeRunner {
         worktreePath = prepared.worktreePath;
         branch = prepared.branch;
         baseSha = prepared.baseSha;
-      } else if (!recovery && project.repoConfig) {
-        repoRef = repoRef ?? project.repoConfig.repoRef;
-        baseSha = baseSha ?? project.repoConfig.defaultBaseSha ?? null;
       }
-      if (repoTools && project.repoConfig && !repoRoot && this.deps.worktrees) {
+      if (local && (readOnlyWorkspace || writable) && project.repoConfig && !repoRoot && this.deps.worktrees) {
         repoRoot = await this.deps.worktrees.resolveLocalRepoRoot(project.repoConfig, abort.signal);
-        if (recovery && writable && repoRoot && worktreePath)
+        if (recovery && writable && repoTools && repoRoot && worktreePath)
           await this.deps.worktrees.assertRepoToolWorktree(repoRoot, worktreePath, taskId, abort.signal);
       }
+      if (local && writable && (!repoRoot || !worktreePath)) throw new Error("未能准备隔离工作树，请检查项目本地仓库绑定");
+      if (readOnlyWorkspace && !repoRoot) throw new Error("本机项目仓库未就绪，请检查项目本地目录");
 
       const effectiveInputText = retry?.approval
         ? `${inputText}\n\n已批准的 verifiedPayload（仅限原参数）\n${retry.approval.payloadJson}`
@@ -578,9 +587,10 @@ export class RuntimeRunner {
         triggerHeader,
         resumeSessionId,
         workspaceDir,
+        workspaceRevision: local ? revision : undefined,
         repoRef: repoRef ?? undefined,
-        repoRoot: repoTools ? repoRoot ?? undefined : undefined,
-        worktreePath: writable && (!repoTools || repoRoot) ? worktreePath ?? undefined : undefined,
+        repoRoot: repoRoot ?? undefined,
+        worktreePath: worktreePath ?? undefined,
         branch: branch ?? undefined,
         baseSha: baseSha ?? undefined,
         idempotencyKey: input.idempotencyKey,
@@ -607,6 +617,7 @@ export class RuntimeRunner {
         if (preQueued) {
           await taskRuns.promoteQueuedRun(runId, {
             humanDispatch: input.humanDispatch,
+            readOnlyWorkspace,
             roleId,
             runtimeId,
             nodeId,
@@ -620,6 +631,8 @@ export class RuntimeRunner {
         } else {
           await taskRuns.startRun({
             id: runId,
+            humanDispatch: input.humanDispatch,
+            readOnlyWorkspace,
             retryOf: retry?.priorId,
             projectId,
             taskId,

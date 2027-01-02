@@ -42,9 +42,12 @@ export interface CompiledRunSpec {
   idempotencyKey: string;
   resumeSessionId?: string;
   recovering?: boolean;
+  /** 项目目录匹配后清空。独立沙箱和外部运行时只接收显式授权的目录或别名。 */
   workspaceDir?: string;
+  /** 仅本机核验用。项目权限或仓库绑定改变后，排队与待审批工具不能沿用旧授权。 */
+  workspaceRevision?: string;
   repoRef?: string;
-  /** 仅来自宿主解析的仓库根，禁止用模型传入的 workspaceDir 替代。 */
+  /** 本机只读仓库根。存在工作树时，所有代码和命令操作统一落在 worktreePath。 */
   repoRoot?: string;
   worktreePath?: string;
   branch?: string;
